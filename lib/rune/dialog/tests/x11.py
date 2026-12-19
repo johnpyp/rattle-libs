@@ -10,13 +10,17 @@ import time
 
 
 def isolated():
-    with tempfile.TemporaryDirectory() as home:
+    # xvfb-run can return before its graphics drivers finish shutting down.
+    # Let Bazel remove the private home after it reaps the test processes.
+    home = tempfile.mkdtemp(dir=os.environ["TEST_TMPDIR"])
+    # The full Bazel sandbox path can exceed the Unix socket name limit.
+    with tempfile.TemporaryDirectory() as runtime:
         root = Path(home)
         (root / "notes.TxT").write_text("Sample")
         config = root / "session.conf"
         config.write_text(f"""<busconfig>
           <type>session</type>
-          <listen>unix:tmpdir={home}</listen>
+          <listen>unix:tmpdir={runtime}</listen>
           <auth>EXTERNAL</auth>
           <policy context="default">
             <allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/>
@@ -25,10 +29,13 @@ def isolated():
         env = {
             "HOME": home,
             "PATH": "/usr/bin:/bin",
-            "XDG_RUNTIME_DIR": home,
+            "XDG_RUNTIME_DIR": runtime,
             "RUNE_TEST_PRIVATE_BUS": "1",
             "GSETTINGS_BACKEND": "memory",
             "NO_AT_BRIDGE": "1",
+            "LIBGL_ALWAYS_SOFTWARE": "1",
+            "LP_NUM_THREADS": "2",
+            "MESA_SHADER_CACHE_DISABLE": "true",
             "LANG": "C.UTF-8",
         }
         subprocess.run(
