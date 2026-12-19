@@ -1,57 +1,9 @@
 # Rattle libraries
 
-Explore the [examples](#examples) and [library catalog](#libraries) for
-[Rattle](https://github.com/anthropics/rattle), or
-[export a selection](tools/packages/README.md) for another Bazel project.
-
-## Build
-
-Use x86-64 Linux with AVX2 and glibc 2.34+. Install Git, Bash, GNU
-coreutils, GCC, rustup, Python 3 and Bazelisk. From the repository root, run
-
-```sh
-tools/bootstrap.sh
-bazelisk run //examples/formats
-bazelisk test //examples/formats:all
-```
-
-[One record, five formats](examples/formats/README.md) reads TOML,
-emits YAML and JSON, then round-trips Protobuf and FlatBuffers using the
-same typed declaration.
-
-The [bootstrap script](tools/bootstrap.sh) checks out a pinned compiler,
-builds it once and links it at `.rattle`. A first build can take several
-hours and about 32 GiB of memory. To reuse a built compiler, set
-`RATTLE_HOME` to its checkout root at the same revision. Bazel resolves
-the toolchains pinned in [MODULE.bazel](MODULE.bazel).
-
-## Use a library
-
-A Rattle workspace next to this checkout can depend on it directly by
-adding a local path override in the root `MODULE.bazel`.
-
-```starlark
-bazel_dep(name = "rattle_libs")
-local_path_override(module_name = "rattle_libs", path = "../rattle-libs")
-```
-
-Use labels such as `@rattle_libs//lib/json:rattle_json`. The consuming
-workspace selects the compiler and toolchains. To get a complete
-workspace with just your selected dependencies, run
-
-```sh
-python3 -B tools/packages/pack.py --list
-out=$(mktemp -d)
-python3 -B tools/packages/pack.py -o "$out/jobs.tar.gz" \
-    //lib/json:rattle_json //lib/sqlite:rattle_sqlite
-tar -xzf "$out/jobs.tar.gz" -C "$out"
-(cd "$out/rattle-libs/example" && tools/bootstrap.sh && bazelisk run //:app)
-```
-
-The [package guide](tools/packages/README.md) shows how to bind a JSON
-field to a SQLite parameter, use a pinned archive and verify individual
-consumers. This selection needs thread-safe SQLite 3.37+ development
-files. Every archive lists its own native requirements.
+On x86-64 Linux, check the [prerequisites](#build), then run
+`tools/bootstrap.sh && bazelisk run //examples/formats` from the repository root.
+You can also [import a library](#use-a-library) into an existing
+[Rattle](https://github.com/anthropics/rattle) project.
 
 ## Examples
 
@@ -159,6 +111,55 @@ The [native linking guide](lib/native/README.md) lists system dependencies.
 - [PsychoScript](lib/psychoscript/README.md) — Run resumable JavaScript and TypeScript with limits.
 - [ATIF](lib/atif/README.md) — Read and write agent trajectories with tool calls and metrics.
 - [ATRF](lib/atrf/README.md) — Render an ATIF trajectory as a readable Markdown transcript.
+
+## Build
+
+Use x86-64 Linux with AVX2 and glibc 2.34+. Install Git, Bash, GNU
+coreutils, GCC, rustup, Python 3 and Bazelisk. From the repository root, run
+
+```sh
+tools/bootstrap.sh
+bazelisk run //examples/formats
+bazelisk test //examples/formats:all
+```
+
+[One record, five formats](examples/formats/README.md) reads TOML,
+emits YAML and JSON, then round-trips Protobuf and FlatBuffers using the
+same typed declaration.
+
+The [bootstrap script](tools/bootstrap.sh) checks out a pinned compiler,
+builds it once and links it at `.rattle`. A first build can take several
+hours and about 32 GiB of memory. To reuse a built compiler, set
+`RATTLE_HOME` to its checkout root at the same revision. Bazel resolves
+the toolchains pinned in [MODULE.bazel](MODULE.bazel).
+
+## Use a library
+
+A Rattle workspace next to this checkout can depend on it directly by
+adding a local path override in the root `MODULE.bazel`.
+
+```starlark
+bazel_dep(name = "rattle_libs")
+local_path_override(module_name = "rattle_libs", path = "../rattle-libs")
+```
+
+Use labels such as `@rattle_libs//lib/json:rattle_json`. The consuming
+workspace selects the compiler and toolchains. To get a complete
+workspace with just your selected dependencies, run
+
+```sh
+python3 -B tools/packages/pack.py --list
+out=$(mktemp -d)
+python3 -B tools/packages/pack.py -o "$out/jobs.tar.gz" \
+    //lib/json:rattle_json //lib/sqlite:rattle_sqlite
+tar -xzf "$out/jobs.tar.gz" -C "$out"
+(cd "$out/rattle-libs/example" && tools/bootstrap.sh && bazelisk run //:app)
+```
+
+The [package guide](tools/packages/README.md) shows how to bind a JSON
+field to a SQLite parameter, use a pinned archive and verify individual
+consumers. This selection needs thread-safe SQLite 3.37+ development
+files. Every archive lists its own native requirements.
 
 ## Run the examples
 
