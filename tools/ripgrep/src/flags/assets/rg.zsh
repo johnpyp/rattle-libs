@@ -27,9 +27,9 @@ _rg() {
   if
     # We also want to list all of these options during testing
     [[ $_RG_COMPLETE_LIST_ARGS == (1|t*|y*) ]] ||
-    # --[imnpru]* => --ignore*, --messages, --no-*, --pcre2-unicode,
+    # --[imnru]* => --ignore*, --messages, --no-*,
     #                --require-git, --unicode
-    [[ $PREFIX$SUFFIX == --[imnpru]* ]] ||
+    [[ $PREFIX$SUFFIX == --[imnru]* ]] ||
     zstyle -t ":completion:${curcontext}:" complete-all
   then
     no=
@@ -39,7 +39,6 @@ _rg() {
     + '(exclusive)'
     '(: * -)'{-h,--help}'[display help information]'
     '(: * -)'{-V,--version}'[display version information]'
-    '(: * -)'--pcre2-version'[print the version of PCRE2 used by ripgrep, if available]'
 
     + '(buffered)'
     '--line-buffered[force line buffering]'
@@ -92,7 +91,7 @@ _rg() {
     + '(engine)'
     '--engine=[specify regex engine to use]:regex engine:((
       default\:"default engine"
-      pcre2\:"identical to --pcre2"
+      bounded\:"identical to --bounded"
       auto\:"identical to --auto-hybrid-regex"
     ))'
 
@@ -137,8 +136,8 @@ _rg() {
     $no"--no-hidden[don't search hidden files and directories]"
 
     + '(hybrid)'
-    '--auto-hybrid-regex[DEPRECATED: dynamically use PCRE2 if necessary]'
-    $no"--no-auto-hybrid-regex[DEPRECATED: don't dynamically use PCRE2 if necessary]"
+    '--auto-hybrid-regex[DEPRECATED: use the bounded engine if necessary]'
+    $no"--no-auto-hybrid-regex[DEPRECATED: don't use the bounded engine if necessary]"
 
     + '(ignore)'
     "(--no-ignore-global --no-ignore-parent --no-ignore-vcs --no-ignore-dot)--no-ignore[don't respect ignore files]"
@@ -233,13 +232,9 @@ _rg() {
     '(--vimgrep)--passthru[show both matching and non-matching lines]'
     '!(--vimgrep)--passthrough'
 
-    + '(pcre2)'
-    {-P,--pcre2}'[enable matching with PCRE2]'
-    $no'(pcre2-unicode)--no-pcre2[disable matching with PCRE2]'
-
-    + '(pcre2-unicode)'
-    $no'(--no-pcre2 --no-pcre2-unicode)--pcre2-unicode[DEPRECATED: enable PCRE2 Unicode mode (with -P)]'
-    '(--no-pcre2 --pcre2-unicode)--no-pcre2-unicode[DEPRECATED: disable PCRE2 Unicode mode (with -P)]'
+    + '(bounded)'
+    {-P,--bounded}'[use bounded lookaround and backreferences]'
+    $no'--no-bounded[restore the default regex engine]'
 
     + '(pre)'
     '(-z --search-zip)--pre=[specify preprocessor utility]:preprocessor utility:_command_names -e'
@@ -355,6 +350,7 @@ _rg() {
     '--path-separator=[specify path separator to use when printing file names]:separator'
     '*--pre-glob=[include/exclude files matching specified glob for preprocessing (with --pre)]:glob pattern:_files'
     '(-q --quiet)'{-q,--quiet}'[suppress normal output]'
+    '--regex-work-limit=[limit steps per bounded search]: :_numbers -l0 "max steps"'
     '--regex-size-limit=[specify upper size limit of compiled regex]: :\
       _numbers -ubytes "max compiled regex size" K M G
     '

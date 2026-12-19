@@ -87,7 +87,7 @@ Use integer bounds, nonnegative counts, a positive integer for `multiple_of`, a 
 
 ## Validate before decoding
 
-Add `//lib/jsonschema:rattle_jsonschema` to the [quick start dependencies](README.md) and set `cc_deps = []` on the binary or test to link the [validator](../README.md). A limit of 101 fits the record's `u8` field but exceeds the catalog's page size. Validate the document before decoding to enforce that rule.
+Add the [validator](../README.md) target `//lib/jsonschema:rattle_jsonschema` to the [quick start dependencies](README.md). A limit of 101 fits the record's `u8` field but exceeds the catalog's page size. Validate the document before decoding to enforce that rule.
 
 ```rattle
 #![dialect(Rust)]

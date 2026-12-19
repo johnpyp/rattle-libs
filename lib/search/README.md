@@ -117,8 +117,8 @@ The [guide](guide.md) covers custom matchers, group replacement and stream limit
 
 | For | Add |
 | --- | --- |
-| Native regex and captures | [rattle_search_regex](regex/README.md) |
-| Lookarounds, backreferences and optional JIT | [rattle_search_pcre2](pcre2/README.md) |
+| Linear regex and captures | [rattle_search_regex](regex/README.md) |
+| Bounded lookaround and backreferences | [rattle_search_regex::bounded](regex/README.md#match-repeated-text-and-lookaround) |
 | Transcoding, byte-order marks and optional memory maps | [rattle_search_io](io/README.md) |
 | Terminal, summary and JSON output | [rattle_printer](../printer/README.md) |
 

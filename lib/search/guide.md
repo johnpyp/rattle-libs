@@ -139,6 +139,7 @@ in one byte-oriented library. It returns capture slots with each `Match`,
 uses a single borrowed `Record` for matches and context, and returns `Stats`
 directly. Matcher errors carry text. Sink errors remain typed. The separate
 [IO adapter](io/README.md) owns text decoding and file mapping. The
-[regex](regex/README.md) and [PCRE2](pcre2/README.md) adapters are optional.
+[regex adapter](regex/README.md) provides both linear and bounded matching.
+You can also use the searcher with a byte literal or your own matcher.
 The Rattle APIs have their own signatures and buffer management.
 Adapted code carries the upstream [MIT license](LICENSE-MIT).

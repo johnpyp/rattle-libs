@@ -33,6 +33,36 @@ PATTERNS = [
     "foo.*", "^foo.*$", "^$", "foo|", "", r"\Afoo", "(foo|b.r)+",
 ]
 
+# Cross each bounded expression with the same output and search controls.
+# Use -P, the common spelling understood by both executables.
+BOUNDED = [
+    (r"(?<=call\()([a-z]+)\)", b"call(yes) skip(no) call(abc)\n"),
+    (r"(?<!pre-)item(?!-id)", b"pre-item item item-id item\n"),
+    (r"(?<word>\w+)\s+\k<word>", "lune lune lune\n東京 東京\n".encode()),
+    (r"(?P<index>[a-f]+):(?P=index)", b"ab:ab ab:cd\n"),
+    (r"(ab)\1", b"abab aba ba aba\n"),
+    (r"\b([a-z]+)\s+\1\b", b"foo foo bar baz bar\n"),
+    (r"(?>a|ab)c", b"ac abc aac\n"),
+    (r"a++b", b"aaab aabb\n"),
+    (r"key=\K\w+", b"key=blue key=red\n"),
+    (r"(?<=\d{3})[a-z]", b"123abc 456def 21g\n"),
+    (r"(?<=tag=)(\w+)(?=,)", b"tag=ok, tag=ignored\n"),
+    (r"(?<!\w)cat(?!\w)", b"Cat cats a_cat cat cat:\n"),
+    (r"(?<=:)\w+", "id:café id:ǅelta id:大阪\n".encode()),
+    (r"(?i)([A-Z]+)-\1", b"test-TEST X-x\n"),
+    (r"(a)?b\1", b"aba b abba\n"),
+    (r"(?m)^(?!skip)\w+", b"skip\nline\nname\n"),
+    (r"(?P<name>\w+)(?=::)", b"blue::ok a::b red\n"),
+    (r"(?<=[(])(?:[^)]*)", b"x(foo) y(bar) z(quux)\n"),
+    (r"(?:ab|cd){1,3}+(?=x)", b"ababcdx ax cdx\n"),
+    (r"(?<=foo )bar(?=!)", b"foo bar! foo bar.\n"),
+]
+
+BOUNDED_FLAGS = [
+    [], ["-nbo"], ["-i", "-o"], ["-c"], ["-r", "<$0>"],
+    ["-o", "-r", "[$1]"], ["-Uo"], ["--no-unicode", "-o"], ["--color=always", "-n"],
+]
+
 # Each axis is independent. Duplicates give common cases more weight.
 AXES = [
     ["", "-i", "-S", "-F", "-w", "-x", "-U", "-U --multiline-dotall", "-v", "-v",
@@ -78,10 +108,16 @@ def execute(binary, args, work):
 
 
 def compare(args, work):
-    for number, raw in enumerate(INPUTS):
+    if args.bounded:
+        inputs = [raw for _, raw in BOUNDED]
+        vectors = (["-P", *flags, "-e", expression, str(i)]
+                   for i, (expression, _) in enumerate(BOUNDED) for flags in BOUNDED_FLAGS)
+    else:
+        inputs, vectors = INPUTS, cases(args.cases, args.seed)
+    for number, raw in enumerate(inputs):
         (work / str(number)).write_bytes(raw)
     results = Counter()
-    for index, vector in enumerate(cases(args.cases, args.seed)):
+    for index, vector in enumerate(vectors):
         expected = execute(args.reference, vector, work)
         received = execute(args.candidate, vector, work)
         if received[0] < 0:
@@ -104,7 +140,8 @@ def compare(args, work):
             print(f"  received {repr(received)[:250]}")
         if args.strict:
             raise SystemExit(1)
-    print(json.dumps({"seed": args.seed, "cases": args.cases, **results}, sort_keys=True))
+    selection = {"suite": "bounded"} if args.bounded else {"seed": args.seed}
+    print(json.dumps({**selection, "cases": sum(results.values()), **results}, sort_keys=True))
     if results["candidate signal"]:
         raise SystemExit(1)
 
@@ -113,7 +150,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("reference", type=Path)
-    parser.add_argument("--cases", type=int, default=2500)
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--cases", type=int, default=2500)
+    suite.add_argument("--bounded", action="store_true",
+                       help="compare the fixed lookaround and backreference suite with -P")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--strict", action="store_true")

@@ -30,9 +30,36 @@ There is no network or filesystem resolver. If a trusted caller has several loca
 
 ### Patterns and limits
 
-Patterns use [PCRE2](https://www.pcre.org/current/doc/html/pcre2api.html) in UTF-8 mode with ECMAScript-style character classes, line terminators and end anchors. Use portable expressions. PCRE2 and JavaScript can differ on advanced constructs and Unicode property names. The validator rejects unsupported syntax, recursive subroutines, backtracking control verbs and malformed patterns before validation.
+Use the pattern source directly, without JavaScript delimiters. The native [`rattle_regex`](../regex/README.md) matcher uses ECMAScript Unicode rules. This example checks that each key repeats the same label on both sides of the separator.
 
-The validator compiles each distinct expression once with [`rattle_pcre2`](../pcre2/README.md#share-limits-across-searches). A validation call shares one matching budget across `pattern` and `patternProperties`, including referenced schemas and unsuccessful branches. The interpreter checks thread CPU time every 128 [automatic callouts](https://www.pcre.org/current/doc/html/pcre2callout.html) and at the end of each search. Exhaustion returns an error even inside `not`.
+```rattle
+#![dialect(Rust)]
+use rattle_json::json;
+use rattle_jsonschema::Validator;
+
+fn main() -> Result<(), String> {
+    let schema = json!({
+        "type": "object",
+        "patternProperties": {
+            r"^(?<label>[a-z]+):\k<label>$": {"type": "integer"}
+        },
+        "additionalProperties": false
+    });
+    let check = Validator::new(&schema)?;
+    assert!(check.is_valid(&json!({"tea:tea": 2}))?);
+    assert!(!check.is_valid(&json!({"tea:rice": 2}))?);
+    let issue = check.first_error(&json!({"tea:tea": "two"}))?.unwrap();
+    assert_eq!(issue.instance_path, "/tea:tea");
+    assert_eq!(issue.keyword, "type");
+    Ok(())
+}
+```
+
+- `\d`, `\w` and word boundaries use ASCII. `\s` includes the byte order mark and excludes U+0085. Dot skips LF, CR, U+2028 and U+2029. The `$` anchor requires the true end of the string.
+- Use exact [Unicode 16 property names](../regex/unicode/README.md#ecmascript-property-names) such as `\p{Letter}` or `\p{Script=Greek}`. Searches advance by Unicode scalar, including across a supplementary character written as two UTF-16 escapes.
+- Lookahead, lookbehind and numbered or named backreferences are supported. A reference to a group that did not participate matches the empty string. Duplicate group names and inline flags fail compilation. The dialect uses Unicode mode (`u`), so `&&` inside brackets denotes literal ampersands, without Unicode Sets (`v`) intersection semantics.
+
+The validator compiles each distinct pattern once. Both `pattern` and `patternProperties` draw from a single budget per validation call, including referenced schemas and unsuccessful alternatives. Exhaustion returns an error even inside `not`. The matcher samples thread CPU time every 128 steps and at the end of each search.
 
 | Resource | Default ceiling |
 | --- | --- |
@@ -40,8 +67,8 @@ The validator compiles each distinct expression once with [`rattle_pcre2`](../pc
 | Schema index | 16,384 subschemas and 1,024 resources. URI references, resolved resource names and anchors are bounded to 4,096 bytes. |
 | Evaluation | 128 active schema frames, 1,000,000 work units, 64 MiB of repeated text reads, 16,000,000 decimal division units |
 | Compared numbers | 4,096 bytes of number spelling and a signed 32-bit exponent. Powers of ten are kept symbolic. |
-| Compiled patterns | 256 distinct patterns per schema set, 4,096 source bytes, 32 KiB after translation, 64 KiB compiled and 64 levels of parentheses per pattern |
-| Matching | PCRE2 limits of 100,000 match operations per starting position, depth 512 and 1 MiB of backtracking storage. Each validation has 2,000,000 automatic callouts and a sampled 100 ms thread CPU budget for matching. |
+| Compiled patterns | 256 distinct patterns per schema set. Each pattern allows 4,096 source bytes, 64 levels of parentheses and 64 KiB of compiled program storage. |
+| Matching | 100,000 steps per candidate start, 512 pending choices and assertion frames, 1 MiB of workspace. Each validation shares 2,000,000 matcher steps and 100 ms of sampled thread CPU time across all searches. |
 
 The limits apply to in-memory values. Use [bounded JSON parsing](../json/guide.md#choose-a-budget) when reading files or network data.
 

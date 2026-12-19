@@ -25,6 +25,16 @@ of the whole match and its first capture. The second, `[0]`, identifies the
 first pattern. This is a test protocol for [generated cases](check.py).
 Use the [library API](../README.md) for application input.
 
+## Check bounded captures
+
+`bazelisk test //lib/regex/corpus:bounded_test` sends patterns and byte
+offsets to a [native Rattle probe](bounded.rt). The [Python oracle](bounded.py)
+checks leftmost-first matches, absolute spans for every capture, unset groups,
+lookaround, case-insensitive backreferences, atomic groups and possessive
+repetition on their shared syntax. The native suite separately checks
+variable-length lookbehind, Unicode simple folding, byte mode, cancellation
+and resource exhaustion. Python is a test dependency only.
+
 ## Run the upstream suites
 
 For the upstream suite, supply the original

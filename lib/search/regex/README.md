@@ -105,11 +105,59 @@ nothing. `RegexMatcher::from_regex` reuses a compiled byte regex and
 `with_captures(false)` skips group allocation. See [builder options](src/lib.rt)
 and [tests](src/tests.rt).
 
+## Match repeated text and lookaround
+
+Choose `bounded::RegexMatcherBuilder` when a later part of the expression
+depends on a captured string. Here the lookbehind limits the match to the
+value after `alias=`. The backreference requires the same name twice.
+
+```rattle
+#![dialect(Rust)]
+
+use rattle_search::Matcher;
+use rattle_search_regex::bounded::RegexMatcherBuilder;
+
+fn main() {
+    let repeated = RegexMatcherBuilder::new()
+        .work_limit(50_000)
+        .build(r"(?<=alias=)(?<name>\w+)-\k<name>(?!\w)").unwrap();
+    let input = b"alias=blue-blue alias=blue-red";
+    let output = repeated.replace_all(input, b"$name").unwrap();
+    assert_eq!(output, b"alias=blue alias=blue-red");
+}
+```
+
+`build_many` preserves the scope of inline flags across alternatives.
+`word(true)` checks both neighboring characters even for punctuation.
+With `unicode(false)`, the matcher can select individual bytes. Reported
+positions are always byte offsets. `with_captures(false)` skips producing
+capture slots for the caller while retaining internal backreferences.
+
+A bounded match can fail during execution. Propagate `Matcher::find` errors
+and `SearchError::Matcher` from a searcher. A failure is distinct from a
+successful search returning `None`. Each search for the next match gets a
+new work allowance. The VM charges for candidate starts, instructions,
+compared bytes, captures and backtracking.
+
+| Builder setting | Default | Applies to |
+| --- | ---: | --- |
+| `pattern_limit` | 1 MiB | Combined expression, including generated scopes |
+| `size_limit` | 10 MiB | Compiled program |
+| `nest_limit` | 250 | Pattern nesting, capped at 512 |
+| `work_limit` | 100,000,000 | Steps per search for the next match |
+| `match_limit` | 10,000,000 | Steps per candidate position |
+| `depth_limit` | 100,000 | Backtracking and assertion frames |
+| `heap_limit` | 16 MiB | Matching workspace |
+
+The limits apply independently. For a cumulative budget across inputs use
+the [bounded regex API](../../regex/src/bounded.rt) directly.
+
 ## Caveats / Unsupported
 
-- The [native engine](../../regex/README.md#caveats--unsupported) omits
-  backreferences and lookaround. Use the [PCRE2 adapter](../pcre2/README.md)
-  for those constructs.
+- The default matcher keeps linear-time search. The bounded matcher adds
+  lookaround and backreferences with separate limits. Unsupported constructs
+  such as recursion fail at compilation. See [regex](../../regex/README.md)
+  for the underlying syntax and resource model.
 - Line exclusion supports ASCII delimiters. A fixed separator must agree
   with the searcher's `LineTerminator`. Excluding CRLF forbids both bytes,
   including a lone CR. To search CRLF text inside NUL-delimited records,

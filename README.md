@@ -74,6 +74,8 @@ bazel-bin/tools/tokei/tokei --files --sort tests --types Rattle examples/formats
 ```
 
 [ripgrep](tools/ripgrep/README.md) searches files and streams.
+Use `-P` or `--bounded` for [lookaround and backreferences](tools/ripgrep/README.md#choose-a-matcher).
+Both engines run in Rattle.
 [Tokei](tools/tokei/README.md) separates production and test code and
 recognizes Rattle and AnTT. For a graphical example, [render a Rune
 switch](lib/rune/README.md) without a display.

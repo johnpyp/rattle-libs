@@ -67,6 +67,37 @@ fn main() {
 }
 ```
 
+## Match repeated words or surrounding text
+
+Use [bounded matching](guide.md#bounded-matching) when a match depends on
+a previous capture or on surrounding text. This example requires the same
+word twice between a colon and an exclamation mark. The punctuation stays
+outside the match.
+
+```rattle
+#![dialect(Rust)]
+
+use rattle_regex::bounded::{RegexBuilder, Result};
+
+fn main() -> Result<()> {
+    let re = RegexBuilder::new(r"(?<=:)(?<word>\w+) \k<word>(?=!)")
+        .work_limit(50_000)
+        .build()?;
+    let record = "author:Díaz Díaz!";
+    if let Some(groups) = re.captures(record.as_bytes())? {
+        let word = groups.name("word").unwrap();
+        println!("{}", &record[word.range()]);
+    }
+    Ok(())
+}
+```
+
+Run [the example](examples/duplicate.rt) with
+`bazelisk run //lib/regex/examples:duplicate`. The ordinary and bounded
+engines share the same library target. A bounded search returns a
+`Result` so callers can distinguish an exhausted budget from a completed
+search with no match.
+
 ## Stop a scan when the query changes
 
 Keep cancellation distinct from a completed search with no results. A
@@ -103,19 +134,23 @@ that the emitted spans and the gaps between them partition the input.
 - This port covers the high-level [Rust regex 1.13.2](https://docs.rs/regex/1.13.2/regex/)
   API. It omits the separate `regex-syntax` and `regex-automata` APIs,
   including overlapping match spans. `RegexSet` reports pattern IDs.
-- As in Rust regex, lookaround and backreferences are unsupported.
+- Ordinary `Regex` keeps Rust regex syntax. Lookaround and backreferences
+  require explicitly choosing `bounded::Regex`.
   Case folding uses Unicode 16 simple folds, so `ß` and `ss` stay distinct.
 - In Rattle, `caps["name"]` already returns a borrowed slice. For string
   methods, pass the same input to the adapter, as in `text.find(re.pattern(text))`.
-- Nesting defaults to 250 levels and is capped at 2,048. Compiled size
+- Ordinary nesting defaults to 250 levels and is capped at 2,048. Compiled size
   estimates differ from Rust's. Pure literals can bypass the automaton
   budget, so cap untrusted pattern lengths separately.
 - The DFA fast path handles ASCII. Other inputs can fall back to a slower
   matcher. Repeated searches with `find_iter` can take quadratic time.
-- Only `find_at_cancellable` and `find_in_cancellable` poll a callback.
+- For ordinary patterns, `find_at_cancellable` and `find_in_cancellable` poll a callback.
   Polling is cooperative, so a deadline has no guaranteed response time.
   Compilation, capture extraction, iteration, replacement and set searches
   have no built-in cancellation.
+- Bounded matching uses a separate backtracking interpreter. Some inputs
+  can exhaust its work limit. Recursion, callouts, executable expressions,
+  conditional groups and engine directives are unsupported.
 - The cursor proof assumes each search and callback returns. The hosted
   matcher, cancellation checks and replacement code are tested separately.
 

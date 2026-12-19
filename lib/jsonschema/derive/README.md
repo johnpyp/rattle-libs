@@ -70,7 +70,7 @@ fn main() -> Result<(), String> {
 
 The schema describes the published `items` spelling. This importer deliberately accepts `entries` and normalizes it with Serde. It rejects other unknown keys. A missing `cursor` becomes an empty string during decoding. The numbered fields can also be used with binary codecs.
 
-For a public endpoint that should reject aliases, validate the original input before decoding. This example adds `//lib/jsonschema:rattle_jsonschema` and `cc_deps = []` to the executable. See the [validator build notes](../README.md#build) for the PCRE2 dependency.
+For a public endpoint that should reject aliases, validate the original input before decoding. Add the [validator](../README.md#build) target `//lib/jsonschema:rattle_jsonschema` to the executable's dependencies for this example.
 
 For fields and enum payloads, `#[serde(with = module)]` uses `module::Schema` to describe the encoded value. An explicit `wire_type` takes precedence. See the [adapter tests](examples/src/tests/wire.rt) and [type map](guide.md#which-values-fit).
 

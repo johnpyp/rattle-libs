@@ -50,31 +50,28 @@ def check_selection(tmp):
         assert {p.removesuffix("/BUILD.bazel") for p in files if p.endswith("/BUILD.bazel")} == {
             "json",
             "jsonschema",
-            "native",
-            "pcre2",
             "regex",
             "regex/progress",
             "serde",
             "serde/selection",
         }
         assert {
-            "pcre2/src/ffi/meter.rt",
-            "pcre2/LICENSE-MIT",
+            "regex/src/bounded/budget.rt",
+            "regex/src/syntax/ecma.rt",
             "regex/unicode/LICENSE-UNICODE",
             "regex/progress/specs/Lib.antt",
         } <= files
         build = archive.extractfile("rattle-libs/example/BUILD.bazel").read().decode()
-        assert "cc_deps = []" in build and "rattle_serde" not in build
-        assert "rattle_pcre2" not in build
+        assert "cc_deps" not in build and "rattle_serde" not in build
+        assert "rattle_regex" in build and "rattle_jsonschema" in build
         guide = archive.extractfile("rattle-libs/README.md").read().decode()
-        assert guide.count("PCRE2") == 1 and "PCRE2 8-bit 10.34+" in guide
-        assert "OpenSSL" not in guide and "-l:" not in guide
+        assert "PCRE2" not in guide and "OpenSSL" not in guide and "-l:" not in guide
         config = archive.extractfile("rattle-libs/example/.bazelrc").read().decode()
         assert "--remote_executor" not in config and "user.bazelrc" not in config
 
     invalid = [
         "//lib/json:rattle_json_test",
-        "//lib/native:pcre2_8",
+        "//lib/native:sqlite3",
         "//lib/cryptography:rattle_crypto_aead_test_io_harness.crate",
         "//lib/uuid/codec:rattle_uuid_codec",
         "//lib/grpc/services:rattle_grpc_standard",
@@ -576,9 +573,9 @@ def main():
         check_module(module, selected)
         requirements = (full.parent / "README.md").read_text()
         check_guide(requirements, selected)
-        for name in ("libcrypto", "libssl", "libgcrypt", "PCRE2", "libpq", "SQLite"):
+        for name in ("libcrypto", "libssl", "libgcrypt", "libpq", "SQLite"):
             assert requirements.count(name) == 1, name
-        assert "PCRE2 8-bit 10.34+" in requirements and "-l:" not in requirements
+        assert "PCRE2" not in requirements and "-l:" not in requirements
         direct, additional, issues = examples(module, targets)
         if issues:
             print("Guide coverage issues:", *issues, sep="\n", file=sys.stderr)

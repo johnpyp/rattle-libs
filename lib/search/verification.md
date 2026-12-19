@@ -1,51 +1,59 @@
 # Search compatibility checks
 
-Run `bazelisk test //lib/search/...` for the core, I/O, native regex and PCRE2
-suites. The 53 tests cover short reads, interrupted reads, binary conversion,
-bounded input, context windows, cross-line replacements, empty matches,
-matcher validation, error propagation and sink ordering. The
-[context test](src/tests.rt) also checks every six-line match arrangement
+Run `bazelisk test //lib/search/... //tools/ripgrep:all` for the core, I/O,
+linear and bounded matchers, CLI and generated command reference. Coverage
+includes short and interrupted reads, binary conversion, context windows,
+cross-line replacements, empty matches, syntax validation and budget errors.
+The [context test](src/tests.rt) also checks every six-line arrangement
 against direct window membership.
 
-For integration testing, use [the command harness](../../tools/ripgrep/README.md)
-with a distinct ripgrep 16.0.0 reference. These checks include file traversal,
-matching, reporting and command options beyond this library.
+## Check a command against a reference
+
+Use a separate ripgrep 16.0.0 reference. The [command harness](../../tools/ripgrep/README.md)
+exercises traversal, output and command options beyond this library.
 
 ```sh
 bazelisk build //tools/ripgrep:rg
 search=bazel-bin/tools/ripgrep/rg
 python3 tools/ripgrep/tests/upstream.py "$search"
-python3 tools/ripgrep/tests/upstream.py --native-only "$search"
+python3 tools/ripgrep/tests/compare.py "$search" /usr/bin/rg --bounded --strict
 python3 tools/ripgrep/tests/compare.py "$search" /usr/bin/rg --seed 17 --cases 2500 --verbose
-python3 tools/ripgrep/tests/compare.py "$search" /usr/bin/rg --seed 81 --cases 12500 --verbose
+python3 tools/ripgrep/tests/printing.py "$search" /usr/bin/rg
 ```
 
-The port passed 385 tests with the upstream PCRE2 suite enabled and 385
-in the native-only run. The randomized command checks compared exit status,
-stdout and stderr after parsing JSON and removing elapsed times.
+The upstream runner uses the pinned integration harness without optional
+features. Its `regression::r2480` expects `-e ')('` to match every line.
+A generated grouping in that command turns the malformed pattern into
+`(?:)()`. The Rattle command rejects the unmatched parentheses with exit
+status 2. It also checks expressions before adding scopes for `-w`, `-x`
+or repeated `-e`. To match a literal `)(`, use `-F`.
 
-| Seed | Comparisons | Agreed | Reference aborted | Other differences |
-| --- | ---: | ---: | ---: | ---: |
-| 17 | 2,500 | 2,498 | 2 | 0 |
-| 81 | 12,500 | 12,496 | 3 | 1 |
+## Observed results
 
-All five reference aborts involved `-v -C1 -m1`. The Rattle command
-returned results. The one other difference is reproducible with a
-malformed UTF-8 record in a regular file.
+One Linux x86-64 run against ripgrep 16.0.0 produced these results.
 
-```sh
-file=$(mktemp)
-printf 'a\377\n' >"$file"
-/usr/bin/rg --no-config -P -w --count-matches 'o?' "$file"
-"$search" --no-config -P -w --count-matches 'o?' "$file"
-rm -- "$file"
-```
+| Check | Agreed | Total |
+| --- | ---: | ---: |
+| Unmodified upstream integration tests | 384 | 385 |
+| Lookaround, references, atomic groups, possessive repetition and match offsets | 180 | 180 |
+| Printer cases, including JSON, hyperlinks and color, seed 73328 | 5,608 | 5,608 |
+| Randomized commands, seed 17 | 2,470 | 2,500 |
 
-With PCRE2 10.45 and JIT enabled, the reference reported one match and
-exited 0. The port reported no matches and exited 1. Its
-[PCRE2 binding](../pcre2/src/ffi.rt) uses the interpreter for tolerant UTF
-subjects ending inside malformed text. This avoids relying on JIT behavior
-for empty word boundaries there. Results can vary across PCRE2 builds.
+In the randomized set the reference aborted twice on inverted context
+with `-C1 -m1`. Seven differences were parse diagnostics. The other 21
+involved `-P`, with 13 stdout differences and eight exit-status differences.
 
-These checks sample behavior. They do not establish full equivalence or
-formal correctness.
+## Interpret comparisons
+
+The randomized checks compare exit status, stdout and stderr after parsing
+JSON and removing elapsed times. A reference abort is counted separately.
+Parse diagnostics show the supplied expression without an extra scope.
+With `-P`, the reference uses its own engine. In Rattle this spelling
+selects [bounded native regex](regex/README.md#match-repeated-text-and-lookaround).
+Expect differences in accepted syntax, smart case, malformed UTF-8, empty
+matches and trailing line anchors. Check changes to a specific behavior
+with [matcher cases](regex/src/bounded/tests.rt) and
+[command cases](../../tools/ripgrep/tests/commands.py).
+
+These checks sample behavior. They do not establish equivalence or formal
+correctness.

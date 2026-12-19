@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn dead_iterations_preserve_group_numbers_without_expanding_the_body() -> Result<()> {
+    let pattern = format!(r"^(?:(?:({})){{0}}){{30000}}(x)\1\2$", "x".repeat(4096));
+    let re = RegexBuilder::new(&pattern)
+        .ecmascript(true)
+        .size_limit(64 << 10)
+        .build()?;
+    let groups = re.captures(b"xx")?.unwrap();
+    assert_eq!(groups.len(), 3);
+    assert!(groups.get(1).is_none());
+    assert_eq!(groups.get(2).unwrap().range(), 0..1);
+    Ok(())
+}
+
+#[test]
+fn limits_are_typed_and_large_dead_repetition_counts_are_cheap_to_reject() -> Result<()> {
+    let builder = RegexBuilder::new("");
+    assert!(builder.validate_fragment(")(").is_err());
+    assert!(crate::bytes::RegexBuilder::new("").validate_fragment(")(").is_err());
+    assert!(builder.validate_fragment(r"\2").is_ok());
+    for bad in [r"\2", r"(?:\2){0}", r"(?P=x){0}", r"(?<x>a)\k<missing>"] {
+        assert!(Regex::new(bad).is_err());
+    }
+    assert!(matches!(RegexBuilder::new("é").pattern_limit(1).build(), Err(Error::PatternTooBig(1))));
+    assert!(matches!(RegexBuilder::new("a").size_limit(0).build(), Err(Error::CompiledTooBig(0))));
+    for source in [
+        r"(?:){4000000000}",
+        r"(a?){4000000000}",
+        r"(?:[ab]{50000}){50000}",
+    ] {
+        let failure = RegexBuilder::new(source)
+            .size_limit(4096)
+            .build()
+            .unwrap_err();
+        assert!(failure.is_limit(), "{source} {failure}");
+    }
+    assert!(matches!(RegexBuilder::new(".").ecmascript(true).unicode(false).build(),
+        Err(Error::Unsupported(_))));
+    assert!(RegexBuilder::new(&"(".repeat(4096)).nest_limit(u32::MAX).build().is_err());
+    Ok(())
+}
+
+#[test]
+fn each_resource_can_stop_a_search_and_no_partial_answer_escapes() -> Result<()> {
+    let mut re = RegexBuilder::new(r"(?=(a+))\1z");
+    let input = b"aaaaaaaaaaaaaaaaaaa";
+    assert_eq!(re.work_limit(5).build()?.find(input), Err(Error::WorkLimit));
+    assert_eq!(re.work_limit(99999).match_limit(8).build()?.find(input), Err(Error::MatchLimit));
+    assert_eq!(re.match_limit(99999).depth_limit(1).build()?.find(input), Err(Error::DepthLimit));
+    assert_eq!(re.depth_limit(100).heap_limit(32).build()?.find(input), Err(Error::HeapLimit));
+    assert_eq!(re.heap_limit(8192).build()?.find(input)?, None);
+    let re = RegexBuilder::new(r"^(a|aa)+$").match_limit(2000).build()?;
+    let bad = format!("{}!", "a".repeat(40));
+    assert_eq!(re.is_match(&bad), Err(Error::MatchLimit));
+    assert!(re.is_match("aa")?);
+    Ok(())
+}
+
+#[test]
+fn a_budget_spans_calls_and_candidate_searches_but_new_budgets_start_clean() -> Result<()> {
+    let short = Regex::new(r"^(\w+):\1$")?;
+    let mut initial = Budget::steps(1000);
+    assert!(short.is_match_with("x:x", &mut initial)?);
+    let used = 1000 - initial.remaining_steps();
+    assert!(used > 0);
+    let mut shared = Budget::steps(used);
+    assert!(short.is_match_with("x:x", &mut shared)?);
+    assert_eq!(Regex::new("x")?.is_match_with("x", &mut shared), Err(Error::WorkLimit));
+    assert!(shared.exhausted());
+    assert!(short.is_match("x:x")?);
+    let mut expired = Budget::new(1000, Duration::ZERO);
+    assert_eq!(short.is_match_with("x:x", &mut expired), Err(Error::TimeLimit));
+    assert_eq!(expired.remaining_steps(), 1000);
+    let mut cpu = Budget::new(1000, Duration::from_nanos(1));
+    assert_eq!(short.is_match_with("x:x", &mut cpu), Err(Error::TimeLimit));
+    assert_eq!(cpu.remaining_cpu(), Some(Duration::ZERO));
+    Ok(())
+}
+
+#[test]
+fn cancellation_interrupts_retries_long_runs_literals_and_references() -> Result<()> {
+    let re = Regex::new(r"^(a|aa)+$")?;
+    let bad = format!("{}!", "a".repeat(64));
+    let mut checks = 0;
+    assert_eq!(re.find_at_cancellable(bad.as_bytes(), 0, || { checks += 1; checks == 4 }), Err(Error::Cancelled));
+    assert_eq!(checks, 4);
+    assert!(re.is_match("aaa")?);
+    for pattern in [
+        "^a*$".to_string(),
+        "a".repeat(8192),
+        r"^(.+)\1$".to_string(),
+    ] {
+        let mut calls = 0;
+        let re = Regex::new(&pattern)?;
+        let result = re.is_match_cancellable("a".repeat(8192), || {
+            calls += 1;
+            calls > 2
+        });
+        assert_eq!(result, Err(Error::Cancelled));
+    }
+    let copy = Regex::new(r"^(a+):\1$")?;
+    let run = "a".repeat(2048);
+    let mut polls = 0;
+    // The first class run finishes after about 16 polls. Stop partway
+    // through comparing the captured bytes against the second half.
+    let result = copy.is_match_cancellable(format!("{run}:{run}"), || {
+        polls += 1;
+        polls == 20
+    });
+    assert_eq!(result, Err(Error::Cancelled));
+    assert!(matches!(re.captures_at_cancellable(b"a", 0, || true), Err(Error::Cancelled)));
+    Ok(())
+}
+
+#[test]
+fn a_large_run_needs_one_choice_and_iterator_exhaustion_is_terminal() -> Result<()> {
+    let letters = "é".repeat(100_000);
+    let greedy = RegexBuilder::new(r"^.+é$")
+        .heap_limit(512)
+        .depth_limit(2)
+        .build()?;
+    assert!(greedy.is_match(letters.as_str())?);
+    let re = RegexBuilder::new("a").work_limit(12).build()?;
+    let mut iter = re.find_iter(b"aaaaaaaaaaaaaaaa");
+    assert!(iter.next().unwrap().is_ok());
+    assert!(iter.any(|item| item == Err(Error::WorkLimit)));
+    assert!(iter.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn size_estimates_include_expansion_and_are_reproducible() -> Result<()> {
+    let mut builder = RegexBuilder::new(r"(?<a>[abd]{2,20})(?=\k<a>)");
+    let bytes = builder.build()?.compiled_size();
+    assert!(bytes > 0);
+    assert_eq!(builder.size_limit(bytes).build()?.compiled_size(), bytes);
+    assert_eq!(builder.size_limit(bytes - 1).build().unwrap_err(), Error::CompiledTooBig(bytes - 1));
+    let mut tiny = RegexBuilder::new("");
+    assert_eq!(tiny.pattern_limit(4).validate_fragment("ab🌳").unwrap_err(), Error::PatternTooBig(4));
+    Ok(())
+}
+
+#[test]
+fn threads_share_code_and_keep_capture_storage_and_work_local() -> Result<()> {
+    let re = Regex::new(r"^(?<word>\w+):\k<word>$")?;
+    let mut joins = Vec::new();
+    for name in ["α", "βγ", "orange", "Élève"] {
+        let re = re.clone();
+        joins.push(std::thread::spawn(move || {
+            let subject = format!("{name}:{name}");
+            let mut budget = Budget::steps(1000);
+            let groups = re
+                .captures_at_with(subject.as_bytes(), 0, &mut budget)
+                .unwrap()
+                .unwrap();
+            assert_eq!(groups.name("word").unwrap().as_bytes(), name.as_bytes());
+            assert!(budget.remaining_steps() < 1000);
+            assert!(re.is_match(subject).unwrap());
+        }));
+    }
+    for thread in joins {
+        thread.join().unwrap();
+    }
+    Ok(())
+}
+
+#[test]
+fn the_bounded_nesting_ceiling_is_safe_on_a_worker_thread() {
+    std::thread::spawn(|| {
+        let repeated = format!("{}x{}", "(?:".repeat(256), "){1}".repeat(256));
+        let re = RegexBuilder::new(&repeated)
+            .nest_limit(u32::MAX)
+            .build()
+            .unwrap();
+        assert!(re.is_match("x").unwrap());
+        for depth in [512, 513] {
+            let pattern = format!("{}x{}", "(?=".repeat(depth), ")".repeat(depth));
+            let compiled = RegexBuilder::new(&pattern).nest_limit(u32::MAX).build();
+            if depth == 512 {
+                assert!(compiled.unwrap().is_match("x").unwrap());
+            } else {
+                assert!(compiled.is_err());
+            }
+        }
+    })
+    .join()
+    .unwrap();
+}

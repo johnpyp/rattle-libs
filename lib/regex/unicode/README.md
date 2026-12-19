@@ -64,6 +64,20 @@ The test suite visits all 2,236 accepted property spellings in the index, checks
 
 The [Unicode data license](LICENSE-UNICODE) and [upstream MIT license](LICENSE-MIT) accompany the generated data.
 
+## ECMAScript property names
+
+With `bounded::RegexBuilder::ecmascript(true)`, property aliases are case sensitive. Use `\p{Letter}` or `\p{gc=L}` for letters, and `\p{Script=Greek}` or `\p{sc=Grek}` for Greek script. The ordinary regex builder also accepts loose spellings such as `\p{Greek}`.
+
+The [dialect table](../src/syntax/ecma/data.rt) contains the exact spellings for 99 binary property aliases, 80 general category aliases and 336 script aliases. It reuses the regular engine's sets. The one additional set, `Changes_When_NFKC_Casefolded`, comes from `DerivedNormalizationProps.txt`. To check the table against [Unicode 16.0.0](https://www.unicode.org/Public/zipped/16.0.0/UCD.zip), run the [generator](ecma.py) with the pinned archive.
+
+```sh
+ucd=$(mktemp)
+curl --fail --location --silent --show-error \
+  https://www.unicode.org/Public/zipped/16.0.0/UCD.zip --output "$ucd"
+python3 -B lib/regex/unicode/ecma.py "$ucd" --check
+rm "$ucd"
+```
+
 ## Caveats / Unsupported
 
 Property lookup follows the bundled Unicode version. It performs no text normalization. A character class decides scalar membership only. A language can impose additional identifier rules. An unknown or unavailable property returns `None` from `UnicodeClass::new`.

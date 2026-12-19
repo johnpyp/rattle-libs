@@ -25,11 +25,9 @@ def checkout(path):
     return path
 
 
-def build(source, pcre2):
+def build(source):
     command = ["cargo", "test", "--locked", "--test", "integration", "--no-run",
                "--message-format=json-render-diagnostics"]
-    if pcre2:
-        command.extend(["--features", "pcre2"])
     build = subprocess.run(command, cwd=source, stdout=subprocess.PIPE, text=True, check=True)
     tests = [record["executable"] for line in build.stdout.splitlines()
              if (record := json.loads(line)).get("executable")
@@ -44,15 +42,13 @@ def main():
     parser.add_argument("executable", type=Path, help="path to the rg binary under test")
     parser.add_argument("filters", nargs="*", help="optional Rust test name filters")
     parser.add_argument("--source", type=Path, default=DEFAULT)
-    parser.add_argument("--native-only", action="store_true",
-                        help="omit the upstream pcre2 feature for a separate native run")
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args()
     executable = args.executable.absolute()
     if not executable.is_file() or not os.access(executable, os.X_OK):
         parser.error(f"Build the candidate binary first. Cannot execute {executable}")
     source = checkout(args.source.absolute())
-    tests = build(source, not args.native_only)
+    tests = build(source)
     print(f"ripgrep {RELEASE} integration tests against {executable}", flush=True)
     with tempfile.TemporaryDirectory(prefix="rg-test-") as temp:
         env = dict(os.environ, CARGO_BIN_EXE_rg=str(executable), TMPDIR=temp)

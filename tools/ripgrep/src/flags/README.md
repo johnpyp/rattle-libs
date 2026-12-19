@@ -17,9 +17,9 @@ binary=./bazel-bin/tools/ripgrep/rg
 
 ## Maintaining the declarations
 
-The 108 flags in [definitions.rt](definitions.rt) include 42 short names, 42 negations and two aliases. [apply.rt](apply.rt) implements their effects. [docs.rt](docs.rt) and [complete.rt](complete.rt) generate help, a manual and five completion formats. The executable embeds the templates and descriptions at compile time.
+The 107 flags in [definitions.rt](definitions.rt) include 42 short names, 41 negations and two aliases. [apply.rt](apply.rt) implements their effects. [docs.rt](docs.rt) and [complete.rt](complete.rt) generate help, a manual and five completion formats. The executable embeds the templates and descriptions at compile time.
 
-[refresh.py](refresh.py) imports metadata and templates from the [ripgrep 16.0.0 source tree](https://github.com/BurntSushi/ripgrep/tree/669cb4c755db20b26c3af3d923c042ae224c7496/crates/core/flags) under its [MIT license](../../LICENSE-MIT). It runs only when checking or regenerating these files.
+[refresh.py](refresh.py) imports metadata and templates from the [ripgrep 16.0.0 source tree](https://github.com/BurntSushi/ripgrep/tree/669cb4c755db20b26c3af3d923c042ae224c7496/crates/core/flags) under its [MIT license](../../LICENSE-MIT). It runs only when checking or regenerating these files. It replaces the upstream engine options, help and Zsh entries with the native bounded matcher and its per-search work limit.
 
 ```sh
 python3 tools/ripgrep/src/flags/refresh.py --check /path/to/ripgrep

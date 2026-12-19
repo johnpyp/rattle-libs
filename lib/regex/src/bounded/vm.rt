@@ -1,0 +1,211 @@
+#![dialect(Rust)]
+
+//! A depth-first interpreter with local undo history. A split saves two
+//! offsets and a program counter. Capture changes use a shared undo log.
+//! A successful positive assertion keeps its captures but drops its choices.
+//! A negative assertion, or a failing branch, rolls those writes back.
+
+mod execute;
+mod input;
+
+use super::{Error, Meter, Result};
+use super::program::{Kind, Op, Program};
+use crate::CaptureLocations;
+use crate::ast::Look;
+use crate::engine::NONE;
+use input::{boundary, scalar};
+use std::mem::size_of;
+
+struct Choice {
+    pc: usize,
+    at: usize,
+    undo: usize,
+    run: Option<Run>,
+}
+
+// Even the longest greedy class run needs only one retry point. On each
+// retry we move one scalar back towards its original starting position.
+#[derive(Clone, Copy)]
+struct Run {
+    start: usize,
+    unicode: bool,
+}
+
+struct Scope {
+    kind: Kind,
+    reverse: bool,
+    next: usize,
+    at: usize,
+    undo: usize,
+    choices: usize,
+}
+
+struct Machine<'a, 'b> {
+    program: &'a Program,
+    hay: &'a [u8],
+    meter: &'a mut Meter<'b>,
+    pc: usize,
+    at: usize,
+    slots: Vec<usize>,
+    choices: Vec<Choice>,
+    scopes: Vec<Scope>,
+    undo: Vec<(usize, usize)>,
+    room: usize,
+}
+
+// Meter retained capacity, including high-water marks of stacks reused
+// across candidate starts. Never grow a buffer on a failed budget check.
+fn reserve<T>(stack: &mut Vec<T>, additional: usize, room: &mut usize) -> Result<()> {
+    let unit = size_of::<T>();
+    if additional > *room / unit {
+        return Err(Error::HeapLimit)
+    }
+    let old = stack.capacity();
+    stack
+        .try_reserve_exact(additional)
+        .map_err(|_| Error::HeapLimit)?;
+    *room = room
+        .checked_sub((stack.capacity() - old) * unit)
+        .ok_or(Error::HeapLimit)?;
+    Ok(())
+}
+
+fn push<T>(stack: &mut Vec<T>, item: T, room: &mut usize) -> Result<()> {
+    if stack.len() == stack.capacity() {
+        let more = stack.len().max(4).min(*room / size_of::<T>()).max(1);
+        reserve(stack, more, room)?;
+    }
+    stack.push(item);
+    Ok(())
+}
+
+pub(super) fn search(
+    program: &Program,
+    hay: &[u8],
+    start: usize,
+    meter: &mut Meter<'_>,
+) -> Result<Option<CaptureLocations>> {
+    if start > hay.len() {
+        return Ok(None)
+    }
+    let mut room = program.limits.heap;
+    let mut slots = Vec::new();
+    reserve(&mut slots, program.slots, &mut room)?;
+    for _ in 0..program.slots {
+        meter.tick()?;
+        slots.push(NONE);
+    }
+    let mut vm = Machine {
+        program,
+        hay,
+        meter,
+        slots,
+        room,
+        pc: program.start,
+        at: start,
+        choices: Vec::new(),
+        scopes: Vec::new(),
+        undo: Vec::new(),
+    };
+    let anchored = matches!(program.code[program.start], Op::Test(Look::Start, _));
+    let mut candidate = if program.unicode {
+        boundary(hay, start)
+    } else {
+        start
+    };
+    loop {
+        vm.meter.candidate(program.limits.candidate);
+        vm.meter.tick()?;
+        vm.pc = program.start;
+        vm.at = candidate;
+        vm.slots[0] = candidate;
+        if vm.attempt()? {
+            vm.slots[1] = vm.at;
+            vm.slots.truncate(program.names.len() * 2);
+            return Ok(Some(CaptureLocations(vm.slots)))
+        }
+        if candidate >= hay.len() || anchored {
+            return Ok(None)
+        }
+        candidate = scalar(hay, candidate, false, program.unicode).map_or(
+            candidate + 1,
+            |(_, next)| next,
+        );
+    }
+}
+
+impl Machine<'_, '_> {
+    fn reverse(&self) -> bool {
+        self.scopes.last().is_some_and(|s| s.reverse)
+    }
+
+    fn depth(&self) -> Result<()> {
+        if self.choices.len() + self.scopes.len() >= self.program.limits.depth {
+            return Err(Error::DepthLimit)
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, slot: usize, value: usize) -> Result<()> {
+        let old = self.slots[slot];
+        if old != value {
+            push(&mut self.undo, (slot, old), &mut self.room)?;
+            self.slots[slot] = value;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, mark: usize) -> Result<()> {
+        while self.undo.len() > mark {
+            self.meter.tick()?;
+            let (slot, value) = self.undo.pop().unwrap();
+            self.slots[slot] = value;
+        }
+        Ok(())
+    }
+
+    fn save_choice(&mut self, pc: usize, run: Option<Run>) -> Result<()> {
+        self.depth()?;
+        let retry = Choice {
+            pc,
+            at: self.at,
+            undo: self.undo.len(),
+            run,
+        };
+        push(&mut self.choices, retry, &mut self.room)
+    }
+
+    fn retry(&mut self) -> Result<bool> {
+        loop {
+            self.meter.tick()?;
+            let floor = self.scopes.last().map_or(0, |s| s.choices);
+            if self.choices.len() > floor {
+                let choice = self.choices.pop().unwrap();
+                self.restore(choice.undo)?;
+                self.at = choice.at;
+                self.pc = choice.pc;
+                if let Some(run) = choice.run {
+                    let Some((_, before)) = scalar(self.hay, self.at, !self.reverse(), run.unicode)
+                    else {
+                        return Err(Error::Unsupported("invalid class run boundary".into()))
+                    };
+                    self.at = before;
+                    if before != run.start {
+                        self.save_choice(choice.pc, choice.run)?;
+                    }
+                }
+                return Ok(true)
+            }
+            let Some(scope) = self.scopes.pop() else {
+                self.restore(0)?;
+                return Ok(false)
+            };
+            self.restore(scope.undo)?;
+            if scope.kind == Kind::Negative {
+                self.at = scope.at;
+                self.pc = scope.next;
+                return Ok(true)
+            }
+        }
+    }
+}

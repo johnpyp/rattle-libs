@@ -80,11 +80,11 @@ A validation issue belongs to the submitted shipment. An error from constructing
 - Only draft 2020-12 is supported. An absent `$schema` selects that draft. Other dialects, custom metaschemas and unknown required vocabularies fail compilation. Unknown keywords add no validation, so a misspelled constraint can silently let data through.
 - References resolve offline. Supply external documents explicitly with `Validator::with_resources`, keyed by absolute retrieval URI. The resolver indexes recognized schema locations such as `$defs`. References into arbitrary example data fail.
 - `format` is an annotation. The optional format-assertion vocabulary is unsupported. Content keywords do not decode embedded data, and `default` never fills missing values. Check dates, addresses and encoded content in application code when those checks matter.
-- Patterns use bounded PCRE2 matching with ECMAScript compatibility rules. Advanced constructs and Unicode property names can differ from JavaScript. Check patterns at compilation and handle [resource-limit errors](guide.md#patterns-and-limits) separately from invalid data.
+- Patterns use the [bounded ECMAScript Unicode dialect](guide.md#patterns-and-limits) on UTF-8 text. Capture names must be unique. Inline modifiers and Unicode Sets mode are unsupported. Check the schema at compilation and report resource-limit errors separately from invalid data.
 - `first_error` reports one failure. A failing `anyOf` or `oneOf` identifies the tested value as a whole, without a list of rejected branches. Use `is_valid` when you only need the decision.
 
 ## Build
 
-Add `//lib/jsonschema:rattle_jsonschema`, `//lib/json:rattle_json` and `@rattle//library/std` to `deps`. Set `proved = False` and include `cc_deps = []` on the executable or test. The validator uses [`rattle_pcre2`](../pcre2/README.md#share-limits-across-searches) internally. Install the 8-bit PCRE2 development library with Unicode support, version 10.34 or newer.
+Add `//lib/jsonschema:rattle_jsonschema`, `//lib/json:rattle_json` and `@rattle//library/std` to `deps`. Set `proved = False` on the executable or test. The validator uses the native [`rattle_regex`](../regex/README.md) matcher. It needs no external regex library.
 
 See [deriving a schema](derive/README.md) for typed records and [the validation guide](guide.md) for reference resolution, pattern compatibility, limits and the upstream test suite.

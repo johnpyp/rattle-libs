@@ -1,0 +1,286 @@
+#![dialect(Rust)]
+
+//! Lowering is separate from the ordered NFA. A nested assertion has a
+//! private return instruction, so the interpreter never recurses on input.
+//! Lookbehind runs its concatenations and capture boundaries in reverse.
+
+mod repeat;
+
+use super::{Error, Result, budget::Limits};
+use crate::ast::{Config, Expr, Extended, Look, Parsed, Ranges};
+use crate::compile::Class;
+use std::mem::size_of;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Positive,
+    Negative,
+    Atomic,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Op {
+    Accept,
+    Class(usize, usize),
+    Run(usize, usize),
+    Literal {
+        offset: usize,
+        len: usize,
+        next: usize,
+    },
+    Test(Look, usize),
+    Save(usize, usize),
+    Close(usize, usize),
+    Clear {
+        from: usize,
+        end: usize,
+        next: usize,
+    },
+    Split(usize, usize),
+    Progress {
+        slot: usize,
+        again: usize,
+        exit: usize,
+    },
+    Reference {
+        group: usize,
+        insensitive: bool,
+        unicode: bool,
+        next: usize,
+    },
+    Enter {
+        kind: Kind,
+        reverse: bool,
+        body: usize,
+        next: usize,
+    },
+    Return,
+}
+
+impl Op {
+    fn split(first: usize, next: usize, greedy: bool) -> Self {
+        if greedy {
+            Self::Split(first, next)
+        } else {
+            Self::Split(next, first)
+        }
+    }
+}
+
+pub(super) struct Program {
+    pub pattern: String,
+    pub names: Vec<Option<String>>,
+    pub code: Vec<Op>,
+    pub classes: Vec<Class>,
+    pub literals: Vec<u8>,
+    pub slots: usize,
+    pub start: usize,
+    pub unicode: bool,
+    pub ecma: bool,
+    pub limits: Limits,
+    pub size: usize,
+}
+
+struct Compiler {
+    program: Program,
+    limit: usize,
+    left: usize,
+}
+
+impl Program {
+    /// An open group keeps the previous completed capture intact. A
+    /// backreference inside a later iteration sees that previous pair.
+    pub fn opening(&self, group: usize) -> usize {
+        self.names.len() * 2 + group - 1
+    }
+
+    pub fn compile(pattern: &str, parsed: Parsed, cfg: &Config, limits: Limits) -> Result<Self> {
+        let size = cfg.size_limit;
+        let mut compiler = Compiler {
+            limit: size,
+            left: size,
+            program: Self {
+                pattern: String::new(),
+                code: Vec::new(),
+                classes: Vec::new(),
+                literals: Vec::new(),
+                slots: parsed.names.len() * 3 - 1,
+                names: parsed.names,
+                start: 0,
+                unicode: cfg.unicode,
+                ecma: cfg.ecmascript,
+                limits,
+                size: 0,
+            },
+        };
+        compiler.reserve(size_of::<Self>())?;
+        compiler.reserve(pattern.len())?;
+        compiler.reserve(compiler.program.names.len() * size_of::<Option<String>>())?;
+        let labels: usize = compiler
+            .program
+            .names
+            .iter()
+            .flatten()
+            .map(|s| s.len())
+            .sum();
+        compiler.reserve(labels)?;
+        compiler.program.pattern = pattern.to_owned();
+        let end = compiler.emit(Op::Accept)?;
+        compiler.program.start = compiler.sequence(&parsed.expr, end, false)?;
+        compiler.program.size = compiler.limit - compiler.left;
+        Ok(compiler.program)
+    }
+}
+
+impl Compiler {
+    fn reserve(&mut self, n: usize) -> Result<()> {
+        self.left = self
+            .left
+            .checked_sub(n)
+            .ok_or(Error::CompiledTooBig(self.limit))?;
+        Ok(())
+    }
+
+    fn emit(&mut self, op: Op) -> Result<usize> {
+        self.reserve(size_of::<Op>())?;
+        let pc = self.program.code.len();
+        self.program.code.push(op);
+        Ok(pc)
+    }
+
+    fn class(&mut self, ranges: &Ranges, unicode: bool) -> Result<usize> {
+        self.reserve(size_of::<Class>() + ranges.0.len() * size_of::<(u32, u32)>())?;
+        self.program.unicode &= unicode;
+        let id = self.program.classes.len();
+        self.program
+            .classes
+            .push(Class::new(ranges.clone(), unicode));
+        Ok(id)
+    }
+
+    fn sequence(&mut self, expr: &Expr, next: usize, reverse: bool) -> Result<usize> {
+        // Charge syntax visits too. A nested count of empty groups must not
+        // spend unbounded compilation time while emitting no instructions.
+        self.reserve(1)?;
+        match expr {
+            Expr::Empty => Ok(next),
+            Expr::Look(test) => self.emit(Op::Test(*test, next)),
+            Expr::Class(ranges, unicode) => {
+                let class = self.class(ranges, *unicode)?;
+                self.emit(Op::Class(class, next))
+            }
+            Expr::Capture(index, sub) => {
+                let close = self.emit(Op::Close(*index, next))?;
+                let body = self.sequence(sub, close, reverse)?;
+                self.emit(Op::Save(self.program.opening(*index), body))
+            }
+            Expr::Concat(parts) => self.concat(parts, next, reverse),
+            Expr::Alt(parts) => {
+                let Some((last, rest)) = parts.split_last() else {
+                    return Ok(next)
+                };
+                let mut branch = self.sequence(last, next, reverse)?;
+                for part in rest.iter().rev() {
+                    let first = self.sequence(part, next, reverse)?;
+                    branch = self.emit(Op::Split(first, branch))?;
+                }
+                Ok(branch)
+            }
+            Expr::Repeat {
+                sub,
+                min,
+                max,
+                greedy,
+            } => { self.repeat(sub, *min, *max, *greedy, next, reverse) }
+            Expr::Bounded(extra) => {
+                use Extended::*;
+                match extra.as_ref() {
+                    Backref {
+                        index,
+                        unicode,
+                        insensitive,
+                    } => self.emit(Op::Reference {
+                        group: *index,
+                        insensitive: *insensitive,
+                        unicode: *unicode,
+                        next,
+                    }),
+                    ResetStart => self.emit(Op::Save(0, next)),
+                    Atomic(sub) => self.enter(Kind::Atomic, sub, next, reverse),
+                    Ahead { sub, negative } | Behind { sub, negative } => {
+                        let kind = if *negative {
+                            Kind::Negative
+                        } else {
+                            Kind::Positive
+                        };
+                        self.enter(kind, sub, next, matches!(extra.as_ref(), Behind { .. }))
+                    }
+                }
+            }
+        }
+    }
+
+    fn enter(&mut self, kind: Kind, sub: &Expr, next: usize, reverse: bool) -> Result<usize> {
+        let end = self.emit(Op::Return)?;
+        let body = self.sequence(sub, end, reverse)?;
+        self.emit(Op::Enter {
+            kind,
+            reverse,
+            body,
+            next,
+        })
+    }
+
+    fn concat(&mut self, parts: &[Expr], mut next: usize, reverse: bool) -> Result<usize> {
+        let mut begin = 0;
+        let mut end = parts.len();
+        while begin < end {
+            let at = if reverse { begin } else { end - 1 };
+            if singleton(&parts[at]).is_none() {
+                next = self.sequence(&parts[at], next, reverse)?;
+                if reverse {
+                    begin += 1
+                } else {
+                    end -= 1
+                }
+                continue
+            }
+            let mut lo = at;
+            let mut hi = at + 1;
+            while lo > begin && singleton(&parts[lo - 1]).is_some() {
+                lo -= 1
+            }
+            while hi < end && singleton(&parts[hi]).is_some() {
+                hi += 1
+            }
+            let offset = self.program.literals.len();
+            for item in &parts[lo..hi] {
+                let (scalar, unicode) = singleton(item).unwrap();
+                self.program.unicode &= unicode;
+                if unicode {
+                    let mut utf = [0; 4];
+                    let text = char::from_u32(scalar).unwrap().encode_utf8(&mut utf);
+                    self.reserve(text.len())?;
+                    self.program.literals.extend_from_slice(text.as_bytes());
+                } else {
+                    self.reserve(1)?;
+                    self.program.literals.push(scalar as u8);
+                }
+            }
+            let len = self.program.literals.len() - offset;
+            next = self.emit(Op::Literal { offset, len, next })?;
+            if reverse { begin = hi } else { end = lo }
+        }
+        Ok(next)
+    }
+}
+
+fn singleton(expr: &Expr) -> Option<(u32, bool)> {
+    let Expr::Class(ranges, unicode) = expr else {
+        return None
+    };
+    let [(a, b)] = ranges.0.as_slice() else {
+        return None
+    };
+    (a == b).then_some((*a, *unicode))
+}

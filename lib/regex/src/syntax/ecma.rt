@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+//! Character escapes and capture identifiers in ECMAScript Unicode mode.
+//! Parse the original source so diagnostics and limits use its byte offsets.
+
+mod data;
+mod property;
+#[cfg(test)]
+mod tests;
+
+use super::{Atom, Look, Parse, Parser, class};
+use crate::ast::Ranges;
+use crate::UnicodeClass;
+use std::sync::LazyLock;
+
+impl Parser<'_> {
+    /// The caller has consumed the backslash and the first character.
+    pub(super) fn ecma_escape(&mut self, start: usize, c: char, in_class: bool) -> Parse<Atom> {
+        let literal = match c {
+            'w' | 'W' | 'd' | 'D' | 's' | 'S' => {
+                let set = match c {
+                    'w' | 'W' => class::ascii("word").unwrap(),
+                    'd' | 'D' => class::ascii("digit").unwrap(),
+                    _ => whitespace(),
+                };
+                return Ok(Atom::Set(self.complete_set(start, set, c.is_ascii_uppercase())));
+            }
+            'p' | 'P' => return self.ecma_property(start, c == 'P'),
+            'b' if in_class => '\x08',
+            'b' => return Ok(Atom::Assertion(Look::Word(false))),
+            'B' if !in_class => return Ok(Atom::Assertion(Look::NotWord(false))),
+            '1'..='9' if !in_class => return self.backref(start, c),
+            'k' if !in_class => return self.named_backref(start),
+            '0' if !self.peek().is_some_and(|d| d.is_ascii_digit()) => '\0',
+            'c' => {
+                let Some(letter) = self.bump().filter(|ch| ch.is_ascii_alphabetic()) else {
+                    return Err(self.error(start, "expected an ASCII letter after \\c"));
+                };
+                char::from((letter as u8) & 31)
+            }
+            'f' => '\x0c',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\x0b',
+            'x' => char::from(self.ecma_hex(start, 2)? as u8),
+            'u' => {
+                let value = self.ecma_unicode(start)?;
+                let Some(ch) = char::from_u32(value) else {
+                    return Ok(Atom::Surrogate(value));
+                };
+                ch
+            }
+            '-' if in_class => '-',
+            ch if "^$\\.*+?()[]{}|/".contains(ch) => ch,
+            _ => return Err(self.error(start, "invalid ECMAScript Unicode escape")),
+        };
+        Ok(Atom::Literal(literal))
+    }
+
+    /// Read a RegExpIdentifierName, including its closing '>'. Escaped and
+    /// literal spellings share the same decoded key for references.
+    pub(super) fn ecma_name(&mut self) -> Parse<String> {
+        let mut name = String::new();
+        loop {
+            let start = self.pos;
+            let ch = match self.bump() {
+                Some('>') if name.is_empty() => return Err(self.point(
+                    start,
+                    "empty capture group name",
+                )),
+                Some('>') => return Ok(name),
+                Some('\\') if self.take("u") => {
+                    char::from_u32(self.ecma_unicode(start)?).ok_or_else(|| self.error(
+                        start,
+                        "invalid Unicode capture identifier",
+                    ))?
+                }
+                Some(ch) => ch,
+                None => return Err(self.point(start, "unclosed capture group name")),
+            };
+            if !identifier_char(ch, name.is_empty()) {
+                return Err(self.error(start, "invalid capture group character"));
+            }
+            name.push(ch);
+        }
+    }
+
+    fn ecma_hex(&mut self, start: usize, width: usize) -> Parse<u32> {
+        let mut value = 0;
+        for _ in 0..width {
+            let Some(digit) = self.bump().and_then(|ch| ch.to_digit(16)) else {
+                return Err(self.error(start, "expected a hexadecimal digit"));
+            };
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+
+    fn ecma_unicode(&mut self, start: usize) -> Parse<u32> {
+        if self.take("{") {
+            let digits = self.pos;
+            let mut value = 0;
+            while let Some(digit) = self.peek().and_then(|c| c.to_digit(16)) {
+                self.bump();
+                value = value * 16 + digit;
+                if value > 0x10ffff {
+                    return Err(self.error(start, "Unicode code point exceeds U+10FFFF"));
+                }
+            }
+            if digits == self.pos || !self.take("}") {
+                return Err(self.error(start, "invalid Unicode code point escape"));
+            }
+            return Ok(value);
+        }
+
+        // Only adjacent, fixed-width escapes form a UTF-16 pair. A lone
+        // surrogate can still be the endpoint of a character class range.
+        let high = self.ecma_hex(start, 4)?;
+        let second = self.pos;
+        if (0xd800..=0xdbff).contains(&high) && self.take(r"\u") {
+            if self.peek() != Some('{') {
+                let low = self.ecma_hex(second, 4)?;
+                if (0xdc00..=0xdfff).contains(&low) {
+                    return Ok(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00));
+                }
+            }
+            self.pos = second;
+        }
+        Ok(high)
+    }
+}
+
+fn identifier_char(c: char, first: bool) -> bool {
+    static START: LazyLock<UnicodeClass> = LazyLock::new(|| UnicodeClass::new("ID_Start").unwrap());
+    static PART: LazyLock<UnicodeClass> = LazyLock::new(|| UnicodeClass::new("ID_Continue").unwrap());
+    if c.is_ascii() {
+        matches!(c, '_' | '$') || c.is_ascii_alphabetic() || (!first && c.is_ascii_digit())
+    } else if first {
+        START.contains(c)
+    } else {
+        matches!(c, '\u{200c}' | '\u{200d}') || PART.contains(c)
+    }
+}
+
+// ECMAScript WhiteSpace and LineTerminator include the BOM and leave out
+// U+0085, unlike the Unicode White_Space property.
+fn whitespace() -> Ranges {
+    Ranges(vec![
+        (0x09, 0x0d),
+        (0x20, 0x20),
+        (0xa0, 0xa0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200a),
+        (0x2028, 0x2029),
+        (0x202f, 0x202f),
+        (0x205f, 0x205f),
+        (0x3000, 0x3000),
+        (0xfeff, 0xfeff),
+    ])
+}

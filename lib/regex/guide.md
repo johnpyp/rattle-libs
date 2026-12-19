@@ -166,6 +166,100 @@ Text mode rejects expressions that can match invalid UTF-8. Use
 `bytes::Regex` with Unicode disabled for arbitrary bytes. Unicode mode uses
 the bundled [Unicode 16 tables](unicode/README.md).
 
+## Bounded matching
+
+For ordinary expressions use `rattle_regex::Regex` or `rattle_regex::bytes::Regex`.
+Both keep their linear search path. Use `rattle_regex::bounded::Regex`
+for the following extensions. The choice is explicit and happens at compile time.
+
+| Pattern | Effect |
+| --- | --- |
+| `(?=x)`, `(?!x)` | Require or exclude the upcoming text |
+| `(?<=x)`, `(?<!x)` | Require or exclude the preceding text, matching backward from the current byte position |
+| `\1`, `\k<word>`, `(?P=word)` | Match a previously captured value |
+| `(?>x)`, `x++`, `x*+` | Commit to an alternative or repetition without retrying it |
+| `prefix\Kvalue` | Match the prefix and report only the suffix |
+
+`captures_at(hay, start)` and `find_at(hay, start)` take a byte slice and an
+absolute byte offset. Starting a search later preserves the surrounding text
+for anchors and lookbehind. A capture inside a positive assertion may extend
+outside the reported match. A negative assertion never publishes captures.
+Alternatives are tried in source order, including inside lookbehind. A
+successful assertion keeps its first successful capture assignment.
+
+With the default Unicode settings, a search starting inside a valid UTF-8
+scalar advances to the next scalar boundary. Invalid bytes keep their original
+offsets and cannot match a Unicode class. Use `.unicode(false)` or a local
+`(?-u:...)` group for raw bytes. Case-insensitive references compare simple
+Unicode folds, including equivalence between normal and final Greek sigma.
+A match can therefore consume a different number of bytes from its capture.
+
+`is_match` accepts strings or bytes. Every search is fallible. Propagate
+`Err` even when negating the predicate. `find_iter` and `captures_iter`
+share one work allowance across all items, yield an error once, then stop.
+They use the [checked cursor](progress/README.md) for non-overlapping
+progress. That check covers advancing the cursor. The matcher and budget
+accounting are tested independently.
+
+### Limit a batch
+
+```rattle
+#![dialect(Rust)]
+
+use rattle_regex::bounded::{Budget, Regex, Result};
+use std::time::Duration;
+
+fn main() -> Result<()> {
+    let re = Regex::new(r"^(\w+):\1$")?;
+    let mut budget = Budget::new(100_000, Duration::from_millis(100));
+    assert!(re.is_match_with("book:book", &mut budget)?);
+    assert!(!re.is_match_with("book:page", &mut budget)?);
+    assert!(budget.remaining_steps() < 100_000);
+    Ok(())
+}
+```
+
+A `Budget` can span many searches and patterns. `Budget::steps(n)` applies
+only a work bound. `Budget::new(n, cpu)` also samples CPU time on the calling
+Linux thread during a search. The time between searches is free. Both the
+batch and each pattern's own limits apply.
+
+| `bounded::RegexBuilder` method | Default | Scope |
+| --- | ---: | --- |
+| `pattern_limit` | 1 MiB | UTF-8 pattern bytes before parsing |
+| `size_limit` | 10 MiB | Compiled size estimate including literals, repetitions and classes, also returned by `compiled_size()` |
+| `nest_limit` | 250 | Syntax nesting, capped at 512 |
+| `work_limit` | 100,000,000 | All steps in a search or iterator pass |
+| `match_limit` | 10,000,000 | Steps at one candidate start, including nested assertions |
+| `depth_limit` | 100,000 | Simultaneous retry points and assertion or atomic scopes |
+| `heap_limit` | 16 MiB | Retained capacities of slot, choice, assertion and undo buffers |
+
+Steps charge VM instructions, candidate starts, comparisons and capture
+bookkeeping. `find_at_cancellable`, `captures_at_cancellable` and
+`is_match_cancellable` poll before matching and at most 128 steps apart.
+CPU sampling also checks completion. Polling is cooperative. Limit source and input sizes separately.
+
+Use `builder.validate_fragment(part)?` before wrapping a user-supplied
+branch in generated parentheses. If it returns `FragmentEnd::LineComment`,
+insert a newline before the closing delimiter. The final `build_pattern`
+resolves references across alternatives and enforces combined limits.
+
+### JSON Schema patterns
+
+`RegexBuilder::new(pattern).ecmascript(true)` selects the Unicode syntax
+used by JSON Schema. It includes ASCII word and digit classes, ECMAScript
+whitespace and line terminators, strict property aliases, empty classes,
+Unicode escapes and empty matches for references to nonparticipating groups.
+Quantified captures reset on each iteration. Use valid UTF-8 text. Search
+starts and offsets follow Unicode scalars and UTF-8 bytes, so there are no
+candidate starts inside a UTF-16 surrogate pair.
+
+This mode targets Unicode pattern validation. It omits JavaScript's
+stateful RegExp object, Unicode sets mode and flags such as ignore-case
+and multiline. The general bounded syntax also rejects unsupported constructs
+such as subroutine calls, recursion, callouts, conditionals and match-start
+resets inside assertions. A backtracking budget error remains an error.
+
 ## Compatibility and limits
 
 The port targets the high-level public API of Rust regex 1.13.2, including

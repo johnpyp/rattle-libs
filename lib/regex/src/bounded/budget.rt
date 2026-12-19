@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+//! Account for one search and the optional enclosing batch separately.
+//! Only CPU time on this thread during a search contributes to the batch.
+
+use super::{Error, Result};
+use std::os::linux;
+use std::time::Duration;
+
+const QUANTUM: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    pub work: usize,
+    pub candidate: usize,
+    pub depth: usize,
+    pub heap: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            work: 100_000_000,
+            candidate: 10_000_000,
+            depth: 100_000,
+            heap: 16 << 20,
+        }
+    }
+}
+
+/// A running allowance shared across patterns, haystacks and candidate starts.
+#[derive(Debug)]
+pub struct Budget {
+    steps: usize,
+    cpu: Option<Duration>,
+}
+
+impl Budget {
+    pub fn new(steps: usize, cpu: Duration) -> Self {
+        Self {
+            steps,
+            cpu: Some(cpu),
+        }
+    }
+
+    pub fn steps(steps: usize) -> Self {
+        Self { steps, cpu: None }
+    }
+
+    pub fn remaining_steps(&self) -> usize {
+        self.steps
+    }
+
+    pub fn remaining_cpu(&self) -> Option<Duration> {
+        self.cpu
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.steps == 0 || self.cpu.is_some_and(|d| d.is_zero())
+    }
+}
+
+// Linux timespec on the same 64-bit targets as Rattle's std::time clocks.
+fn thread_cpu() -> Option<Duration> {
+    const CLOCK_THREAD_CPUTIME_ID: u32 = 3;
+    let mut bytes = [0u8; 16];
+    if linux::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut bytes) != 0 {
+        return None
+    }
+    let seconds = u64::from_ne_bytes(bytes[..8].try_into().ok()?);
+    let nanos = u64::from_ne_bytes(bytes[8..].try_into().ok()?);
+    (nanos < 1_000_000_000).then(|| Duration::new(seconds, nanos as u32))
+}
+
+pub(super) struct Meter<'a> {
+    budget: &'a mut Budget,
+    stop: &'a mut dyn FnMut() -> bool,
+    clock: Option<Duration>,
+    poll: usize,
+    work: usize,
+    left: usize,
+}
+
+impl<'a> Meter<'a> {
+    pub fn start(
+        limits: Limits,
+        budget: &'a mut Budget,
+        stop: &'a mut dyn FnMut() -> bool,
+    ) -> Result<Self> {
+        if stop() {
+            return Err(Error::Cancelled)
+        }
+        let clock = if let Some(cpu) = budget.cpu {
+            if cpu.is_zero() {
+                return Err(Error::TimeLimit)
+            }
+            Some(thread_cpu().ok_or(Error::TimeLimit)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            budget,
+            stop,
+            clock,
+            poll: QUANTUM,
+            work: limits.work,
+            left: usize::MAX,
+        })
+    }
+
+    pub fn candidate(&mut self, limit: usize) {
+        self.left = limit;
+    }
+
+    pub fn sample(&mut self) -> Result<()> {
+        if let (Some(start), Some(cpu)) = (self.clock, self.budget.cpu) {
+            let now = thread_cpu();
+            let remaining = now
+                .and_then(|t| t.checked_sub(start))
+                .map_or(Duration::ZERO, |elapsed| cpu.saturating_sub(elapsed));
+            self.clock = now;
+            self.budget.cpu = Some(remaining);
+            if remaining.is_zero() {
+                return Err(Error::TimeLimit)
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn tick(&mut self) -> Result<()> {
+        if self.work == 0 || self.budget.steps == 0 {
+            return Err(Error::WorkLimit)
+        }
+        if self.left == 0 {
+            return Err(Error::MatchLimit)
+        }
+        self.work -= 1;
+        self.budget.steps -= 1;
+        self.left -= 1;
+        self.poll -= 1;
+        if self.poll == 0 {
+            self.poll = QUANTUM;
+            self.sample()?;
+            if (self.stop)() {
+                return Err(Error::Cancelled)
+            }
+        }
+        Ok(())
+    }
+}

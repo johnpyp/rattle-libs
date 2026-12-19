@@ -91,7 +91,6 @@ def native_requirements(selected):
         libraries.discard("crypto")
     requirements = {
         "crypto": "OpenSSL 3+ libcrypto",
-        "pcre2_8": "Unicode-enabled PCRE2 8-bit 10.34+",
         "gcrypt": "libgcrypt 1.10+",
         "pq": "Thread-safe libpq",
         "sqlite3": "Thread-safe SQLite 3.37+",

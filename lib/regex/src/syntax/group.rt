@@ -3,12 +3,43 @@
 //! Group entry saves all ambient flags. A bare flag directive changes the
 //! current group, including later alternatives, until that group closes.
 
-use super::{Expr, Flags, Nest, Parser, Parse, MISSING};
+use super::{Expr, Extended, Flags, Nest, Parser, Parse, MISSING, reference::Target};
+
+pub(super) enum Opening {
+    Group(Group),
+    Flags,
+    Reference(Extended),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Plain,
+    Capture(usize),
+    Ahead(bool),
+    Behind(bool),
+    Atomic,
+}
+
+impl Kind {
+    pub(super) fn assertion(self) -> bool {
+        matches!(self, Self::Ahead(_) | Self::Behind(_))
+    }
+
+    pub(super) fn wrap(self, parser: &mut Parser<'_>, sub: Expr) -> Parse<Expr> {
+        match self {
+            Self::Plain => Ok(sub),
+            Self::Capture(index) => Ok(Expr::Capture(index, Box::new(sub))),
+            Self::Ahead(negative) => parser.extended(Extended::Ahead { negative, sub }),
+            Self::Behind(negative) => parser.extended(Extended::Behind { negative, sub }),
+            Self::Atomic => parser.extended(Extended::Atomic(sub)),
+        }
+    }
+}
 
 pub(super) struct Group {
     pub(super) start: usize,
     pub(super) saved: Flags,
-    pub(super) capture: Option<usize>,
+    pub(super) kind: Kind,
     inner: usize,
     branch_start: usize,
     seq: Vec<Expr>,
@@ -18,13 +49,13 @@ pub(super) struct Group {
 }
 
 impl Group {
-    pub(super) fn new(start: usize, inner: usize, saved: Flags, capture: Option<usize>) -> Self {
+    pub(super) fn new(start: usize, inner: usize, saved: Flags, kind: Kind) -> Self {
         Self {
             start,
             inner,
             branch_start: inner,
             saved,
-            capture,
+            kind,
             seq: Vec::new(),
             seq_depth: Nest::default(),
             alternatives: Vec::new(),
@@ -67,18 +98,40 @@ impl Group {
 }
 
 impl Parser<'_> {
-    pub(super) fn group(&mut self, start: usize) -> Parse<Option<Group>> {
+    pub(super) fn group(&mut self, start: usize) -> Parse<Opening> {
         let saved = self.flags;
         self.space();
         let q = self.pos;
-        if self.take("?=") || self.take("?!") || self.take("?<=") || self.take("?<!") {
+        let kind = if self.take("?=") {
+            Kind::Ahead(false)
+        } else if self.take("?!") {
+            Kind::Ahead(true)
+        } else if self.take("?<=") {
+            Kind::Behind(false)
+        } else if self.take("?<!") {
+            Kind::Behind(true)
+        } else if self.take("?:") {
+            Kind::Plain
+        } else if self.take("?<") || !self.cfg.ecmascript && self.take("?P<") {
+            let at = self.pos;
+            let name = self.group_name('>')?;
+            let span = (at, self.pos - 1);
+            let index = self.capture(start)?;
+            if let Some((_, prior)) = self.captures.insert(name, (index, span)) {
+                return Err(self.diagnostic(&[prior, span], "duplicate capture group name"));
+            }
+            Kind::Capture(index)
+        } else if self.cfg.ecmascript && self.peek() == Some('?') {
+            return Err(self.point(q, "unsupported ECMAScript group"));
+        } else if self.cfg.bounded && self.take("?P=") {
+            return self.named_reference(start, ')').map(Opening::Reference)
+        } else if self.cfg.bounded && self.take("?R)") {
             return Err(self.error(
                 start,
-                "look-around, including look-ahead and look-behind, is not supported",
+                "recursive group (?R) is unsupported. Use (?R:...) for CRLF mode",
             ));
-        }
-        let name = if self.take("?P<") || self.take("?<") {
-            Some(self.capture_name()?)
+        } else if self.cfg.bounded && self.take("?>") {
+            Kind::Atomic
         } else if self.take("?") {
             if self.peek().is_none() {
                 return Err(self.point(start, "unclosed group"));
@@ -88,29 +141,58 @@ impl Parser<'_> {
                 if self.pos == q + 2 {
                     return Err(self.point(q, MISSING));
                 }
-                return Ok(None);
+                return Ok(Opening::Flags);
             }
             self.bump();
-            return Ok(Some(Group::new(start, self.pos, saved, None)));
+            Kind::Plain
         } else {
-            None
+            Kind::Capture(self.capture(start)?)
         };
-        let capture = self.names.len();
-        if capture > u32::MAX as usize {
+        if kind.assertion() {
+            if !self.cfg.bounded {
+                return Err(self.error(
+                    start,
+                    "look-around, including look-ahead and look-behind, is not supported",
+                ));
+            }
+            self.flags.in_assertion = true;
+        }
+        Ok(Opening::Group(Group::new(start, self.pos, saved, kind)))
+    }
+
+    fn capture(&mut self, start: usize) -> Parse<usize> {
+        let index = self.next_capture;
+        if index > u32::MAX as usize || index == usize::MAX {
             return Err(self.point(
                 start,
                 "exceeded the maximum number of capturing groups (4294967295)",
             ));
         }
-        self.names.push(name);
-        Ok(Some(Group::new(start, self.pos, saved, Some(capture))))
+        self.next_capture += 1;
+        Ok(index)
     }
 
-    fn capture_name(&mut self) -> Parse<String> {
+    // Capture declarations and references share their spelling rules, but
+    // only a declaration assigns an index. Forward references resolve after
+    // the full expression has been read.
+    fn group_name(&mut self, closing: char) -> Parse<String> {
+        if self.cfg.ecmascript {
+            let name = self.ecma_name()?;
+            self.charge(name.len())?;
+            return Ok(name)
+        }
         let start = self.pos;
         while let Some(c) = self.peek() {
-            if c == '>' {
-                break
+            if c == closing {
+                let end = self.pos;
+                self.bump();
+                if start == end {
+                    return Err(self.point(start, "empty capture group name"));
+                }
+                if self.cfg.bounded {
+                    self.charge(end - start)?;
+                }
+                return Ok(self.pattern[start..end].to_owned())
             }
             let valid = if self.pos == start {
                 c == '_' || c.is_alphabetic()
@@ -122,18 +204,12 @@ impl Parser<'_> {
             }
             self.bump();
         }
-        let end = self.pos;
-        if !self.take(">") {
-            return Err(self.point(end, "unclosed capture group name"));
-        }
-        let name = &self.pattern[start..end];
-        if name.is_empty() {
-            return Err(self.point(start, "empty capture group name"));
-        }
-        if let Some(previous) = self.capture_offsets.insert(name, start) {
-            return Err(self.duplicate(previous, start, name.len(), "duplicate capture group name"));
-        }
-        Ok(name.to_owned())
+        Err(self.point(self.pos, "unclosed capture group name"))
+    }
+
+    pub(super) fn named_reference(&mut self, start: usize, closing: char) -> Parse<Extended> {
+        let name = self.group_name(closing)?;
+        self.reference(start, Target::Name(name))
     }
 
     fn set_flags(&mut self) -> Parse<()> {
@@ -199,7 +275,8 @@ impl Parser<'_> {
                 return Ok((expr, depth))
             };
             let lazy = self.take("?");
-            let greedy = lazy == self.flags.swap_greed;
+            let possessive = self.cfg.bounded && !self.cfg.ecmascript && !lazy && self.take("+");
+            let greedy = possessive || lazy == self.flags.swap_greed;
             if max.is_some_and(|n| n < min) {
                 return Err(self.error(
                     start,
@@ -215,6 +292,14 @@ impl Parser<'_> {
                 max,
                 greedy,
             };
+            if possessive {
+                expr = self.extended(Extended::Atomic(expr))?;
+            }
+            // The linear syntax allows stacked repetitions. A bounded
+            // quantifier has exactly one optional lazy or possessive suffix.
+            if self.cfg.bounded {
+                return Ok((expr, depth))
+            }
         }
     }
 
@@ -250,7 +335,7 @@ impl Parser<'_> {
     }
 
     fn decimal(&mut self) -> Parse<u32> {
-        while self.peek().is_some_and(|x| x.is_whitespace()) {
+        while !self.cfg.ecmascript && self.peek().is_some_and(|x| x.is_whitespace()) {
             self.bump();
         }
         let start = self.pos;
@@ -267,7 +352,7 @@ impl Parser<'_> {
             return Err(self.point(start, "repetition quantifier expects a valid decimal"));
         }
         let result = value.ok_or_else(|| self.error(start, "decimal literal invalid"));
-        while self.peek().is_some_and(|x| x.is_whitespace()) {
+        while !self.cfg.ecmascript && self.peek().is_some_and(|x| x.is_whitespace()) {
             self.bump();
         }
         result

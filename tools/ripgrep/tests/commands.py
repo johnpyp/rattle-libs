@@ -32,15 +32,22 @@ class Commands:
         return result.stdout
 
     def commands(self):
-        assert self.run("-V") == b"ripgrep 16.0.0\n"
-        assert b"--engine" in self.run("--help")
-        assert b"PCRE2" in self.run("--pcre2-version")
+        assert self.run("-V") == b"ripgrep 16.0.0 (Rattle)\n"
+        assert b"bounded (-P)" in self.run("--version")
+        for mode in ("-h", "--help"):
+            help_text = self.run(mode)
+            for option in (b"--engine", b"-P, --bounded", b"--regex-work-limit"):
+                assert option in help_text
+        self.run("--engine=other", "foo", status=2, diagnostics=b"default, bounded or auto")
         for artifact in ("man", "complete-bash", "complete-zsh", "complete-fish",
                          "complete-nushell", "complete-powershell"):
-            assert len(self.run("--generate", artifact)) > 400
+            text = self.run("--generate", artifact)
+            assert len(text) > 400 and b"bounded" in text, artifact
+            assert b"regex-work-limit" in text.replace(b"\\-", b"-"), artifact
         assert b"rust: *.rs" in self.run("--type-list")
         self.run("--no-such-flag", status=2, diagnostics=True)
         self.run("(", "-", data=b"", status=2, diagnostics=True)
+        self.run("-e", ")(", "-", data=b"text\n", status=2, diagnostics=b"unopened group")
         self.run("absent", "-", data=b"present", status=1)
         self.run("--no-messages", "absent", "missing", status=2)
         self.run("abc", "-", "-", status=2, diagnostics=b"stdin has already been consumed")
@@ -64,7 +71,7 @@ class Commands:
         # context while computing the next capture (upstream issue 3180).
         assert self.run("-U", "-m2", "^", data=b"one\ntwo\nthree\n") == b"one\n"
         adjacent = r"(^|[^a-z])((([a-z]+)?)\s)?b(\s([a-z]+)?)($|[^a-z])"
-        for engine in ("default", "pcre2"):
+        for engine in ("default", "bounded"):
             assert self.run("--engine", engine, "-U", "-rx", adjacent,
                             data=b" b b b b b b b b\nc\n") == b"xbxbx\n"
         assert self.run("--null-data", "-no", "^a.*$",
@@ -80,6 +87,48 @@ class Commands:
         assert self.run("-ow", "-e", "-2", data=b"x-2 -2\n") == b"-2\n"
         assert self.run("--stats", "--quiet", "x", data=b"x x\n").startswith(b"\n2 matches\n1 matched lines\n")
         assert b"\x1b[" in self.run("--color=always", "x", data=b"x\n")
+
+    def bounded(self):
+        echoed = r"(?<=id=)(?<word>\w+)-\k<word>(?!\w)"
+        data = "id=été-été id=yes-no id=fox-foxy\n".encode()
+        for choice in ("-P", "--bounded", "--engine=bounded", "--engine=auto"):
+            assert self.run(choice, "-or", "[$word]", echoed, data=data) == "[été]\n".encode()
+        assert self.run("-P", "-o", r"(?<![a-z])([a-z]+) \1", data=b"ha ha!\n") == b"ha ha\n"
+        assert self.run("-P", "-Uor", "$1", r"(?<=tag:)(\w+)\n\1",
+                        data=b"tag:ok\nok\n") == b"ok\n"
+        assert self.run("-P", "-or", "$1/$2", r"(?<=(foo)):(?=(bar))",
+                        data=b"foo:bar\n") == b"foo/bar\n"
+        assert self.run("-P", "-x", "--crlf", r"(go) \1", data=b"go go\r\n") == b"go go\r\n"
+        assert self.run("-P", "-S", "-o", r"(?<=prefix:)foo",
+                        data=b"PREFIX:FOO\n") == b"FOO\n"
+        assert self.run("-P", "-o", "-F", r"(\w+)\1", data=b"(\\w+)\\1\n") == b"(\\w+)\\1\n"
+        assert self.run("-P", "--no-unicode", "-o", r"(\xFF)\1",
+                        data=b"x\xff\xff\n") == b"\xff\xff\n"
+        for flags in (["-P", "--no-bounded"], ["-P", "--engine=default"]):
+            self.run(*flags, echoed, data=data, status=2, diagnostics=b"--engine auto")
+        self.run("-P", "(?R)", data=data, status=2, diagnostics=b"bounded regex")
+        for choice in ("-P", "--engine=auto", "--engine=default"):
+            for expressions in [("-w", ")("), ("-x", ")("), ("-e", "foo", "-e", ")(")]:
+                self.run(choice, *expressions, data=data, status=2, diagnostics=b"unopened group")
+        # Lone LF and CRLF both end a record, neither creates an extra one.
+        blank = self.run("-P", "--crlf", "-nx", "", data=b"abc\n\r\ndef\r\n\n")
+        assert blank == b"2:\r\n4:\n", blank
+        for choice in ("-P", "--engine=auto", "--engine=default"):
+            self.run(choice, "-e", "[a", "-e", "b]", data=data, status=2, diagnostics=True)
+            assert self.run(choice, "-x", "-e", "(?x)foo # rest", "-e", "bar",
+                            data=b"foo\nFOO\nbar\n") == b"foo\nbar\n"
+        self.run("--engine=auto", r"a\nb", data=data, status=2, diagnostics=b"--multiline")
+        self.run("--engine=auto", r"\x00", data=data, status=2, diagnostics=b"--text")
+        # Automatic selection only retries compilation. Exhaustion is an
+        # error, and an ordinary expression remains on the linear engine.
+        for choice in ("-P", "--engine=auto"):
+            self.run(choice, "--regex-work-limit=1", "a(?=b)", data=b"aaab\n",
+                     status=2, diagnostics=b"work limit")
+            self.run(choice, "--regex-size-limit=1", "a.+", data=b"abc\n",
+                     status=2, diagnostics=b"compiled regex exceeds")
+            self.run(choice, "(?1)", data=data, status=2, diagnostics=b"bounded regex")
+        assert self.run("--engine=auto", "--regex-work-limit=1", "ab",
+                        data=b"aaab\n") == b"aaab\n"
 
     def records(self):
         raw = self.run("--json", "-r", "<$1>", "(foo)", data=b"foo\xff\n")
@@ -268,6 +317,7 @@ if __name__ == "__main__":
         tests = Commands(sys.argv[1], Path(path))
         tests.commands()
         tests.search()
+        tests.bounded()
         tests.records()
         tests.streams()
         tests.terminal()
