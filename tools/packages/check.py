@@ -197,7 +197,7 @@ def consumer(tmp, name, *labels, direct=False):
     # Share only the pinned upstream toolchain and Bazel's repository cache.
     toolchain = (ROOT / ".rattle").resolve()
     if not os.access(toolchain / "rattle/build/rattle", os.X_OK):
-        raise SystemExit("Build Rattle with tools/bootstrap.sh before running this test.")
+        raise SystemExit("Run tools/bootstrap.sh before running this test.")
     subprocess.run(
         ["tools/bootstrap.sh"],
         check=True,

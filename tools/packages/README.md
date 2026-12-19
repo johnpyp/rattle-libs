@@ -25,10 +25,10 @@ tools/bootstrap.sh
 bazelisk run //:app
 ```
 
-Set `RATTLE_HOME` to an upstream checkout at the revision pinned in
-[bootstrap.sh](../bootstrap.sh) to reuse a compiler. A fresh bootstrap
-takes several hours and about 32 GiB of memory. See the archive's
-`README.md` for the native dependencies of this particular selection.
+The exported [bootstrap script](../bootstrap.sh) shares the checkout's
+[compiler cache](../compiler/README.md). A fresh machine downloads the
+pinned compiler and verifies it before use. Set `RATTLE_HOME` to reuse
+your own build. See the archive's `README.md` for native dependencies.
 
 Replace `src/main.rt` in the example. This program binds a JSON field to
 a SQL parameter.

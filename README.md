@@ -1,9 +1,8 @@
 # Rattle libraries
 
-On x86-64 Linux, check the [prerequisites](#build), then run
-`tools/bootstrap.sh && bazelisk run //examples/formats` from the repository root.
-You can also [import a library](#use-a-library) into an existing
-[Rattle](https://github.com/anthropics/rattle) project.
+On [x86-64 Linux](#build), run `tools/bootstrap.sh && bazelisk run //examples/formats`
+to try five formats with the prebuilt [Rattle](https://github.com/anthropics/rattle)
+compiler. You can also [import a library](#use-a-library) into your own project.
 
 ## Examples
 
@@ -114,8 +113,9 @@ The [native linking guide](lib/native/README.md) lists system dependencies.
 
 ## Build
 
-Use x86-64 Linux with AVX2 and glibc 2.34+. Install Git, Bash, GNU
-coreutils, GCC, rustup, Python 3 and Bazelisk. From the repository root, run
+Use x86-64 Linux with AVX2, glibc 2.34+, Git, Bash, GNU coreutils,
+`flock`, tar, XZ, GCC, Python 3 and Bazelisk. Public downloads use curl.
+For a private release, sign in to the GitHub CLI with `gh auth login`.
 
 ```sh
 tools/bootstrap.sh
@@ -127,11 +127,14 @@ bazelisk test //examples/formats:all
 emits YAML and JSON, then round-trips Protobuf and FlatBuffers using the
 same typed declaration.
 
-The [bootstrap script](tools/bootstrap.sh) checks out a pinned compiler,
-builds it once and links it at `.rattle`. A first build can take several
-hours and about 32 GiB of memory. To reuse a built compiler, set
-`RATTLE_HOME` to its checkout root at the same revision. Bazel resolves
-the toolchains pinned in [MODULE.bazel](MODULE.bazel).
+[Bootstrap](tools/bootstrap.sh) fetches the pinned standard library and Bazel
+rules. It verifies the [release archive and compiler](tools/compiler/README.md)
+with SHA-256, then links the cached checkout at `.rattle`. Bazel downloads
+its toolchains and builds the libraries on first use.
+
+Set `RATTLE_HOME` to reuse an existing build at the same revision. For a
+separate source build, run `tools/bootstrap.sh --from-source` with rustup
+installed. This optional build can take hours and needs about 32 GiB of RAM.
 
 ## Use a library
 
