@@ -1,0 +1,292 @@
+#![dialect(Rust)]
+
+//! Algorithm-bound RSA and ECDSA keys. The caller supplies a message, never
+//! an untyped digest. Signatures are fixed-width unsigned big-endian octets.
+
+mod native;
+
+use rattle_crypto_core::Secret;
+use rattle_crypto_ecdsa::{p256, p384};
+use rattle_crypto_rsa::{self as rsa, Digest};
+use rattle_crypto_sha2::{Sha256, Sha384, Sha512};
+pub use rattle_keys::{Curve, PrivateKey, PublicKey};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidKey,
+    InvalidSignature,
+    Backend,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidKey => "Invalid key components or incompatible signature scheme.",
+            Self::InvalidSignature => "Signature verification failed.",
+            Self::Backend => "Signature backend operation failed.",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sha2 {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    RsaPkcs1(Sha2),
+    /// MGF1 uses the message digest algorithm. Salt length equals digest length.
+    RsaPss(Sha2),
+    /// P-256, P-384 and P-521 use SHA-256, SHA-384 and SHA-512 respectively.
+    Ecdsa(Curve),
+}
+
+impl Scheme {
+    pub fn hash(self) -> Sha2 {
+        match self {
+            Self::RsaPkcs1(hash) | Self::RsaPss(hash) => hash,
+            Self::Ecdsa(Curve::P256) => Sha2::Sha256,
+            Self::Ecdsa(Curve::P384) => Sha2::Sha384,
+            Self::Ecdsa(Curve::P521) => Sha2::Sha512,
+        }
+    }
+
+    pub fn curve(self) -> Option<Curve> {
+        if let Self::Ecdsa(curve) = self {
+            Some(curve)
+        } else {
+            None
+        }
+    }
+
+    fn with_digest<T>(self, input: &[u8], use_digest: impl FnOnce(Digest<'_>) -> T) -> T {
+        match self.hash() {
+            Sha2::Sha256 => use_digest(Digest::Sha256(&Sha256::digest(input))),
+            Sha2::Sha384 => use_digest(Digest::Sha384(&Sha384::digest(input))),
+            Sha2::Sha512 => use_digest(Digest::Sha512(&Sha512::digest(input))),
+        }
+    }
+}
+
+/// A private key bound to one scheme. Only its public components can be exported.
+pub struct SigningKey {
+    public: VerificationKey,
+    private: native::Expression,
+}
+
+impl SigningKey {
+    /// Validate a two-prime RSA key or a named-curve scalar and optional point.
+    /// No borrowed input is retained.
+    pub fn new(scheme: Scheme, key: PrivateKey<'_>) -> Result<Self> {
+        match key {
+            PrivateKey::Rsa(key) => {
+                let public = VerificationKey::new(scheme, PublicKey::Rsa { n: key.n, e: key.e })?;
+                let private = native::rsa_private(&key)?;
+                Ok(Self { public, private })
+            }
+            PrivateKey::Ec { curve, d, point } => {
+                if scheme != Scheme::Ecdsa(curve) || d.len() != curve.width() {
+                    return Err(Error::InvalidKey);
+                }
+                let derived = match curve {
+                    Curve::P256 => p256::PrivateKey::from_bytes(array(d)?)
+                        .ok_or(Error::InvalidKey)?
+                        .public_key()
+                        .to_vec(),
+                    Curve::P384 => p384::PrivateKey::from_bytes(array(d)?)
+                        .ok_or(Error::InvalidKey)?
+                        .public_key()
+                        .to_vec(),
+                    Curve::P521 => native::derive_p521(d)?,
+                };
+                if let Some(point) = point {
+                    if native::point(curve, point)? != derived {
+                        return Err(Error::InvalidKey);
+                    }
+                }
+                Self::ec(curve, d, derived)
+            }
+        }
+    }
+
+    fn ec(curve: Curve, d: &[u8], point: Vec<u8>) -> Result<Self> {
+        let private = native::ec_private(curve, d, &point)?;
+        let public = VerificationKey {
+            scheme: Scheme::Ecdsa(curve),
+            material: Material::Ec { curve, point },
+        };
+        Ok(Self { public, private })
+    }
+
+    /// Generate an ephemeral key using the same scalar validation and public
+    /// point derivation as the P-256 primitive.
+    pub fn generate_p256() -> Result<Self> {
+        loop {
+            let d = Secret::<32>::random().map_err(|_| Error::Backend)?;
+            if let Some(key) = p256::PrivateKey::from_bytes(d.as_bytes()) {
+                return Self::ec(Curve::P256, d.as_bytes(), key.public_key().to_vec());
+            }
+        }
+    }
+
+    pub fn verification_key(&self) -> &VerificationKey {
+        &self.public
+    }
+
+    pub fn scheme(&self) -> Scheme {
+        self.public.scheme
+    }
+
+    /// Sign the exact bytes of the message. EC returns fixed-width r || s.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        self.scheme().with_digest(message, |digest| {
+            self.private
+                .sign(self.scheme(), digest, self.public.signature_len())
+        })
+    }
+}
+
+enum Material {
+    Rsa {
+        n: Vec<u8>,
+        e: Vec<u8>,
+        precomputed: Option<rsa::PublicKey>,
+    },
+    Ec { curve: Curve, point: Vec<u8> },
+}
+
+impl Material {
+    fn rsa(n: &[u8], e: &[u8]) -> Result<Self> {
+        if !(256..=1024).contains(&n.len()) || n[0] == 0 || n[n.len() - 1] & 1 == 0 {
+            return Err(Error::InvalidKey);
+        }
+        let bits = 8 * n.len() - n[0].leading_zeros() as usize;
+        if bits < 2048 || e.is_empty() || e[0] == 0 || e == [1] || e[e.len() - 1] & 1 == 0 {
+            return Err(Error::InvalidKey);
+        }
+        if e.len() > n.len() || (e.len() == n.len() && e >= n) {
+            return Err(Error::InvalidKey);
+        }
+        // Verified Garbage's precomputed path admits public exponents
+        // below 2^33. Larger valid exponents use Libgcrypt.
+        let precomputed = if e.len() < 5 || (e.len() == 5 && e[0] == 1) {
+            Some(rsa::PublicKey::new(n, e).map_err(|_| Error::InvalidKey)?)
+        } else {
+            None
+        };
+        Ok(Self::Rsa {
+            n: n.to_vec(),
+            e: e.to_vec(),
+            precomputed,
+        })
+    }
+}
+
+/// A validated public key. Construction makes all algorithm choices up front.
+pub struct VerificationKey {
+    scheme: Scheme,
+    material: Material,
+}
+
+impl VerificationKey {
+    /// Accepts 2048–8192 bit RSA public keys or SEC 1 EC points.
+    pub fn new(scheme: Scheme, key: PublicKey<'_>) -> Result<Self> {
+        let material = match key {
+            PublicKey::Rsa { n, e } if scheme.curve().is_none() => Material::rsa(n, e)?,
+            PublicKey::Ec { curve, point } if scheme == Scheme::Ecdsa(curve) => Material::Ec {
+                curve,
+                point: native::point(curve, point)?,
+            },
+            _ => return Err(Error::InvalidKey),
+        };
+        Ok(Self { scheme, material })
+    }
+
+    pub fn scheme(&self) -> Scheme {
+        self.scheme
+    }
+
+    /// EC points always use uncompressed SEC 1 encoding.
+    pub fn components(&self) -> PublicKey<'_> {
+        match &self.material {
+            Material::Rsa { n, e, .. } => PublicKey::Rsa { n, e },
+            Material::Ec { curve, point } => PublicKey::Ec {
+                curve: *curve,
+                point,
+            },
+        }
+    }
+
+    pub fn signature_len(&self) -> usize {
+        match &self.material {
+            Material::Rsa { n, .. } => n.len(),
+            Material::Ec { curve, .. } => 2 * curve.width(),
+        }
+    }
+
+    /// Check a signature over the original message bytes.
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
+        if signature.len() != self.signature_len() {
+            return Err(Error::InvalidSignature);
+        }
+        self.scheme.with_digest(message, |digest| {
+            let valid = match &self.material {
+                Material::Rsa {
+                    precomputed: Some(key),
+                    ..
+                } => match self.scheme {
+                    Scheme::RsaPss(_) => key.verify_pss(digest, signature),
+                    Scheme::RsaPkcs1(_) => key.verify_pkcs1v15(digest, signature),
+                    _ => return Err(Error::InvalidKey),
+                },
+                Material::Rsa {
+                    precomputed: None,
+                    n,
+                    ..
+                } => {
+                    signature < n.as_slice()
+                        && native::verify(self.scheme, self.components(), digest, signature)?
+                }
+                Material::Ec { curve, point } => match (curve, digest) {
+                    (Curve::P256, Digest::Sha256(hash)) => p256::verify_digest(
+                        array(point)?,
+                        hash,
+                        array(signature)?,
+                    ),
+                    (Curve::P384, Digest::Sha384(hash)) => p384::verify_digest(
+                        array(point)?,
+                        hash,
+                        array(signature)?,
+                    ),
+                    (Curve::P521, Digest::Sha512(_)) => native::verify(
+                        self.scheme,
+                        self.components(),
+                        digest,
+                        signature,
+                    )?,
+                    _ => return Err(Error::InvalidKey),
+                },
+            };
+            if valid {
+                Ok(())
+            } else {
+                Err(Error::InvalidSignature)
+            }
+        })
+    }
+}
+
+fn array<const N: usize>(bytes: &[u8]) -> Result<&[u8; N]> {
+    bytes.try_into().map_err(|_| Error::InvalidKey)
+}
+
+#[cfg(test)]
+mod tests;

@@ -162,6 +162,42 @@ def check_algorithm(alg, private, public):
             probe(alg, verification_pem, token=issue(alg, private, **options), error="InvalidSignature")
 
 
+def check_point_encodings(alg, private, public):
+    # Exercise optional and compressed public points through the actual PEM
+    # reader, then compare normalized JWK coordinates to the original SPKI.
+    original = probe(alg, private.read_text(), claims=CLAIMS)["jwk"]
+    compact_public = openssl("ec", "-in", private, "-conv_form", "compressed", "-pubout")
+    assert probe(alg, compact_public.decode(), token=issue(alg, private)) == CLAIMS
+    for options in [("-conv_form", "compressed"), ("-no_public",)]:
+        pem = openssl("ec", "-in", private, *options).decode()
+        result = probe(alg, pem, claims=CLAIMS)
+        assert result["jwk"] == original
+        assert probe(alg, public.read_text(), token=result["token"]) == CLAIMS
+
+
+def check_rsa_components(root, private):
+    # qInv is the final INTEGER in a two-prime PKCS #1 private key. Changing
+    # just its last byte keeps the framing intact but breaks consistency.
+    lines = openssl("pkey", "-in", private, "-traditional").splitlines()
+    der = bytearray(base64.b64decode(b"".join(lines[1:-1]), validate=True))
+    der[-1] ^= 1
+    altered = b"\n".join([lines[0], base64.b64encode(der), lines[-1]]).decode()
+    probe("RS256", altered, claims=CLAIMS, error="InvalidKey")
+
+    # An exponent wider than 33 bits requires a different verification path.
+    pair = key_pair(root, "wide", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                    "-pkeyopt", "rsa_keygen_pubexp:8589934593")
+    signing, verification = pair
+    for alg in ("RS256", "PS512"):
+        token = issue(alg, signing)
+        assert probe(alg, verification.read_text(), token=token) == CLAIMS
+        result = probe(alg, signing.read_text(), claims=CLAIMS)
+        assert probe(alg, jwk=result["jwk"], token=result["token"]) == CLAIMS
+    for options in ({"salt": "0"}, {"mgf": "sha256"}):
+        token = issue("PS512", signing, **options)
+        probe("PS512", verification.read_text(), token=token, error="InvalidSignature")
+
+
 def check_validation(private, public):
     alg = "ES256"
     pem = public.read_text()
@@ -253,12 +289,14 @@ def check_key_binding(root, rsa, ec):
 
 def main(root):
     rsa = key_pair(root, "rsa", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
+    check_rsa_components(root, rsa[0])
     for kind in ["RS", "PS"]:
         for bits in ["256", "384", "512"]:
             check_algorithm(kind + bits, *rsa)
     for alg, (curve, _, _) in CURVES.items():
         ec = key_pair(root, alg, "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:" + curve)
         check_algorithm(alg, *ec)
+        check_point_encodings(alg, *ec)
         if alg == "ES256":
             check_validation(*ec)
             check_key_binding(root, rsa, ec)

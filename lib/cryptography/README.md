@@ -20,6 +20,8 @@ Add `//lib/cryptography:rattle_cryptography` and `@rattle//library/std` to `deps
 
 For [PEM and DER key formats](keys/README.md), depend on `rattle_keys` separately.
 It reads RSA and named-curve EC components without linking a signing backend.
+Use [rattle_crypto_signature](signature/README.md) when you want to sign or
+verify messages with those keys. That package adds Libgcrypt.
 
 ## Choose a library
 

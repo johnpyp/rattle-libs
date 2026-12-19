@@ -2,7 +2,7 @@
 
 Sign and verify compact JWTs in Rattle. A signing key and a verification key have distinct types. Each is bound to the one algorithm the application chose when loading it. Verification returns a JSON object only after the signature and registered claims pass.
 
-Add `"//lib/jwt:rattle_jwt"`, `"//lib/json:rattle_json"` and `"@rattle//library/std"` to the target's `deps`. A hosted binary also sets `cc_deps = []`. The library links OpenSSL 3 or newer through `libcrypto`.
+Add `"//lib/jwt:rattle_jwt"`, `"//lib/json:rattle_json"` and `"@rattle//library/std"` to the target's `deps`. A hosted binary also sets `cc_deps = []`. The [signature library](../cryptography/signature/README.md) uses Libgcrypt 1.10 or newer (`libgcrypt.so.20`) on Linux x86-64-v3. JWT has no OpenSSL runtime dependency.
 
 ## Try a complete exchange
 
@@ -148,10 +148,10 @@ fn issue(private_pem: &str, now: u64) -> Result<String, Error> {
 
 `sign` sets `typ` to `JWT` and `alg` to the key's algorithm. `sign_with_header(&header, &claims)` accepts a custom protected header with a nonempty `typ` and matching `alg`. For a rotating ES256 key, use a header such as `{"alg":"ES256","typ":"JWT","kid":"orders-2"}` and publish the same `kid` on the corresponding public JWK. Signing accepts any bounded claims object so issuers can supply the fields their applications require.
 
-`SigningKey::generate_p256()` creates an ephemeral ES256 key. `key.public_jwk()` exports [public JWK members](https://www.rfc-editor.org/rfc/rfc7518.html#section-6) for any supported key. Private key material stays inside OpenSSL after import. Callers retain responsibility for their input PEM buffers. The signature provides integrity. Anyone who receives a compact JWT can decode its header and claims. Keep secrets out of both, and avoid logging tokens.
+`SigningKey::generate_p256()` creates an ephemeral ES256 key. `key.public_jwk()` exports [public JWK members](https://www.rfc-editor.org/rfc/rfc7518.html#section-6) for any supported key. The signing handle owns its private key and exports only public components. Callers retain responsibility for their input PEM buffers. The signature provides integrity. Anyone who receives a compact JWT can decode its header and claims. Keep secrets out of both, and avoid logging tokens.
 
 ## Caveats / Unsupported
 
 - Only signed compact JWTs using RS256/384/512, PS256/384/512 or ES256/384/512 are supported. There is no HMAC, EdDSA, unsigned token or JWE support. Headers containing `crit` or `b64` are rejected.
-- Signing accepts one unencrypted private key in PEM format or a generated P-256 key. JWK and JWK Set imports are for public verification keys only. The application handles key retrieval and refresh.
+- Signing accepts one unencrypted two-prime RSA or named-curve EC private key in PEM format, or a generated P-256 key. JWK and JWK Set imports are for public verification keys only. The application handles key retrieval and refresh.
 - Verification accepts compact tokens up to 64 KiB. Signing and verification limit the decoded header to 4 KiB and claims to 32 KiB. See [key formats and bounds](guide.md) for nesting, key size and key set limits.

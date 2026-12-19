@@ -20,6 +20,7 @@ Normal builds use the host development libraries. `--define=rattle_link=soname` 
 | `sqlite3` | `libsqlite3.so.0` |
 | `pq` | `libpq.so.5` |
 | `pcre2_8` | `libpcre2-8.so.0` |
+| `gcrypt` | `libgcrypt.so.20` |
 
 ## Caveats / Unsupported
 

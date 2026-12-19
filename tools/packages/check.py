@@ -568,7 +568,7 @@ def main():
         check_module(module, selected)
         requirements = (full.parent / "README.md").read_text()
         check_guide(requirements, selected)
-        for name in ("libcrypto", "libssl", "PCRE2", "libpq", "SQLite"):
+        for name in ("libcrypto", "libssl", "libgcrypt", "PCRE2", "libpq", "SQLite"):
             assert requirements.count(name) == 1, name
         assert "PCRE2 8-bit 10.34+" in requirements and "-l:" not in requirements
         direct, additional, issues = examples(module, targets)

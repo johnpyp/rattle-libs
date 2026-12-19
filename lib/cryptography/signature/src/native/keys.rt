@@ -1,0 +1,285 @@
+#![dialect(Rust)]
+
+//! Check supplied key components before handing a private operation to
+//! Libgcrypt. All multiprecision and curve operations use library primitives.
+
+use super::{Expression, curve_name, ffi, initialize};
+use super::sexp::Secure;
+use crate::{Curve, Error, PublicKey, Result};
+use rattle_crypto_core::Secret;
+use rattle_keys::RsaPrivate;
+use std::ffi::CStr;
+use std::ptr;
+
+struct Integer(*mut ffi::Mpi);
+
+impl Drop for Integer {
+    fn drop(&mut self) {
+        // SAFETY: only owned MPIs enter this type.
+        unsafe { ffi::gcry_mpi_release(self.0) }
+    }
+}
+
+impl Integer {
+    fn owned(raw: *mut ffi::Mpi) -> Result<Self> {
+        if raw.is_null() {
+            Err(Error::Backend)
+        } else {
+            Ok(Self(raw))
+        }
+    }
+
+    fn temporary() -> Result<Self> {
+        initialize()?;
+        // SAFETY: Libgcrypt returns a fresh MPI or null.
+        Self::owned(unsafe { ffi::gcry_mpi_snew(0) })
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self> {
+        let data = Secure::copy(bytes)?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: the exact unsigned byte span stays live while copied.
+        let status = unsafe {
+            ffi::gcry_mpi_scan(
+                &mut raw,
+                ffi::UNSIGNED,
+                data.data(),
+                bytes.len(),
+                ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(Error::Backend);
+        }
+        Self::owned(raw)
+    }
+
+    fn write<'a>(&self, bytes: &'a mut [u8]) -> Result<&'a [u8]> {
+        let mut len = 0;
+        // SAFETY: the separate output buffer is writable to this precise bound.
+        let status = unsafe {
+            ffi::gcry_mpi_print(
+                ffi::UNSIGNED,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                &mut len,
+                self.0,
+            )
+        };
+        if status != 0 || len == 0 || len > bytes.len() {
+            return Err(Error::Backend);
+        }
+        Ok(&bytes[..len])
+    }
+
+    fn less(&self, other: &Self) -> bool {
+        // SAFETY: comparison borrows the two live MPIs.
+        unsafe { ffi::gcry_mpi_cmp(self.0, other.0) < 0 }
+    }
+}
+
+impl Expression {
+    fn checked(self) -> Result<Self> {
+        // SAFETY: the input is an owned, fully assembled private key.
+        if unsafe { ffi::gcry_pk_testkey(self.0) } == 0 {
+            Ok(self)
+        } else {
+            Err(Error::InvalidKey)
+        }
+    }
+}
+
+// RFC 8017 §3.2. Validate the original CRT values even though Libgcrypt
+// computes the private exponents from d and takes no dP/dQ parameters.
+fn check_factor(prime: &Integer, reduced: &[u8], e: &Integer, d: &Integer) -> Result<()> {
+    let expected = Integer::read(reduced)?;
+    let modulus = Integer::temporary()?;
+    let tmp = Integer::temporary()?;
+    // SAFETY: all MPIs are live. The destination MPIs are separate allocations
+    // and the divisor is positive after the initial range check.
+    unsafe {
+        if ffi::gcry_mpi_cmp_ui(prime.0, 2) <= 0 {
+            return Err(Error::InvalidKey);
+        }
+        ffi::gcry_mpi_sub_ui(modulus.0, prime.0, 1);
+        ffi::gcry_mpi_mod(tmp.0, d.0, modulus.0);
+        if ffi::gcry_mpi_cmp(tmp.0, expected.0) != 0 {
+            return Err(Error::InvalidKey);
+        }
+        ffi::gcry_mpi_mulm(tmp.0, e.0, expected.0, modulus.0);
+        if ffi::gcry_mpi_cmp_ui(tmp.0, 1) != 0 || ffi::gcry_prime_check(prime.0, 0) != 0 {
+            return Err(Error::InvalidKey);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn rsa_private(key: &RsaPrivate<'_>) -> Result<Expression> {
+    // Public n and e have already passed the public constructor.
+    for value in [key.d, key.p, key.q, key.dp, key.dq, key.qi] {
+        if value.is_empty() || value[0] == 0 || value.len() > key.n.len() {
+            return Err(Error::InvalidKey);
+        }
+    }
+    let n = Integer::read(key.n)?;
+    let e = Integer::read(key.e)?;
+    let d = Integer::read(key.d)?;
+    let p = Integer::read(key.p)?;
+    let q = Integer::read(key.q)?;
+    let qi = Integer::read(key.qi)?;
+    let tmp = Integer::temporary()?;
+    if !d.less(&n) || !qi.less(&p) {
+        return Err(Error::InvalidKey);
+    }
+    // SAFETY: the scratch destination is distinct. Both factors are positive.
+    unsafe {
+        ffi::gcry_mpi_mul(tmp.0, p.0, q.0);
+        if ffi::gcry_mpi_cmp(tmp.0, n.0) != 0 {
+            return Err(Error::InvalidKey);
+        }
+        ffi::gcry_mpi_mulm(tmp.0, q.0, qi.0, p.0);
+        if ffi::gcry_mpi_cmp_ui(tmp.0, 1) != 0 {
+            return Err(Error::InvalidKey);
+        }
+    }
+    check_factor(&p, key.dp, &e, &d)?;
+    check_factor(&q, key.dq, &e, &d)?;
+
+    // Libgcrypt needs the smaller factor first and its inverse modulo the
+    // larger one. PKCS #1 stores the inverse of q modulo p, in either order.
+    let mut scratch = Secret::new([0u8; 1024]);
+    let (first, second, inverse) = if q.less(&p) {
+        (key.q, key.p, key.qi)
+    } else {
+        // SAFETY: factors are distinct primes and tmp is a separate output.
+        if unsafe { ffi::gcry_mpi_invm(tmp.0, p.0, q.0) } == 0 {
+            return Err(Error::InvalidKey);
+        }
+        (key.p, key.q, tmp.write(scratch.as_mut_bytes())?)
+    };
+    Expression::build(
+        "private-key",
+        |w| w.list("rsa", |w| {
+            w.integer("n", key.n);
+            w.integer("e", key.e);
+            w.integer("d", key.d);
+            w.integer("p", first);
+            w.integer("q", second);
+            w.integer("u", inverse);
+        }),
+    )?
+    .checked()
+}
+
+pub(crate) fn ec_private(curve: Curve, d: &[u8], point: &[u8]) -> Result<Expression> {
+    Expression::build(
+        "private-key",
+        |w| w.list("ecc", |w| {
+            w.field("curve", curve_name(curve));
+            w.field("q", point);
+            w.integer("d", d);
+        }),
+    )?
+    .checked()
+}
+
+struct Context(*mut ffi::Context);
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: the sole owner releases the context returned by ec_new.
+        unsafe { ffi::gcry_ctx_release(self.0) }
+    }
+}
+
+impl Context {
+    fn new(key: &Expression) -> Result<Self> {
+        let mut ctx = ptr::null_mut();
+        // SAFETY: key supplies both the named curve and key parameters.
+        let status = unsafe { ffi::gcry_mpi_ec_new(&mut ctx, key.0, ptr::null()) };
+        if status != 0 || ctx.is_null() {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self(ctx))
+    }
+
+    fn parameter(&self, name: &CStr) -> Result<Integer> {
+        // SAFETY: copy=1 transfers ownership of a new MPI.
+        Integer::owned(unsafe { ffi::gcry_mpi_ec_get_mpi(name.as_ptr(), self.0, 1) })
+    }
+
+    fn public(&self, curve: Curve) -> Result<Vec<u8>> {
+        // SAFETY: copy=1 returns an owned point, released after validation.
+        unsafe {
+            let point = ffi::gcry_mpi_ec_get_point(c"q".as_ptr(), self.0, 1);
+            if point.is_null() {
+                return Err(Error::InvalidKey);
+            }
+            let valid = ffi::gcry_mpi_ec_curve_point(point, self.0);
+            ffi::gcry_mpi_point_release(point);
+            if valid != 1 {
+                return Err(Error::InvalidKey);
+            }
+        }
+        let mut bytes = vec![0; 1 + 2 * curve.width()];
+        let len = self.parameter(c"q")?.write(&mut bytes)?.len();
+        if len != bytes.len() || bytes[0] != 4 {
+            return Err(Error::InvalidKey);
+        }
+        Ok(bytes)
+    }
+}
+
+pub(crate) fn point(curve: Curve, bytes: &[u8]) -> Result<Vec<u8>> {
+    let width = curve.width();
+    match bytes.first() {
+        Some(4) if bytes.len() == 1 + 2 * width => {}
+        Some(2 | 3) if bytes.len() == 1 + width => {}
+        _ => return Err(Error::InvalidKey),
+    }
+    let key = Expression::public(PublicKey::Ec {
+        curve,
+        point: bytes,
+    })?;
+    let ctx = Context::new(&key)?;
+    let mut buffer = [0; 66];
+    let field = ctx.parameter(c"p")?.write(&mut buffer)?;
+    if field.len() != width
+        || bytes[1..]
+            .chunks_exact(width)
+            .any(|coordinate| coordinate >= field)
+    {
+        return Err(Error::InvalidKey);
+    }
+    let point = ctx.public(curve)?;
+    // Compare the supplied encoding to the validated point, including the
+    // y parity bit for compressed encodings.
+    let same = if bytes[0] == 4 {
+        bytes == point.as_slice()
+    } else {
+        bytes[1..] == point[1..1 + width] && bytes[0] == (2 | (point[2 * width] & 1))
+    };
+    if same {
+        Ok(point)
+    } else {
+        Err(Error::InvalidKey)
+    }
+}
+
+pub(crate) fn derive_p521(d: &[u8]) -> Result<Vec<u8>> {
+    if d.iter().all(|byte| *byte == 0) {
+        return Err(Error::InvalidKey);
+    }
+    let key = Expression::build(
+        "private-key",
+        |w| w.list("ecc", |w| {
+            w.field("curve", curve_name(Curve::P521));
+            w.integer("d", d);
+        }),
+    )?;
+    let ctx = Context::new(&key)?;
+    if !Integer::read(d)?.less(&ctx.parameter(c"n")?) {
+        return Err(Error::InvalidKey);
+    }
+    ctx.public(Curve::P521)
+}

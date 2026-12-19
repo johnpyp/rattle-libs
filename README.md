@@ -7,8 +7,8 @@ separate Bazel project.
 
 ## Build
 
-On x86-64 Linux with AVX2, install Git, Bash, GNU coreutils, GCC, rustup,
-Python 3 and Bazelisk. From the repository root, run
+Use x86-64 Linux with AVX2 and glibc 2.34+. Install Git, Bash, GNU
+coreutils, GCC, rustup, Python 3 and Bazelisk. From the repository root, run
 
 ```sh
 tools/bootstrap.sh
@@ -62,6 +62,7 @@ files. Every archive lists its own native requirements.
 | Build a user interface | [Rune](lib/rune/README.md), [Rune Kit](lib/rune/kit/README.md), [terminal UI](lib/tui/README.md), [Markdown](lib/markdown/README.md), [Mermaid](lib/mermaid/README.md) |
 | Inspect source code | [Diff](lib/diff/README.md), [highlighting](lib/highlights/README.md), [regex](lib/regex/README.md), [Tokei](lib/tokei/README.md) |
 | Run a program | [CLI](lib/cli/README.md), [processes](lib/process/README.md), [PsychoScript](lib/psychoscript/README.md) |
+| Sign or verify data | [Key formats](lib/cryptography/keys/README.md), [signatures](lib/cryptography/signature/README.md), [JWT](lib/jwt/README.md) |
 | Work with bytes | [Encoding](lib/encoding/README.md), [compression](lib/compression/README.md), [digests](lib/digest/README.md), [cryptography](lib/cryptography/README.md) |
 
 ## Run the tools
@@ -91,10 +92,11 @@ bazelisk test //... //:extended_tests
 
 The extended suite exercises [incremental compilation](tools/dev/README.md),
 shell completions, generated Protobuf bindings and an OpenSSL peer.
-For a full local run, install the [native libraries](lib/native/README.md),
-PostgreSQL, OpenSSL, Bash, Fish, Zsh, tmux, Xvfb with XTEST and the
-[Rune text](lib/rune/text/README.md#fonts-and-pixels) and [window
-host](lib/rune/host/README.md) dependencies. Tests use temporary
+For a full local run, install the [native libraries](lib/native/README.md)
+and the [Rune text](lib/rune/text/README.md#fonts-and-pixels) and
+[window host](lib/rune/host/README.md) dependencies. Signatures and
+JWT use libgcrypt 1.10+ on x86-64-v3. System tests also need PostgreSQL,
+OpenSSL, Bash, Fish, Zsh, tmux and Xvfb with XTEST. Tests use temporary
 databases, loopback peers and isolated [terminal](tools/screens/README.md)
 and [desktop](tools/desktop/README.md) sessions.
 

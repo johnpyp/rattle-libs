@@ -92,6 +92,7 @@ def native_requirements(selected):
     requirements = {
         "crypto": "OpenSSL 3+ libcrypto",
         "pcre2_8": "Unicode-enabled PCRE2 8-bit 10.34+",
+        "gcrypt": "libgcrypt 1.10+",
         "pq": "Thread-safe libpq",
         "sqlite3": "Thread-safe SQLite 3.37+",
         "ssl": "OpenSSL 3 or 4 libssl and libcrypto, plus a CA bundle",

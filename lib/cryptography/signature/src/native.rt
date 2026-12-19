@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+//! Adapt missing key and signature operations to the Libgcrypt C API.
+
+mod ffi;
+mod keys;
+mod sexp;
+
+pub(super) use keys::{derive_p521, ec_private, point, rsa_private};
+use crate::{Curve, Digest, Error, PublicKey, Result, Scheme};
+use std::ffi::CStr;
+use std::ptr;
+use std::sync::OnceLock;
+
+fn initialize() -> Result<()> {
+    static READY: OnceLock<bool> = OnceLock::new();
+    // SAFETY: serialize the first library call. Do not modify any application
+    // logging, memory, FIPS or random-number settings.
+    if *READY.get_or_init(|| unsafe { !ffi::gcry_check_version(c"1.10.0".as_ptr()).is_null() }) {
+        Ok(())
+    } else {
+        Err(Error::Backend)
+    }
+}
+
+pub(super) struct Expression(*mut ffi::Sexp);
+
+// A Libgcrypt S-expression is a uniquely owned object without thread affinity.
+// No references into it escape. Concurrent use of a signing key is excluded.
+unsafe impl Send for Expression {}
+
+impl Drop for Expression {
+    fn drop(&mut self) {
+        // SAFETY: the only owner of this live handle is being dropped.
+        unsafe { ffi::gcry_sexp_release(self.0) }
+    }
+}
+
+impl Expression {
+    fn public(components: PublicKey<'_>) -> Result<Self> {
+        Self::build("public-key", |w| match components {
+            PublicKey::Ec { curve, point } => w.list("ecc", |w| {
+                w.field("curve", curve_name(curve));
+                w.field("q", point);
+            }),
+            PublicKey::Rsa { n, e } => w.list("rsa", |w| {
+                w.integer("n", n);
+                w.integer("e", e);
+            }),
+        })
+    }
+
+    fn data(scheme: Scheme, digest: Digest<'_>) -> Result<Self> {
+        let (name, bytes): (&str, &[u8]) = match digest {
+            Digest::Sha256(d) => ("sha256", d),
+            Digest::Sha384(d) => ("sha384", d),
+            Digest::Sha512(d) => ("sha512", d),
+        };
+        Self::build("data", |w| {
+            let flag = match scheme {
+                Scheme::RsaPkcs1(_) => "pkcs1",
+                Scheme::RsaPss(_) => "pss",
+                Scheme::Ecdsa(_) => "rfc6979",
+            };
+            w.field("flags", flag.as_bytes());
+            w.list("hash", |w| {
+                w.atom(name.as_bytes());
+                w.atom(bytes);
+            });
+            if matches!(scheme, Scheme::RsaPss(_)) {
+                w.field("salt-length", bytes.len().to_string().as_bytes());
+            }
+        })
+    }
+
+    pub(super) fn sign(&self, scheme: Scheme, digest: Digest<'_>, size: usize) -> Result<Vec<u8>> {
+        let data = Self::data(scheme, digest)?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: both expressions outlive this call. Success transfers a
+        // newly allocated signature expression to this scope.
+        let status = unsafe { ffi::gcry_pk_sign(&mut raw, data.0, self.0) };
+        if status != 0 || raw.is_null() {
+            return Err(Error::Backend);
+        }
+        let signature = Self(raw);
+        let mut bytes = vec![0; size];
+        if let Scheme::Ecdsa(curve) = scheme {
+            let (r, s) = bytes.split_at_mut(curve.width());
+            signature.read(c"r", r)?;
+            signature.read(c"s", s)?;
+        } else {
+            signature.read(c"s", &mut bytes)?;
+        }
+        Ok(bytes)
+    }
+
+    fn read(&self, name: &CStr, output: &mut [u8]) -> Result<()> {
+        // SAFETY: name is NUL-terminated. The returned list is independently
+        // owned, and its borrowed data is copied before the list is released.
+        unsafe {
+            let raw = ffi::gcry_sexp_find_token(self.0, name.as_ptr(), 0);
+            if raw.is_null() {
+                return Err(Error::Backend);
+            }
+            let list = Self(raw);
+            let mut len = 0;
+            let data = ffi::gcry_sexp_nth_data(list.0, 1, &mut len);
+            if data.is_null() || len == 0 || len > output.len() + 1 {
+                return Err(Error::Backend);
+            }
+            let bytes = std::slice::from_raw_parts(data, len);
+            let unsigned = bytes.strip_prefix(&[0]).unwrap_or(bytes);
+            if unsigned.len() > output.len() || unsigned.iter().all(|b| *b == 0) {
+                return Err(Error::Backend);
+            }
+            let start = output.len() - unsigned.len();
+            output[start..].copy_from_slice(unsigned);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn verify(
+    scheme: Scheme,
+    components: PublicKey<'_>,
+    digest: Digest<'_>,
+    bytes: &[u8],
+) -> Result<bool> {
+    let public = Expression::public(components)?;
+    let signature = Expression::build("sig-val", |w| match scheme {
+        Scheme::Ecdsa(curve) => w.list("ecdsa", |w| {
+            let (r, s) = bytes.split_at(curve.width());
+            w.integer("r", r);
+            w.integer("s", s);
+        }),
+        _ => w.list("rsa", |w| w.integer("s", bytes)),
+    })?;
+    let data = Expression::data(scheme, digest)?;
+    // SAFETY: the three owned expressions remain valid for the entire call.
+    Ok(unsafe { ffi::gcry_pk_verify(signature.0, data.0, public.0) == 0 })
+}
+
+fn curve_name(curve: Curve) -> &'static [u8] {
+    match curve {
+        Curve::P256 => b"NIST P-256",
+        Curve::P384 => b"NIST P-384",
+        Curve::P521 => b"NIST P-521",
+    }
+}

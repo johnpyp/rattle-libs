@@ -1,0 +1,107 @@
+#![dialect(Rust)]
+
+//! Encode only canonical length-prefixed binary atoms and lists. Neither
+//! external keys nor signatures become format strings or S-expression syntax.
+
+use crate::{Error, Result};
+use super::{Expression, ffi, initialize};
+use rattle_crypto_core::wipe;
+use std::ptr;
+
+pub(super) struct Writer(Vec<u8>);
+
+impl Writer {
+    pub fn list(&mut self, tag: &str, items: impl FnOnce(&mut Self)) {
+        self.0.push(b'(');
+        self.atom(tag.as_bytes());
+        items(self);
+        self.0.push(b')');
+    }
+
+    pub fn atom(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes.len().to_string().as_bytes());
+        self.0.push(b':');
+        self.0.extend_from_slice(bytes);
+    }
+
+    pub fn field(&mut self, tag: &str, bytes: &[u8]) {
+        self.list(tag, |w| w.atom(bytes));
+    }
+
+    pub fn integer(&mut self, tag: &str, bytes: &[u8]) {
+        self.list(tag, |w| {
+            // Standard MPI representation is a signed big-endian integer.
+            if bytes.first().is_some_and(|b| b & 0x80 != 0) {
+                w.0.extend_from_slice((bytes.len() + 1).to_string().as_bytes());
+                w.0.extend_from_slice(b":\0");
+                w.0.extend_from_slice(bytes);
+            } else {
+                w.atom(bytes);
+            }
+        });
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Temporary input to Libgcrypt. Using its secure allocator for private
+/// expressions also tells the parser to keep the resulting object secure.
+pub(super) struct Secure(*mut u8);
+
+impl Secure {
+    pub fn copy(bytes: &[u8]) -> Result<Self> {
+        initialize()?;
+        // SAFETY: the returned allocation is fresh and fits exactly this copy.
+        unsafe {
+            let ptr = ffi::gcry_malloc_secure(bytes.len());
+            if ptr.is_null() {
+                return Err(Error::Backend);
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            Ok(Self(ptr))
+        }
+    }
+
+    pub fn data(&self) -> *const u8 {
+        self.0
+    }
+}
+
+impl Drop for Secure {
+    fn drop(&mut self) {
+        // SAFETY: this allocation was returned by gcry_malloc_secure.
+        unsafe { ffi::gcry_free(self.0) }
+    }
+}
+
+impl Expression {
+    pub(super) fn build(tag: &str, items: impl FnOnce(&mut Writer)) -> Result<Self> {
+        initialize()?;
+        let private = tag == "private-key";
+        // Bound before writing any secrets. A private expression has at
+        // most six 1024-byte RSA integers plus list and length overhead.
+        let mut writer = Writer(Vec::with_capacity(if private { 7 * 1024 } else { 256 }));
+        writer.list(tag, items);
+        let secure = if private {
+            Some(Secure::copy(&writer.0)?)
+        } else {
+            None
+        };
+        let data = match &secure {
+            Some(buffer) => buffer.data(),
+            None => writer.0.as_ptr(),
+        };
+        let mut out = ptr::null_mut();
+        // SAFETY: data remains readable for the exact encoded length. With
+        // autodetect disabled Libgcrypt parses and copies canonical bytes.
+        let status = unsafe { ffi::gcry_sexp_new(&mut out, data, writer.0.len(), 0) };
+        if status != 0 || out.is_null() {
+            return Err(Error::Backend);
+        }
+        Ok(Self(out))
+    }
+}
