@@ -161,8 +161,8 @@ and test code in Rattle, AnTT and other languages.
 
 ```sh
 bazelisk build --config=release //examples/ripgrep:rg //examples/tokei:tokei
-bazel-bin/examples/ripgrep/rg --no-config -n 'struct Project' examples/formats
-bazel-bin/examples/tokei/tokei --files --sort tests --types Rattle examples/formats
+bazel-bin/examples/ripgrep/rg --no-config 'struct Project' examples/formats/src
+bazel-bin/examples/tokei/tokei --types Rattle examples/formats/src
 ```
 
 Run `bazelisk test //examples/...` to check all examples. For [lookaround and
