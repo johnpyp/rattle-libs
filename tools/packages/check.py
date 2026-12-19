@@ -573,9 +573,9 @@ def main():
         check_module(module, selected)
         requirements = (full.parent / "README.md").read_text()
         check_guide(requirements, selected)
-        for name in ("libcrypto", "libssl", "libgcrypt", "libpq", "SQLite"):
+        for name in ("libcrypto", "libssl", "libpq", "SQLite"):
             assert requirements.count(name) == 1, name
-        assert "PCRE2" not in requirements and "-l:" not in requirements
+        assert not any(name in requirements for name in ("PCRE2", "libgcrypt", "-l:"))
         direct, additional, issues = examples(module, targets)
         if issues:
             print("Guide coverage issues:", *issues, sep="\n", file=sys.stderr)

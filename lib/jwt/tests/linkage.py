@@ -18,12 +18,13 @@ def check(executable):
         if "not found" in loaded:
             raise AssertionError(loaded)
         dependencies.update(re.findall(r"^\s*(\S+)\s+=>", loaded, re.MULTILINE))
-    blocked = sorted(name for name in dependencies if name.startswith(("libcrypto.", "libssl.")))
+    forbidden = ("libcrypto.", "libssl.", "libgcrypt.")
+    blocked = sorted(name for name in dependencies if name.rsplit("/", 1)[-1].startswith(forbidden))
     if blocked:
-        raise AssertionError(f"Unexpected OpenSSL dependency: {blocked}")
+        raise AssertionError(f"Unexpected system cryptography dependency: {blocked}")
     symbols = output("readelf", "-Ws", executable)
-    if re.search(r"\b(?:EVP|OPENSSL|OSSL|CRYPTO|PEM)_[A-Za-z0-9_]+", symbols):
-        raise AssertionError("Unexpected OpenSSL symbol in JWT executable")
+    if re.search(r"\b(?:EVP|OPENSSL|OSSL|CRYPTO|PEM|gcry)_[A-Za-z0-9_]+", symbols):
+        raise AssertionError("Unexpected OpenSSL or Libgcrypt symbol in JWT executable")
     print("JWT executable dependencies", sorted(dependencies))
 
 

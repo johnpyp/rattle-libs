@@ -15,7 +15,7 @@ Upstream [registers ISA-specific implementations](https://github.com/pyca/verifi
 | `finalize` | The state is consumed and 32 output bytes hold the padded message's digest. |
 | `digest` | The output holds the one-shot digest of the input bytes. |
 
-The same distinction applies to every group. For example, the assembly computes HKDF with the selected function table. Rattle must supply the correct table, sizes, key and nonoverlapping buffers. The assembly implements ECDSA verification on fixed-width components. Rattle parses DER first. The caller must choose a trusted key, ensure suitable randomness, apply protocol limits and authenticate its peer.
+The same distinction applies to every group. For example, the assembly computes HKDF with the selected function table. Rattle must supply the correct table, sizes, key and nonoverlapping buffers. ECDSA uses fixed-width components at the assembly boundary. The Rattle wrapper parses DER when that encoding is requested. The caller must choose a trusted key, ensure suitable randomness, apply protocol limits and authenticate its peer.
 
 The [upstream trust assumptions](https://github.com/pyca/verified-garbage/blob/5e994175760f86828b6b6b503ad7bd97ba4969dc/lean/README.md#what-you-need-to-trust) include the specification, CPU model, emitters, Lean kernel and assembler.
 
@@ -31,13 +31,27 @@ Hosted Rattle on Linux x86-64-v3 supplies SSSE3, AVX, AVX2, BMI1, BMI2 and OS su
 
 | Optional feature | Selected calls | Other path |
 | --- | --- | --- |
-| SHA (leaf 7 EBX bit 29) | SHA-256, HMAC/HKDF/PBKDF2 with SHA-256 | AVX2 with BMI1/BMI2 |
+| SHA (leaf 7 EBX bit 29) | SHA-256 and HMAC-SHA-256, including HKDF, PBKDF2 and P-256 signing | AVX2 with BMI1/BMI2 |
 | AES and PCLMULQDQ (leaf 1 ECX bits 25 and 1) | AES key setup and the paired GCM, CCM and GCM-SIV operations | Baseline AES and CCM/GCM, AVX2 GCM-SIV |
 | ADX (leaf 7 EBX bit 19) | X25519 public-key generation and exchange | Baseline X25519 |
 
-Other operations use a single implementation within the baseline. The selected calls need neither AVX-512 nor the SHA-512 extension. Before operations requiring the upstream MXCSR mitigation, the caller runs `vg_mcdt_enter` on the current thread. It sets the six MXCSR status flags and preserves the control bits, which must be at their default `0x1f80`. The wrapper asserts success. This affects X25519, Ed25519, P-256/P-384, RSA verification, Argon2, ML-KEM and ML-DSA.
+Other operations use a single implementation within the baseline. The selected calls need neither AVX-512 nor the SHA-512 extension. Before operations requiring the upstream MXCSR mitigation, the caller runs `vg_mcdt_enter` on the current thread. It sets the six MXCSR status flags and preserves the control bits, which must be at their default `0x1f80`. The wrapper asserts success. This affects X25519, Ed25519, P-256/P-384/P-521, RSA signing and verification, Argon2, ML-KEM and ML-DSA.
 
 All external calls use System V AMD64. A Rattle slice supplies a pointer and element count. A fixed array reference supplies one pointer. Variable-length scratch regions use the units declared by each routine. For example, scrypt takes counts of 128-byte blocks and Argon2 takes counts of 1024-byte blocks. Internal helper symbols are local to each group. The HMAC and MdHash function tables have 6 and 11 machine words. Seven local integration routines use `lea` and `ret` to return table addresses. No cryptographic operation occurs in them.
+
+## Signature groups
+
+The [EC manifest](ecdsa.json) selects seven operations for each curve. They derive, validate, compress and decompress public keys, perform ECDH, and sign and verify digests. The [Rattle API](../ecdsa/lib.rt) pairs each curve with one SHA-2 digest. All sizes in this table are bytes.
+
+| Curve | Private scalar | Digest | Raw signature | Compressed / uncompressed public point |
+| --- | ---: | --- | ---: | ---: |
+| P-256 | 32 | SHA-256 (32) | 64 | 33 / 65 |
+| P-384 | 48 | SHA-384 (48) | 96 | 49 / 97 |
+| P-521 | 66 | SHA-512 (64) | 132 | 67 / 133 |
+
+The [RFC 6979 contract](https://github.com/pyca/verified-garbage/blob/5e994175760f86828b6b6b503ad7bd97ba4969dc/lean/VerifiedGarbage/Spec/Ecdsa/Rfc6979/Table.lean) takes an HMAC table matching the digest. The [dispatcher](../ecdsa/engine.rt) uses the [SHA-2 group's tables](sha2.json). Each signer needs a separate 1,024-word workspace. P-521 verification and ECDH need 2,048 words. The selected P-384 and P-521 arithmetic paths use AVX2 variants within the baseline. Upstream allows signing time to depend on the number of RFC 6979 candidates tried.
+
+The [RSA manifest](rsa.json) selects key checking, public and private precomputation, PKCS#1 v1.5 and PSS signing and verification, and three SHA-2 table getters. The [private-key wrapper](../rsa/private.rt) keeps [precomputed values](https://github.com/pyca/verified-garbage/blob/5e994175760f86828b6b6b503ad7bd97ba4969dc/lean/VerifiedGarbage/Spec/Rsa/PrivatePrecompute.lean) with the key that produced them. Given a modulus of `k` bytes, the scratch minimum for key checks, private precomputation and [PKCS#1 v1.5 signing](https://github.com/pyca/verified-garbage/blob/5e994175760f86828b6b6b503ad7bd97ba4969dc/lean/VerifiedGarbage/Spec/RsaPkcs1Sig/Contract.lean) is `16 * k + 32` words. [PSS signing](https://github.com/pyca/verified-garbage/blob/5e994175760f86828b6b6b503ad7bd97ba4969dc/lean/VerifiedGarbage/Spec/RsaPss/MdTable.lean) needs `16 * k + 1056` words, the hash and MGF1 tables, and a salt. The caller is responsible for the salt and for wiping private workspaces on every return path.
 
 ## Reproducing the assembly
 

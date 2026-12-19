@@ -1,0 +1,316 @@
+#![dialect(Rust)]
+
+//! CRT import and signing, adapted from Verified Garbage 0.1.1
+//! src/rsa/{privatekey,pkcs1_sig,pss}.rs. See ../vendor/LICENSE.
+//! The assembly validates and precomputes the CRT key. It checks every
+//! signature against the public exponent before reporting success.
+
+use super::{Digest, InvalidKey, MAX_MODULUS_LEN, PublicKey, Table, trim};
+use rattle_crypto_core::{Secret, constant_time_eq, cpu, wipe, wipe_words};
+use std::fmt;
+
+unsafe extern "C" {
+    fn vg_rsa_check_key(
+        n: &[u8],
+        e: &[u8],
+        d: &[u8],
+        p: &[u8],
+        q: &[u8],
+        dp: &[u8],
+        dq: &[u8],
+        qinv: &[u8],
+        scratch: &mut [u64],
+    ) -> u32;
+    fn vg_rsa_private_precompute(
+        pre: &mut [u64],
+        n: &[u8],
+        p: &[u8],
+        q: &[u8],
+        scratch: &mut [u64],
+    ) -> u32;
+    fn vg_rsa_pkcs1_sign_precomputed(
+        out: &mut [u8],
+        n: &[u8],
+        e: &[u8],
+        hash: u32,
+        digest: &[u8],
+        p: &[u8],
+        q: &[u8],
+        dp: &[u8],
+        dq: &[u8],
+        qinv: &[u8],
+        scratch: &mut [u64],
+        pre: &[u64],
+    ) -> u32;
+    fn vg_rsa_pss_sign_precomputed(
+        out: &mut [u8],
+        n: &[u8],
+        e: &[u8],
+        p: &[u8],
+        q: &[u8],
+        dp: &[u8],
+        dq: &[u8],
+        qinv: &[u8],
+        digest: &[u8],
+        salt: &[u8],
+        scratch: &mut [u64],
+        hash: Table,
+        mgf1: Table,
+        pre: &[u64],
+    ) -> u32;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignError {
+    ModulusTooShort,
+    Randomness,
+    Fault,
+}
+
+impl fmt::Display for SignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ModulusTooShort => "RSA modulus is too short for the chosen signature encoding",
+            Self::Randomness => "could not obtain RSA-PSS salt from the operating system",
+            Self::Fault => "RSA signature failed its check against the public exponent",
+        })
+    }
+}
+
+impl std::error::Error for SignError {}
+
+struct Scratch(Vec<u64>);
+
+impl Scratch {
+    fn new(k: usize, extra: usize) -> Self {
+        Self(vec![0; 16 * k + 32 + extra])
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        wipe_words(&mut self.0);
+    }
+}
+
+/// An imported two-prime RSA key. Only the CRT form is retained after
+/// validation. Dropping the key wipes its private components and tables.
+pub struct PrivateKey {
+    public: PublicKey,
+    p: Vec<u8>,
+    q: Vec<u8>,
+    dp: Vec<u8>,
+    dq: Vec<u8>,
+    qinv: Vec<u8>,
+    pre: Vec<u64>,
+}
+
+impl Drop for PrivateKey {
+    fn drop(&mut self) {
+        wipe(&mut self.p);
+        wipe(&mut self.q);
+        wipe(&mut self.dp);
+        wipe(&mut self.dq);
+        wipe(&mut self.qinv);
+        wipe_words(&mut self.pre);
+    }
+}
+
+// Fit a secret to a public width. Compare every excess byte with zero
+// through VG, without allocating in proportion to the supplied padding.
+fn fixed(out: &mut [u8], value: &[u8]) -> bool {
+    let (excess, low) = value.split_at(value.len().saturating_sub(out.len()));
+    let start = out.len() - low.len();
+    out[..start].fill(0);
+    out[start..].copy_from_slice(low);
+    let mut fits = true;
+    const ZEROS: [u8; MAX_MODULUS_LEN] = [0; MAX_MODULUS_LEN];
+    for block in excess.chunks(ZEROS.len()) {
+        fits &= constant_time_eq(block, &ZEROS[..block.len()]);
+    }
+    fits
+}
+
+impl PrivateKey {
+    /// Import all eight unsigned, big-endian PKCS #1 components. The
+    /// modulus must be odd, 512–8192 bits and minimally encoded. The
+    /// public exponent must be odd, from 3 through 2^33 - 1 inclusive.
+    /// Other components may have leading zero bytes.
+    ///
+    /// Verified Garbage checks CRT consistency, including qInv, without
+    /// testing primality. Prime lengths are public. Callers retain
+    /// responsibility for erasing their original component storage.
+    pub fn from_crt(
+        n: &[u8],
+        e: &[u8],
+        d: &[u8],
+        p: &[u8],
+        q: &[u8],
+        dp: &[u8],
+        dq: &[u8],
+        qinv: &[u8],
+    ) -> Result<Self, InvalidKey> {
+        let public = PublicKey::new(n, e)?;
+        let k = n.len();
+        let (p, q) = (trim(p), trim(q));
+        if p.is_empty() || p.len() >= k || q.is_empty() || q.len() >= k {
+            return Err(InvalidKey::PrivateComponents);
+        }
+        let prime_words = |len: usize| len.div_ceil(8).max(2);
+        let words = 2 * k.div_ceil(8) + prime_words(p.len()) + prime_words(q.len());
+        let mut key = Self {
+            public,
+            p: p.to_vec(),
+            q: q.to_vec(),
+            dp: vec![0; p.len()],
+            dq: vec![0; q.len()],
+            qinv: vec![0; p.len()],
+            pre: vec![0; words],
+        };
+        let mut storage = Secret::new([0; MAX_MODULUS_LEN]);
+        let exponent = &mut storage.as_mut_bytes()[..k];
+        // Check all four fields before branching on the combined result.
+        let fits = fixed(exponent, d)
+            & fixed(&mut key.dp, dp)
+            & fixed(&mut key.dq, dq)
+            & fixed(&mut key.qinv, qinv);
+        if !fits || !key.prepare(exponent) {
+            return Err(InvalidKey::PrivateComponents);
+        }
+        Ok(key)
+    }
+
+    fn prepare(&mut self, d: &[u8]) -> bool {
+        let (n, e) = self.public.components();
+        let mut scratch = Scratch::new(n.len(), 0);
+        // SAFETY: public construction checked k = 64..=1024 and e = 1..=5
+        // bytes. Import made independent buffers, d of k bytes, p and q of
+        // 1..k bytes, and dp/qInv and dq exactly as wide as p and q.
+        // Both calls receive 16*k+32 independent scratch words.
+        let valid = unsafe {
+            vg_rsa_check_key(
+                n,
+                e,
+                d,
+                &self.p,
+                &self.q,
+                &self.dp,
+                &self.dq,
+                &self.qinv,
+                &mut scratch.0,
+            )
+        };
+        if valid != 1 {
+            return false;
+        }
+        wipe_words(&mut scratch.0);
+        // SAFETY: same validated components and freshly cleared scratch.
+        // The separate output has 2*ceil(k/8) + prime_words(p) + prime_words(q) words.
+        unsafe {
+            vg_rsa_private_precompute(&mut self.pre, n, &self.p, &self.q, &mut scratch.0) == 1
+        }
+    }
+
+    pub fn public_key(&self) -> &PublicKey {
+        &self.public
+    }
+
+    /// RSASSA-PKCS1-v1_5 over a precomputed SHA-2 digest.
+    pub fn sign_pkcs1v15(&self, digest: Digest<'_>) -> Result<Vec<u8>, SignError> {
+        cpu::enter_mcdt();
+        let (n, e) = self.public.components();
+        let mut out = vec![0; n.len()];
+        let mut scratch = Scratch::new(n.len(), 0);
+        // SAFETY: prepare validated the stored, disjoint CRT components
+        // and built the matching table. The signature has k bytes and
+        // scratch has 16*k+32 words. Digest binds the hash ID to its width.
+        let status = unsafe {
+            vg_rsa_pkcs1_sign_precomputed(
+                &mut out,
+                n,
+                e,
+                digest.index(),
+                digest.bytes(),
+                &self.p,
+                &self.q,
+                &self.dp,
+                &self.dq,
+                &self.qinv,
+                &mut scratch.0,
+                &self.pre,
+            )
+        };
+        signature(status, out)
+    }
+
+    /// RSASSA-PSS with a fresh, digest-length salt from the OS and the
+    /// same SHA-2 function for the message and MGF1.
+    pub fn sign_pss(&self, digest: Digest<'_>) -> Result<Vec<u8>, SignError> {
+        match digest {
+            Digest::Sha256(_) => self.random_pss::<32>(digest),
+            Digest::Sha384(_) => self.random_pss::<48>(digest),
+            Digest::Sha512(_) => self.random_pss::<64>(digest),
+        }
+    }
+
+    fn random_pss<const N: usize>(&self, digest: Digest<'_>) -> Result<Vec<u8>, SignError> {
+        assert_eq!(N, digest.bytes().len());
+        let salt = Secret::<N>::random().map_err(|_| SignError::Randomness)?;
+        cpu::enter_mcdt();
+        let (n, e) = self.public.components();
+        let table = digest.table();
+        let mut out = vec![0; n.len()];
+        let mut scratch = Scratch::new(n.len(), 1024);
+        // SAFETY: same CRT invariants as PKCS #1. PSS uses 1024 additional
+        // words, a salt of at most k bytes, and two matching static MdHash
+        // tables selected by the type of the fixed-width digest.
+        let status = unsafe {
+            vg_rsa_pss_sign_precomputed(
+                &mut out,
+                n,
+                e,
+                &self.p,
+                &self.q,
+                &self.dp,
+                &self.dq,
+                &self.qinv,
+                digest.bytes(),
+                salt.as_bytes(),
+                &mut scratch.0,
+                table,
+                table,
+                &self.pre,
+            )
+        };
+        signature(status, out)
+    }
+}
+
+// Upstream status 2 means the private operation failed its public check.
+// A rejected output must never reach the caller.
+fn signature(status: u32, mut out: Vec<u8>) -> Result<Vec<u8>, SignError> {
+    if status == 1 {
+        return Ok(out);
+    }
+    wipe(&mut out);
+    if status == 2 {
+        Err(SignError::Fault)
+    } else {
+        Err(SignError::ModulusTooShort)
+    }
+}
+
+#[test]
+fn fixed_width_retains_the_low_bytes_and_checks_excess() {
+    let mut field = [0xff; 4];
+    assert!(fixed(&mut field, &[1, 2]));
+    assert_eq!(field, [0, 0, 1, 2]);
+    assert!(fixed(&mut field, &[0, 0, 3, 4, 5, 6]));
+    assert_eq!(field, [3, 4, 5, 6]);
+    assert!(!fixed(&mut field, &[0, 1, 3, 4, 5, 6]));
+}
+
+#[test]
+fn private_operation_failure_never_releases_output() {
+    assert_eq!(signature(2, vec![7; 256]), Err(SignError::Fault));
+}

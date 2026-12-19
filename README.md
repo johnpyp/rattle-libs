@@ -97,7 +97,8 @@ shell completions, generated Protobuf bindings and an OpenSSL peer.
 For a full local run, install the [native libraries](lib/native/README.md)
 and the [Rune text](lib/rune/text/README.md#fonts-and-pixels) and
 [window host](lib/rune/host/README.md) dependencies. Signatures and
-JWT use libgcrypt 1.10+ on x86-64-v3. System tests also need PostgreSQL,
+JWT use the [bundled assembly](lib/cryptography/vendor/README.md) on
+x86-64-v3 with CPUID. TLS uses OpenSSL. System tests also need PostgreSQL,
 OpenSSL, Bash, Fish, Zsh, tmux and Xvfb with XTEST. Tests use temporary
 databases, loopback peers and isolated [terminal](tools/screens/README.md)
 and [desktop](tools/desktop/README.md) sessions.

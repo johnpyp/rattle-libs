@@ -2,7 +2,7 @@
 
 Sign and verify compact JWTs in Rattle. A signing key and a verification key have distinct types. Each is bound to the one algorithm the application chose when loading it. Verification returns a JSON object only after the signature and registered claims pass.
 
-Add `"//lib/jwt:rattle_jwt"`, `"//lib/json:rattle_json"` and `"@rattle//library/std"` to the target's `deps`. A hosted binary also sets `cc_deps = []`. The [signature library](../cryptography/signature/README.md) uses Libgcrypt 1.10 or newer (`libgcrypt.so.20`) on Linux x86-64-v3. JWT has no OpenSSL runtime dependency.
+Add `"//lib/jwt:rattle_jwt"`, `"//lib/json:rattle_json"` and `"@rattle//library/std"` to the target's `deps`. A hosted binary also sets `cc_deps = []`. The [signature library](../cryptography/signature/README.md) uses the pinned Verified Garbage assembly on Linux x86-64-v3. JWT needs no system cryptography library.
 
 ## Try a complete exchange
 
@@ -153,5 +153,5 @@ fn issue(private_pem: &str, now: u64) -> Result<String, Error> {
 ## Caveats / Unsupported
 
 - Only signed compact JWTs using RS256/384/512, PS256/384/512 or ES256/384/512 are supported. There is no HMAC, EdDSA, unsigned token or JWE support. Headers containing `crit` or `b64` are rejected.
-- Signing accepts one unencrypted two-prime RSA or named-curve EC private key in PEM format, or a generated P-256 key. JWK and JWK Set imports are for public verification keys only. The application handles key retrieval and refresh.
+- Signing accepts one unencrypted two-prime RSA or named-curve EC private key in PEM format, or a generated P-256 key. RSA keys require a 2048–8192 bit modulus and an odd public exponent from 3 through 2³³ − 1. JWK and JWK Set imports are for public verification keys only. The application handles key retrieval and refresh.
 - Verification accepts compact tokens up to 64 KiB. Signing and verification limit the decoded header to 4 KiB and claims to 32 KiB. See [key formats and bounds](guide.md) for nesting, key size and key set limits.

@@ -62,17 +62,26 @@ GROUPS = {
         "ed448_verify",
     ],
     "ecdsa": [
-        "ecdsa_p256_verify",
-        "ecdh_p256",
-        "ec_p256_public_key",
-        "ecdsa_p384_verify_avx2",
-        "ecdh_p384_avx2",
-        "ec_p384_public_key_avx2",
+        name
+        for curve, variant in (("p256", ""), ("p384", "_avx2"), ("p521", "_avx2"))
+        for name in (
+            f"ecdsa_{curve}_verify{variant}",
+            f"ecdsa_{curve}_sign{variant}",
+            f"ecdh_{curve}{variant}",
+            f"ec_{curve}_public_key{variant}",
+            f"ec_{curve}_validate_public_key",
+            f"ec_{curve}_compress_public_key",
+            f"ec_{curve}_decompress_public_key",
+        )
     ],
     "rsa": [
         "rsa_public_precompute",
+        "rsa_check_key",
+        "rsa_private_precompute",
         "rsa_pkcs1_verify_precomputed",
+        "rsa_pkcs1_sign_precomputed",
         "rsa_pss_verify_precomputed",
+        "rsa_pss_sign_precomputed",
         "VG_MD_HASH_SHA256_AVX2",
         "VG_MD_HASH_SHA384_AVX2",
         "VG_MD_HASH_SHA512_AVX2",

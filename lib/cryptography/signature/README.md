@@ -18,7 +18,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Add `"//lib/cryptography/signature:rattle_crypto_signature"` and `"@rattle//library/std"` to `deps`. Hosted targets also set `cc_deps = []`. The Linux runtime needs Libgcrypt 1.10 or newer (`libgcrypt.so.20`). The [cryptography primitives](../README.md) can still be used independently.
+Add `"//lib/cryptography/signature:rattle_crypto_signature"` and `"@rattle//library/std"` to `deps`. Hosted targets also set `cc_deps = []`. The [cryptography primitives](../README.md) link the pinned assembly directly. No system cryptography library is required.
 
 ## Choose a signature scheme
 
@@ -32,18 +32,19 @@ Add `"//lib/cryptography/signature:rattle_crypto_signature"` and `"@rattle//libr
 
 Pass a borrowed `PrivateKey` to `SigningKey::new(scheme, private)` or a trusted `PublicKey` to `VerificationKey::new(scheme, public)`. Constructors validate the components and own the resulting keys. To read a key document, use [rattle_keys](../keys/README.md) and pass `pem.private_key()?` or `pem.public_key()?`. Keep the PEM alive until the constructor returns. Hold on to the validated key to amortize import checks.
 
-RSA uses shortest unsigned big-endian integers, a 2048–8192 bit modulus and an odd public exponent between 3 and the modulus, exclusive of the modulus. Private keys carry all [PKCS #1 two-prime CRT components](https://www.rfc-editor.org/rfc/rfc8017.html#section-3.2). EC scalars use the coordinate width. A supplied public point must match the scalar. Compressed and uncompressed SEC 1 inputs normalize to uncompressed points in `components()`.
+RSA uses shortest unsigned big-endian integers, a 2048–8192 bit modulus and an odd public exponent from 3 through 8,589,934,591 (2³³ − 1). Private keys carry all [PKCS #1 two-prime CRT components](https://www.rfc-editor.org/rfc/rfc8017.html#section-3.2). EC scalars use the coordinate width. A supplied public point must match the scalar. Compressed and uncompressed SEC 1 inputs normalize to uncompressed points in `components()`.
 
 ## Implementation and checks
 
-The existing SHA-2 primitives hash messages. Verified Garbage provides P-256 and P-384 public derivation and signature verification, and RSA verification for exponents below 2³³. Libgcrypt supplies [private signatures](https://www.gnupg.org/documentation/manuals/gcrypt/Cryptographic-Functions.html), key checks, point decoding, P-521 and RSA verification for wider exponents. Its [RSA factor ordering](https://www.gnupg.org/documentation/manuals/gcrypt/RSA-key-parameters.html) differs from PKCS #1. The adapter checks the original CRT values before normalizing their order. ECDSA uses deterministic nonces per [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979.html).
+The Rattle bindings call [Verified Garbage](https://verified-garbage.dev/) assembly for SHA-2, RSA and ECDSA. ECDSA uses deterministic nonces per [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979.html). PSS signing draws a fresh digest-length salt from the operating system.
+
+RSA import checks the supplied CRT values for consistency with the modulus, public exponent and private exponent. The [upstream key check](https://github.com/pyca/verified-garbage/blob/5e994175760f86828b6b6b503ad7bd97ba4969dc/src/rsa/privatekey.rs#L140-L160) does not separately prove primality of the two factors. Each private RSA operation verifies its result against the public exponent before releasing the signature.
 
 Run `bazelisk test //lib/cryptography/signature:all //lib/jwt:all`. Tests cover the three RFC 6979 vectors for the matching hash widths, fixed-size signatures, malformed points, key pairing and independent two-way interoperability through the [JWT suite](../../jwt/guide.md).
 
 ## Caveats / Unsupported
 
-- Linux x86-64-v3, matching the underlying assembly. The upstream proofs apply to particular assembly routines. They do not cover Libgcrypt, this FFI, key validation, the signature protocol or application behavior.
+- Linux x86-64-v3, matching the underlying assembly. The upstream proofs apply to particular assembly routines. They do not cover Rattle wrappers, the FFI, key format parsing, the signature protocol or application behavior.
 - Signing accepts two-prime RSA and the three named curves above. Only P-256 has a key generator here. There is no private key export, encrypted key loading, DER signature codec or prehashed signing API.
-- A signing key can move to a worker thread. Its owner must serialize signing operations. Applications that customize [Libgcrypt initialization](https://www.gnupg.org/documentation/manuals/gcrypt/Initializing-the-library.html) should do so before starting workers.
-- The adapter wipes its private serialization buffer and releases native handles. Callers own their original input and copies. No guarantee covers erasure of all temporary copies or page locking.
+- The private key objects wipe the secret storage they own when dropped. Callers own their original input and copies. No guarantee covers erasure of all temporary copies or page locking.
 - Callers select the scheme and provision trusted keys. Public components alone do not establish an identity, certificate chain or key provenance.

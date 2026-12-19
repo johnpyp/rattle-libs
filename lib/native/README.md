@@ -19,7 +19,6 @@ Normal builds use the host development libraries. `--define=rattle_link=soname` 
 | `ssl` | `libssl.so.3` and `libcrypto.so.3` |
 | `sqlite3` | `libsqlite3.so.0` |
 | `pq` | `libpq.so.5` |
-| `gcrypt` | `libgcrypt.so.20` |
 
 ## Caveats / Unsupported
 

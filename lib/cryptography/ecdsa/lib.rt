@@ -1,87 +1,184 @@
 #![dialect(Rust)]
 
-//! ECDSA signature verification and ECDH for P-256 and P-384.
-//! Public keys are uncompressed SEC 1 points.
+//! Deterministic ECDSA and ECDH on the three NIST curves used in JOSE.
+//! The private key, signature and SEC 1 encodings follow Verified Garbage
+//! 0.1.1. Use separate keys for signing and key agreement.
 
 mod der;
+mod engine;
+
+use std::fmt;
+
+/// The upstream signing routine rejects invalid keys and reports failure
+/// if its bounded RFC 6979 candidate selection cannot produce a signature.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Error;
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("ECDSA signing failed for the supplied key and digest")
+    }
+}
+
+impl std::error::Error for Error {}
 
 macro_rules! curve {
-    ($bytes:literal, $point:literal, $signature:literal, $public:ident, $exchange:ident, $verify:ident) => {
-        use rattle_crypto_core::{Secret, cpu, wipe_words};
+    (
+        $width:literal, $mask:literal, $wide:literal,
+        $hash:ident,
+        $public:ident, $exchange:ident, $sign:ident, $verify:ident,
+        $validate:ident, $compress:ident, $decompress:ident
+    ) => {
+        use rattle_crypto_core::{Digest as Hash, Secret, wipe};
+        use rattle_crypto_sha2::$hash;
         use std::io;
-        use super::der;
+        use super::{Error, der, engine::{HmacTable, SigningHash, run}};
 
-        pub type Point = [u8; $point];
-        pub type Signature = [u8; $signature];
+        pub type Scalar = [u8; $width];
+        pub type Point = [u8; 2 * $width + 1];
+        pub type Compressed = [u8; $width + 1];
+        pub type Signature = [u8; 2 * $width];
+        pub type Digest = <$hash as Hash>::Output;
 
+        // SysV AMD64. A slice supplies the digest pointer and its byte count.
+        // The larger P-521 workspace applies only to exchange and verification.
         unsafe extern "C" {
-            fn $public(out: &mut Point, d: &[u8; $bytes], scratch: &mut [u64; 1024]) -> u32;
-            fn $exchange(out: &mut [u8; $bytes], d: &[u8; $bytes], peer: &Point, scratch: &mut [u64; 1024]) -> u32;
-            fn $verify(public: &Point, digest: &[u8], sig: &Signature, scratch: &mut [u64; 1024]) -> u32;
+            fn $public(out: &mut Point, d: &Scalar, scratch: &mut [u64; 1024]) -> u32;
+            fn $validate(public: &Point, scratch: &mut [u64; 1024]) -> u32;
+            fn $compress(out: &mut Compressed, public: &Point, scratch: &mut [u64; 1024]) -> u32;
+            fn $decompress(out: &mut Point, public: &Compressed, scratch: &mut [u64; 1024]) -> u32;
+            fn $exchange(out: &mut Scalar, d: &Scalar, peer: &Point, scratch: &mut [u64; $wide]) -> u32;
+            fn $verify(public: &Point, digest: &[u8], sig: &Signature, scratch: &mut [u64; $wide]) -> u32;
+            fn $sign(
+                out: &mut Signature,
+                d: &Scalar,
+                digest: &[u8],
+                scratch: &mut [u64; 1024],
+                hmac: HmacTable,
+            ) -> u32;
         }
 
-        /// Check the fixed-width r || s signature of a precomputed digest.
-        /// The assembly verifies that the public key encodes a curve point.
-        pub fn verify_digest(public: &Point, digest: &[u8; $bytes], signature: &Signature) -> bool {
-            let mut scratch = [0u64; 1024];
-            cpu::enter_mcdt();
-            // SAFETY: only the distinct, full scratch array is writable.
-            let valid = unsafe { $verify(public, digest, signature, &mut scratch) };
-            wipe_words(&mut scratch);
-            valid == 1
+        /// Derive a validated uncompressed point from a big-endian scalar.
+        pub fn public_key(d: &Scalar) -> Option<Point> {
+            let mut out = [0; 2 * $width + 1];
+            // SAFETY: both output buffers are distinct and independent of d.
+            run(|work| unsafe { $public(&mut out, d, work) }).then_some(out)
         }
 
-        /// As above for a DER ECDSA-Sig-Value from TLS or X.509.
-        pub fn verify_der(public: &Point, digest: &[u8; $bytes], der: &[u8]) -> bool {
+        /// Check the encoding and curve membership of a public point.
+        pub fn validate_public_key(point: &Point) -> bool {
+            // SAFETY: only the separate work buffer is writable.
+            run(|work| unsafe { $validate(point, work) })
+        }
+
+        /// Validate an uncompressed SEC 1 public key and compress it.
+        pub fn compress_public_key(point: &Point) -> Option<Compressed> {
+            let mut out = [0; $width + 1];
+            // SAFETY: the three arrays have their specified lengths and are disjoint.
+            run(|work| unsafe { $compress(&mut out, point, work) }).then_some(out)
+        }
+
+        /// Recover a validated SEC 1 point from a public compressed encoding.
+        pub fn decompress_public_key(point: &Compressed) -> Option<Point> {
+            let mut out = [0; 2 * $width + 1];
+            // SAFETY: the three arrays have their specified lengths and are disjoint.
+            run(|work| unsafe { $decompress(&mut out, point, work) }).then_some(out)
+        }
+
+        /// Accept either standard finite SEC 1 encoding and return a
+        /// validated, uncompressed point. Input bytes must be public.
+        pub fn normalize_point(bytes: &[u8]) -> Option<Point> {
+            match bytes.first()? {
+                2 | 3 => decompress_public_key(bytes.try_into().ok()?),
+                4 => {
+                    let point: &Point = bytes.try_into().ok()?;
+                    validate_public_key(point).then_some(*point)
+                }
+                _ => None,
+            }
+        }
+
+        /// Sign a precomputed digest with deterministic RFC 6979 ECDSA.
+        /// The output is the fixed-width, big-endian concatenation r || s.
+        pub fn sign_digest(d: &Scalar, digest: &Digest) -> Result<Signature, Error> {
+            let mut out = [0; 2 * $width];
+            // SAFETY: the table and digest size are paired by this curve.
+            // Output and scratch are independent of both inputs and the table.
+            if run(|work| unsafe { $sign(&mut out, d, digest, work, $hash::hmac_table()) }) {
+                Ok(out)
+            } else {
+                wipe(&mut out);
+                Err(Error)
+            }
+        }
+
+        /// Verify a fixed-width signature and validate the public point.
+        pub fn verify_digest(public: &Point, digest: &Digest, signature: &Signature) -> bool {
+            // SAFETY: the typed inputs have the correct widths and only
+            // the distinct workspace is writable.
+            run(|work| unsafe { $verify(public, digest, signature, work) })
+        }
+
+        /// Verify a DER ECDSA-Sig-Value over a precomputed digest.
+        pub fn verify_der(public: &Point, digest: &Digest, der: &[u8]) -> bool {
             let Some(signature) = der::signature(der) else { return false; };
             verify_digest(public, digest, &signature)
         }
 
-        /// An ECDH private scalar and its public key.
+        /// Hash a message and verify its fixed-width signature.
+        pub fn verify(public: &Point, message: &[u8], signature: &Signature) -> bool {
+            verify_digest(public, &$hash::digest(message), signature)
+        }
+
+        /// A private scalar and its corresponding uncompressed SEC 1 point.
         pub struct PrivateKey {
-            scalar: Secret<$bytes>,
+            scalar: Secret<$width>,
             public: Point,
         }
 
         impl PrivateKey {
-            /// Sample an independent scalar. The upstream public-key routine
-            /// rejects candidates outside the order of the selected group.
+            /// Sample a scalar of the order's bit width. The upstream public
+            /// key routine rejects zero and candidates outside the group order.
             pub fn generate() -> io::Result<Self> {
                 loop {
-                    if let Some(key) = Self::checked(Secret::random()?) {
+                    let mut candidate = Secret::<$width>::random()?;
+                    candidate.as_mut_bytes()[0] &= $mask;
+                    if let Some(key) = Self::checked(candidate) {
                         return Ok(key);
                     }
                 }
             }
 
-            /// Import a fixed-width big-endian private scalar.
-            pub fn from_bytes(bytes: &[u8; $bytes]) -> Option<Self> {
+            /// Check and import a fixed-width big-endian private scalar.
+            pub fn from_bytes(bytes: &Scalar) -> Option<Self> {
                 Self::checked(Secret::new(*bytes))
             }
 
-            fn checked(scalar: Secret<$bytes>) -> Option<Self> {
-                let mut scratch = [0u64; 1024];
-                let mut public = [0; $point];
-                cpu::enter_mcdt();
-                // SAFETY: the output point and scratch array are exclusive,
-                // independent of each other and of the scalar.
-                let valid = unsafe { $public(&mut public, scalar.as_bytes(), &mut scratch) };
-                wipe_words(&mut scratch);
-                if valid == 1 { Some(Self { scalar, public }) } else { None }
+            fn checked(scalar: Secret<$width>) -> Option<Self> {
+                let public = public_key(scalar.as_bytes())?;
+                Some(Self { scalar, public })
             }
 
             pub fn public_key(&self) -> &Point { &self.public }
 
-            /// Validate the peer and return the shared secret for a KDF.
-            pub fn exchange(&self, peer: &Point) -> Option<Secret<$bytes>> {
-                let mut scratch = [0u64; 1024];
-                let mut out = Secret::new([0; $bytes]);
-                cpu::enter_mcdt();
-                // SAFETY: all input and output sizes are fixed by this curve.
-                // Neither output overlaps the scalar or the peer.
-                let valid = unsafe { $exchange(out.as_mut_bytes(), self.scalar.as_bytes(), peer, &mut scratch) };
-                wipe_words(&mut scratch);
-                if valid == 1 { Some(out) } else { None }
+            /// Hash the message and sign it deterministically.
+            pub fn sign(&self, message: &[u8]) -> Result<Signature, Error> {
+                self.sign_digest(&$hash::digest(message))
+            }
+
+            /// Sign an already computed digest without rehashing it.
+            pub fn sign_digest(&self, digest: &Digest) -> Result<Signature, Error> {
+                sign_digest(self.scalar.as_bytes(), digest)
+            }
+
+            /// Validate the peer and return the ECDH secret for a KDF.
+            pub fn exchange(&self, peer: &Point) -> Option<Secret<$width>> {
+                let mut out = Secret::new([0; $width]);
+                // SAFETY: both outputs are exclusive and independent of
+                // the two fixed-width inputs. Failure also wipes the secret.
+                run(|work| unsafe {
+                    $exchange(out.as_mut_bytes(), self.scalar.as_bytes(), peer, work)
+                }).then_some(out)
             }
         }
     };
@@ -89,12 +186,29 @@ macro_rules! curve {
 
 /// P-256 agreement and ECDSA with SHA-256.
 pub mod p256 {
-    curve!(32, 65, 64, vg_ec_p256_public_key, vg_ecdh_p256, vg_ecdsa_p256_verify);
+    curve!(
+        32, 0xff, 1024, Sha256,
+        vg_ec_p256_public_key, vg_ecdh_p256, vg_ecdsa_p256_sign, vg_ecdsa_p256_verify,
+        vg_ec_p256_validate_public_key, vg_ec_p256_compress_public_key, vg_ec_p256_decompress_public_key
+    );
 }
 
 /// P-384 agreement and ECDSA with SHA-384.
 pub mod p384 {
-    curve!(48, 97, 96, vg_ec_p384_public_key_avx2, vg_ecdh_p384_avx2, vg_ecdsa_p384_verify_avx2);
+    curve!(
+        48, 0xff, 1024, Sha384,
+        vg_ec_p384_public_key_avx2, vg_ecdh_p384_avx2, vg_ecdsa_p384_sign_avx2, vg_ecdsa_p384_verify_avx2,
+        vg_ec_p384_validate_public_key, vg_ec_p384_compress_public_key, vg_ec_p384_decompress_public_key
+    );
+}
+
+/// P-521 agreement and ECDSA with SHA-512, using 66-byte coordinates.
+pub mod p521 {
+    curve!(
+        66, 0x01, 2048, Sha512,
+        vg_ec_p521_public_key_avx2, vg_ecdh_p521_avx2, vg_ecdsa_p521_sign_avx2, vg_ecdsa_p521_verify_avx2,
+        vg_ec_p521_validate_public_key, vg_ec_p521_compress_public_key, vg_ec_p521_decompress_public_key
+    );
 }
 
 #[cfg(test)]

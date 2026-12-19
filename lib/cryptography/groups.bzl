@@ -30,7 +30,7 @@ def _assembly(group):
     )
     return source
 
-def crypto_group(group, sources = [], test_deps = [], const_eval = False):
+def crypto_group(group, sources = [], deps = [], test_deps = [], const_eval = False):
     """Keep assembly reachable only from callers of the selected library."""
     name = "rattle_crypto_" + group
     cc_library(
@@ -43,7 +43,7 @@ def crypto_group(group, sources = [], test_deps = [], const_eval = False):
         root = group + "/lib.rt",
         srcs = native.glob([group + "/**"]),
         cc_deps = [":" + group + "_x86_64"],
-        deps = [":rattle_crypto_core", "@rattle//library/std"],
+        deps = deps + [":rattle_crypto_core", "@rattle//library/std"],
         const_eval = const_eval,
         test_deps = test_deps,
         proved = False,

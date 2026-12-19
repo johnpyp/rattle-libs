@@ -21,7 +21,8 @@ Add `//lib/cryptography:rattle_cryptography` and `@rattle//library/std` to `deps
 For [PEM and DER key formats](keys/README.md), depend on `rattle_keys` separately.
 It reads RSA and named-curve EC components without linking a signing backend.
 Use [rattle_crypto_signature](signature/README.md) when you want to sign or
-verify messages with those keys. That package adds Libgcrypt.
+verify messages with those keys. It uses the same pinned assembly as the
+standalone RSA and ECDSA libraries.
 
 ## Choose a library
 
@@ -36,8 +37,8 @@ The [umbrella](src/lib.rt) re-exports the algorithm families and their shared ty
 | `aead` | [`rattle_crypto_aead`](aead/lib.rt) | `Aead` for `AesGcm`, `ChaCha20Poly1305`, `AesCcm` and `AesGcmSiv` | [Detached tag](#keep-a-detached-aes-gcm-tag) |
 | `curve25519` | [`rattle_crypto_curve25519`](curve25519/lib.rt) | `x25519::PrivateKey` for exchange, `ed25519::{SigningKey, VerifyingKey}` for signatures | [Ed25519](#sign-and-verify-with-ed25519) |
 | `curve448` | [`rattle_crypto_curve448`](curve448/lib.rt) | `x448::PrivateKey` and `ed448::{SigningKey, VerifyingKey}`. Ed448 contexts are 0–255 bytes. | [X448](#exchange-public-keys-with-x448) |
-| `ecdsa` | [`rattle_crypto_ecdsa`](ecdsa/lib.rt) | `p256` and `p384` ECDH, plus ECDSA `verify_digest` and `verify_der` with SHA-256 and SHA-384 respectively | [P-256 and DER](#verify-a-p-256-signature) |
-| `rsa` | [`rattle_crypto_rsa`](rsa/lib.rt) | `PublicKey` verification of RSASSA-PSS and PKCS#1 v1.5 over SHA-256/384/512 digests | [PSS](#verify-an-rsa-pss-signature) |
+| `ecdsa` | [`rattle_crypto_ecdsa`](ecdsa/lib.rt) | [Deterministic signing, verification and ECDH](ecdsa/README.md) for `p256`, `p384` and `p521` | [P-256 and DER](#verify-a-p-256-signature) |
+| `rsa` | [`rattle_crypto_rsa`](rsa/lib.rt) | RSASSA-PSS and PKCS#1 v1.5 signing and verification over SHA-256/384/512 digests | [PSS](#verify-an-rsa-pss-signature) |
 | `hashes` | [`rattle_crypto_hashes`](hashes/lib.rt) | SHA-3, SHAKE128/256 readers and sequential `Blake2b<N>` and `Blake2s<N>` with optional keys | [Digest widths](#choose-fixed-or-extendable-output) |
 | `blake3` | [`//lib/cryptography/blake3:rattle_blake3`](blake3/src/lib.rt) | Portable BLAKE3 `Hasher`, keyed mode, key derivation and extendable output | [Keyed and XOF](blake3/README.md) |
 | `password` | [`rattle_crypto_password`](password/lib.rt) | `PasswordKdf` for `Argon2` v1.3, `Scrypt` and HMAC-SHA-2 `Pbkdf2` | [scrypt](#check-an-scrypt-implementation-against-a-published-vector) |
@@ -294,7 +295,28 @@ fn main() -> Result<(), String> {
 
 For fixed-width `r || s`, call `p256::verify_digest` with a 64-byte
 signature. The P-384 API uses a 97-byte point, a SHA-384 digest and 96 bytes
-for the fixed-width form.
+for the fixed-width form. P-521 pairs a 133-byte point with SHA-512 and
+a 132-byte signature. Use `normalize_point` to validate and expand a
+compressed SEC 1 key before verification.
+
+### Sign a message
+
+`sign` hashes the message with the curve's matching hash. If you already
+have the digest, use `sign_digest`. The same API works for all three curves.
+
+```rattle
+#![dialect(Rust)]
+use rattle_crypto_ecdsa::p521;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let key = p521::PrivateKey::generate()?;
+    let signature = key.sign(b"hello")?;
+    let point = key.public_key();
+    assert!(p521::verify(point, b"hello", &signature));
+    assert!(!p521::verify(point, b"changed", &signature));
+    Ok(())
+}
+```
 
 ### Verify an RSA-PSS signature
 
@@ -330,6 +352,11 @@ The key constructor checks the representation. Apply your application's
 key-size policy separately using `key.modulus_bits()`. Choose the signature
 scheme before verification. The RSA `Digest` enum carries precomputed bytes,
 distinct from the shared streaming `Digest` trait.
+
+For signing, `PrivateKey::from_crt(n, e, d, p, q, dp, dq, qinv)` checks
+the eight two-prime components. `key.sign_pss(digest)?` draws a fresh
+digest-length salt. `key.sign_pkcs1v15(digest)?` is deterministic.
+See [signing with encoded keys](signature/README.md) for the message API.
 
 ### Check an scrypt implementation against a published vector
 
@@ -416,8 +443,9 @@ separate provenance, license choices and verification boundaries.
 ## Caveats / Unsupported
 
 - The umbrella and native targets require hosted Linux x86-64-v3. CPUID must be available and all CPUs used by the process must support the selected extensions. Some routines set MXCSR status flags and assert that the control bits have their default values. See [CPU and ABI requirements](vendor/README.md#cpu-and-abi). The standalone BLAKE3 target uses Rattle alone.
-- Only the listed subset of Verified Garbage is exposed. ECDSA and RSA support verification only. P-256/P-384 require uncompressed SEC 1 points. AEAD requires a 12-byte nonce and a full 16-byte tag.
-- Callers own nonce tracking, key policy and peer authentication. There is no PEM parser, X.509 validation, password string format, hybrid KEM negotiation or TLS transport. The [OpenSSL provider](TLS.md#private-openssl-callback-test) is a private SHA-256 test fixture.
+- Only the listed subset of Verified Garbage is exposed. AEAD requires a 12-byte nonce and a full 16-byte tag.
+- RSA accepts odd public exponents from 3 through 2³³ − 1. The primitive accepts 512–8192-bit moduli for compatibility with test vectors. The signature and JWT APIs require at least 2048 bits. Private key import checks CRT consistency and does not test primality.
+- Callers own nonce tracking, key policy and peer authentication. The [key reader](keys/README.md) handles individual PEM and DER keys. There is no X.509 validation, password string format, hybrid KEM negotiation or TLS transport. The [OpenSSL provider](TLS.md#private-openssl-callback-test) is a private SHA-256 test fixture.
 - The [upstream Lean proofs](vendor/README.md#proof-boundary) cover assembly under its contracts. The Rattle calls, CPU dispatch and linking are tested separately. The portable BLAKE3 implementation is independent of Verified Garbage. There is no end-to-end proof or certification. Timing guarantees vary by routine.
 - The `CryptographicDigest` marker accepts downstream implementations. Callers choose the algorithm and output size for their protocol. BLAKE2 checks the configured width at construction and panics if it falls outside the ranges above. SHAKE output streams never reach EOF.
 - `Secret<N>` wipes its current storage on drop. Copies, moves, registers and abrupt termination can leave data elsewhere.

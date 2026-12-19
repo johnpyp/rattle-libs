@@ -2,7 +2,7 @@
 
 Run `bazelisk test //lib/cryptography/...`. The tests compile the native Rattle APIs, call the assembly and check the [linked ELF symbols and code](../vendor/README.md#reproducing-the-assembly). They need no network access or reference implementations at runtime. Every test key and message is public fixture data or generated for that test.
 
-The core, individual families and umbrella each have a linked test. The check fails on extra imports as well as missing ones. Only tests that use SHA-2 fixtures also request the SHA-2 library.
+The core, individual families and umbrella each have a linked test. The check fails on extra imports as well as missing ones. The ECDSA group also links the SHA-2 library for the deterministic signing tables.
 
 An additional [private EVP provider test](../TLS.md#private-openssl-callback-test) is tagged `manual`. Only that target links OpenSSL's `libcrypto`. Run it explicitly with `bazelisk test //lib/cryptography/tests/openssl:provider_test`.
 
@@ -17,7 +17,9 @@ The [upstream vector archive](https://github.com/pyca/verified-garbage/tree/5e99
 | AES-GCM and AES-CCM | NIST [GCM](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/mac/gcmtestvectors.zip) `gcmEncryptExtIV` count 0 and [CCM](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/mac/ccmtestvectors.zip) `VNT` cases with 96-bit nonces and 128-bit tags, across all three key sizes. 75 GCM and 30 CCM cases. |
 | AES-GCM-SIV and ChaCha20-Poly1305 | All 50 cases in [RFC 8452 Appendix C](https://www.rfc-editor.org/rfc/rfc8452.html#appendix-C) and [RFC 8439 §2.8.2](https://www.rfc-editor.org/rfc/rfc8439.html#section-2.8.2) |
 | X25519, X448, Ed25519 and Ed448 | [RFC 7748 §6](https://www.rfc-editor.org/rfc/rfc7748.html#section-6) key agreement pairs and the five Ed25519 and nine Ed448 pure-message cases in [RFC 8032 §7](https://www.rfc-editor.org/rfc/rfc8032.html#section-7) |
-| ECDH and ECDSA | NIST `KAS_ECC_CDH_PrimitiveTest.txt` and `SigVer.rsp` from the pinned archive. For each of P-256/SHA-256 and P-384/SHA-384, 25 exchanges and 15 signature checks. Points use uncompressed SEC 1. Both fixed-width and DER signatures are checked. |
+| ECDH and ECDSA | NIST `KAS_ECC_CDH_PrimitiveTest.txt` and `SigVer.rsp` from the pinned archive. For each of P-256/SHA-256, P-384/SHA-384 and P-521/SHA-512, 25 exchanges and 15 signature checks. Tests round-trip compressed SEC 1 points and verify fixed-width and DER signatures. |
+| ECDSA signing | The six `sample` and `test` signatures from [RFC 6979 A.2.5–7](https://www.rfc-editor.org/rfc/rfc6979.html#appendix-A.2.5), one pair for each curve and its matching hash. |
+| RSA signing | [Discarded test keys](../rsa/crt.txt) from OpenSSL 4.1.1, including a 2048-bit key, a 512-bit boundary case, the SHA-2 digests of `Rattle RSA signature test` and deterministic 2048-bit PKCS#1 signatures. |
 | RSA-PSS | First passing SHA-256, SHA-384 and SHA-512 cases for both 2048- and 3072-bit moduli from NIST CAVS 11.1 `SigVerPSS_186-3.rsp`, with explicit salt lengths from the file header. Only the public components, digest, signature and salt length are retained. |
 | BLAKE2 | 48 keyed and unkeyed [reference cases](https://github.com/BLAKE2/BLAKE2/blob/ed1974ea83433eba7b2d95c5dcd9ac33cb847913/testvectors/blake2-kat.json) around block boundaries |
 | scrypt and Argon2 | First two [RFC 7914 §12](https://www.rfc-editor.org/rfc/rfc7914.html#section-12) cases and all three [RFC 9106 §5](https://www.rfc-editor.org/rfc/rfc9106.html#section-5) variants including the optional secret and associated data. Costs are test values. |

@@ -23,7 +23,7 @@ The test copies an in-progress digest, finishes two distinct messages and counts
 | AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256 | `rattle_crypto_aead` with `rattle_crypto_sha2` |
 | Optional AES-128-CCM/SHA-256 | `AesCcm` with a 16-byte tag. CCM_8 is unsupported. |
 | Transcript, Finished, key schedule | SHA-256/384, HMAC and HKDF. The TLS engine supplies the transcript, labels and context. |
-| Key agreement | X25519, X448, P-256 and P-384. The latter two use uncompressed SEC 1 points. |
+| Key agreement | X25519, X448, P-256, P-384 and P-521. The NIST curves use uncompressed SEC 1 points on the TLS wire. |
 | CertificateVerify | RSA-PSS using the message hash for MGF1 and digest-length salt, DER ECDSA with matching curve and hash, pure Ed25519 and Ed448 |
 | Certificate signatures | The above primitives and RSA PKCS#1 v1.5 for certificate verification. A verifier must also interpret the algorithm identifiers, key restrictions and certificate policy. |
 

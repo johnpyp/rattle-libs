@@ -184,18 +184,28 @@ def check_rsa_components(root, private):
     altered = b"\n".join([lines[0], base64.b64encode(der), lines[-1]]).decode()
     probe("RS256", altered, claims=CLAIMS, error="InvalidKey")
 
-    # An exponent wider than 33 bits requires a different verification path.
-    pair = key_pair(root, "wide", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
-                    "-pkeyopt", "rsa_keygen_pubexp:8589934593")
-    signing, verification = pair
-    for alg in ("RS256", "PS512"):
-        token = issue(alg, signing)
-        assert probe(alg, verification.read_text(), token=token) == CLAIMS
-        result = probe(alg, signing.read_text(), claims=CLAIMS)
-        assert probe(alg, jwk=result["jwk"], token=result["token"]) == CLAIMS
-    for options in ({"salt": "0"}, {"mgf": "sha256"}):
-        token = issue("PS512", signing, **options)
-        probe("PS512", verification.read_text(), token=token, error="InvalidSignature")
+    # All import routes enforce the same odd 33-bit exponent limit. Test
+    # both the largest supported odd value and the next odd integer.
+    for exponent in (2**33 - 1, 2**33 + 1):
+        signing, verification = key_pair(
+            root, "e" + str(exponent), "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+            "-pkeyopt", "rsa_keygen_pubexp:" + str(exponent),
+        )
+        modulus = openssl("rsa", "-in", signing, "-modulus", "-noout")
+        jwk = {"kty": "RSA", "n": encode(bytes.fromhex(modulus.decode().split("=")[1])),
+               "e": encode(exponent.to_bytes(5, "big"))}
+        for alg in ("RS256", "PS512"):
+            token = issue(alg, signing)
+            if exponent >= 2**33:
+                probe(alg, verification.read_text(), token=token, error="InvalidKey")
+                probe(alg, signing.read_text(), claims=CLAIMS, error="InvalidKey")
+                probe(alg, jwk=jwk, token=token, error="InvalidKey")
+                probe(alg, jwks={"keys": [{**jwk, "kid": "wide"}]}, token=token, error="InvalidKey")
+            else:
+                assert probe(alg, verification.read_text(), token=token) == CLAIMS
+                result = probe(alg, signing.read_text(), claims=CLAIMS)
+                assert result["jwk"] == jwk
+                assert probe(alg, jwk=jwk, token=result["token"]) == CLAIMS
 
 
 def check_validation(private, public):
