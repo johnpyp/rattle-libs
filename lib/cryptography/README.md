@@ -18,6 +18,9 @@ fn main() {
 
 Add `//lib/cryptography:rattle_cryptography` and `@rattle//library/std` to `deps`. Set `cc_deps = []` and `proved = False` on the binary or test, and `const_eval = True` when using constant initializers. Import `rattle_cryptography::Digest` for `Sha256::digest_hex(data)`, `Sha256::digest_reader(reader)?`, `Sha256::digest_reader_hex(reader)?` and `hash.update_reader(reader)?`.
 
+For [PEM and DER key formats](keys/README.md), depend on `rattle_keys` separately.
+It reads RSA and named-curve EC components without linking a signing backend.
+
 ## Choose a library
 
 See the [standalone examples](#standalone-family-examples) for one consumer per native library and the [BLAKE3 guide](blake3/README.md) for the portable implementation.

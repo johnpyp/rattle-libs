@@ -1,0 +1,195 @@
+#![dialect(Rust)]
+
+//! RSA structures follow RFC 8017 Appendix A. EC key parameters and points
+//! follow RFC 5480 and RFC 5915. PKCS #8 carries one of those private keys.
+
+use crate::der::Reader;
+use crate::{Error, Result};
+
+// Match the entire DER OBJECT IDENTIFIER value, excluding its tag and length.
+const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
+const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
+const PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
+const SECP384R1: &[u8] = &[0x2b, 0x81, 4, 0, 0x22];
+const SECP521R1: &[u8] = &[0x2b, 0x81, 4, 0, 0x23];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Curve {
+    P256,
+    P384,
+    P521,
+}
+
+impl Curve {
+    /// Width in bytes of one coordinate or the private scalar.
+    pub const fn width(self) -> usize {
+        match self {
+            Self::P256 => 32,
+            Self::P384 => 48,
+            Self::P521 => 66,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::P256 => "P-256",
+            Self::P384 => "P-384",
+            Self::P521 => "P-521",
+        }
+    }
+
+    fn read(fields: &mut Reader<'_>) -> Result<Self> {
+        match fields.oid()? {
+            PRIME256V1 => Ok(Self::P256),
+            SECP384R1 => Ok(Self::P384),
+            SECP521R1 => Ok(Self::P521),
+            _ => Err(Error::UnsupportedCurve),
+        }
+    }
+
+    fn point<'a>(self, fields: &mut Reader<'a>) -> Result<&'a [u8]> {
+        let point = fields.bits()?;
+        // Preserve the original representation. Only the backend can
+        // validate coordinates or expand a compressed point.
+        match point {
+            [2 | 3, x @ ..] if x.len() == self.width() => Ok(point),
+            [4, xy @ ..] if xy.len() == 2 * self.width() => Ok(point),
+            _ => Err(Error::InvalidPoint),
+        }
+    }
+}
+
+enum Algorithm {
+    Rsa,
+    Ec(Curve),
+}
+
+impl Algorithm {
+    fn read(fields: &mut Reader<'_>) -> Result<Self> {
+        fields.nested(0x30, |fields| match fields.oid()? {
+            RSA_ENCRYPTION => {
+                fields.null()?;
+                Ok(Self::Rsa)
+            }
+            EC_PUBLIC_KEY => Ok(Self::Ec(Curve::read(fields)?)),
+            _ => Err(Error::UnsupportedAlgorithm),
+        })
+    }
+}
+
+/// RSA integers are unsigned big-endian. The SEC 1 point includes its prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicKey<'a> {
+    Rsa { n: &'a [u8], e: &'a [u8] },
+    Ec { curve: Curve, point: &'a [u8] },
+}
+
+impl<'a> PublicKey<'a> {
+    /// Decode a DER SubjectPublicKeyInfo, including its algorithm parameters.
+    pub fn from_spki(input: &'a [u8]) -> Result<Self> {
+        Reader::sequence(input, |fields| match Algorithm::read(fields)? {
+            Algorithm::Rsa => Self::from_pkcs1(fields.bits()?),
+            Algorithm::Ec(curve) => Ok(Self::Ec {
+                curve,
+                point: curve.point(fields)?,
+            }),
+        })
+    }
+
+    /// Decode a bare DER RSAPublicKey.
+    pub fn from_pkcs1(input: &'a [u8]) -> Result<Self> {
+        Reader::sequence(
+            input,
+            |fields| Ok(Self::Rsa {
+                n: fields.positive()?,
+                e: fields.positive()?,
+            }),
+        )
+    }
+}
+
+/// Two-prime RSA CRT components in PKCS #1 order. All integers use the
+/// shortest unsigned big-endian encoding, without DER sign octets.
+pub struct RsaPrivate<'a> {
+    pub n: &'a [u8],
+    pub e: &'a [u8],
+    pub d: &'a [u8],
+    pub p: &'a [u8],
+    pub q: &'a [u8],
+    pub dp: &'a [u8],
+    pub dq: &'a [u8],
+    pub qi: &'a [u8],
+}
+
+/// Views into the original DER, with no allocation, key derivation or I/O.
+/// EC scalars have fixed width and points include the SEC 1 prefix.
+pub enum PrivateKey<'a> {
+    Rsa(RsaPrivate<'a>),
+    Ec {
+        curve: Curve,
+        d: &'a [u8],
+        point: Option<&'a [u8]>,
+    },
+}
+
+impl<'a> PrivateKey<'a> {
+    /// Decode the unencrypted PrivateKeyInfo profile without attributes.
+    pub fn from_pkcs8(input: &'a [u8]) -> Result<Self> {
+        Reader::sequence(input, |fields| {
+            fields.version(0)?;
+            let algorithm = Algorithm::read(fields)?;
+            let private = fields.octets()?;
+            match algorithm {
+                Algorithm::Rsa => Self::from_pkcs1(private),
+                Algorithm::Ec(curve) => Self::ec(private, Some(curve)),
+            }
+        })
+    }
+
+    /// Decode a DER two-prime RSAPrivateKey.
+    pub fn from_pkcs1(input: &'a [u8]) -> Result<Self> {
+        Reader::sequence(input, |fields| {
+            fields.version(0)?;
+            Ok(Self::Rsa(RsaPrivate {
+                n: fields.positive()?,
+                e: fields.positive()?,
+                d: fields.positive()?,
+                p: fields.positive()?,
+                q: fields.positive()?,
+                dp: fields.positive()?,
+                dq: fields.positive()?,
+                qi: fields.positive()?,
+            }))
+        })
+    }
+
+    /// Decode a DER ECPrivateKey with an explicit named curve.
+    pub fn from_sec1(input: &'a [u8]) -> Result<Self> {
+        Self::ec(input, None)
+    }
+
+    fn ec(input: &'a [u8], outer: Option<Curve>) -> Result<Self> {
+        Reader::sequence(input, |fields| {
+            fields.version(1)?;
+            let d = fields.octets()?;
+            let curve = if fields.next_is(0xa0) {
+                let inner = fields.nested(0xa0, Curve::read)?;
+                if outer.is_some_and(|curve| curve != inner) {
+                    return Err(Error::CurveMismatch);
+                }
+                inner
+            } else {
+                outer.ok_or(Error::UnsupportedCurve)?
+            };
+            if d.len() != curve.width() {
+                return Err(Error::InvalidScalar);
+            }
+            let point = if fields.next_is(0xa1) {
+                Some(fields.nested(0xa1, |value| curve.point(value))?)
+            } else {
+                None
+            };
+            Ok(Self::Ec { curve, d, point })
+        })
+    }
+}
