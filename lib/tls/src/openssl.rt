@@ -1,0 +1,334 @@
+#![dialect(Rust)]
+
+//! OpenSSL 3+ boundary on Linux. Keep the file descriptor owned by
+//! TcpStream and release each OpenSSL reference on every error path.
+
+use std::ffi::{CString, c_char, c_void};
+use std::io::{self, ErrorKind};
+use std::net::IpAddr;
+use std::os::unix::ffi::OsStrExt;
+use std::ptr;
+use std::sync::Arc;
+use super::config::{Alpn, ClientConfig, Trust};
+
+mod server;
+
+#[repr(C)]
+struct Ssl([u8; 0]);
+
+#[repr(C)]
+struct Context([u8; 0]);
+
+#[repr(C)]
+struct Method([u8; 0]);
+
+#[repr(C)]
+struct Params([u8; 0]);
+
+const SSL_VERIFY_PEER: i32 = 1;
+const SSL_OP_NO_COMPRESSION: u64 = 1 << 17;
+const SSL_OP_NO_RENEGOTIATION: u64 = 1 << 30;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME: i32 = 55;
+const SSL_CTRL_SET_MIN_PROTO_VERSION: i32 = 123;
+const SSL_CTRL_GET_MIN_PROTO_VERSION: i32 = 130;
+const TLS_1_2: i64 = 0x0303;
+const NO_PARTIAL_WILDCARDS: u32 = 0x04;
+const NEVER_CHECK_SUBJECT: u32 = 0x20;
+const WANT_READ: i32 = 2;
+const WANT_WRITE: i32 = 3;
+const ZERO_RETURN: i32 = 6;
+
+type Verify = Option<extern "C" fn(i32, *mut c_void) -> i32>;
+
+unsafe extern "C" {
+    fn TLS_client_method() -> *const Method;
+    fn SSL_CTX_new(method: *const Method) -> *mut Context;
+    fn SSL_CTX_free(ctx: *mut Context);
+    fn SSL_CTX_set_options(ctx: *mut Context, options: u64) -> u64;
+    fn SSL_CTX_set_cipher_list(ctx: *mut Context, suites: *const c_char) -> i32;
+    fn SSL_CTX_set_default_verify_paths(ctx: *mut Context) -> i32;
+    fn SSL_CTX_load_verify_file(ctx: *mut Context, file: *const c_char) -> i32;
+    fn SSL_CTX_set_verify(ctx: *mut Context, mode: i32, callback: Verify);
+    fn SSL_CTX_ctrl(ctx: *mut Context, cmd: i32, arg: i64, data: *mut c_void) -> i64;
+    fn SSL_new(ctx: *mut Context) -> *mut Ssl;
+    fn SSL_free(ssl: *mut Ssl);
+    fn SSL_set_fd(ssl: *mut Ssl, fd: i32) -> i32;
+    fn SSL_ctrl(ssl: *mut Ssl, cmd: i32, arg: i64, data: *mut c_void) -> i64;
+    fn SSL_set_alpn_protos(ssl: *mut Ssl, wire: *const u8, len: u32) -> i32;
+    fn SSL_get0_alpn_selected(ssl: *const Ssl, data: *mut *const u8, len: *mut u32);
+    fn SSL_get0_param(ssl: *mut Ssl) -> *mut Params;
+    fn X509_VERIFY_PARAM_set_hostflags(params: *mut Params, flags: u32);
+    fn X509_VERIFY_PARAM_set1_host(params: *mut Params, name: *const c_char, len: usize) -> i32;
+    fn X509_VERIFY_PARAM_set1_ip_asc(params: *mut Params, ip: *const c_char) -> i32;
+    fn SSL_connect(ssl: *mut Ssl) -> i32;
+    fn SSL_accept(ssl: *mut Ssl) -> i32;
+    fn SSL_get_verify_result(ssl: *const Ssl) -> i64;
+    fn SSL_get0_peer_certificate(ssl: *const Ssl) -> *const c_void;
+    fn SSL_read_ex(ssl: *mut Ssl, buf: *mut u8, len: usize, read: *mut usize) -> i32;
+    fn SSL_write_ex(ssl: *mut Ssl, buf: *const u8, len: usize, sent: *mut usize) -> i32;
+    fn SSL_shutdown(ssl: *mut Ssl) -> i32;
+    fn ERR_clear_error();
+    fn SSL_get_error(ssl: *const Ssl, result: i32) -> i32;
+}
+
+struct Settings(*mut Context);
+
+impl Settings {
+    fn new(method: *const Method, alpn: &Alpn) -> io::Result<Self> {
+        unsafe {
+            let raw = SSL_CTX_new(method);
+            if raw.is_null() {
+                return Err(setup());
+            }
+            let settings = Settings(raw);
+            let min = SSL_CTX_ctrl(raw, SSL_CTRL_GET_MIN_PROTO_VERSION, 0, ptr::null_mut());
+            if min < TLS_1_2
+                && SSL_CTX_ctrl(
+                    raw,
+                    SSL_CTRL_SET_MIN_PROTO_VERSION,
+                    TLS_1_2,
+                    ptr::null_mut(),
+                ) != 1
+            {
+                return Err(setup());
+            }
+            if alpn.contains(b"h2") {
+                // RFC 9113 §9.2. HTTP/2 never uses TLS compression or
+                // renegotiation, and restricts TLS 1.2 cipher choices.
+                const OPTIONS: u64 = SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION;
+                let suites = c"ECDHE+AESGCM:ECDHE+CHACHA20";
+                if SSL_CTX_set_options(raw, OPTIONS) & OPTIONS != OPTIONS
+                    || SSL_CTX_set_cipher_list(raw, suites.as_ptr()) != 1
+                {
+                    return Err(setup());
+                }
+            }
+            Ok(settings)
+        }
+    }
+
+    fn trust(&self, roots: &Trust) -> io::Result<()> {
+        if !matches!(roots, Trust::Bundle(_))
+            && unsafe { SSL_CTX_set_default_verify_paths(self.0) } != 1
+        {
+            return Err(setup());
+        }
+        if let Trust::Bundle(path) | Trust::Additional(path) = roots {
+            let file = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "TLS CA bundle path contains a NUL byte.",
+                )
+            })?;
+            if unsafe { SSL_CTX_load_verify_file(self.0, file.as_ptr()) } != 1 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "Cannot load TLS CA bundle. Check the file and its PEM certificates.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        unsafe { SSL_CTX_free(self.0) }
+    }
+}
+
+// A server SSL_CTX points at this stable allocation while selecting ALPN.
+// SSL_free runs before the callback data is dropped.
+enum Role {
+    Client,
+    Server(Arc<Alpn>),
+}
+
+pub struct Connection(*mut Ssl, Role);
+
+// No concurrent access. The ALPN callback reads immutable, owned memory.
+unsafe impl Send for Connection {}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        unsafe { SSL_free(self.0) }
+    }
+}
+
+pub enum Step {
+    Readable,
+    Writable,
+    Done(usize),
+}
+
+fn setup() -> io::Error {
+    io::Error::new(
+        ErrorKind::Other,
+        "TLS initialization failed. Check OpenSSL and its trusted CA configuration.",
+    )
+}
+
+fn untrusted() -> io::Error {
+    io::Error::new(
+        ErrorKind::PermissionDenied,
+        "TLS certificate verification failed. Check the server name, certificate chain and trust store.",
+    )
+}
+
+fn invalid_name() -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidInput,
+        "Invalid TLS server name. Use a DNS name or IP address.",
+    )
+}
+
+fn dns(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+impl Connection {
+    pub fn new(fd: i32, host: &str, config: &ClientConfig) -> io::Result<Self> {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let ip = host.parse::<IpAddr>().is_ok();
+        if !ip && !dns(host) {
+            return Err(invalid_name());
+        }
+        let name = CString::new(host).map_err(|_| invalid_name())?;
+        let server = name.as_c_str().as_ptr();
+        unsafe {
+            ERR_clear_error();
+            let settings = Settings::new(TLS_client_method(), &config.alpn)?;
+            let raw = settings.0;
+            SSL_CTX_set_verify(raw, SSL_VERIFY_PEER, None);
+            settings.trust(&config.trust)?;
+            let ssl = SSL_new(settings.0);
+            if ssl.is_null() {
+                return Err(setup());
+            }
+            let session = Connection(ssl, Role::Client);
+            let params = SSL_get0_param(ssl);
+            let protocols = &config.alpn.wire;
+            // OpenSSL copies this list. Unlike SSL_set_fd, a zero return
+            // indicates success. Length zero explicitly clears ALPN.
+            let wire = if protocols.is_empty() {
+                ptr::null()
+            } else {
+                protocols.as_ptr()
+            };
+            if params.is_null()
+                || SSL_set_fd(ssl, fd) != 1
+                || SSL_set_alpn_protos(ssl, wire, protocols.len() as u32) != 0
+            {
+                return Err(setup());
+            }
+            if ip {
+                if X509_VERIFY_PARAM_set1_ip_asc(params, server) != 1 {
+                    return Err(invalid_name());
+                }
+            } else {
+                X509_VERIFY_PARAM_set_hostflags(params, NO_PARTIAL_WILDCARDS | NEVER_CHECK_SUBJECT);
+                if X509_VERIFY_PARAM_set1_host(params, server, host.len()) != 1
+                    || SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, server as *mut c_void) != 1
+                {
+                    return Err(invalid_name());
+                }
+            }
+            Ok(session)
+        }
+    }
+
+    pub fn negotiated_alpn(&self) -> Option<&[u8]> {
+        let mut data = ptr::null();
+        let mut len = 0;
+        // The selected bytes are owned by this SSL object. No mutable TLS
+        // operation or drop can run while the returned slice is borrowed.
+        unsafe {
+            SSL_get0_alpn_selected(self.0, &mut data, &mut len);
+            if data.is_null() || len == 0 {
+                None
+            } else {
+                Some(std::slice::from_raw_parts(data, len as usize))
+            }
+        }
+    }
+
+    /// OpenSSL classifies a failed operation using the calling thread's
+    /// error queue. No intervening OpenSSL call may change that queue.
+    fn pending(&self, status: i32, reading: bool) -> io::Result<Step> {
+        match unsafe { SSL_get_error(self.0, status) } {
+            WANT_READ => Ok(Step::Readable),
+            WANT_WRITE => Ok(Step::Writable),
+            ZERO_RETURN if reading => Ok(Step::Done(0)),
+            _ if unsafe { SSL_get_verify_result(self.0) } != 0 => Err(untrusted()),
+            _ => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "TLS exchange failed. Check the server's protocol and connection before retrying.",
+            )),
+        }
+    }
+
+    pub fn handshake(&mut self) -> io::Result<Step> {
+        unsafe {
+            ERR_clear_error();
+            let status = match &self.1 {
+                Role::Client => SSL_connect(self.0),
+                Role::Server(_) => SSL_accept(self.0),
+            };
+            if status != 1 {
+                return self.pending(status, false);
+            }
+            if matches!(&self.1, Role::Client)
+                && (SSL_get0_peer_certificate(self.0).is_null()
+                    || SSL_get_verify_result(self.0) != 0)
+            {
+                return Err(untrusted());
+            }
+        }
+        Ok(Step::Done(0))
+    }
+
+    pub fn read(&mut self, out: &mut [u8]) -> io::Result<Step> {
+        let mut bytes = 0;
+        let status = unsafe {
+            ERR_clear_error();
+            SSL_read_ex(self.0, out.as_mut_ptr(), out.len(), &mut bytes)
+        };
+        if status == 1 {
+            Ok(Step::Done(bytes))
+        } else {
+            self.pending(status, true)
+        }
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> io::Result<Step> {
+        let mut bytes = 0;
+        let status = unsafe {
+            ERR_clear_error();
+            SSL_write_ex(self.0, data.as_ptr(), data.len(), &mut bytes)
+        };
+        if status == 1 {
+            Ok(Step::Done(bytes))
+        } else {
+            self.pending(status, false)
+        }
+    }
+
+    pub fn close(&mut self) {
+        // The fd is nonblocking. Send close_notify if possible without
+        // waiting for a peer that might have stopped responding.
+        unsafe {
+            ERR_clear_error();
+            SSL_shutdown(self.0);
+        }
+    }
+}

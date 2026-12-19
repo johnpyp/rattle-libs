@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+use super::{Connection, OUTPUT_LIMIT};
+use crate::{Code, Error, Event, Result, StreamId};
+use crate::error::WireResult;
+use crate::frame::{Frame, ACK, CONTINUATION, DATA, END_STREAM, HEADERS, PUSH_PROMISE, SETTINGS};
+use crate::stream::Phase;
+
+impl Connection {
+    /// Consume input through the next event. None means all available bytes
+    /// were consumed. Partial frames are retained for the next call.
+    /// A connection error queues GOAWAY and is terminal.
+    pub fn next_event(&mut self, input: &mut &[u8]) -> Result<Option<Event>> {
+        self.active()?;
+        match self.read_event(input) {
+            Ok(event) => Ok(event),
+            Err(code) => {
+                self.shutdown(code, &[]);
+                Err(Error::Connection(code))
+            }
+        }
+    }
+
+    /// Convenience for small reads. Prefer next_event to respond immediately
+    /// or apply backpressure between events in one transport read.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<Event>> {
+        let mut input = bytes;
+        let mut events = Vec::new();
+        while let Some(event) = self.next_event(&mut input)? {
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    fn read_event(&mut self, input: &mut &[u8]) -> WireResult<Option<Event>> {
+        while let Some(frame) = self.reader.read(input, self.config.max_frame_size)? {
+            if self.output.len() >= 3 * OUTPUT_LIMIT {
+                return Err(Code::ENHANCE_YOUR_CALM);
+            }
+            if !self.peer_received && (frame.kind != SETTINGS || frame.has(ACK)) {
+                return Err(Code::PROTOCOL_ERROR);
+            }
+            if let Some(block) = &self.block {
+                if frame.kind != CONTINUATION || frame.id != block.id {
+                    return Err(Code::PROTOCOL_ERROR);
+                }
+            }
+            let event = match frame.kind {
+                HEADERS | PUSH_PROMISE | CONTINUATION => self.fields(frame)?,
+                DATA => self.data(frame)?,
+                _ => self.control(frame)?,
+            };
+            if event.is_some() {
+                return Ok(event);
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn reject(&mut self, id: StreamId, code: Code) -> Option<Event> {
+        self.reset_stream(id, code);
+        Some(Event::Reset {
+            stream_id: id,
+            code,
+        })
+    }
+
+    fn data(&mut self, mut frame: Frame) -> WireResult<Option<Event>> {
+        let id = frame.id;
+        if id == 0 || (self.idle(id) && !self.ignored(id)) {
+            return Err(Code::PROTOCOL_ERROR);
+        }
+        let length = frame.payload.len() as u32;
+        let end = frame.has(END_STREAM);
+        frame.strip_prefixes()?;
+        self.recv_window.take(length)?;
+        let Some(stream) = self.streams.get_mut(&id) else {
+            if !self.ignored(id) {
+                self.late_frame(id)?;
+            }
+            // In flight at cancellation or graceful shutdown.
+            self.recv_window.release(length, 0, &mut self.output);
+            return Ok(None);
+        };
+        if stream.reserved {
+            return Err(Code::PROTOCOL_ERROR);
+        }
+        if stream.recv == Phase::Closed {
+            self.recv_window.release(length, 0, &mut self.output);
+            return Ok(self.reject(id, Code::STREAM_CLOSED));
+        }
+        if let Err(code) = stream.recv_window.take(length) {
+            self.recv_window.release(length, 0, &mut self.output);
+            return Ok(self.reject(id, code));
+        }
+        let Ok(phase) = stream.recv.advance(frame.payload.len(), end) else {
+            return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+        };
+        stream.recv = phase;
+        if end {
+            self.end_remote(id);
+        } else {
+            let padding = length - frame.payload.len() as u32;
+            stream.recv_window.release(padding, id, &mut self.output);
+            self.recv_window.release(padding, 0, &mut self.output);
+        }
+        Ok(Some(Event::Data {
+            stream_id: id,
+            data: frame.payload,
+            end_stream: end,
+        }))
+    }
+
+    pub(super) fn ignored(&self, id: StreamId) -> bool {
+        self.draining && !self.local(id) && id > self.last_peer
+    }
+}

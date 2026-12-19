@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! Metadata is inspected separately from full pixel decoding. Preserve RGB
+//! ICC profiles without color conversion. Camera metadata can contain GPS
+//! and other sensitive tags, so writing EXIF requires an explicit opt-in.
+
+mod exif;
+mod jpeg;
+mod png;
+mod webp;
+#[cfg(test)]
+mod tests;
+
+use crate::{Error, Format, Limits, Orientation, Pixels, Result, sniff};
+
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct Metadata {
+    /// Raw ICC profile, uncompressed and reassembled.
+    pub icc: Option<Vec<u8>>,
+    /// PNG CICP primaries, transfer, matrix and video full-range flag.
+    pub cicp: Option<[u8;4]>,
+    /// Original TIFF bytes without a container-specific Exif prefix.
+    pub exif: Option<Vec<u8>>,
+}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum Retain {
+    None,
+    #[default]
+    Color,
+    All,
+}
+
+const DUPLICATE: Error = Error::Invalid("duplicate image metadata");
+
+impl Metadata {
+    pub fn read(bytes: &[u8], limits: &Limits) -> Result<Self> {
+        limits.check_input(bytes.len())?;
+        let mut data = Self::default();
+        match sniff(bytes) {
+            Some(Format::Tiff) => {
+                let tags = crate::tiff::tags(bytes, limits)?;
+                if tags.orientation != Orientation::Normal {
+                    data.accept(true, &exif::for_orientation(tags.orientation), limits)?;
+                }
+                if let Some(icc) = tags.icc {
+                    data.accept(false, icc, limits)?;
+                }
+            }
+            Some(Format::Png) => png::read(bytes, limits, &mut data)?,
+            Some(Format::Jpeg) => jpeg::read(bytes, limits, &mut data)?,
+            Some(Format::Webp) => webp::read(bytes, limits, &mut data)?,
+            Some(Format::Gif) => data.icc = crate::gif::icc_profile(bytes, limits)?,
+            Some(Format::Bmp) => (),
+            _ => return Err(Error::UnknownFormat),
+        }
+        Ok(data)
+    }
+
+    pub fn orientation(&self) -> Orientation {
+        self.exif
+            .as_deref()
+            .and_then(exif::orientation)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn orient(&mut self) -> Orientation {
+        let value = self.orientation();
+        if value != Orientation::Normal
+            && let Some(data) = self.exif.as_mut()
+        {
+            exif::reset(data);
+        }
+        value
+    }
+
+    fn size(&self) -> usize {
+        self.icc.as_ref().map_or(0, Vec::len)
+            + self.exif.as_ref().map_or(0, Vec::len)
+            + usize::from(self.cicp.is_some()) * 4
+    }
+
+    fn accept(&mut self, exif: bool, bytes: &[u8], limits: &Limits) -> Result<()> {
+        let raw = if exif {
+            bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        limits.check_metadata(self.size().saturating_add(raw.len()))?;
+        let field = if exif { &mut self.exif } else { &mut self.icc };
+        if field.is_some() {
+            return Err(DUPLICATE)
+        }
+        *field = Some(raw.to_vec());
+        Ok(())
+    }
+
+    pub(crate) fn profile(&self, policy: Retain) -> Option<&[u8]> {
+        self.icc.as_deref().filter(|icc| {
+            policy != Retain::None
+                && !icc.is_empty()
+                && (icc.get(36..40) != Some(b"acsp") || icc.get(16..20) == Some(b"RGB "))
+        })
+    }
+
+    pub(crate) fn write(
+        &self,
+        format: Format,
+        frame: &Pixels,
+        bytes: Vec<u8>,
+        policy: Retain,
+        limits: &Limits,
+    ) -> Result<Vec<u8>> {
+        limits.check_output(bytes.len())?;
+        let profile = self.profile(policy);
+        let cicp = self
+            .cicp
+            .filter(|_| policy != Retain::None && format == Format::Png);
+        let camera = self
+            .exif
+            .as_deref()
+            .filter(|exif| policy == Retain::All && !exif.is_empty());
+        if profile.is_none() && camera.is_none() && cicp.is_none() {
+            return Ok(bytes);
+        }
+        limits.check_metadata(
+            profile
+                .map_or(0, |p| p.len())
+                .saturating_add(camera.map_or(0, |p| p.len()))
+                .saturating_add(usize::from(cicp.is_some()) * 4),
+        )?;
+        match format {
+            Format::Png => png::write(bytes, profile, cicp, camera, limits),
+            Format::Jpeg => jpeg::write(bytes, profile, camera, limits),
+            Format::Webp => webp::write(bytes, frame, profile, camera, limits),
+            _ => Ok(bytes),
+        }
+    }
+}
+
+/// Move the original pixel payload once when extending an encoded header.
+fn replace(
+    bytes: &mut Vec<u8>,
+    start: usize,
+    end: usize,
+    value: &[u8],
+    limits: &Limits,
+) -> Result<()> {
+    let old = bytes.len();
+    if start > end || end > old {
+        return Err(Error::Truncated)
+    }
+    let size = (old - (end - start))
+        .checked_add(value.len())
+        .ok_or(Error::Limit("metadata"))?;
+    limits.check_output(size)?;
+    if size > old {
+        bytes
+            .try_reserve_exact(size - old)
+            .map_err(|_| Error::Allocation)?;
+        bytes.resize(size, 0);
+    }
+    bytes.copy_within(end..old, start + value.len());
+    bytes.truncate(size);
+    bytes[start..start + value.len()].copy_from_slice(value);
+    Ok(())
+}

@@ -1,0 +1,274 @@
+#![dialect(Rust)]
+
+//! Single-seat input. Presses and text commits are separate Rune events.
+
+mod keymap;
+
+use std::time::{Instant, Duration};
+use rune_core::{Cursor, Event, Mods, MouseButton};
+use crate::wayland::{Arg, Connection, Proxy, Signal};
+use keymap::Keymap;
+
+#[derive(Default)]
+pub(super) struct Devices {
+    pointer: Option<Proxy>,
+    cursor_manager: Option<Proxy>,
+    cursor_device: Option<Proxy>,
+    cursor: Cursor,
+    enter_serial: Option<u32>,
+    keyboard: Option<Proxy>,
+    touch: Option<Proxy>,
+    touch_id: Option<i32>,
+    at: (f32, f32),
+    keymap: Option<Keymap>,
+    mods: Mods,
+    repeat: Option<(u32, Instant)>,
+    rate: u32,
+    delay: u32,
+    focused: bool,
+}
+
+impl Devices {
+    pub fn new(cursor_manager: Option<Proxy>) -> Self {
+        Self {
+            cursor_manager,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_cursor(&mut self, cursor: Cursor) {
+        if self.cursor != cursor {
+            self.cursor = cursor;
+            self.apply_cursor();
+        }
+    }
+
+    fn apply_cursor(&self) {
+        if let (Some(device), Some(serial)) = (self.cursor_device, self.enter_serial) {
+            let id = match self.cursor {
+                Cursor::Default => 1,
+                Cursor::Pointer => 4,
+                Cursor::Text => 9,
+                Cursor::Crosshair => 8,
+                Cursor::Grab => 16,
+                Cursor::Grabbing => 17,
+                Cursor::Move => 13,
+                Cursor::NotAllowed => 15,
+                Cursor::Wait => 6,
+                Cursor::ResizeHorizontal => 26,
+                Cursor::ResizeVertical => 27,
+            };
+            device.send(1, &[Arg::u(serial), Arg::u(id)]);
+        }
+    }
+
+    pub fn capabilities(
+        &mut self,
+        wire: &mut Connection,
+        seat: Proxy,
+        caps: u32,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
+        if caps & 1 == 0 {
+            if let Some(device) = self.cursor_device.take() {
+                wire.destroy(device, Some(0));
+            }
+            self.enter_serial = None;
+        }
+        let version = seat.version();
+        let mut update = |device: &mut Option<Proxy>, flag: u32, op: u32, name: &str, release: u32| -> Result<(), String> {
+            if caps & flag != 0 {
+                if device.is_none() {
+                    *device = Some(wire.create(seat, op, name, version, &[Arg::NIL])?);
+                }
+            } else if let Some(p) = device.take() {
+                wire.destroy(p, (version >= 3).then_some(release));
+            }
+            Ok(())
+        };
+        if caps & 1 == 0 && self.pointer.is_some() {
+            events.push(Event::PointerLeave);
+        }
+        if caps & 2 == 0 {
+            self.focus(false, events);
+            self.keymap = None;
+        }
+        if caps & 4 == 0 && self.touch_id.is_some() {
+            self.release_touch(events);
+        }
+        update(&mut self.pointer, 1, 0, "wl_pointer", 1)?;
+        update(&mut self.keyboard, 2, 1, "wl_keyboard", 0)?;
+        update(&mut self.touch, 4, 2, "wl_touch", 0)?;
+        if self.cursor_device.is_none()
+            && let (Some(manager), Some(pointer)) = (self.cursor_manager, self.pointer)
+        {
+            self.cursor_device = Some(wire.create(
+                manager,
+                1,
+                "wp_cursor_shape_device_v1",
+                1,
+                &[Arg::NIL, pointer.arg()],
+            )?);
+        }
+        Ok(())
+    }
+
+    fn focus(&mut self, active: bool, events: &mut Vec<Event>) {
+        if !active {
+            self.repeat = None;
+            self.mods = Mods::default();
+        }
+        if self.focused != active {
+            events.push(Event::Focus(active));
+            self.focused = active;
+        }
+    }
+
+    fn emit_key(&self, code: u32, down: bool, repeat: bool, events: &mut Vec<Event>) {
+        let Some(map) = &self.keymap else { return };
+        let (key, text) = map.translate(code, self.mods, repeat);
+        if down {
+            events.push(Event::KeyDown(key));
+            if let Some(text) = text {
+                events.push(Event::Text(text));
+            }
+        } else {
+            events.push(Event::KeyUp(key));
+        }
+    }
+
+    fn motion(&mut self, x: f32, y: f32, events: &mut Vec<Event>) {
+        self.at = (x, y);
+        events.push(Event::PointerMove {
+            x,
+            y,
+            mods: self.mods,
+        });
+    }
+
+    fn button(&self, button: MouseButton, down: bool, events: &mut Vec<Event>) {
+        let (x, y) = self.at;
+        let mods = self.mods;
+        events.push(if down {
+            Event::PointerDown { x, y, mods, button }
+        } else {
+            Event::PointerUp { x, y, mods, button }
+        });
+    }
+
+    fn release_touch(&mut self, events: &mut Vec<Event>) {
+        self.touch_id = None;
+        self.button(MouseButton::Left, false, events);
+        events.push(Event::PointerLeave);
+    }
+
+    pub fn handle(&mut self, signal: Signal, events: &mut Vec<Event>) {
+        match signal {
+            Signal::Keymap(format, fd, size) => {
+                self.keymap = Keymap::read(format, fd, size);
+                self.repeat = None;
+            }
+            Signal::Focus(active) => self.focus(active, events),
+            Signal::Modifiers(a, b, c, d) => if let Some(map) = &mut self.keymap {
+                self.mods = map.update(a, b, c, d);
+            },
+            Signal::Repeat(rate, delay) => {
+                self.rate = rate.clamp(0, 200) as u32;
+                self.delay = delay.max(0) as u32;
+                self.repeat = None;
+            }
+            Signal::Key(_, code, down) if self.focused => {
+                if down && self.rate > 0 && self.keymap.as_ref().is_some_and(|k| k.repeats(code)) {
+                    self.repeat = Some((
+                        code,
+                        Instant::now() + Duration::from_millis(self.delay as u64),
+                    ));
+                } else if !down && self.repeat.is_some_and(|r| r.0 == code) {
+                    self.repeat = None;
+                }
+                self.emit_key(code, down, false, events);
+            }
+            Signal::PointerEnter(serial, x, y) => {
+                self.enter_serial = Some(serial);
+                self.apply_cursor();
+                self.motion(x, y, events);
+            }
+            Signal::Motion(x, y) => self.motion(x, y, events),
+            Signal::PointerLeave => {
+                self.enter_serial = None;
+                events.push(Event::PointerLeave);
+            }
+            Signal::Button(_, button, down) => {
+                let button = match button {
+                    0x110 => MouseButton::Left,
+                    0x111 => MouseButton::Right,
+                    0x112 => MouseButton::Middle,
+                    0x113 | 0x116 => MouseButton::Back,
+                    0x114 | 0x115 => MouseButton::Forward,
+                    _ => return,
+                };
+                self.button(button, down, events);
+            }
+            Signal::Axis(axis, d) if axis < 2 => {
+                let (x, y) = self.at;
+                let (dx, dy) = if axis == 0 { (0.0, d) } else { (d, 0.0) };
+                events.push(Event::Scroll {
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    mods: self.mods,
+                });
+            }
+            Signal::TouchDown(_, id, x, y) if self.touch_id.is_none() => {
+                self.touch_id = Some(id);
+                self.motion(x, y, events);
+                self.button(MouseButton::Left, true, events);
+            }
+            Signal::TouchMove(id, x, y) if self.touch_id == Some(id) => self.motion(x, y, events),
+            Signal::TouchUp(id) if self.touch_id == Some(id) => self.release_touch(events),
+            Signal::TouchCancel if self.touch_id.is_some() => self.release_touch(events),
+            _ => {}
+        }
+    }
+
+    pub fn wait(&self, timeout: Duration) -> Duration {
+        match self.repeat {
+            Some((_, due)) => timeout.min(due.saturating_duration_since(Instant::now())),
+            None => timeout,
+        }
+    }
+
+    pub fn fire(&mut self, events: &mut Vec<Event>) {
+        if let Some((code, due)) = self.repeat
+            && Instant::now() >= due
+            && self.rate > 0
+        {
+            self.emit_key(code, true, true, events);
+            self.repeat = Some((
+                code,
+                Instant::now() + Duration::from_secs_f64(1.0 / self.rate as f64),
+            ));
+        }
+    }
+}
+
+#[test]
+fn touch_tracks_only_the_first_finger_and_releases_on_cancel() {
+    let mut devices = Devices::default();
+    let mut events = Vec::new();
+    for signal in [
+        Signal::TouchDown(1, 7, 1., 2.),
+        Signal::TouchDown(2, 8, 3., 4.),
+        Signal::TouchMove(8, 9., 1.),
+        Signal::TouchMove(7, 6., 2.),
+        Signal::TouchUp(8),
+        Signal::TouchCancel,
+    ] {
+        devices.handle(signal, &mut events);
+    }
+    assert_eq!(events.len(),5);
+    assert!(matches!(&events[1],Event::PointerDown{x, y,..} if *x==1. && *y==2.));
+    assert!(matches!(&events[3],Event::PointerUp{x, y,..} if *x==6. && *y==2.));
+    assert_eq!(events[4],Event::PointerLeave);
+}

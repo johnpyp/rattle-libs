@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+
+//! Server-sent events over arbitrary body chunks. A decoder owns the
+//! parsing state for one connection. Its caller owns reconnect policy.
+
+use core::simd::{Simd, cmp::SimdPartialEq};
+use std::{fmt, mem};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub name: String,
+    pub data: String,
+    pub last_event_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidUtf8,
+    InvalidField,
+    TooLarge,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidUtf8 => "Invalid event stream text. Send UTF-8.",
+            Self::InvalidField =>
+                "Invalid event field. Use single-line names and IDs, and LF in data.",
+            Self::TooLarge => "Event stream record exceeds its byte limit. Send smaller records.",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Encode a complete event. Each line of data, including a final empty
+/// one, gets its own data field. An explicit empty ID resets the cursor.
+pub fn encode(name: &str, data: &str, id: Option<&str>) -> Result<String, Error> {
+    let invalid = |field: &str| field.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
+    if invalid(name) || id.is_some_and(invalid) || data.contains('\r') {
+        return Err(Error::InvalidField);
+    }
+    let mut frame = String::with_capacity(name.len() + data.len() + 32);
+    if let Some(id) = id {
+        field(&mut frame, "id: ", id);
+    }
+    if !name.is_empty() {
+        field(&mut frame, "event: ", name);
+    }
+    for line in data.split('\n') {
+        field(&mut frame, "data: ", line);
+    }
+    frame.push('\n');
+    Ok(frame)
+}
+
+fn field(out: &mut String, prefix: &str, value: &str) {
+    out.push_str(prefix);
+    out.push_str(value);
+    out.push('\n');
+}
+
+pub struct Decoder {
+    limit: usize,
+    seen: usize,
+    error: Option<Error>,
+    first: bool,
+    cr: bool,
+    partial: Vec<u8>,
+    name: String,
+    data: Option<String>,
+    pending_id: Option<String>,
+    id: String,
+    retry: Option<u64>,
+}
+
+impl Decoder {
+    /// Bound each record by its wire size, including ignored fields and
+    /// counting CRLF as a single delimiter. Empty separators cost nothing.
+    pub fn new(max_record_bytes: usize) -> Self {
+        Self {
+            limit: max_record_bytes,
+            seen: 0,
+            error: None,
+            first: true,
+            cr: false,
+            partial: Vec::new(),
+            name: String::new(),
+            data: None,
+            pending_id: None,
+            id: String::new(),
+            retry: None,
+        }
+    }
+
+    /// Start a new connection in an existing logical event stream. An
+    /// omitted id retains the cursor while an explicit empty id clears it.
+    pub fn resuming(max_record_bytes: usize, last_event_id: &str) -> Self {
+        Self {
+            id: last_event_id.to_owned(),
+            ..Self::new(max_record_bytes)
+        }
+    }
+
+    pub fn last_event_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn retry_ms(&self) -> Option<u64> {
+        self.retry
+    }
+
+    /// Consume through one event or the end of this chunk. Call until
+    /// None, then provide the next chunk. At EOF drop the decoder, since
+    /// an unterminated event must never reach the application.
+    pub fn next(&mut self, input: &mut &[u8]) -> Result<Option<Event>, Error> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let parsed = self.parse(input);
+        if let Err(error) = parsed {
+            self.error = Some(error);
+        }
+        parsed
+    }
+
+    fn parse(&mut self, input: &mut &[u8]) -> Result<Option<Event>, Error> {
+        while let Some((&first, rest)) = input.split_first() {
+            if mem::take(&mut self.cr) && first == b'\n' {
+                *input = rest;
+                continue;
+            }
+            // For tiny fragments, stage bytes directly instead of scanning
+            // and then copying the same short run.
+            if input.len() < 8 && !matches!(first, b'\r' | b'\n') {
+                *input = rest;
+                self.account(1)?;
+                self.partial.push(first);
+                continue;
+            }
+            // Inspect at most the first excess byte. A blank separator is
+            // legal even when the preceding field used the entire budget.
+            let room = self.limit - self.seen;
+            let window = &input[..input.len().min(room.saturating_add(1))];
+            let Some(end) = line_end(window) else {
+                *input = &input[window.len()..];
+                self.account(window.len())?;
+                self.partial.extend_from_slice(window);
+                return Ok(None);
+            };
+            let (text, rest) = input.split_at(end);
+            self.cr = rest[0] == b'\r';
+            *input = &rest[1..];
+            if text.is_empty() && self.partial.is_empty() {
+                self.first = false;
+                if let Some(event) = self.dispatch() {
+                    return Ok(Some(event));
+                }
+            } else {
+                self.account(end + 1)?;
+                self.read_field(text)?;
+            }
+        }
+        Ok(None)
+    }
+
+    fn account(&mut self, count: usize) -> Result<(), Error> {
+        if count > self.limit - self.seen {
+            return Err(Error::TooLarge);
+        }
+        self.seen += count;
+        Ok(())
+    }
+
+    fn read_field(&mut self, text: &[u8]) -> Result<(), Error> {
+        // Borrow the line directly when possible. A buffered fragment
+        // may end in the middle of a UTF-8 scalar.
+        let bytes = if self.partial.is_empty() {
+            text
+        } else {
+            if !text.is_empty() {
+                self.partial.extend_from_slice(text);
+            }
+            &self.partial
+        };
+        let line = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
+        let line = if mem::take(&mut self.first) {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => self.name = value.to_owned(),
+            "data" => match &mut self.data {
+                None => self.data = Some(value.to_owned()),
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+            },
+            "id" if !value.contains('\0') => self.pending_id = Some(value.to_owned()),
+            "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                self.retry = Some(value.parse().unwrap_or(u64::MAX));
+            }
+            _ => {}
+        }
+        self.partial.clear();
+        Ok(())
+    }
+
+    fn dispatch(&mut self) -> Option<Event> {
+        self.seen = 0;
+        if let Some(id) = self.pending_id.take() {
+            self.id = id;
+        }
+        let mut name = mem::take(&mut self.name);
+        let data = self.data.take()?;
+        if name.is_empty() {
+            name.push_str("message");
+        }
+        Some(Event {
+            name,
+            data,
+            last_event_id: self.id.clone(),
+        })
+    }
+}
+
+fn line_end(bytes: &[u8]) -> Option<usize> {
+    type Block = Simd<u8, 32>;
+    let mut at = 0;
+    while bytes.len() - at >= Block::LEN {
+        let block = Block::from_slice(&bytes[at..]);
+        let marks = block.simd_eq(Block::splat(b'\r')) | block.simd_eq(Block::splat(b'\n'));
+        if let Some(index) = marks.first_set() {
+            return Some(at + index);
+        }
+        at += Block::LEN;
+    }
+    while at < bytes.len() {
+        if matches!(bytes[at], b'\r' | b'\n') {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

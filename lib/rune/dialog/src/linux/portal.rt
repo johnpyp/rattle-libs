@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+
+//! FileChooser portal transport. Subscribe before the method call, keep
+//! early responses and accept only a signal from the pinned portal owner
+//! for the object path returned by that call.
+
+mod abi;
+mod bus;
+mod read;
+mod write;
+
+use bus::Bus;
+use crate::{
+    Cancellation, FileDialogError as Error, FileDialogKind, FileDialogOutcome, FileDialogRequest,
+    FileDialogResult, ParentWindow,
+};
+use rattle_eventfd::EventFd;
+use std::os::{fd::AsRawFd, linux};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SERVICE: &str = "org.freedesktop.portal.Desktop";
+const BUS: &str = "org.freedesktop.DBus";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const DESKTOP: &str = "/org/freedesktop/portal/desktop";
+
+struct Message(*mut abi::Message);
+
+fn token() -> Result<String, Error> {
+    let mut bytes = [0u8; 16];
+    let mut filled = 0usize;
+    while filled < bytes.len() {
+        let n = linux::getrandom(&mut bytes[filled..], 0);
+        if n == -4 {
+            continue
+        }
+        if n <= 0 {
+            return Err(Error::System)
+        }
+        filled += n as usize;
+    }
+    Ok(format!("rune_{:032x}",u128::from_le_bytes(bytes)))
+}
+
+struct Wait {
+    bus: i32,
+    cancel: Arc<EventFd>,
+}
+
+impl Wait {
+    fn new(bus: &Bus, cancel: &Cancellation) -> Result<Self, Error> {
+        let bus = bus.fd()?;
+        let signal = Arc::new(EventFd::new().map_err(|_| Error::System)?);
+        let wake = signal.clone();
+        cancel.on_cancel(move || {
+            let _ = wake.notify();
+        });
+        Ok(Self { bus, cancel: signal })
+    }
+
+    fn wait(&self, deadline: Option<Instant>) -> Result<(), Error> {
+        let timeout = if let Some(end) = deadline {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::TimedOut)
+            }
+            left.as_millis().max(1) as u32
+        } else {
+            u32::MAX
+        };
+        let mut fds = [0u8; 16];
+        fds[..4].copy_from_slice(&self.bus.to_ne_bytes());
+        fds[4..6].copy_from_slice(&1i16.to_ne_bytes());
+        fds[8..12].copy_from_slice(&self.cancel.as_raw_fd().to_ne_bytes());
+        fds[12..14].copy_from_slice(&1i16.to_ne_bytes());
+        let n = linux::poll(&mut fds, 2, timeout);
+        if n < 0 && n != -4 {
+            return Err(Error::System)
+        }
+        Ok(())
+    }
+}
+
+struct Pending<'a> {
+    bus: &'a Bus,
+    owner: String,
+    handle: String,
+    active: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return
+        }
+        if let Ok(message) = Message::method(&self.owner, &self.handle, REQUEST, "Close") {
+            unsafe {
+                abi::dbus_message_set_no_reply(message.0, 1);
+            }
+            let _ = self.bus.send(message);
+        }
+    }
+}
+
+pub(super) fn choose(request: &FileDialogRequest, cancel: &Cancellation) -> FileDialogResult {
+    let bus = Bus::connect()?;
+    let wait = Wait::new(&bus, cancel)?;
+    bus.subscribe(
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'",
+    )?;
+    if cancel.is_cancelled() {
+        return Ok(FileDialogOutcome::Cancelled)
+    }
+    let owner = bus.portal()?;
+    bus.subscribe(
+        &format!("type='signal',sender='{owner}',interface='{REQUEST}',member='Response'"),
+    )?;
+    let token = token()?;
+    let sender = bus.name()?.trim_start_matches(':').replace('.', "_");
+    let expected = format!("{DESKTOP}/request/{sender}/{token}");
+    let parent = match &request.parent {
+        ParentWindow::X11(id) => format!("x11:{id:x}"),
+        ParentWindow::Wayland(handle) => format!("wayland:{handle}"),
+        ParentWindow::Standalone => String::new(),
+    };
+    let method = if request.kind == FileDialogKind::Save {
+        "SaveFile"
+    } else {
+        "OpenFile"
+    };
+    let mut call = Message::method(
+        &owner,
+        DESKTOP,
+        "org.freedesktop.portal.FileChooser",
+        method,
+    )?;
+    call.encode(&parent, request, &token)?;
+    if cancel.is_cancelled() {
+        return Ok(FileDialogOutcome::Cancelled)
+    }
+    let serial = bus.send(call)?;
+    let mut pending = Pending {
+        bus: &bus,
+        owner,
+        handle: expected,
+        active: true,
+    };
+    // Only the initial method reply has a deadline. A person may leave the
+    // chooser open as long as needed without polling or consuming CPU time.
+    let mut deadline = Some(Instant::now() + Duration::from_secs(30));
+    let mut early: Option<Message> = None;
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(FileDialogOutcome::Cancelled)
+        }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(Error::TimedOut)
+        }
+        let Some(msg) = bus.receive()? else {
+            wait.wait(deadline)?;
+            continue
+        };
+        if msg.sender() == BUS {
+            if msg.signal(BUS, "NameOwnerChanged") && msg.lost_owner(&pending.owner) {
+                return Err(Error::Disconnected)
+            }
+            if msg.reply_to(serial) {
+                return Err(Error::Disconnected)
+            }
+            continue
+        }
+        if msg.sender() != pending.owner {
+            continue
+        }
+        if deadline.is_some() && msg.reply_to(serial) {
+            if let Err(error) = msg.check() {
+                pending.active = false;
+                return Err(error)
+            }
+            pending.handle = msg.request_path()?;
+            deadline = None;
+            if let Some(response) = early.take() {
+                if response.path() == pending.handle {
+                    pending.active = false;
+                    return response.response(request.multiple)
+                }
+            }
+        } else if msg.signal(REQUEST, "Response") {
+            if deadline.is_some() {
+                if early.is_none() || msg.path() == pending.handle {
+                    early = Some(msg);
+                }
+            } else if msg.path() == pending.handle {
+                pending.active = false;
+                return msg.response(request.multiple)
+            }
+        }
+    }
+}

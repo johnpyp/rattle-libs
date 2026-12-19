@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+//! One event queue per SDL video subsystem. Windows share it on the
+//! initializing thread. A window drains only its own translated events.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use super::input::{self, Pending, Target};
+use super::{abi, check, last_error, x11};
+use super::signal::Signal;
+use std::sync::Arc;
+
+static CLAIMED: AtomicBool = AtomicBool::new(false);
+std::thread_local! {
+    static CURRENT: RefCell<Weak<Video>> = RefCell::new(Weak::new());
+}
+
+pub(super) struct Video {
+    pub signal:Arc<Signal>,
+    windows: RefCell<BTreeMap<u32, Vec<Pending>>>,
+    native: RefCell<BTreeMap<u32,u32>>,
+    transfers: RefCell<BTreeSet<u32>>,
+    observers: RefCell<BTreeSet<u32>>,
+    previous_syswm: std::cell::Cell<u8>,
+}
+
+impl Video {
+    pub fn acquire() -> Result<Rc<Self>, String> {
+        CURRENT.with(|current| {
+            if let Some(video) = current.borrow().upgrade() {
+                return Ok(video)
+            }
+            if CLAIMED.swap(true, Ordering::AcqRel) {
+                return Err("create all windows on the video thread".into())
+            }
+            let video = match Self::start() {
+                Ok(video) => Rc::new(video),
+                Err(error) => {
+                    CLAIMED.store(false, Ordering::Release);
+                    return Err(error)
+                }
+            };
+            *current.borrow_mut() = Rc::downgrade(&video);
+            Ok(video)
+        })
+    }
+
+    fn start() -> Result<Self, String> {
+        let mut version = abi::Version::default();
+        unsafe {
+            abi::SDL_GetVersion(&mut version);
+            if version.major != 2 || version.minor < 26 {
+                return Err("Rune requires SDL 2.26 or later in the SDL 2 series".into())
+            }
+            // SDL2-compat defaults to 1:1 pixels on Wayland for legacy apps.
+            // Rune uses window coordinates for input and the full drawable for paint.
+            abi::SDL_SetHint(
+                b"SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY\0".as_ptr().cast(),
+                b"0\0".as_ptr().cast(),
+            );
+            check(abi::SDL_InitSubSystem(abi::VIDEO), "initialize video")?;
+            abi::SDL_StartTextInput();
+        }
+        let signal=Signal::new().inspect_err(|_| unsafe {
+            abi::SDL_StopTextInput();
+            abi::SDL_QuitSubSystem(abi::VIDEO);
+        })?;
+        Ok(Self {
+            signal,
+            windows: RefCell::new(BTreeMap::new()),
+            native: RefCell::default(),
+            transfers: RefCell::default(),
+            observers: RefCell::default(),
+            previous_syswm: std::cell::Cell::new(0),
+        })
+    }
+
+    pub fn register(&self, id: u32, xid: Option<u32>) {
+        if let Some(xid) = xid {
+            self.native.borrow_mut().insert(xid, id);
+        }
+        self.windows.borrow_mut().insert(id, Vec::new());
+    }
+
+    pub fn owns(&self, xid:u32) -> bool {
+        self.native.borrow().contains_key(&xid)
+    }
+
+    pub fn transferring(&self, id:u32, active:bool) {
+        if active {
+            self.transfers.borrow_mut().insert(id);
+        } else {
+            self.transfers.borrow_mut().remove(&id);
+        }
+    }
+
+    pub fn observe(&self, id:u32, enabled: bool) {
+        let mut windows = self.observers.borrow_mut();
+        if enabled {
+            if windows.is_empty() {
+                self.previous_syswm.set(unsafe { abi::SDL_EventState(x11::SYSWM, 1) });
+            }
+            windows.insert(id);
+        } else if windows.remove(&id) && windows.is_empty() {
+            unsafe { abi::SDL_EventState(x11::SYSWM, self.previous_syswm.get() as i32) };
+        }
+    }
+
+    pub fn remove(&self, id: u32) {
+        self.observe(id, false);
+        self.transferring(id, false);
+        self.native.borrow_mut().retain(|_, v| *v != id);
+        self.windows.borrow_mut().remove(&id);
+    }
+
+    pub fn pending(&self, id: u32) -> bool {
+        self.windows.borrow().get(&id).is_some_and(|queue| !queue.is_empty())
+    }
+
+    pub fn pump(&self, timeout_ms: u32) -> Result<(), String> {
+        // XCB transfer sockets are independent of SDL. Service them once per
+        // frame for the duration of a gesture only. Idle windows still sleep.
+        let timeout_ms = if self.transfers.borrow().is_empty() { timeout_ms } else { timeout_ms.min(16) };
+        let mut queues = self.windows.borrow_mut();
+        let mut raw = abi::Raw::default();
+        // Cap each pump to keep a hot device from starving layout and paint.
+        for i in 0..1024 {
+            let available = if i == 0 && timeout_ms > 0 {
+                unsafe {
+                    abi::SDL_ClearError();
+                    let n = abi::SDL_WaitEventTimeout(
+                        &mut raw,
+                        timeout_ms.min(i32::MAX as u32) as i32,
+                    );
+                    if n == 0 && !last_error().is_empty() {
+                        return Err(format!("wait for desktop input: {}", last_error()));
+                    }
+                    n
+                }
+            } else {
+                unsafe { abi::SDL_PollEvent(&mut raw) }
+            };
+            if available == 0 {
+                break
+            }
+            if self.signal.received(raw.tag) { continue }
+            match unsafe { input::decode(&raw) } {
+                Some(Target::One(target, item)) => {
+                    if let Some(queue) = queues.get_mut(&target) {
+                        input::enqueue(queue, item)
+                    }
+                }
+                Some(Target::Client(msg)) => {
+                    if let Some(target) = self.native.borrow().get(&msg.window)
+                        && self.observers.borrow().contains(target)
+                        && let Some(queue) = queues.get_mut(target)
+                    {
+                        input::enqueue(queue, Pending::Client(msg));
+                    }
+                }
+                Some(Target::All(make)) => {
+                    for queue in queues.values_mut() {
+                        input::enqueue(queue, make())
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn take(&self,id:u32)->Result<Vec<Pending>,String>{
+        Ok(mem::take(self.windows.borrow_mut().get_mut(&id).ok_or("window is closed")?))
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.signal.close();
+        unsafe {
+            abi::SDL_StopTextInput();
+            abi::SDL_QuitSubSystem(abi::VIDEO);
+        }
+        CLAIMED.store(false, Ordering::Release);
+    }
+}

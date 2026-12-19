@@ -1,0 +1,237 @@
+#![dialect(Rust)]
+
+use super::*;
+
+static INSTALL: Mutex<()> = Mutex::new(());
+
+fn pipeline() -> (Memory, Telemetry, Scope) {
+    let sink = Memory::default();
+    let sdk = Telemetry::service("app").export(sink.clone()).unwrap();
+    let scope = sdk.scope("test");
+    (sink, sdk, scope)
+}
+
+fn assert_messages(sink: &Memory, expected: &[&str]) {
+    let records = data(sink, Signal::Logs);
+    let messages = records
+        .iter()
+        .map(|record| record.get("body").get("stringValue").as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(messages, expected);
+}
+
+#[test]
+fn process_defaults_follow_live_guards_even_when_removed_on_another_thread() {
+    let _serial = INSTALL.lock().unwrap();
+    let (first, a, left) = pipeline();
+    let (second, b, right) = pipeline();
+    // Keep one reader alive across every change to exercise cache invalidation.
+    let (commands, incoming) = mpsc::sync_channel::<&'static str>(1);
+    let (done, ack) = mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        while let Ok(message) = incoming.recv() {
+            info!(message);
+            done.send(()).unwrap();
+        }
+    });
+    let emit = |message| {
+        commands.send(message).unwrap();
+        ack.recv_timeout(timeout()).unwrap();
+    };
+    emit("before");
+    let older = left.install();
+    emit("first");
+    let newer = right.install();
+    emit("second");
+    let silent = Scope::default().install();
+    emit("masked");
+    drop(silent);
+    emit("restored");
+    thread::spawn(move || drop(older)).join().unwrap();
+    emit("still second");
+    drop(newer);
+    emit("after");
+    let weak = Arc::downgrade(left.0.as_ref().unwrap());
+    let temporary = left.install();
+    emit("reinstalled");
+    drop(temporary);
+    drop(left);
+    assert!(weak.upgrade().is_none(), "Idle readers must not retain a default");
+    drop(commands);
+    reader.join().unwrap();
+    a.shutdown(timeout()).unwrap();
+    b.shutdown(timeout()).unwrap();
+    assert_messages(&first, &["first", "reinstalled"]);
+    assert_messages(&second, &["second", "restored", "still second"]);
+}
+
+#[test]
+fn nested_recorders_preserve_trace_and_restore_state_after_early_return() {
+    let (first, a, left) = pipeline();
+    let (second, b, right) = pipeline();
+    let remote = Context::extract(REMOTE, "source=test").unwrap();
+    let parent = left.start("parent", Kind::Server, Some(&remote));
+    let trace = parent.context().unwrap();
+    parent.in_scope(|| {
+        info!("outer", nested = right.in_scope(|| {
+            warn!("nested", "retry.count": 1);
+            assert_eq!(Context::current().as_ref(), Some(&trace));
+            42
+        }));
+        let result = right.in_scope(|| -> Result<(), ()> {
+            Snapshot::default().in_scope(|| {
+                assert!(Context::current().is_none() && !Scope::current().enabled());
+                error!("hidden");
+            });
+            Err(())?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(Context::current().as_ref(), Some(&trace));
+        info!("restored");
+    });
+    parent.finish();
+    a.shutdown(timeout()).unwrap();
+    b.shutdown(timeout()).unwrap();
+    assert_messages(&first, &["outer", "restored"]);
+    assert_messages(&second, &["nested"]);
+    let nested = &data(&second, Signal::Logs)[0];
+    assert_eq!(nested.get("spanId"), &s(&trace.span_id()));
+    assert_eq!(nested.get("severityNumber"), &n(13));
+}
+
+#[test]
+fn captured_worker_jobs_pin_both_values_and_leave_no_thread_local_residue() {
+    let (first, a, left) = pipeline();
+    let (second, b, right) = pipeline();
+    let parent = left.span("enqueue");
+    let job = parent.in_scope(capture);
+    let current = job.context().unwrap().clone();
+    parent.finish();
+    let muted = Snapshot::default().in_scope(capture);
+    let mut tasks = Vec::new();
+    for index in 0..6 {
+        let worker = right.clone();
+        let job = job.clone();
+        let muted = muted.clone();
+        tasks.push(thread::spawn(move || worker.in_span("worker", |local| {
+            let prior = local.context().unwrap();
+            for _ in 0..12 {
+                job.in_scope(|| {
+                    let child = span!("execute", "worker.id": index);
+                    child.in_scope(|| {
+                        info!("task", worker = index);
+                        counter!("jobs");
+                        assert_eq!(Context::current(), child.context());
+                    });
+                });
+                muted.in_scope(|| {
+                    assert!(!Scope::current().enabled() && Context::current().is_none());
+                    info!("silent");
+                });
+                assert_eq!(Context::current().as_ref(), Some(&prior));
+            }
+            warn!("leaving");
+        })));
+    }
+    for task in tasks {
+        task.join().unwrap();
+    }
+    assert_eq!(a.shutdown(timeout()).unwrap().submitted, 1 + 6 * 12 * 3);
+    assert_eq!(b.shutdown(timeout()).unwrap().submitted, 12);
+    let spans = data(&first, Signal::Traces);
+    assert_eq!(spans.len(), 73);
+    for child in &spans[1..] {
+        assert_eq!(child.get("traceId"), &s(&current.trace_id()));
+        assert_eq!(child.get("parentSpanId"), &s(&current.span_id()));
+    }
+    let logs = data(&first, Signal::Logs);
+    assert_eq!(logs.len(), 72);
+    for log in &logs {
+        assert!(spans[1..].iter().any(|span| log.get("spanId") == span.get("spanId")));
+    }
+    let metrics = data(&first, Signal::Metrics);
+    let point = &points(metric(&metrics, "jobs", "sum"))[0];
+    assert_eq!(point.get("asInt"), &s("72"));
+    assert_eq!(point.get("exemplars").as_array().unwrap()[0].get("traceId"), &s(&current.trace_id()));
+    assert_eq!(data(&second, Signal::Traces).len(), 6);
+    assert_eq!(data(&second, Signal::Logs).len(), 6);
+}
+
+#[test]
+fn disabled_macros_skip_all_expensive_expressions_and_sampled_out_spans_keep_a_parent() {
+    let mut calls = 0;
+    Scope::default().in_scope(|| {
+        trace!({ calls += 1; "trace" });
+        debug!({ calls += 1; "debug" });
+        info!({ calls += 1; "info" }, key = { calls += 1; true });
+        warn!({ calls += 1; "warn" });
+        error!({ calls += 1; "error" });
+        fatal!({ calls += 1; "fatal" });
+        span!({ calls += 1; "root" }, "key": { calls += 1; 0 }).finish();
+        counter!({ calls += 1; "name" }, { calls += 1; 1 }, tag = { calls += 1; "x" });
+        gauge!("g", { calls += 1; 0.1 });
+        histogram!("h", { calls += 1; 0.1 });
+        timer!("t", { calls += 1; 0.1 });
+        up_down_counter!("u", { calls += 1; -1 });
+    });
+    let sink = Memory::default();
+    let sdk = Telemetry::service("app")
+        .sample_ratio(0.0)
+        .level(Level::Warn)
+        .export(sink.clone())
+        .unwrap();
+    sdk.scope("test").in_scope(|| {
+        let parent = span!({ calls += 1; "unsampled" });
+        parent.in_scope(|| {
+            let child = span!("child", expensive = { calls += 1; 0 });
+            assert_eq!(child.context().unwrap().trace_id(), parent.context().unwrap().trace_id());
+            info!("disabled", ignored = { calls += 1; 0 });
+            warn!("kept");
+        });
+    });
+    assert_eq!(calls, 0);
+    assert_eq!(sdk.shutdown(timeout()).unwrap().exported, 1);
+    assert_messages(&sink, &["kept"]);
+}
+
+#[test]
+fn field_conversions_can_reenter_the_same_span() {
+    struct Label<'a>(&'a Span);
+    impl Attribute for Label<'_> {
+        fn attribute(&self) -> Option<Value> {
+            self.0.field("inner", true);
+            debug!("converted");
+            Some(Value::Integer(42))
+        }
+    }
+    let (sink, sdk, scope) = pipeline();
+    scope.in_span("work", |span| {
+        span.field("outer", Label(span));
+    });
+    sdk.shutdown(timeout()).unwrap();
+    let records = data(&sink, Signal::Traces);
+    assert_eq!(records[0].get("attributes").as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn an_exporter_cannot_recursively_feed_the_default_pipeline() {
+    struct Noisy;
+    impl Exporter for Noisy {
+        fn export(&mut self, _: &Batch) -> Delivery {
+            assert!(!Scope::current().enabled());
+            info!("export complete");
+            counter!("exports", 1);
+            Delivery::Accepted
+        }
+    }
+    let _serial = INSTALL.lock().unwrap();
+    let sdk = Telemetry::service("app")
+        .batch_size(1)
+        .export(Noisy)
+        .unwrap();
+    let _default = sdk.scope("test").install();
+    info!("one");
+    assert_eq!(sdk.flush(timeout()).unwrap().submitted, 1);
+    assert_eq!(sdk.shutdown(timeout()).unwrap().exported, 1);
+}

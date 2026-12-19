@@ -1,0 +1,345 @@
+#![dialect(Rust)]
+
+//! Named, fixed and rule-based time zones. An instant identifies exactly
+//! one offset. A civil time can have zero, one or two corresponding instants.
+//! Resolve it with a policy, or inspect the gap or fold before choosing.
+
+use crate::civil::{Date, DateTime};
+use crate::round::SECOND;
+use crate::{Error, Timestamp, ZonedDateTime};
+use std::{fmt, sync::Arc};
+
+mod ambiguous;
+mod db;
+mod offset;
+mod posix;
+mod system;
+mod transition;
+mod tzif;
+
+pub use ambiguous::{AmbiguousOffset, AmbiguousTimestamp, AmbiguousZonedDateTime, Disambiguation};
+pub use db::{TimeZoneDatabase, TimeZoneLocation, TimeZoneName, TimeZoneNameIter, db};
+pub use offset::{Dst, Offset, OffsetArithmetic, OffsetConflict, OffsetRound};
+pub use system::reset_system_time_zone_cache;
+pub use transition::{
+    TimeZoneFollowingTransitions, TimeZoneOffsetInfo, TimeZonePrecedingTransitions,
+    TimeZoneTransition,
+};
+
+pub const fn offset(hours: i8) -> Offset {
+    Offset::constant(hours)
+}
+
+/// A clone shares its immutable transition table. Resetting a database never
+/// changes zones already handed to callers.
+#[derive(Clone)]
+pub struct TimeZone(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    Utc,
+    Unknown,
+    Fixed(Offset),
+    Posix(Arc<posix::Rules>),
+    Zone(Arc<tzif::Zone>),
+    Static(fn() -> &'static TimeZone),
+}
+
+/// Local time types are shared across all transitions to the same regime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LocalType {
+    offset: Offset,
+    dst: Dst,
+    abbreviation: String,
+}
+
+impl TimeZone {
+    pub const UTC: TimeZone = TimeZone(Repr::Utc);
+
+    /// An explicitly unspecified zone. Its offset is zero, but its identity
+    /// is preserved when serialized as Etc/Unknown.
+    pub const fn unknown() -> TimeZone {
+        TimeZone(Repr::Unknown)
+    }
+
+    pub const fn fixed(offset: Offset) -> TimeZone {
+        if offset.seconds() == 0 {
+            Self::UTC
+        } else {
+            TimeZone(Repr::Fixed(offset))
+        }
+    }
+
+    pub fn system() -> TimeZone {
+        Self::try_system().unwrap_or_else(|_| Self::unknown())
+    }
+
+    pub fn try_system() -> Result<TimeZone, Error> {
+        system::cached()
+    }
+
+    /// Resolve an explicit TZ value, bypassing the process cache. None skips
+    /// the environment and asks the operating system directly.
+    pub fn try_system_with_tz_env(tz: Option<&[u8]>) -> Result<TimeZone, Error> {
+        system::detect(tz)
+    }
+
+    pub fn get(time_zone_name: &str) -> Result<TimeZone, Error> {
+        db().get(time_zone_name)
+    }
+
+    pub fn posix(posix_tz_string: &str) -> Result<TimeZone, Error> {
+        Ok(TimeZone(Repr::Posix(Arc::new(posix::Rules::parse(posix_tz_string)?))))
+    }
+
+    /// Parse an RFC 9636 file, independent of the process database.
+    pub fn tzif(name: &str, data: &[u8]) -> Result<TimeZone, Error> {
+        Self::from_tzif(Some(name), data)
+    }
+
+    fn from_tzif(name: Option<&str>, data: &[u8]) -> Result<TimeZone, Error> {
+        let zone = tzif::Zone::parse(name, data).map_err(|e| e.context(
+            format!("failed to parse TZif for {}", name.unwrap_or("Local")),
+        ))?;
+        Ok(TimeZone(Repr::Zone(Arc::new(zone))))
+    }
+
+    fn repr(&self) -> &Repr {
+        match &self.0 {
+            Repr::Static(get) => &get().0,
+            repr => repr,
+        }
+    }
+
+    pub fn iana_name(&self) -> Option<&str> {
+        match self.repr() {
+            Repr::Utc => Some("UTC"),
+            Repr::Zone(zone) => zone.name.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn primary_iana_name(&self) -> Option<&str> {
+        db::primary(self.iana_name()?)
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.iana_name().is_some() && self.iana_name() == self.primary_iana_name()
+    }
+
+    pub fn location(&self) -> Option<TimeZoneLocation> {
+        db::location(self.iana_name()?)
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self.repr(), Repr::Unknown)
+    }
+
+    pub(crate) fn posix_tz(&self) -> Option<&str> {
+        match self.repr() {
+            Repr::Posix(rule) => Some(&rule.text),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn diagnostic_name(&self) -> String {
+        match self.repr() {
+            Repr::Utc => "UTC".to_owned(),
+            Repr::Unknown => "Etc/Unknown".to_owned(),
+            Repr::Fixed(offset) => offset.to_string(),
+            Repr::Posix(rule) => rule.text.clone(),
+            Repr::Zone(zone) => zone.name.as_deref().unwrap_or("Local").to_owned(),
+            Repr::Static(_) => unreachable!(),
+        }
+    }
+
+    pub fn to_datetime(&self, timestamp: Timestamp) -> DateTime {
+        self.to_offset(timestamp).to_datetime(timestamp)
+    }
+
+    pub fn to_offset(&self, timestamp: Timestamp) -> Offset {
+        match self.repr() {
+            Repr::Utc | Repr::Unknown => Offset::UTC,
+            Repr::Fixed(offset) => *offset,
+            Repr::Zone(zone) => zone.at(timestamp).offset,
+            Repr::Posix(rule) => rule.at(timestamp.as_nanosecond()).offset,
+            Repr::Static(_) => unreachable!(),
+        }
+    }
+
+    pub fn to_fixed_offset(&self) -> Result<Offset, Error> {
+        match self.repr() {
+            Repr::Utc | Repr::Unknown => Ok(Offset::UTC),
+            Repr::Fixed(offset) => Ok(*offset),
+            other => {
+                let kind = if matches!(other, Repr::Posix(_)) {
+                    "POSIX"
+                } else {
+                    "IANA"
+                };
+                Err(Error::new(format!(
+                    "cannot convert non-fixed {kind} time zone to offset without a timestamp or civil datetime"
+                )))
+            }
+        }
+    }
+
+    pub fn to_zoned_datetime(&self, dt: DateTime) -> Result<ZonedDateTime, Error> {
+        self.to_ambiguous_zoned_datetime(dt).compatible()
+    }
+
+    pub fn to_ambiguous_zoned_datetime(&self, dt: DateTime) -> AmbiguousZonedDateTime {
+        self.clone().into_ambiguous_zoned_datetime(dt)
+    }
+
+    pub fn into_ambiguous_zoned_datetime(self, dt: DateTime) -> AmbiguousZonedDateTime {
+        self.to_ambiguous_timestamp(dt)
+            .into_ambiguous_zoned_datetime(self)
+    }
+
+    pub fn to_timestamp(&self, dt: DateTime) -> Result<Timestamp, Error> {
+        self.to_ambiguous_timestamp(dt).compatible()
+    }
+
+    pub fn to_ambiguous_timestamp(&self, dt: DateTime) -> AmbiguousTimestamp {
+        let offset = match self.repr() {
+            Repr::Utc | Repr::Unknown => AmbiguousOffset::unique(Offset::UTC),
+            Repr::Fixed(offset) => AmbiguousOffset::unique(*offset),
+            Repr::Posix(rule) => rule.ambiguous(dt.epoch_nanos()),
+            Repr::Zone(zone) => zone.ambiguous(dt),
+            Repr::Static(_) => unreachable!(),
+        };
+        AmbiguousTimestamp::new(dt, offset)
+    }
+
+    // Midnight can lie inside a gap that started on the previous date.
+    // Return the first actual instant, even when the gap crosses midnight.
+    pub(crate) fn start_of_day(&self, date: Date) -> Result<Timestamp, Error> {
+        let midnight = date.at(0, 0, 0, 0);
+        let ambiguous = self.to_ambiguous_timestamp(midnight);
+        let AmbiguousOffset::Gap { before, after } = ambiguous.offset() else {
+            return ambiguous.compatible()
+        };
+        let lower = midnight.epoch_nanos() - after.seconds() as i128 * SECOND;
+        let upper = midnight.epoch_nanos() - before.seconds() as i128 * SECOND;
+        let probe = Timestamp::from_nanosecond((upper + 1).min(Timestamp::MAX.as_nanosecond()))?;
+        self.preceding(probe)
+            .take_while(|t| t.timestamp().as_nanosecond() > lower)
+            .find(|t| t.offset() == after)
+            .map(|t| t.timestamp())
+            .ok_or_else(|| Error::new("could not find a transition at the start of the day"))
+    }
+
+    /// Approximate heap storage for this zone's shared representation,
+    /// excluding database caches. Static references have no per-value cost.
+    pub fn memory_usage(&self) -> usize {
+        let payload = match &self.0 {
+            Repr::Zone(_) => std::mem::size_of::<tzif::Zone>(),
+            Repr::Posix(_) => std::mem::size_of::<posix::Rules>(),
+            _ => return 0,
+        };
+        payload + 2 * std::mem::size_of::<usize>()
+    }
+}
+
+impl PartialEq for TimeZone {
+    fn eq(&self, other: &Self) -> bool {
+        if matches!(&self.0, Repr::Static(_)) != matches!(&other.0, Repr::Static(_)) {
+            return false
+        }
+        match (self.repr(), other.repr()) {
+            (Repr::Utc, Repr::Utc) | (Repr::Unknown, Repr::Unknown) => true,
+            (Repr::Fixed(a), Repr::Fixed(b)) => a == b,
+            (Repr::Posix(a), Repr::Posix(b)) => a == b,
+            (Repr::Zone(a), Repr::Zone(b)) => {
+                a.checksum == b.checksum
+                    && self.primary_iana_name().or(self.iana_name())
+                        == other.primary_iana_name().or(other.iana_name())
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TimeZone {}
+
+impl fmt::Debug for TimeZone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.repr() {
+            Repr::Utc => f.write_str("TimeZone(UTC)"),
+            Repr::Unknown => f.write_str("TimeZone(Etc/Unknown)"),
+            Repr::Fixed(offset) => write!(f, "TimeZone({offset:?})"),
+            Repr::Posix(rule) => write!(f, "TimeZone(Posix({}))", rule.text),
+            Repr::Zone(zone) =>
+                write!(f, "TimeZone(TZif({:?}))", zone.name.as_deref().unwrap_or("Local")),
+            Repr::Static(_) => unreachable!(),
+        }
+    }
+}
+
+/// Implementation details shared by the static macros. The source payload
+/// is compiled into the binary and parsed once at first access.
+#[doc(hidden)]
+pub mod __static {
+    use super::{Repr, TimeZone, db};
+    pub use std::sync::OnceLock;
+
+    pub const fn zone(load: fn() -> &'static TimeZone) -> TimeZone {
+        TimeZone(Repr::Static(load))
+    }
+
+    pub fn lookup(name: &str) -> TimeZone {
+        db::embedded(name).expect("invalid embedded time zone name")
+    }
+
+    pub fn include(file: &str, name: Option<&str>) -> TimeZone {
+        db::included(file, name).expect("invalid zoneinfo file")
+    }
+
+    pub fn decode(name: &str, encoded: &str) -> TimeZone {
+        db::decode(name, encoded).expect("invalid embedded time zone data")
+    }
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __jiff_static_zone {
+    ($init:expr) => {{
+        fn load() -> &'static $crate::tz::TimeZone {
+            static ZONE: $crate::tz::__static::OnceLock<$crate::tz::TimeZone> =
+                $crate::tz::__static::OnceLock::new();
+            ZONE.get_or_init(|| $init)
+        }
+        $crate::tz::__static::zone(load)
+    }};
+}
+
+/// Refer to a bundled zone in a const or static initializer.
+#[macro_export]
+macro_rules! __jiff_get_zone {
+    ($name:literal $(,)?) => {
+        $crate::__jiff_static_zone!($crate::tz::__static::lookup($name))
+    };
+}
+
+/// Load a private TZif once at first access. The optional name defaults
+/// to the identifier after zoneinfo/ in the path. Use the data form with
+/// embedded base64 text to make a binary independent of the filesystem.
+#[macro_export]
+macro_rules! __jiff_include_zone {
+    ($file:literal $(,)?) => {
+        $crate::__jiff_static_zone!($crate::tz::__static::include($file, None))
+    };
+    ($file:literal, $name:literal $(,)?) => {
+        $crate::__jiff_static_zone!($crate::tz::__static::include($file, Some($name)))
+    };
+    (data = $encoded:expr, $name:literal $(,)?) => {
+        $crate::__jiff_static_zone!($crate::tz::__static::decode($name, $encoded))
+    };
+}
+
+pub use crate::__jiff_get_zone as get;
+pub use crate::__jiff_include_zone as include;
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,533 @@
+#![dialect(Rust)]
+
+//! A commit replaces handlers and retains geometry, layout caches and interaction
+//! identity. A node occupies one contiguous preorder range, so sibling iteration
+//! and subtree pruning do not walk descendants or consume the thread stack.
+
+mod anchor;
+mod growth;
+mod portal;
+mod layout;
+mod responsive;
+mod scene;
+mod sticky;
+
+use anchor::Anchor;
+use growth::Row;
+use scene::{Exit, Pose, Target};
+pub(crate) use scene::encode;
+use crate::el::Reports;
+use crate::reveal::{Registry, Track};
+use crate::rows::{self, Rows};
+use crate::{Color, El, Point, Rect, Size, TextLayout, TextStyle, tok};
+use rune_layout::{LayoutStore, SlotId};
+use rune_motion::{LayoutAnim, Scene};
+use rune_text::TextSystem;
+use std::collections::HashMap;
+use std::mem;
+
+pub(super) type Id = u64;
+
+/// Keys are local to their parent. A positional child never inherits state
+/// from a keyed one, even if their current indices match.
+#[derive(PartialEq, Eq, Hash)]
+struct Path {
+    portal:bool,
+    parent: Id,
+    name: String,
+    position: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Retained {
+    // Stable while the authored, immutable paint inputs are the same.
+    pub paint_epoch: u64,
+    pub scene_parent:Option<Id>,
+    pub offset: Point,
+    pub limit: Point,
+    pub text: Option<TextLayout>,
+    pub reveal: Option<Box<Track>>,
+    pub rows: Option<Box<Rows>>,
+    target: Option<Target>,
+    pub reports: Reports,
+    growth: Option<Box<Row>>,
+}
+
+pub(super) struct Node<S> {
+    pub el: El<S>,
+    pub id: Id,
+    pub parent: Option<usize>,
+    pub end: usize,
+    pub paint_span: usize,
+    pub local: Rect,
+    pub rect: Rect,
+    pub clip: Rect,
+    pub inset: [f32; 4],
+    pub color: Color,
+    pub font: TextStyle,
+    pub disabled: bool,
+    pub mounted: bool,
+    pub can_exit: bool,
+    pub hidden: bool,
+    pub retained: Retained,
+    pub pose: Pose,
+    pub motion: LayoutAnim,
+    pub rate: f32,
+    pub snap_layout: bool,
+    pub auto_height: Option<f32>,
+    pub(crate) reused: bool,
+    slot: SlotId,
+    dirty: bool,
+}
+
+impl<S> Node<S> {
+    pub(crate) fn invalidate_text(&mut self) {
+        self.retained.text = None;
+        self.dirty = true;
+    }
+
+    pub fn accepts_focus(&self) -> bool {
+        self.el.semantics.focusable && !self.disabled && !self.rect.is_empty()
+    }
+
+    pub fn inner(&self) -> Rect {
+        let [left, top, right, bottom] = self.inset;
+        Rect::new(
+            self.rect.x + left,
+            self.rect.y + top,
+            (self.rect.w - left - right).max(0.0),
+            (self.rect.h - top - bottom).max(0.0),
+        )
+    }
+
+    pub fn bounds(&self) -> Rect {
+        self.pose.world.bounds(self.rect)
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        if !self.clip.contains(x, y) || self.pose.opacity <= 0.0 {
+            return false
+        }
+        let Some(inverse) = self.pose.world.inverse() else {
+            return false
+        };
+        let Point { x, y } = inverse.apply(Point::new(x, y));
+        if !self.rect.contains(x, y) {
+            return false
+        }
+        let r = self.pose.radius.min(self.rect.w.min(self.rect.h) * 0.5);
+        if r <= 0.0 {
+            return true
+        }
+        let dx = (x - self.rect.center().x).abs() - (self.rect.w * 0.5 - r);
+        let dy = (y - self.rect.center().y).abs() - (self.rect.h * 0.5 - r);
+        dx <= 0.0 || dy <= 0.0 || dx * dx + dy * dy <= r * r
+    }
+}
+
+pub(super) struct Tree<S> {
+    pub nodes: Vec<Node<S>>,
+    pub paint_order: Vec<usize>,
+    pub window_handlers: Vec<usize>,
+    pub paint_revision: u64,
+    pub names: HashMap<String, usize>,
+    slots: HashMap<Path, usize>,
+    indices: HashMap<Id, usize>,
+    next_id: Id,
+    layout: LayoutStore,
+    growth_rows: Vec<usize>,
+    anchor_views: Vec<usize>,
+    pins: Vec<usize>,
+    anchors: HashMap<Id, Anchor>,
+    pub observers: Vec<usize>,
+    width_rules: Vec<usize>,
+    pub timed_canvases: Vec<usize>,
+    pub reveals: Registry,
+    pub portal_warnings: Vec<String>,
+    pub scroll_requests: HashMap<String, rows::Request>,
+    pub growing: bool,
+    texts: TextSystem,
+    pub scene: Scene,
+    pub exits: Vec<Exit>,
+    pending: Vec<(Id, String)>,
+}
+
+impl<S> Default for Tree<S> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            paint_order: Vec::new(),
+            window_handlers: Vec::new(),
+            paint_revision: 0,
+            names: HashMap::new(),
+            slots: HashMap::new(),
+            indices: HashMap::new(),
+            next_id: 1,
+            growth_rows: Vec::new(),
+            anchor_views: Vec::new(),
+            pins: Vec::new(),
+            anchors: HashMap::new(),
+            observers: Vec::new(),
+            width_rules: Vec::new(),
+            timed_canvases: Vec::new(),
+            reveals: Registry::default(),
+            portal_warnings: Vec::new(),
+            scroll_requests: HashMap::new(),
+            growing: false,
+            layout: LayoutStore::new(),
+            texts: TextSystem::default(),
+            scene: Scene::new(),
+            exits: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+}
+
+fn same_image<S>(a: &El<S>, b: &El<S>) -> bool {
+    match (&a.image, &b.image) {
+        (None, None) => true,
+        (Some((a, x)), Some((b, y))) => x == y && a.same_source(b),
+        _ => false,
+    }
+}
+
+enum Pending<S> {
+    Mount {
+        el: El<S>,
+        parent: Option<usize>,
+        position: usize,
+        recycled: bool,
+    },
+    End(usize),
+}
+
+impl<S> Tree<S> {
+    pub fn index(&self, id: Id) -> Option<usize> {
+        self.indices.get(&id).copied()
+    }
+
+    pub fn named(&self, name: &str) -> Option<usize> {
+        if let Some(&i) = self.names.get(name) {
+            return Some(i)
+        }
+        let mut parts = name.split('/');
+        let mut i = *self.names.get(parts.next()?)?;
+        for part in parts {
+            i = (i + 1..self.nodes[i].end).find(|&j| {
+                let el = &self.nodes[j].el;
+                el.name == part || el.id == part
+            })?;
+        }
+        Some(i)
+    }
+
+    pub fn commit(&mut self, el: El<S>, foreground: Color, state: &S, viewport: Size) {
+        let mut old = mem::take(&mut self.nodes);
+        let previous = mem::take(&mut self.slots);
+        self.nodes.reserve(old.len());
+        self.slots.reserve(old.len());
+        self.names.clear();
+        self.indices.clear();
+        self.growth_rows.clear();
+        self.anchor_views.clear();
+        self.pins.clear();
+        self.observers.clear();
+        self.width_rules.clear();
+        self.timed_canvases.clear();
+        let had_reveals = self.reveals.begin();
+        let mut overlays = Vec::new();
+        let mut stack = vec![Pending::Mount { el, parent: None, position: 0, recycled:false }];
+        while let Some(job) = stack.pop() {
+            let (mut el, parent, position, recycled) = match job {
+                Pending::End(i) => {
+                    self.nodes[i].end = self.nodes.len();
+                    continue
+                },
+                Pending::Mount {
+                    el,
+                    parent,
+                    position,
+                    recycled,
+                } => (el, parent, position, recycled),
+            };
+            let ancestor = parent.map(|i| &self.nodes[i]);
+            let font = el
+                .style
+                .font
+                .unwrap_or_else(|| ancestor.map_or(tok::type_::BODY, |p| p.font));
+            let color = el
+                .style
+                .color
+                .unwrap_or_else(|| ancestor.map_or(foreground, |p| p.color));
+            if let Some(field) = &mut el.field {
+                field.resolve(&mut el.spans, color, font.size);
+            }
+            let collapsed = el.disclosure().is_some_and(|(open, _)| !open);
+            let disabled = collapsed
+                || el.semantics.disabled
+                || ancestor.is_some_and(|p| p.disabled);
+            let motion = el
+                .motion
+                .as_ref()
+                .and_then(|m| m.frame)
+                .unwrap_or_else(|| ancestor.map_or(LayoutAnim::INSTANT, |a| a.motion));
+            let rate = (ancestor.map_or(1.0, |n| n.rate)
+                * el.motion.as_ref().and_then(|m| m.rate).unwrap_or(1.0)).min(f32::MAX);
+            let can_exit = el.motion.as_ref().is_some_and(|m| m.transition.is_some())
+                || ancestor.is_some_and(|p| p.can_exit);
+            let hidden = collapsed
+                || el.layout.is_hidden()
+                || el.semantics.hidden
+                || ancestor.is_some_and(|p| p.hidden);
+            let name = if el.name.is_empty() { &el.id } else { &el.name };
+            if let Some(overlay) = &mut el.overlay {
+                overlays.push(self.nodes.len());
+                overlay.host = None;
+                overlay.hosted.clear();
+                overlay.fallback = false;
+                overlay.target_band = None;
+            }
+            let mut path = Path {
+                portal: el.portaled(),
+                parent: ancestor.map_or(0, |p| p.id),
+                name: name.clone(),
+                position: if name.is_empty() { position } else { 0 },
+            };
+            if !name.is_empty() && self.slots.contains_key(&path) {
+                // Preserve sibling order even for repeated user-provided names.
+                path.position = position + 1;
+            }
+            let (id, mut retained, dirty) = if let Some(&i) = previous.get(&path) {
+                let n = &mut old[i];
+                let changed = !n.reused
+                    && (n.el.content != el.content
+                        || n.font != font
+                        || n.el.style.text != el.style.text
+                        || n.el.spans != el.spans
+                        || n.el.intrinsic_image_size() != el.intrinsic_image_size());
+                if changed {
+                    n.retained.text = None;
+                }
+                if !n.reused && (n.el.style != el.style || !same_image(&n.el, &el)) {
+                    n.retained.paint_epoch = n.retained.paint_epoch.wrapping_add(1);
+                }
+                if let (Some(previous), Some(current)) = (&n.el.locals, &el.locals) {
+                    current.inherit(previous);
+                }
+                if let (Some(old), Some(links)) = (&n.el.bindings, &mut el.bindings) {
+                    links.inherit(old);
+                }
+                (n.id, mem::take(&mut n.retained), changed)
+            } else {
+                let id = self.next_id;
+                self.next_id += 1;
+                (id, Retained::default(), true)
+            };
+            let mounted = retained.target.is_none();
+            let i = self.nodes.len();
+            if let Some(enter) = ancestor.and_then(|p| p.growth_row(&el, position)) {
+                retained
+                    .growth
+                    .get_or_insert_with(|| Box::new(Row::new(enter && mounted)));
+                self.growth_rows.push(i);
+            } else {
+                retained.growth = None;
+            }
+            if el.reveal.is_some() && el.field.is_none() {
+                self.reveals
+                    .attach(&self.nodes, parent, position, &el, &mut retained);
+                if let Some(track) = &mut retained.reveal {
+                    track.recycled = recycled;
+                }
+            } else {
+                retained.reveal = None;
+            }
+            self.indices.insert(id, i);
+            self.slots.insert(path, i);
+            for key in [&el.id, &el.name] {
+                if !key.is_empty() {
+                    self.names.entry(key.clone()).or_insert(i);
+                }
+            }
+            if el
+                .canvas
+                .as_ref()
+                .is_some_and(|paint| paint.sample.is_some())
+            {
+                self.timed_canvases.push(i);
+            }
+            if let Some(observer) = &el.handlers.observe {
+                self.observers.push(i);
+                if observer.narrow.is_some() {
+                    self.width_rules.push(i);
+                }
+            } else {
+                retained.reports = Reports::default();
+            }
+            if el.pinned() {
+                self.pins.push(i);
+            }
+            if el.scroll.y && el.anchor.viewport && !el.anchor.disabled && el.source.is_none() {
+                self.anchor_views.push(i);
+            }
+            let request = if el.source.is_some() {
+                self.scroll_requests
+                    .remove(&el.id)
+                    .or_else(|| self.scroll_requests.remove(&el.name))
+            } else {
+                None
+            };
+            rows::mount(&mut el, &mut retained, state, viewport, request);
+            if !el.children.is_empty() {
+                stack.push(Pending::End(i));
+                for (position, child) in mem::take(&mut el.children).into_iter().enumerate().rev() {
+                    stack.push(Pending::Mount {
+                        el: child,
+                        parent: Some(i),
+                        position,
+                        recycled: recycled
+                            || retained
+                                .rows
+                                .as_ref()
+                                .is_some_and(|rows| rows.appended(position) == Some(false)),
+                    });
+                }
+            }
+            self.nodes.push(Node {
+                el,
+                id,
+                parent,
+                end: i + 1,
+                paint_span: 1,
+                local: Rect::ZERO,
+                rect: Rect::ZERO,
+                clip: Rect::ZERO,
+                inset: [0.0; 4],
+                color,
+                font,
+                disabled,
+                mounted,
+                can_exit,
+                hidden,
+                retained,
+                pose: Pose::default(),
+                motion,
+                rate,
+                snap_layout: false,
+                auto_height: None,
+                reused: false,
+                slot: SlotId::default(),
+                dirty,
+            });
+        }
+        self.scroll_requests.clear();
+        self.remove_missing(&old);
+        if had_reveals {
+            self.reveals.park(&mut old)
+        }
+        self.paint_order.clear();
+        self.resolve_portals(&overlays);
+        self.order();
+        self.window_handlers.clear();
+        if overlays.iter().any(|&i| self.nodes[i].el.observes_window()) {
+            for &i in self.paint_order.iter().rev() {
+                let node = &self.nodes[i];
+                if !node.disabled && !node.hidden && node.el.observes_window() {
+                    self.window_handlers.push(i);
+                }
+            }
+        }
+    }
+
+    fn order(&mut self) {
+        if self.pins.is_empty() && self.nodes.iter().all(|n| n.el.z == 0 && !n.el.portaled()) {
+            for (i, n) in self.nodes.iter_mut().enumerate() {
+                n.paint_span = n.end - i;
+            }
+            self.paint_order.extend(0..self.nodes.len());
+            return
+        }
+        // Move an earlier overlay container above its sender without
+        // changing the explicit stacking levels or ordinary sibling order.
+        let mut lifted = vec![false;self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate() {
+            if !n.el.portaled() {
+                continue
+            }
+            let mut host = n.visual_parent();
+            while let Some(j) = host {
+                if j >= i || i < self.nodes[j].end || lifted[j] {
+                    break
+                }
+                lifted[j] = true;
+                host = self.nodes[j].visual_parent();
+            }
+        }
+        let mut pending = vec![0];
+        while let Some(i) = pending.pop() {
+            self.paint_order.push(i);
+            let start = pending.len();
+            let mut j = i + 1;
+            while j < self.nodes[i].end {
+                if !self.nodes[j].el.portaled() {
+                    pending.push(j);
+                }
+                j = self.nodes[j].end;
+            }
+            pending.extend_from_slice(self.nodes[i].el.hosted());
+            pending[start..].sort_by_key(|&j| (
+                self.nodes[j].el.z,
+                lifted[j],
+                self.nodes[j].el.pinned(),
+            ));
+            pending[start..].reverse();
+        }
+        for &i in self.paint_order.iter().rev() {
+            if let Some(p) = self.nodes[i].visual_parent() {
+                let count = self.nodes[i].paint_span;
+                self.nodes[p].paint_span += count;
+            }
+        }
+    }
+
+    pub fn path(&self, i: usize) -> Vec<usize> {
+        let mut result = Vec::new();
+        let mut index = Some(i);
+        while let Some(i) = index {
+            result.push(i);
+            index = self.nodes[i].parent;
+        }
+        result
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        let hit = self.paint_order.iter().rev().copied().find(|&i| {
+            let n = &self.nodes[i];
+            if n.el.passthrough || n.transparent_target() || !n.contains(x, y) {
+                return false
+            }
+            let mut parent = n.visual_parent();
+            while let Some(i) = parent {
+                let p = &self.nodes[i];
+                if p.el.passthrough || (p.clips() && !p.contains(x, y)) {
+                    return false
+                }
+                parent = p.visual_parent();
+            }
+            true
+        })?;
+        let mut target = hit;
+        let mut parent = self.nodes[hit].visual_parent();
+        while let Some(i) = parent {
+            let n = &self.nodes[i];
+            if n.chrome_hit(Point::new(x, y)) {
+                target = i;
+            }
+            parent = n.visual_parent();
+        }
+        Some(target)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,291 @@
+#![dialect(Rust)]
+
+//! OpenGL ES 3 renderer for Rune display lists. Uses a context owned by
+//! the host and never opens a display or swaps a window on its own.
+
+mod blur;
+mod cache;
+mod device;
+mod frame;
+mod gl;
+mod pipeline;
+mod plan;
+mod quad;
+mod retained;
+
+use cache::Cache;
+use device::{Program, Target, Texture, check};
+use pipeline::Pipeline;
+use plan::Plan;
+use rune_paint::{
+    Color, DisplayList, Error as PaintError, FrameRgba, RetainedScene, Repaint, PaintStats,
+};
+use std::fmt;
+use std::marker::PhantomData;
+use std::mem;
+use std::rc::Rc;
+
+#[derive(Debug)]
+pub enum Error {
+    Context,
+    Shader(String),
+    Driver(u32),
+    Dimensions,
+    Paint(PaintError),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Context => f.write_str("A dedicated OpenGL ES 3 context must be current."),
+            Self::Shader(message) =>
+                write!(f, "Rune shader compilation or linking failed ({message})."),
+            Self::Driver(code) => write!(f, "OpenGL ES reported error 0x{code:04x}."),
+            Self::Dimensions => f.write_str("The drawable exceeds the device's texture limits."),
+            Self::Paint(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<PaintError> for Error {
+    fn from(e: PaintError) -> Self {
+        Self::Paint(e)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    /// The device composed the command stream directly.
+    Accelerated,
+    /// A complete CPU frame was rendered and uploaded.
+    Cpu,
+}
+
+/// Work submitted for the last completed frame.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Statistics {
+    /// Draw calls, including filter passes. Excludes copies and presentation.
+    pub batches: usize,
+    /// Raster work on the retained presentation target, excluding presentation.
+    pub paint: PaintStats,
+    /// Instanced quads submitted in painter order.
+    pub instances: usize,
+    /// Bytes of image, mask or frame data transferred from the host.
+    pub uploaded_bytes: usize,
+    /// Image, mask or glyph placements found in the cache.
+    pub reused_textures: usize,
+}
+
+/// A device bound to a single graphics thread and its current context.
+pub struct Renderer {
+    name: String,
+    limit: u32,
+    cache: Cache,
+    scene: RetainedScene,
+    stats: Statistics,
+    blit: Program,
+    quads: Pipeline,
+    targets: Vec<Target>,
+    upload: Option<Texture>,
+    thread: PhantomData<Rc<()>>,
+}
+
+impl Renderer {
+    /// Create resources for the current OpenGL ES 3 context.
+    ///
+    /// # Safety
+    /// The host must keep this dedicated context current for construction,
+    /// all calls and destruction. The renderer owns graphics state, including
+    /// pixel pack/unpack buffers, the viewport and framebuffer bindings.
+    pub unsafe fn current() -> Result<Self, Error> {
+        if !device::string(0x1f02)?.starts_with("OpenGL ES 3.") {
+            return Err(Error::Context)
+        }
+        let name = device::string(0x1f01)?;
+        let limit = device::integer(0x0d33).max(0) as u32;
+        if limit == 0 {
+            return Err(Error::Context)
+        }
+        unsafe {
+            gl::glDisable(0x0bd0); // Dithering would change byte-level colour rounding.
+            gl::glDisable(0x0b71); // Depth test.
+            gl::glDisable(0x0b90); // Stencil test.
+            gl::glDisable(0x0b44); // Face culling.
+            gl::glDisable(gl::SCISSOR);
+            // A stale row stride or pixel-buffer binding would change what
+            // a pointer passed to GL means, even on a freshly bound texture.
+            for key in [
+                gl::UNPACK_ROW_LENGTH,
+                gl::UNPACK_SKIP_ROWS,
+                gl::UNPACK_SKIP_PIXELS,
+                gl::PACK_ROW_LENGTH,
+                gl::PACK_SKIP_ROWS,
+                gl::PACK_SKIP_PIXELS,
+            ] {
+                gl::glPixelStorei(key, 0);
+            }
+            gl::glPixelStorei(0x0cf5, 1);
+            gl::glPixelStorei(0x0d05, 1);
+            gl::glBindBuffer(0x88eb, 0);
+            gl::glBindBuffer(0x88ec, 0);
+        }
+        check()?;
+        let blit = Program::new(
+            include_str!("shaders/fullscreen.vert"),
+            include_str!("shaders/upload.frag"),
+        )?;
+        blit.bind();
+        unsafe {
+            gl::glUniform1i(blit.location("image")?, 0);
+        }
+        check()?;
+        let quads = Pipeline::new()?;
+        Ok(Self {
+            name,
+            limit,
+            cache: Cache::new(limit),
+            scene: RetainedScene::new(),
+            stats: Statistics::default(),
+            blit,
+            quads,
+            targets: Vec::new(),
+            upload: None,
+            thread: PhantomData,
+        })
+    }
+
+    /// Driver-reported renderer name, including software drivers.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn statistics(&self) -> Statistics {
+        self.stats
+    }
+
+    /// Discard the retained frame, intermediate surfaces and texture cache.
+    pub fn forget(&mut self) {
+        self.targets.clear();
+        self.scene = RetainedScene::new();
+        self.upload = None;
+        self.cache = Cache::new(self.limit);
+        self.stats = Statistics::default();
+    }
+
+    fn dimensions(&self, width: u32, height: u32) -> Result<usize, Error> {
+        let len = FrameRgba::byte_len(width, height)?;
+        if width > self.limit || height > self.limit {
+            return Err(Error::Dimensions)
+        }
+        Ok(len)
+    }
+
+    fn reserve(&mut self, width: u32, height: u32, count: usize) -> Result<(), Error> {
+        if self
+            .targets
+            .first()
+            .is_some_and(|t| !t.matches(width, height))
+        {
+            self.targets.clear();
+            self.upload = None;
+        }
+        while self.targets.len() < count {
+            self.targets.push(Target::new(width, height)?);
+        }
+        self.targets[0].bind();
+        Ok(())
+    }
+
+    /// Paint the list into the default framebuffer. The host controls swapping.
+    pub fn draw(
+        &mut self,
+        list: &DisplayList,
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+    ) -> Result<FrameKind, Error> {
+        self.submit(list, width, height, scale, background, false)
+    }
+
+    /// Draw only changed regions into the retained target. A window swap
+    /// still receives the whole composed frame. Use one renderer per target.
+    pub fn draw_retained(
+        &mut self,
+        list: &DisplayList,
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+    ) -> Result<FrameKind, Error> {
+        self.submit(list, width, height, scale, background, true)
+    }
+
+    fn submit(
+        &mut self,
+        list: &DisplayList,
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+        retain: bool,
+    ) -> Result<FrameKind, Error> {
+        self.dimensions(width, height)?;
+        if !scale.is_finite() || scale <= 0.0 || !(1.0 / scale).is_finite() {
+            return Err(PaintError::InvalidScale.into())
+        }
+        // Any failure after this point invalidates the comparison base.
+        let previous = mem::take(&mut self.scene);
+        let mut paint = PaintStats::full(width, height);
+        let scene = if retain {
+            let scene = previous.advance(list, width, height, scale, background);
+            paint = scene.statistics();
+            if scene.same_recording() {
+                self.targets[0].present()?;
+                self.stats = Statistics {
+                    paint,
+                    ..Statistics::default()
+                };
+                self.scene = scene;
+                return Ok(FrameKind::Accelerated);
+            }
+            scene
+        } else {
+            RetainedScene::new()
+        };
+        self.cache.begin();
+        if let Some(mut plan) = Plan::build(&mut self.cache, list, width, height, scale)? {
+            // Even a fully clipped edit can cross a backend limit. Only
+            // skip planning when the complete command stream is unchanged.
+            let (batches, instances) = match paint.mode {
+                Repaint::Reused => (0, 0),
+                Repaint::Partial => {
+                    self.reserve(width, height, plan.targets)?;
+                    self.quads.redraw(&mut plan, &self.targets, background, scene.regions())?
+                }
+                Repaint::Full => {
+                    self.reserve(width, height, plan.targets)?;
+                    (self.quads.draw(&plan, &self.targets, background)?, plan.instances)
+                }
+            };
+            self.targets[0].present()?;
+            self.scene = scene;
+            self.stats = Statistics {
+                batches,
+                paint,
+                instances,
+                uploaded_bytes: self.cache.uploaded,
+                reused_textures: self.cache.reused,
+            };
+            return Ok(FrameKind::Accelerated)
+        }
+        let frame = list.render(width, height, scale, background)?;
+        self.upload(width, height, &frame.rgba)?;
+        self.stats.paint = PaintStats::full(width, height);
+        self.stats.uploaded_bytes += self.cache.uploaded;
+        self.stats.reused_textures = self.cache.reused;
+        Ok(FrameKind::Cpu)
+    }
+}

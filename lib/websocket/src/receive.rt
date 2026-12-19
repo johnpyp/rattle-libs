@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+use rattle_compression::deflate::MessageDecoder;
+use crate::frame::{self, Code, Header, Parser};
+use crate::{Close, Config, Deflate, Error, Message, Result, Role};
+
+#[derive(Default)]
+pub(crate) struct Receiver {
+    parser: Parser,
+    frame: Option<Header>,
+    offset: usize,
+    // An interleaved control frame never changes the data message in progress.
+    control: Vec<u8>,
+    data: Vec<u8>,
+    fragments: usize,
+    text: bool,
+    compressed: bool,
+    verified: usize,
+    decoder: Option<(MessageDecoder, bool)>,
+}
+
+impl Receiver {
+    pub fn new(role: Role, extension: Option<Deflate>) -> Result<Self> {
+        let mut reader = Self::default();
+        if let Some(deflate) = extension {
+            let peer = if role == Role::Client {
+                Role::Server
+            } else {
+                Role::Client
+            };
+            let (bits, reset) = deflate.sender(peer);
+            let codec = MessageDecoder::new(bits).map_err(|_| Error::InvalidConfig)?;
+            reader.decoder = Some((codec, reset));
+        }
+        Ok(reader)
+    }
+
+    fn begin(&mut self, header: Header, config: Config) -> Result<()> {
+        if !header.code.control() {
+            match (header.code, self.fragments) {
+                (Code::Continue, 0) => return Err(Error::Protocol(
+                    "continuation without a message",
+                )),
+                (Code::Continue, _) => {}
+                (_, 0) => {
+                    self.text = header.code == Code::Text;
+                    self.compressed = header.compressed;
+                    self.verified = 0;
+                }
+                _ => return Err(Error::Protocol("interleaved data messages")),
+            }
+            if self.fragments >= config.max_fragments {
+                return Err(Error::TooManyFragments);
+            }
+            if header.len > config.max_message_bytes - self.data.len() {
+                return Err(Error::MessageTooLarge);
+            }
+            self.fragments += 1;
+        }
+        self.offset = 0;
+        self.frame = Some(header);
+        Ok(())
+    }
+
+    /// Remember an incomplete scalar between chunks and fragments. Each
+    /// successful prefix is checked once, even with one-byte reads.
+    fn check_text(&mut self, last: bool) -> Result<()> {
+        match std::str::from_utf8(&self.data[self.verified..]) {
+            Ok(_) => self.verified = self.data.len(),
+            Err(error) if !last && error.error_len().is_none() => {
+                self.verified += error.valid_up_to();
+            }
+            Err(_) => return Err(Error::Utf8),
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, limit: usize) -> Result<Message> {
+        self.fragments = 0;
+        let mut data = std::mem::take(&mut self.data);
+        if self.compressed {
+            let (codec, reset) = self.decoder.as_mut().ok_or(Error::Compression)?;
+            data = codec.decompress(&data, limit).map_err(|e| match e {
+                rattle_compression::Error::LimitExceeded => Error::MessageTooLarge,
+                _ => Error::Compression,
+            })?;
+            if *reset {
+                codec.reset();
+            }
+        }
+        if self.text {
+            return Ok(Message::Text(String::from_utf8(data).map_err(|_| Error::Utf8)?));
+        }
+        Ok(Message::Binary(data))
+    }
+
+    pub fn next(
+        &mut self,
+        input: &mut &[u8],
+        role: Role,
+        config: Config,
+    ) -> Result<Option<Message>> {
+        loop {
+            let header = match self.frame {
+                Some(header) => header,
+                None => {
+                    let Some(header) = self.parser.next(
+                        input,
+                        role,
+                        self.decoder.is_some(),
+                        config.max_frame_bytes,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    self.begin(header, config)?;
+                    header
+                }
+            };
+            let count = input.len().min(header.len - self.offset);
+            let control = header.code.control();
+            let output = if control {
+                &mut self.control
+            } else {
+                &mut self.data
+            };
+            frame::append(output, &input[..count], header.mask, self.offset);
+            *input = &input[count..];
+            self.offset += count;
+            if !control && self.text && !self.compressed {
+                self.check_text(header.last && self.offset == header.len)?;
+            }
+            if self.offset != header.len {
+                return Ok(None);
+            }
+            self.frame = None;
+            let message = match header.code {
+                Code::Ping => Message::Ping(std::mem::take(&mut self.control)),
+                Code::Pong => Message::Pong(std::mem::take(&mut self.control)),
+                Code::Close => Message::Close(Close::decode(&self.control)?),
+                _ if header.last => self.complete(config.max_message_bytes)?,
+                _ => continue,
+            };
+            return Ok(Some(message));
+        }
+    }
+}

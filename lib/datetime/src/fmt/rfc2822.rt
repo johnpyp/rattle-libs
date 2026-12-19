@@ -1,0 +1,442 @@
+#![dialect(Rust)]
+
+//! Email dates and HTTP dates. A zoned datetime prints its numeric offset.
+//! A timestamp has no local zone, so its email form uses `-0000`. HTTP
+//! dates always use `GMT` and include a leading zero for single-digit days.
+//!
+//! ```rattle
+//! use rattle_datetime::{Timestamp, fmt::rfc2822};
+//!
+//! let printer = rfc2822::DateTimePrinter::new();
+//! assert_eq!(printer.timestamp_to_rfc9110_string(&Timestamp::UNIX_EPOCH)?,
+//!            "Thu, 01 Jan 1970 00:00:00 GMT");
+//! ```
+//!
+//! Adapted from Jiff 1.1.1 under the MIT license in ../../LICENSE-MIT.
+
+use crate::{
+    Error,
+    Timestamp,
+    ZonedDateTime,
+    civil::{Date, DateTime, Time, Weekday},
+    fmt::{Write, input::Input, strtime::{Byte, Bytes, choice, invalid_digit, WEEKDAYS, MONTHS}},
+    tz::{Offset, TimeZone},
+};
+
+pub fn parse(string: &str) -> Result<ZonedDateTime, Error> {
+    DateTimeParser::new().parse_zoned_datetime(string)
+}
+
+pub fn to_string(zdt: &ZonedDateTime) -> Result<String, Error> {
+    DateTimePrinter::new().zoned_datetime_to_string(zdt)
+}
+
+#[derive(Debug)]
+pub struct DateTimeParser {
+    relaxed_weekday: bool,
+}
+
+impl DateTimeParser {
+    pub const fn new() -> Self {
+        Self {
+            relaxed_weekday: false,
+        }
+    }
+
+    /// Permit a supplied weekday to disagree with the calendar date.
+    pub const fn relaxed_weekday(self, yes: bool) -> Self {
+        Self {
+            relaxed_weekday: yes,
+        }
+    }
+
+    pub fn parse_zoned_datetime<I: AsRef<[u8]>>(&self, input: I) -> Result<ZonedDateTime, Error> {
+        let (ts, offset, rest) = self.parse_fields(input.as_ref()).map_err(|e| e.context(
+            "failed to parse RFC 2822 datetime into Jiff zoned datetime",
+        ))?;
+        complete(ts.to_zoned_datetime(TimeZone::fixed(offset)), rest)
+    }
+
+    pub fn parse_timestamp<I: AsRef<[u8]>>(&self, input: I) -> Result<Timestamp, Error> {
+        let (ts, _, rest) = self.parse_fields(input.as_ref()).map_err(|e| e.context(
+            "failed to parse RFC 2822 datetime into Jiff timestamp",
+        ))?;
+        complete(ts, rest)
+    }
+
+    fn parse_fields<'a>(&self, bytes: &'a [u8]) -> Result<(Timestamp, Offset, &'a [u8]), Error> {
+        if bytes.is_empty() {
+            return Err(Error::new("expected RFC 2822 datetime, but got empty string"));
+        }
+        let mut input = Input { rest: bytes };
+        spaces(&mut input);
+        let weekday = parse_weekday(&mut input)?;
+        let day_width = if input.rest.get(1).is_some_and(|b| b.is_ascii_digit()) {
+            2
+        } else {
+            1
+        };
+        if input.rest.is_empty() {
+            return Err(Error::new("expected numeric day, but found end of input"));
+        }
+        let day = number(&mut input, day_width, 1, 31, "day").map_err(|e| e.context(
+            "failed to parse day",
+        ))? as i8;
+        space_after(&mut input, "day")?;
+        let month = parse_month(&mut input)?;
+        space_after(&mut input, "abbreviated month name")?;
+        let year = parse_year(&mut input)?;
+        space_after(&mut input, "year")?;
+        let time = parse_time(&mut input)?;
+        let date = Date::new(year, month, day).map_err(|e| e.context("invalid date"))?;
+        if let Some(parsed) = weekday {
+            if !self.relaxed_weekday && parsed != date.weekday() {
+                return Err(Error::new(format!(
+                    "found parsed weekday of `{:?}`, but parsed datetime has weekday `{:?}`",
+                    parsed, date.weekday(),
+                )));
+            }
+        }
+        let offset = parse_offset(&mut input)?;
+        spaces(&mut input);
+        if input.take(b'(') {
+            comment(&mut input)?;
+            spaces(&mut input);
+        }
+        let ts = offset.to_timestamp(DateTime::from_parts(date, time))?;
+        Ok((ts, offset, input.rest))
+    }
+}
+
+fn complete<T: std::fmt::Display>(value: T, rest: &[u8]) -> Result<T, Error> {
+    if rest.is_empty() {
+        return Ok(value);
+    }
+    Err(Error::new(format!(
+        "parsed value '{}', but unparsed input {:?} remains (expected no unparsed input)",
+        value, Bytes(rest)
+    )))
+}
+
+fn number(
+    input: &mut Input<'_>,
+    width: usize,
+    min: i32,
+    max: i32,
+    name: &str,
+) -> Result<i32, Error> {
+    match input.number(width, max, name) {
+        Ok(n) if n >= min => Ok(n),
+        Ok(_) => Err(Error::bounds(name, min, max)),
+        Err(e) if e.is_range() => Err(Error::bounds(name, min, max)),
+        Err(_) => Err(invalid_digit(&input.rest[..width.min(input.rest.len())])),
+    }
+}
+
+fn spaces(input: &mut Input<'_>) -> bool {
+    let before = input.rest.len();
+    while input.first().is_some_and(|b| b.is_ascii_whitespace()) {
+        input.rest = &input.rest[1..];
+    }
+    input.rest.len() != before
+}
+
+fn space_after(input: &mut Input<'_>, name: &str) -> Result<(), Error> {
+    if spaces(input) {
+        return Ok(());
+    }
+    let cause = missing_space();
+    if name == "time" {
+        return Err(cause);
+    }
+    Err(cause.context(format!("expected whitespace after parsing {}", name)))
+}
+
+fn missing_space() -> Error {
+    Error::new(
+        "expected whitespace after parsing time: expected at least one whitespace character (space or tab), but found none",
+    )
+}
+
+fn parse_weekday(input: &mut Input<'_>) -> Result<Option<Weekday>, Error> {
+    let Some(first) = input.first() else {
+        return Err(Error::new(
+            "expected RFC 2822 datetime, but got empty string after trimming leading whitespace",
+        ));
+    };
+    if first.is_ascii_digit() {
+        return Ok(None);
+    }
+    if input.rest.len() < 4 {
+        return Err(Error::new(format!(
+            "expected day at beginning of RFC 2822 datetime since first non-whitespace byte, `{}`, is not a digit, but given string is too short (length is {})",
+            Byte(first), input.rest.len()
+        )));
+    }
+    let day = choice(input, &WEEKDAYS, true).map_err(|_| Error::new(format!(
+        "expected day at beginning of RFC 2822 datetime since first non-whitespace byte, `{}`, is not a digit, but did not recognize a valid weekday abbreviation",
+        Byte(first)
+    )))?;
+    spaces(input);
+    if !input.take(b',') {
+        return Err(Error::new(format!(
+            "expected comma after parsed weekday in RFC 2822 datetime, but found {} instead",
+            found(input)
+        )));
+    }
+    spaces(input);
+    Ok(Some(Weekday::from_sunday_zero_offset(day)?))
+}
+
+fn found(input: &Input<'_>) -> String {
+    match input.first() {
+        Some(b) => format!("`{}`", Byte(b)),
+        None => "end of input".to_string(),
+    }
+}
+
+fn parse_month(input: &mut Input<'_>) -> Result<i8, Error> {
+    if input.rest.is_empty() {
+        return Err(Error::new("expected abbreviated month name, but found end of input"));
+    }
+    if input.rest.len() < 3 {
+        return Err(Error::new(format!(
+            "expected abbreviated month name, but remaining input is too short (remaining bytes is {})",
+            input.rest.len()
+        )));
+    }
+    choice(input, &MONTHS, true).map(|n| n + 1).map_err(|_| Error::new(
+        "expected abbreviated month name, but did not recognize a valid abbreviated month name",
+    ))
+}
+
+fn parse_year(input: &mut Input<'_>) -> Result<i16, Error> {
+    let mut width = 0;
+    while width < 4 && input.rest.get(width).is_some_and(|b| b.is_ascii_digit()) {
+        width += 1;
+    }
+    if width < 2 {
+        return Err(Error::new(
+            format!("expected at least two ASCII digits for parsing a year, but only found {}", width),
+        ));
+    }
+    let year = input.number(width, 9999, "year")? as i16;
+    // Obsolete email syntax uses a different two-digit pivot than %y.
+    Ok(match width {
+        2 if year <= 49 => 2000 + year,
+        2 | 3 => 1900 + year,
+        _ => year,
+    })
+}
+
+fn clock_part(input: &mut Input<'_>, name: &str, max: i32) -> Result<i8, Error> {
+    if input.rest.len() < 2 {
+        return Err(Error::new(format!("expected two digit {}, but found end of input", name)));
+    }
+    number(input, 2, 0, max, name).map(|n| n as i8).map_err(|e| e.context(
+        format!("failed to parse {} (expects a two digit integer)", name),
+    ))
+}
+
+fn parse_time(input: &mut Input<'_>) -> Result<Time, Error> {
+    let hour = clock_part(input, "hour", 23)?;
+    spaces(input);
+    if !input.take(b':') {
+        return Err(Error::new(
+            format!("expected time separator of `:`, but found {}", found(input)),
+        ));
+    }
+    spaces(input);
+    let minute = clock_part(input, "minute", 59)?;
+    let separated = spaces(input);
+    let second = if input.take(b':') {
+        spaces(input);
+        let n = clock_part(input, "second", 60)?;
+        space_after(input, "time")?;
+        n.min(59)
+    } else {
+        if !separated {
+            return Err(missing_space());
+        }
+        0
+    };
+    Time::new(hour, minute, second, 0)
+}
+
+fn parse_offset(input: &mut Input<'_>) -> Result<Offset, Error> {
+    if input.rest.is_empty() {
+        return Err(Error::new(
+            "expected sign for time zone offset, (or a legacy time zone name abbreviation), but found end of input",
+        ));
+    }
+    if let Some(negative) = input.sign() {
+        if input.rest.len() < 4 {
+            return Err(Error::new(
+                "expected at least four digits for time zone offset after sign, but found fewer than four bytes remaining",
+            ));
+        }
+        let hour = number(input, 2, -25, 25, "time zone offset hours").map_err(|e| e.context(
+            "failed to parse hours from time zone offset",
+        ))?;
+        let minute = number(input, 2, -59, 59, "time zone offset minutes").map_err(|e| e.context(
+            "failed to parse minutes from time zone offset",
+        ))?;
+        let seconds = hour * 3600 + minute * 60;
+        return Offset::from_seconds(if negative { -seconds } else { seconds });
+    }
+    // RFC 2822 obsolete zones. Single military letters except J and
+    // unrecognized abbreviations of at least three letters mean -0000.
+    let mut name = [0u8; 5];
+    let mut n = 0;
+    while n < name.len() {
+        let Some(b) = input.first() else {
+            break;
+        };
+        if b.is_ascii_whitespace() {
+            break;
+        }
+        if !b.is_ascii_alphabetic() {
+            return Err(Error::new(
+                "expected obsolete RFC 2822 time zone abbreviation, but did not recognize a valid abbreviation",
+            ));
+        }
+        name[n] = b.to_ascii_lowercase();
+        n += 1;
+        input.rest = &input.rest[1..];
+    }
+    let hours = match &name[..n] {
+        b"est" | b"cdt" => -5,
+        b"edt" => -4,
+        b"cst" | b"mdt" => -6,
+        b"mst" | b"pdt" => -7,
+        b"pst" => -8,
+        b"ut" => 0,
+        _ if n >= 3 || (n == 1 && name[0] != b'j') => 0,
+        _ => return Err(Error::new(
+            "expected obsolete RFC 2822 time zone abbreviation, but did not recognize a valid abbreviation",
+        )),
+    };
+    Offset::from_seconds(hours * 3600)
+}
+
+// Scan nested comments iteratively. A quoted pair consumes the next byte
+// literally, even when that byte is a parenthesis or another backslash.
+fn comment(input: &mut Input<'_>) -> Result<(), Error> {
+    let mut depth = 1u8;
+    let mut escaped = false;
+    while let Some((&b, tail)) = input.rest.split_first() {
+        input.rest = tail;
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'(' {
+            depth = depth.checked_add(1).ok_or_else(|| Error::new(
+                "found too many nested parenthesis in comment",
+            ))?;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Ok(());
+            }
+        }
+    }
+    Err(Error::new("found opening parenthesis in comment with no matching closing parenthesis"))
+}
+
+#[derive(Debug)]
+pub struct DateTimePrinter {
+    _private: (),
+}
+
+impl DateTimePrinter {
+    pub const fn new() -> Self {
+        Self { _private: () }
+    }
+
+    pub fn zoned_datetime_to_string(&self, zdt: &ZonedDateTime) -> Result<String, Error> {
+        let mut out = String::with_capacity(31);
+        self.print_zoned_datetime(zdt, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn timestamp_to_string(&self, ts: &Timestamp) -> Result<String, Error> {
+        let mut out = String::with_capacity(31);
+        self.print_timestamp(ts, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn timestamp_to_rfc9110_string(&self, ts: &Timestamp) -> Result<String, Error> {
+        let mut out = String::with_capacity(29);
+        self.print_timestamp_rfc9110(ts, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn print_zoned_datetime<W: Write>(&self, zdt: &ZonedDateTime, out: W) -> Result<(), Error> {
+        print(zdt.datetime(), Zone::Numeric(zdt.offset()), out)
+    }
+
+    pub fn print_timestamp<W: Write>(&self, ts: &Timestamp, out: W) -> Result<(), Error> {
+        print(Offset::UTC.to_datetime(*ts), Zone::Unknown, out)
+    }
+
+    pub fn print_timestamp_rfc9110<W: Write>(&self, ts: &Timestamp, out: W) -> Result<(), Error> {
+        print(Offset::UTC.to_datetime(*ts), Zone::Gmt, out)
+    }
+}
+
+enum Zone {
+    Unknown,
+    Numeric(Offset),
+    Gmt,
+}
+
+// Assemble the entire ASCII record on the stack to issue just one write,
+// including when a caller streams many dates to an unbuffered IO sink.
+fn print(dt: DateTime, zone: Zone, mut out: impl Write) -> Result<(), Error> {
+    if dt.year() < 0 {
+        return Err(Error::new(
+            "datetime has negative year, which cannot be formatted with RFC 2822",
+        ));
+    }
+    let mut bytes = *b"Sun, 00 Jan 0000 00:00:00 -0000";
+    let weekday = WEEKDAYS[dt.weekday().to_sunday_zero_offset() as usize];
+    let month = MONTHS[dt.month() as usize - 1];
+    bytes[..3].copy_from_slice(&weekday.as_bytes()[..3]);
+    pair(&mut bytes, 5, dt.day() as u8);
+    bytes[8..11].copy_from_slice(&month.as_bytes()[..3]);
+    pair(&mut bytes, 12, (dt.year() / 100) as u8);
+    pair(&mut bytes, 14, (dt.year() % 100) as u8);
+    pair(&mut bytes, 17, dt.hour() as u8);
+    pair(&mut bytes, 20, dt.minute() as u8);
+    pair(&mut bytes, 23, dt.second() as u8);
+    let len = match zone {
+        Zone::Gmt => {
+            bytes[26..29].copy_from_slice(b"GMT");
+            29
+        }
+        Zone::Unknown | Zone::Numeric(_) => {
+            if let Zone::Numeric(offset) = zone {
+                let (hour, minute) = offset.round_to_nearest_minute();
+                bytes[26] = if offset.is_negative() { b'-' } else { b'+' };
+                pair(&mut bytes, 27, hour);
+                pair(&mut bytes, 29, minute);
+            }
+            if dt.day() < 10 {
+                bytes.copy_within(6..31, 5);
+                30
+            } else {
+                31
+            }
+        }
+    };
+    out.write_str(std::str::from_utf8(&bytes[..len]).expect("ASCII"))
+}
+
+fn pair(bytes: &mut [u8], i: usize, n: u8) {
+    bytes[i] = b'0' + n / 10;
+    bytes[i + 1] = b'0' + n % 10;
+}
+
+#[cfg(test)]
+mod tests;

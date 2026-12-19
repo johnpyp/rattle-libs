@@ -1,0 +1,301 @@
+#![dialect(Rust)]
+
+//! xdg-desktop-portal GlobalShortcuts. Consent applies to the complete
+//! shortcut set and to one portal session. Never fall back to a native grab.
+
+use super::Binding;
+use crate::{Service, registration::{bus, timeout}};
+use rattle_dbus::{
+    Connection, EncodeBody, MatchRule, Message, ObjectPath, SubscriptionId, Value, VarDict,
+};
+use rune_core::Event;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PATH: &str = "/org/freedesktop/portal/desktop";
+const INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const SESSION: &str = "org.freedesktop.portal.Session";
+const BUS: &str = "org.freedesktop.DBus";
+const SESSION_ID: &str = "rune_shortcuts";
+
+struct Portal<'a> {
+    conn: Connection,
+    service: &'a Service,
+    sender: String,
+}
+
+impl<'a> Portal<'a> {
+    fn new(service: &'a Service, address: Option<&str>) -> Result<Self, String> {
+        let conn = bus(address)?;
+        let sender = conn
+            .unique_name()
+            .and_then(|id| id.strip_prefix(':'))
+            .ok_or("The bus did not assign a unique name.")?
+            .replace('.', "_");
+        Ok(Self {
+            conn,
+            service,
+            sender,
+        })
+    }
+
+    fn subscribe(&self, rule: MatchRule) -> Result<SubscriptionId, String> {
+        self.conn
+            .subscribe(rule, timeout())
+            .map_err(|e| e.to_string())
+    }
+
+    fn close(&self, owner: &str, path: &str, interface: &str) {
+        let _ = self
+            .conn
+            .call_noreply(Some(owner), path, Some(interface), "Close", &());
+        // On shutdown the socket may still have unread activation signals.
+        // A bounded round trip to the bus orders Close before disconnect
+        // without requiring a reply from the portal or its consent dialog.
+        let _ = self.conn.name_has_owner(owner, Duration::from_millis(100));
+    }
+
+    fn owner(&self) -> Result<String, String> {
+        self.conn
+            .call_with_options(
+                Some(BUS),
+                "/org/freedesktop/DBus",
+                Some(BUS),
+                "GetNameOwner",
+                &(PORTAL,),
+                timeout(),
+                Some(self.service.stop()),
+                false,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn request(
+        &self,
+        owner: Option<&str>,
+        method: &str,
+        args: &impl EncodeBody,
+    ) -> Result<(String, VarDict), String> {
+        // Subscribe before the method: a portal may return its Response
+        // signal before the caller has received the request handle.
+        let namespace = format!("{PATH}/request/{}",self.sender);
+        let responses = self.subscribe(
+            MatchRule::signal()
+                .interface(REQUEST)
+                .member("Response")
+                .path_namespace(&namespace),
+        )?;
+        let reply = self
+            .conn
+            .call_message_with_options(
+                Some(owner.unwrap_or(PORTAL)),
+                PATH,
+                Some(INTERFACE),
+                method,
+                args,
+                timeout(),
+                Some(self.service.stop()),
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+        let actual = self.owner()?;
+        if reply.header.sender.as_deref() != Some(actual.as_str())
+            || owner.is_some_and(|id| id != actual)
+        {
+            return Err("The desktop portal changed during registration.".into())
+        }
+        let path: ObjectPath = reply.decode_body().map_err(|e| e.to_string())?;
+        if !path.as_str().starts_with(&format!("{namespace}/")) {
+            return Err("The shortcut request belongs to another client.".into())
+        }
+        let result = self.response(responses, &actual, &path);
+        if result.is_err() {
+            self.close(&actual, &path, REQUEST);
+        }
+        self.conn.unsubscribe(responses);
+        Ok((actual, result?))
+    }
+
+    fn response(&self, id: SubscriptionId, owner: &str, path: &str) -> Result<VarDict, String> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("The shortcut request expired.")?;
+            let msg = self
+                .conn
+                .wait_signal(id, Some(remaining), Some(self.service.stop()))
+                .map_err(|e| e.to_string())?;
+            if msg.header.sender.as_deref() != Some(owner)
+                || msg.header.path.as_deref() != Some(path)
+            {
+                continue
+            }
+            let (status, fields): (u32, VarDict) = msg.decode_body().map_err(|e| e.to_string())?;
+            if status != 0 {
+                return Err("The desktop did not grant the shortcut request.".into())
+            }
+            return Ok(fields)
+        }
+    }
+
+    fn create(&self) -> Result<(String, ObjectPath), String> {
+        let mut options = VarDict::new();
+        options.insert("handle_token".into(), Value::from("rune_create"));
+        options.insert("session_handle_token".into(), Value::from(SESSION_ID));
+        let (owner, response) = self.request(None, "CreateSession", &(options,))?;
+        let value = response
+            .get("session_handle")
+            .ok_or("Missing shortcut session handle.")?;
+        let handle = value
+            .as_str()
+            .or_else(|| value.as_object_path().map(ObjectPath::as_str))
+            .ok_or("Invalid shortcut session handle.")?;
+        if handle != format!("{PATH}/session/{}/{SESSION_ID}",self.sender) {
+            return Err("The shortcut session belongs to another client.".into())
+        }
+        Ok((owner, ObjectPath::new(handle).map_err(|e| e.to_string())?))
+    }
+
+    fn bind(
+        &self,
+        owner: &str,
+        session: &ObjectPath,
+        entries: Vec<Binding>,
+        parent: String,
+    ) -> Result<(), String> {
+        let closed = self.subscribe(
+            MatchRule::signal()
+                .interface(SESSION)
+                .member("Closed")
+                .sender(owner)
+                .path(session.as_str()),
+        )?;
+        let changed = self.subscribe(
+            MatchRule::signal()
+                .sender(BUS)
+                .interface(BUS)
+                .member("NameOwnerChanged")
+                .arg(0, PORTAL),
+        )?;
+        let events = self.subscribe(
+            MatchRule::signal()
+                .sender(owner)
+                .interface(INTERFACE)
+                .path(PATH),
+        )?;
+        let mut options = VarDict::new();
+        options.insert("handle_token".into(), Value::from("rune_bind"));
+        let mut requested = BTreeSet::new();
+        let mut shortcuts = Vec::new();
+        for entry in entries {
+            requested.insert(entry.id.clone());
+            let mut data = VarDict::new();
+            data.insert(
+                "preferred_trigger".into(),
+                Value::from(entry.shortcut.portal_trigger()),
+            );
+            data.insert("description".into(), Value::from(entry.description));
+            shortcuts.push((entry.id, data));
+        }
+        let (_, response) = self.request(
+            Some(owner),
+            "BindShortcuts",
+            &(session, shortcuts, parent, options),
+        )?;
+        if !granted(&response, &requested) {
+            return Err("The desktop did not bind the complete shortcut set.".into())
+        }
+        // Signals emitted before consent must not trigger any command.
+        while self.conn.try_next_signal(events).is_some() {}
+        let mut held = BTreeSet::new();
+        self.service.ready();
+        loop {
+            if self.conn.try_next_signal(closed).is_some()
+                || self.conn.try_next_signal(changed).is_some()
+            {
+                return Err("The desktop closed the shortcut session.".into())
+            }
+            while let Some(event) = self.conn.try_next_signal(events) {
+                if event.header.sender.as_deref() != Some(owner) {
+                    continue
+                }
+                if event.header.member.as_deref() == Some("ShortcutsChanged") {
+                    let (handle, updated): (ObjectPath, Vec<(String, VarDict)>) = event
+                        .decode_body()
+                        .map_err(|e| e.to_string())?;
+                    if handle == *session {
+                        let names: BTreeSet<_> = updated.into_iter().map(|(id, _)| id).collect();
+                        if names != requested {
+                            return Err("The desktop changed the registered shortcut set.".into())
+                        }
+                    }
+                    continue
+                }
+                if let Some(id) = activation(event, session, &requested, &mut held)
+                    && !self.service.sender.post(Event::Shortcut(id))
+                {
+                    return Err("The shortcut window is closed or busy.".into())
+                }
+            }
+            if !self.service.wait(self.conn.as_fd())? {
+                return Ok(())
+            }
+            self.conn.pump_incoming().map_err(|e| e.to_string())?;
+        }
+    }
+}
+
+fn granted(fields: &VarDict, expected: &BTreeSet<String>) -> bool {
+    let Some((signature, entries)) = fields.get("shortcuts").and_then(Value::as_array) else {
+        return false
+    };
+    if signature.as_str() != "(sa{sv})" || entries.len() != expected.len() {
+        return false
+    }
+    let mut ids = BTreeSet::new();
+    for entry in entries {
+        let Some([Value::Str(id), _]) = entry.as_struct() else {
+            return false
+        };
+        if !expected.contains(id) || !ids.insert(id) {
+            return false
+        }
+    }
+    true
+}
+
+fn activation(
+    msg: Message,
+    session: &ObjectPath,
+    allowed: &BTreeSet<String>,
+    held: &mut BTreeSet<String>,
+) -> Option<String> {
+    let (handle, id, _, _): (ObjectPath, String, u64, VarDict) = msg.decode_body().ok()?;
+    if handle != *session || !allowed.contains(&id) {
+        return None
+    }
+    match msg.header.member.as_deref()? {
+        "Activated" if held.insert(id.clone()) => Some(id),
+        "Deactivated" => {
+            held.remove(&id);
+            None
+        }
+        _ => None,
+    }
+}
+
+pub fn listen(
+    service: &Service,
+    address: Option<&str>,
+    bindings: Vec<Binding>,
+    parent: String,
+) -> Result<(), String> {
+    let portal = Portal::new(service, address)?;
+    let (owner, session) = portal.create()?;
+    let result = portal.bind(&owner, &session, bindings, parent);
+    portal.close(&owner, &session, SESSION);
+    result
+}

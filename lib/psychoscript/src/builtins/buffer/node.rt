@@ -1,0 +1,312 @@
+#![dialect(Rust)]
+
+//! Node-compatible buffers use Uint8Array storage and inherit its methods.
+//! Only ArrayBuffer construction and slicing create aliases. allocUnsafe
+//! and allocUnsafeSlow deliberately initialize every guest byte to zero.
+
+mod number;
+mod operations;
+mod text;
+
+use super::{Kind, storage::{self, Data, View, data, view}, typed};
+use crate::builtins::{arg, describe, incompatible, index_value, methods, statics, unknown};
+use crate::error::{Fault, Result};
+use crate::object::Descriptor;
+use crate::value::Value;
+use crate::vm::Vm;
+use text::Encoding;
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    vm.register("Buffer", 2)?;
+    let constructor = vm.global("Buffer")?;
+    let prototype = vm.class_prototype("Buffer")?;
+    let parent = vm.global("Uint8Array")?;
+    let parent_prototype = vm.class_prototype("Uint8Array")?;
+    vm.record_mut(&constructor)?.prototype = parent;
+    vm.record_mut(&prototype)?.prototype = parent_prototype;
+    let tag = vm.registration_key("@@toStringTag")?;
+    vm.define(
+        &prototype,
+        &tag,
+        Descriptor {
+            value: Value::String(String::from("Uint8Array")),
+            configurable: true,
+            ..Descriptor::default()
+        },
+    )?;
+    statics(
+        vm,
+        "Buffer",
+        &[
+            ("of", 0),
+            ("copyBytesFrom", 3),
+            ("from", 3),
+            ("alloc", 3),
+            ("allocUnsafe", 1),
+            ("allocUnsafeSlow", 1),
+            ("byteLength", 2),
+            ("concat", 2),
+            ("isBuffer", 1),
+            ("isEncoding", 1),
+            ("compare", 2),
+        ],
+    )?;
+    vm.define(
+        &constructor,
+        "poolSize",
+        Descriptor::hidden(index_value(8192)),
+    )?;
+    methods(
+        vm,
+        "Buffer",
+        &[
+            ("toString", 3),
+            ("toJSON", 0),
+            ("slice", 2),
+            ("subarray", 2),
+            ("equals", 1),
+            ("compare", 5),
+            ("indexOf", 3),
+            ("lastIndexOf", 3),
+            ("includes", 3),
+            ("write", 4),
+            ("fill", 4),
+            ("copy", 4),
+        ],
+    )?;
+    number::install(vm)?;
+    methods(vm, "Buffer", &[("swap16", 2), ("swap32", 2), ("swap64", 2)])
+}
+
+fn fail<T>(vm: &mut Vm, kind: &str, code: &str, message: impl Into<String>) -> Result<T> {
+    let error = vm.error_value(kind, message.into())?;
+    vm.define(
+        &error,
+        "code",
+        Descriptor::data(Value::String(code.to_owned())),
+    )?;
+    Err(Fault::Throw(error))
+}
+
+fn bytes(vm: &Vm, value: &Value) -> Option<View> {
+    view(vm, value).filter(|v| v.kind.bytes()).cloned()
+}
+
+fn wrap(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value> {
+    storage::owned(vm, Kind::Buffer, bytes)
+}
+
+fn size(vm: &mut Vm, value: &Value) -> Result<usize> {
+    let n = vm.number(value)?;
+    if n.fract() != 0.0 || n < 0.0 || n > storage::MAX_BYTES as f64 {
+        let text = vm.string(value)?;
+        return fail(
+            vm,
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            format!("The argument 'size' is invalid. Received {text}"),
+        );
+    }
+    Ok(n as usize)
+}
+
+pub(super) fn call(vm: &mut Vm, method: &str, this: Value, args: &[Value]) -> Result<Value> {
+    let first = arg(args, 0);
+    let second = arg(args, 1);
+    match method {
+        "" | "from" => from(vm, args),
+        "of" => typed::values(vm, Kind::Buffer, args),
+        "alloc" | "allocUnsafe" | "allocUnsafeSlow" => {
+            let count = size(vm, first)?;
+            let result = storage::allocate(vm, Kind::Buffer, count)?;
+            if method == "alloc" && *second != Value::Undefined {
+                let target = bytes(vm, &result).ok_or_else(storage::invalid)?;
+                let encoding = if matches!(second, Value::String(_)) {
+                    arg(args, 2)
+                } else {
+                    &Value::Undefined
+                };
+                operations::fill(vm, &target, second, encoding, 0, count)?;
+            }
+            Ok(result)
+        }
+        "copyBytesFrom" => copy_bytes(vm, args),
+        "concat" => concat(vm, first, second),
+        "isBuffer" => Ok(Value::Bool(view(vm, first).is_some_and(|v| v.kind == Kind::Buffer))),
+        "isEncoding" => Ok(Value::Bool(Encoding::parse(first).is_some())),
+        "byteLength" => {
+            if let Some(source) = storage::view_bytes(vm, first)? {
+                return Ok(index_value(source.len()));
+            }
+            let enc = Encoding::parse(second).unwrap_or(Encoding::Utf8);
+            let text = vm.string(first)?;
+            vm.charge(1 + text.len() / 32)?;
+            Ok(index_value(enc.byte_length(&text)))
+        }
+        "compare" => {
+            let (Some(a), Some(b)) = (bytes(vm, first), bytes(vm, second)) else {
+                return Err(Fault::type_error("Buffer.compare expects two Buffers or Uint8Arrays."));
+            };
+            vm.charge(1 + a.size.min(b.size) / 64)?;
+            Ok(operations::compare(a.bytes(vm)?, b.bytes(vm)?))
+        }
+        _ => {
+            let op = method
+                .strip_prefix("prototype.")
+                .ok_or_else(|| unknown(method))?;
+            let Some(target) = bytes(vm, &this) else {
+                return Err(incompatible(vm, &format!("Buffer.{method}"), &this));
+            };
+            operations::call(vm, op, this, &target, args)
+        }
+    }
+}
+
+fn from(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let source = arg(args, 0);
+    let second = arg(args, 1);
+    if let Some(Data::Storage(storage)) = data(vm, source) {
+        let available = storage.0.len();
+        let start = typed::integer(vm, second)?;
+        if start < 0.0 || start > available as f64 {
+            return fail(
+                vm,
+                "RangeError",
+                "ERR_BUFFER_OUT_OF_BOUNDS",
+                "\"offset\" is outside of buffer bounds",
+            );
+        }
+        let offset = start as usize;
+        let length = match arg(args, 2) {
+            Value::Undefined => (available - offset) as f64,
+            value => typed::integer(vm, value)?,
+        };
+        if length < 0.0 || length > (available - offset) as f64 {
+            return fail(
+                vm,
+                "RangeError",
+                "ERR_BUFFER_OUT_OF_BOUNDS",
+                "\"length\" is outside of buffer bounds",
+            );
+        }
+        return View {
+            kind: Kind::Buffer,
+            buffer: source.clone(),
+            offset,
+            size: length as usize,
+        }
+        .create(vm);
+    }
+    if let Value::String(text) = source {
+        let encoding = Encoding::require(vm, second)?;
+        let bytes = encoding.bytes(vm, text)?;
+        return wrap(vm, bytes);
+    }
+    if vm.is_array(source) || vm.indexed_length(source).is_some() {
+        return typed::collect(vm, Kind::Buffer, source, None, 0, &[]);
+    }
+    if matches!(source, Value::Object(_)) {
+        let data = vm.get(source, "data")?;
+        if matches!(vm.get(source, "type")?, Value::String(t) if t == "Buffer")
+            && vm.is_array(&data)
+        {
+            return typed::collect(vm, Kind::Buffer, &data, None, 0, &[]);
+        }
+        if let Value::Number(n) = vm.get(source, "length")? {
+            // Array-like lengths use ToLength. Negative numbers and NaN
+            // count as zero, unlike an explicit Buffer.alloc size.
+            let length = n.trunc().max(0.0);
+            if length > storage::MAX_BYTES as f64 {
+                return Err(Fault::range("Invalid array length"));
+            }
+            storage::check_size(vm, length as usize)?;
+            let mut bytes = vec![0; length as usize];
+            vm.charge(bytes.len())?;
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                let value = vm.get(source, &i.to_string())?;
+                *byte = Kind::Buffer.encode(vm, &value)? as u8;
+            }
+            return wrap(vm, bytes);
+        }
+    }
+    let received = describe(vm, source);
+    fail(
+        vm,
+        "TypeError",
+        "ERR_INVALID_ARG_TYPE",
+        format!(
+        "The first argument must be of type string or an instance of Buffer, Uint8Array, or Array or an Array-like Object. Received {received}"
+    ),
+    )
+}
+
+fn copy_bytes(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let first = arg(args, 0);
+    let Some(source) = view(vm, first).filter(|v| v.kind.typed()).cloned() else {
+        let received = describe(vm, first);
+        return fail(
+            vm,
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            format!(
+            "The \"view\" argument must be an instance of TypedArray. Received {received}"
+        ),
+        );
+    };
+    if source.size == 0 {
+        return wrap(vm, Vec::new());
+    }
+    let max = 9_007_199_254_740_991;
+    let offset = match arg(args, 1) {
+        Value::Undefined => 0,
+        value => number::index(vm, value, "offset", 0, max)?,
+    };
+    if offset >= source.len() {
+        return wrap(vm, Vec::new());
+    }
+    let limit = source.len() - offset;
+    let length = match arg(args, 2) {
+        Value::Undefined => limit,
+        value => number::index(vm, value, "length", 0, max)?.min(limit),
+    };
+    let width = source.kind.size();
+    vm.charge(1 + length * width / 64)?;
+    let bytes = source.bytes(vm)?[offset * width..(offset + length) * width].to_vec();
+    wrap(vm, bytes)
+}
+
+fn concat(vm: &mut Vm, list: &Value, given: &Value) -> Result<Value> {
+    if !vm.is_array(list) {
+        return Err(Fault::type_error(format!(
+            "Buffer.concat expects an array of Buffers, received {}.", describe(vm, list)
+        )));
+    }
+    let items = vm.elements(list)?;
+    let mut parts = Vec::new();
+    let mut total = 0usize;
+    for item in items {
+        let Some(part) = bytes(vm, &item) else {
+            return Err(Fault::type_error(format!(
+                "Buffer.concat expects an array of Buffers, received {} in it.", describe(vm, &item)
+            )));
+        };
+        total = total.saturating_add(part.size);
+        parts.push(part);
+    }
+    if *given != Value::Undefined {
+        total = size(vm, given)?;
+    }
+    storage::check_size(vm, total)?;
+    vm.charge(1 + total / 64)?;
+    let mut joined = vec![0; total];
+    let mut offset = 0;
+    for part in parts {
+        if offset == total {
+            break;
+        }
+        let n = part.size.min(total - offset);
+        joined[offset..offset + n].copy_from_slice(&part.bytes(vm)?[..n]);
+        offset += n;
+    }
+    wrap(vm, joined)
+}

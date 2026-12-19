@@ -1,0 +1,279 @@
+#![dialect(Rust)]
+
+//! Optional input filters. Resolve programs once per command. A dedicated
+//! pump drains stderr while the searcher consumes stdout with backpressure.
+//! No text is interpreted as shell code.
+
+use rattle_process::{Builder, Cancel, Command, Exit, Stream};
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::thread;
+
+fn executable(path: &Path) -> io::Result<PathBuf> {
+    let md = path.metadata()?;
+    if !md.is_file() || md.permissions().mode() & 0o111 == 0 {
+        return Err(io::Error::from_raw_os_error(13))
+    }
+    if path.is_absolute() {
+        Ok(path.to_owned())
+    } else {
+        Ok(env::current_dir()?.join(path))
+    }
+}
+
+fn resolve(binary: &Path) -> io::Result<PathBuf> {
+    if binary.as_os_str().as_bytes().contains(&b'/') {
+        return executable(binary)
+    }
+    let paths = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    let mut failure = io::Error::from_raw_os_error(2);
+    for dir in env::split_paths(&paths) {
+        match executable(&dir.join(binary)) {
+            Ok(path) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => failure = e,
+            Err(_) => {}
+        }
+    }
+    Err(failure)
+}
+
+/// A missing hostname helper falls back to the platform hostname.
+pub fn hostname(binary: &Path) -> Option<String> {
+    let path = resolve(binary).ok()?;
+    let out = Command::builder_os(path)
+        .inherit_env()
+        .capture(&Cancel::new(), 64 * 1024)
+        .ok()?;
+    if !out.exit.success() {
+        return None
+    }
+    Some(String::from_utf8(out.stdout).ok()?.trim().to_owned())
+}
+
+struct Format {
+    extensions: &'static [&'static str],
+    magic: &'static [u8],
+    program: &'static str,
+    arguments: &'static [&'static str],
+}
+
+// The order and extension aliases follow grep-cli's decompressor list.
+const FORMATS: &[Format] = &[
+    Format {
+        extensions: &["gz", "tgz"],
+        magic: b"\x1f\x8b",
+        program: "gzip",
+        arguments: &["-d", "-c", "--"],
+    },
+    Format {
+        extensions: &["bz2", "tbz2"],
+        magic: b"BZh",
+        program: "bzip2",
+        arguments: &["-d", "-c", "--"],
+    },
+    Format {
+        extensions: &["xz", "txz"],
+        magic: b"\xfd7zXZ\0",
+        program: "xz",
+        arguments: &["-d", "-c", "--"],
+    },
+    Format {
+        extensions: &["lz4"],
+        magic: b"\x04\x22\x4d\x18",
+        program: "lz4",
+        arguments: &["-d", "-c", "--"],
+    },
+    Format {
+        extensions: &["lzma"],
+        magic: b"",
+        program: "xz",
+        arguments: &["--format=lzma", "-d", "-c", "--"],
+    },
+    Format {
+        extensions: &["br"],
+        magic: b"",
+        program: "brotli",
+        arguments: &["-d", "-c", "--"],
+    },
+    Format {
+        extensions: &["zst", "zstd"],
+        magic: b"\x28\xb5\x2f\xfd",
+        program: "zstd",
+        arguments: &["-q", "-d", "-c", "--"],
+    },
+    Format {
+        extensions: &["Z"],
+        magic: b"\x1f\x9d",
+        program: "uncompress",
+        arguments: &["-c", "--"],
+    },
+];
+
+pub struct Filters {
+    pre: Option<(PathBuf, io::Result<PathBuf>)>,
+    decoders: Vec<(&'static Format, PathBuf)>,
+}
+
+pub enum Source {
+    File,
+    Buffered(BufReader<File>),
+    Filter(Filter),
+}
+
+pub struct Filter {
+    command: Builder<'static>,
+    preprocessor: Option<String>,
+}
+
+impl Filters {
+    pub fn new(program: Option<&Path>, decompress: bool) -> Self {
+        let mut decoders = Vec::new();
+        if decompress {
+            for format in FORMATS {
+                if let Ok(binary) = resolve(Path::new(format.program)) {
+                    decoders.push((format, binary));
+                }
+            }
+        }
+        Self {
+            pre: program.map(|p| (p.to_owned(), resolve(p))),
+            decoders,
+        }
+    }
+
+    pub fn select(&self, path: &Path, allow_pre: bool) -> Result<Source, String> {
+        if allow_pre
+            && let Some((name, binary)) = &self.pre
+        {
+            let command = format!("'{name:?} {path:?}'");
+            let binary = binary.as_ref().map_err(
+                |e| format!("preprocessor command could not start: {command}: {e}"),
+            )?;
+            return Ok(Source::Filter(Filter {
+                command: Self::command(binary, &[], path).stdin_file(path),
+                preprocessor: Some(command),
+            }))
+        }
+        if self.decoders.is_empty() {
+            return Ok(Source::File)
+        }
+        let decompress = |format: &Format, bin: &Path| Source::Filter(Filter {
+            command: Self::command(bin, format.arguments, path),
+            preprocessor: None,
+        });
+        if let Some(ext) = path.extension().and_then(|name| name.to_str()) {
+            for (format, bin) in &self.decoders {
+                if format.extensions.contains(&ext) {
+                    return Ok(decompress(format, bin))
+                }
+            }
+        }
+        // Peek only at regular files. Reuse the bytes on a miss, which is
+        // the common case when searching a mixed tree with -z.
+        if !path.is_file() {
+            return Ok(Source::File)
+        }
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut raw = BufReader::new(file);
+        let header = raw.fill_buf().map_err(|e| e.to_string())?;
+        for (format, bin) in &self.decoders {
+            if !format.magic.is_empty() && header.starts_with(format.magic) {
+                return Ok(decompress(format, bin))
+            }
+        }
+        Ok(Source::Buffered(raw))
+    }
+
+    fn command(binary: &Path, args: &[&str], path: &Path) -> Builder<'static> {
+        Command::builder_os(binary)
+            .args(args)
+            .arg_os(path)
+            .inherit_env()
+            .timeout_ms(u64::MAX)
+    }
+}
+
+impl Filter {
+    /// Closing the read end first also unblocks a full pipe when a visitor
+    /// stops early, for example after the first match with -q.
+    pub fn read<T>(
+        self,
+        consume: impl FnOnce(io::PipeReader) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (rx, mut tx) = io::pipe().map_err(|e| e.to_string())?;
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        let handle = thread::Builder::new()
+            .spawn(move || {
+                let mut diagnostics = Vec::new();
+                let mut early = false;
+                let result = self.command.run(&stop, |stream, piece| {
+                    match stream {
+                        Stream::Stdout => {
+                            if let Err(e) = tx.write_all(piece) {
+                                early = e.kind() == io::ErrorKind::BrokenPipe;
+                                return Err(e.to_string())
+                            }
+                        }
+                        Stream::Stderr => {
+                            let take = piece.len().min(16_384 - diagnostics.len());
+                            diagnostics.extend_from_slice(&piece[..take]);
+                        }
+                    }
+                    Ok(())
+                });
+                if early {
+                    return Ok(())
+                }
+                let status = result.map_err(|error| match &self.preprocessor {
+                    Some(name) => format!("preprocessor command could not start: {name}: {error}"),
+                    None => error
+                })?;
+                if matches!(status,Exit::Code(0)|Exit::Cancelled) {
+                    return Ok(())
+                }
+                let detail = String::from_utf8_lossy(&diagnostics);
+                let reason = if detail.trim().is_empty() {
+                    String::from("<stderr is empty>")
+                } else {
+                    let rule = "-".repeat(79);
+                    format!("\n{rule}\n{}\n{rule}",detail.trim())
+                };
+                Err(match &self.preprocessor {
+                    Some(name) => format!("preprocessor command failed: {name}: {reason}"),
+                    None => reason,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let output = consume(rx);
+        cancel.cancel();
+        let completion = handle
+            .join()
+            .map_err(|_| String::from("input filter interrupted"))?;
+        let value = output?;
+        completion?;
+        Ok(value)
+    }
+}
+
+#[test]
+fn streams_preprocessor_output() {
+    let path = Path::new("/proc/self/cmdline");
+    let Source::Filter(filter) = Filters::new(Some(Path::new("/bin/cat")), false)
+        .select(path, true)
+        .unwrap()
+    else {
+        panic!("expected a filter")
+    };
+    let read = filter
+        .read(|mut rx| {
+            let mut out = Vec::new();
+            rx.read_to_end(&mut out).map_err(|e| e.to_string())?;
+            Ok(out)
+        })
+        .unwrap();
+    assert!(!read.is_empty());
+}

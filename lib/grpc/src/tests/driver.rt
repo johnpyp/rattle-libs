@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind, Read, Write};
+
+#[derive(Default)]
+struct Fragmented {
+    input: VecDeque<u8>,
+    output: Vec<u8>,
+    reads: usize,
+    writes: usize,
+    flushes: usize,
+    fail_writes: bool,
+    eof: bool,
+}
+
+impl Read for Fragmented {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        if self.eof {
+            return Ok(0);
+        }
+        if self.reads % 9 == 0 {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        if self.input.is_empty() || self.reads % 3 == 0 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let n = self.input.len().min(7).min(out.len());
+        for byte in &mut out[..n] {
+            *byte = self.input.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+impl Write for Fragmented {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        if self.fail_writes {
+            return Ok(0);
+        }
+        if self.writes % 7 == 0 {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        if self.writes % 5 == 0 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let n = data.len().min(3);
+        self.output.extend_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        if self.flushes % 2 == 1 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn partial_io_and_flush_retry_never_reorder_bytes() -> Result<()> {
+    let mut a = Fragmented::default();
+    let mut b = Fragmented::default();
+    let mut client = Driver::new(Connection::client());
+    let mut server = Driver::new(Connection::server());
+    let id = client.connection.open(&req())?;
+    let bytes: Vec<u8> = (0..1024).map(|x| x as u8).collect();
+    client.connection.send(id, bytes.clone())?;
+    client.connection.half_close(id)?;
+    let mut done = false;
+    let mut replies = Vec::new();
+    for _ in 0..10_000 {
+        match client.poll(&mut a).unwrap() {
+            Step::Event(Event::Message { data, .. }) => replies.push(data),
+            Step::Event(Event::Finished { status, .. }) => {
+                assert!(status.is_ok());
+                done = true;
+            }
+            _ => {}
+        }
+        b.input.extend(std::mem::take(&mut a.output));
+        match server.poll(&mut b).unwrap() {
+            Step::Event(Event::Message { id, data }) => server.connection.send(id, data)?,
+            Step::Event(Event::HalfClosed { id }) => server.connection.finish(id, Status::ok())?,
+            _ => {}
+        }
+        a.input.extend(std::mem::take(&mut b.output));
+        if done && !client.wants_write() && !server.wants_write() {
+            break;
+        }
+    }
+    assert!(done);
+    assert_eq!(replies, vec![bytes]);
+    assert!(a.flushes > 1 && b.flushes > 1);
+    assert!(!client.wants_write());
+    assert!(!server.wants_write());
+    Ok(())
+}
+
+#[test]
+fn write_failure_and_eof_report_each_interrupted_call() -> Result<()> {
+    for fail_writes in [true, false] {
+        let mut socket = Fragmented {
+            fail_writes,
+            eof: true,
+            ..Fragmented::default()
+        };
+        let mut driver = Driver::new(Connection::client());
+        let id = driver.connection.open(&req())?;
+        if fail_writes {
+            let DriveError::Transport(error) = driver.poll(&mut socket).unwrap_err() else {
+                panic!()
+            };
+            assert_eq!(error.kind(), ErrorKind::WriteZero);
+        } else {
+            assert_eq!(driver.poll(&mut socket).unwrap(), Step::Progress);
+        }
+        let Step::Event(Event::Finished { id: closed, status }) = driver.poll(&mut socket).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(closed, id);
+        assert_eq!(status.code, Code::Unavailable);
+        assert_eq!(driver.poll(&mut socket).unwrap(), Step::Closed);
+    }
+    Ok(())
+}

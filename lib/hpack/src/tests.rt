@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+use crate::{Decoder, Encoder, Error, Header, huffman, integer};
+
+mod rfc7541;
+mod limits;
+
+#[test]
+fn huffman_rfc_example_across_fragments() {
+    let plain = b"www.example.com";
+    let wire = [
+        0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+    ];
+    assert_eq!(huffman::encoded_len(plain), wire.len());
+    let mut out = Vec::new();
+    huffman::write(&mut out, plain);
+    assert_eq!(out, wire);
+    let mut reader = huffman::Reader::default();
+    out.clear();
+    for chunk in wire.chunks(1) {
+        reader.read(chunk, |b| out.push(b)).unwrap();
+    }
+    reader.finish().unwrap();
+    assert_eq!(out, plain);
+}
+
+#[test]
+fn encoder_indexes_and_reuses_fields() {
+    let mut encoder = Encoder::new(4096);
+    let headers = [Header::new(b":method", b"GET"), Header::new(b"x", b"y")];
+    assert_eq!(encoder.encode(&headers), [0x82, 0x40, 1, b'x', 1, b'y']);
+    assert_eq!(encoder.encode(&headers), [0x82, 0xbe]);
+}
+
+#[test]
+fn decoder_reuses_entries_across_split_blocks() {
+    let mut decoder = Decoder::new(4096, 128);
+    let headers = [Header::new(b":method", b"GET"), Header::new(b"x", b"y")];
+    for byte in [0x82, 0x40, 1, b'x', 1, b'y'] {
+        decoder.push(&[byte]).unwrap();
+    }
+    assert_eq!(decoder.finish().unwrap(), headers);
+    assert_eq!(decoder.decode(&[0x82, 0xbe]).unwrap(), headers);
+}
+
+#[test]
+fn huffman_all_symbols_and_padding_lengths() {
+    let alphabet: Vec<u8> = (0..=255).collect();
+    for end in 0..=alphabet.len() {
+        let input = &alphabet[..end];
+        let mut coded = Vec::new();
+        huffman::write(&mut coded, input);
+        assert_eq!(coded.len(), huffman::encoded_len(input));
+        let mut reader = huffman::Reader::default();
+        let mut decoded = Vec::new();
+        for chunk in coded.chunks(7) {
+            reader.read(chunk, |b| decoded.push(b)).unwrap();
+        }
+        reader.finish().unwrap();
+        assert_eq!(decoded, input);
+    }
+}
+
+#[test]
+fn integer_boundaries_and_overflow() {
+    for mask in [1u8, 3, 7, 15, 31, 63, 127, 255] {
+        let prefix = mask as usize;
+        for n in [prefix, prefix + 1, prefix + 127, prefix + 128, usize::MAX] {
+            let mut wire = Vec::new();
+            integer::write(&mut wire, !mask, mask, n);
+            assert_eq!(wire[0], 255);
+            let mut value = integer::Continuation::new(mask);
+            let mut decoded = None;
+            for &byte in &wire[1..] {
+                assert!(decoded.is_none());
+                decoded = value.push(byte).unwrap();
+            }
+            assert_eq!(decoded, Some(n));
+        }
+    }
+    for byte in [0x80, 0xff] {
+        let mut wire = vec![0xff];
+        wire.extend_from_slice(&[byte; 11]);
+        assert_eq!(Decoder::new(4096, 256).decode(&wire), Err(Error::IntegerOverflow));
+    }
+}
+
+#[test]
+fn malformed_strings_indices_and_truncation_are_fatal() {
+    let invalid: &[(&[u8], Error)] = &[
+        (&[0x80], Error::InvalidIndex),
+        (&[0xbe], Error::InvalidIndex),
+        (&[0x7e, 0], Error::InvalidIndex),
+        (&[0xff], Error::Truncated),
+        (&[0x3f, 0x80], Error::Truncated),
+        (&[0], Error::Truncated),
+        (&[0, 1, b'x'], Error::Truncated),
+        (&[0, 1, b'x', 2, b'y'], Error::Truncated),
+        (&[0x41, 0x82, 0xff], Error::Truncated),
+        (&[0x41, 0x81, 0xff], Error::InvalidHuffman),
+        (&[0x41, 0x81, 0x00], Error::InvalidHuffman),
+        (&[0x41, 0x84, 0xff, 0xff, 0xff, 0xff], Error::InvalidHuffman),
+        (&[0x40, 0x81, 0xff, 0], Error::InvalidHuffman),
+    ];
+    for &(wire, expected) in invalid {
+        let mut decoder = Decoder::new(4096, 0);
+        assert_eq!(decoder.decode(wire), Err(expected));
+        assert_eq!(decoder.push(&[0x82]), Err(expected));
+        assert_eq!(decoder.finish(), Err(expected));
+    }
+}
+
+#[test]
+fn sensitive_never_reuses_a_value_or_enters_the_table() {
+    let mut encoder = Encoder::new(4096);
+    let mut decoder = Decoder::new(4096, 1024);
+    let public = [Header::new(b"x", b"y")];
+    let marked = [
+        Header::sensitive(b"x", b"y"),
+        Header::sensitive(b":method", b"GET"),
+        Header::sensitive(b"z", b"w"),
+    ];
+    assert_eq!(decoder.decode(&encoder.encode(&public)).unwrap(), public);
+    encoder.set_huffman(false);
+    let wire = encoder.encode(&marked);
+    assert_eq!(wire, [0x1f, 47, 1, b'y', 0x12, 3, b'G', b'E', b'T', 0x10, 1, b'z', 1, b'w']);
+    let decoded = decoder.decode(&wire).unwrap();
+    assert_eq!(decoded, marked);
+    assert_eq!(encoder.encode(&decoded), wire);
+    assert_eq!(encoder.encode(&public), [0xbe]);
+    assert_eq!(decoder.decode(&[0xbe]).unwrap(), public);
+    assert_eq!(decoder.decode(&[0xbf]), Err(Error::InvalidIndex));
+    assert_eq!(format!("{:?}", marked[0]), format!("{:?}", Header::sensitive(b"x", b"other")));
+}
+
+#[test]
+fn empty_binary_and_duplicate_fields_survive_every_split() {
+    let data: Vec<u8> = (0..=255).collect();
+    let headers = [
+        Header::new(b"", b""),
+        Header::new(&data, &[b'a'; 350]),
+        Header::new(&data, &[b'a'; 350]),
+        Header::new(&data, &data),
+        Header::sensitive(b"x", &data),
+    ];
+    let mut out = vec![11, 22, 33];
+    Encoder::new(4096).encode_into(&mut out, &headers);
+    assert_eq!(&out[..3], &[11, 22, 33]);
+    for split in 3..=out.len() {
+        let mut decoder = Decoder::new(4096, 4096);
+        decoder.push(&out[3..split]).unwrap();
+        decoder.push(&[]).unwrap();
+        decoder.push(&out[split..]).unwrap();
+        assert_eq!(decoder.finish().unwrap(), headers);
+    }
+}

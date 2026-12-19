@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+
+//! One exchange on a negotiated HTTP/2 connection. Source reads and
+//! response callbacks are synchronous on the caller's thread.
+
+mod driver;
+mod inbox;
+
+use std::io::{ErrorKind, Read};
+use rattle_http1::Request as Message;
+use rattle_http2::{Error as H2Error, Headers};
+use crate::{Error, Response, Result, exchange::Budget, unavailable, url::Target};
+use driver::Progress;
+use inbox::Reply;
+pub(super) use driver::Shared;
+
+fn protocol(error: H2Error) -> Error {
+    match error {
+        H2Error::Closed | H2Error::Truncated | H2Error::Draining | H2Error::StreamClosed => unavailable(),
+        _ => format!("HTTP/2 exchange failed ({error}).").into(),
+    }
+}
+
+/// Build pseudo-headers from the validated target only. Never index a
+/// caller-supplied field or path, including custom provider credentials.
+pub(super) fn fields(request: &Message, target: &Target, length: Option<usize>) -> Headers {
+    let mut fields = Headers::new();
+    fields.append(":method", &request.method);
+    fields.append(":scheme", if target.secure { "https" } else { "http" });
+    fields.append(":authority", &target.authority);
+    fields.append_sensitive(":path", target.path.as_bytes());
+    for (name, value) in request.headers.fields() {
+        if name != "host" {
+            fields.append_sensitive(name, value.as_bytes());
+        }
+    }
+    if let Some(len) = length
+        && (len > 0 || matches!(request.method.as_str(), "POST" | "PUT" | "PATCH"))
+    {
+        fields.append("content-length", &len.to_string());
+    }
+    fields
+}
+
+struct Body<'a> {
+    reader: &'a mut dyn Read,
+    exact: bool,
+    remaining: usize,
+    data: Vec<u8>,
+    start: usize,
+    end: usize,
+    final_chunk: bool,
+}
+
+impl Body<'_> {
+    fn fill(&mut self, budget: &Budget) -> Result<()> {
+        if self.start != self.end || self.final_chunk {
+            return Ok(());
+        }
+        let wanted = if self.exact {
+            self.remaining
+        } else {
+            self.remaining.saturating_add(1)
+        };
+        let cap = wanted.min(self.data.len());
+        let n = loop {
+            budget.left()?;
+            match self.reader.read(&mut self.data[..cap]) {
+                Ok(n) if n <= cap && (n != 0 || !self.exact) => break n,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                _ => {
+                    budget.left()?;
+                    return Err("HTTP upload reader failed or ended early.".into());
+                }
+            }
+        };
+        self.remaining = self
+            .remaining
+            .checked_sub(n)
+            .ok_or("HTTP request body limit exceeded.")?;
+        self.start = 0;
+        self.end = n;
+        self.final_chunk = n == 0 || (self.exact && self.remaining == 0);
+        Ok(())
+    }
+}
+
+impl Shared {
+    pub(super) fn exchange(
+        &self,
+        fields: Headers,
+        reader: &mut dyn Read,
+        length: Option<usize>,
+        max_bytes: usize,
+        budget: &Budget,
+        mut receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+    ) -> Result<Response> {
+        let empty = length == Some(0);
+        let stream = self.open(&fields, empty, budget)?;
+        let mut sending = !empty;
+        let mut waiting = sending && fields.get("expect").is_some();
+        let mut body = Body {
+            reader,
+            exact: length.is_some(),
+            remaining: length.unwrap_or(max_bytes),
+            data: vec![0; if empty { 0 } else { 16 * 1024 }],
+            start: 0,
+            end: 0,
+            final_chunk: false,
+        };
+        let mut response = None;
+        loop {
+            let data = if sending && !waiting {
+                body.fill(budget)?;
+                Some((&body.data[body.start..body.end], body.final_chunk))
+            } else {
+                None
+            };
+            let reply = match stream.advance(data, budget)? {
+                Progress::Sent(n) => {
+                    body.start += n;
+                    sending = !body.final_chunk || body.start != body.end;
+                    continue;
+                }
+                Progress::Received(reply) => reply,
+            };
+            match reply {
+                Reply::Failed(error) => return Err(error),
+                Reply::Continue => waiting = false,
+                Reply::Head(head, end) => {
+                    // An early final response must leave a deferred upload
+                    // untouched. Drop resets any remaining local half-stream.
+                    sending = false;
+                    if !receive(&head, &[])? || end {
+                        return Ok(head);
+                    }
+                    response = Some(head);
+                }
+                Reply::Data(bytes, end) => {
+                    let head = response.as_ref().ok_or("Missing HTTP/2 response head.")?;
+                    if (!bytes.is_empty() && !receive(head, &bytes)?) || end {
+                        return Ok(response.unwrap());
+                    }
+                }
+                Reply::Trailers(trailers) => {
+                    let mut head = response.ok_or("Missing HTTP/2 response head.")?;
+                    head.trailers = trailers;
+                    return Ok(head);
+                }
+            }
+        }
+    }
+}

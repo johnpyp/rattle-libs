@@ -1,0 +1,418 @@
+#![dialect(Rust)]
+
+//! A rolling numeric label. Each label owns an independent set of springs.
+//! Keyed digit places, direction and entrance order follow Rune Kit (MIT).
+
+mod tokens;
+mod wheel;
+#[cfg(test)]
+mod tests;
+
+use crate::Kit;
+use rune_runtime::{Color, Cx, DisplayList, El, Point, Rect, TextLayout, TextStyle, text};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use tokens::{Kind, Magnitude};
+pub use wheel::Cascade;
+
+const MAX_BYTES: usize = 1024;
+const MAX_COLUMNS: usize = 256;
+
+/// Keep one state per label, including when a window holds several counters.
+/// Removal releases its retained glyphs alongside the rest of the view state.
+#[derive(Default)]
+pub struct RollingTextState{current:RefCell<Option<Rc<Strip>>>}
+
+impl RollingTextState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        self.current.borrow_mut().take();
+    }
+}
+
+// One scalar per strip axis. Use the analytic critically damped solution
+// instead of allocating Rune's general multi-lane track for every digit.
+#[derive(Clone, Copy)]
+struct Track {
+    from: f32,
+    target: f32,
+    speed: f32,
+    start: f64,
+    duration: f32,
+}
+
+impl Track {
+    fn new(value: f32) -> Self {
+        Self {
+            from: value,
+            target: value,
+            speed: 0.0,
+            start: 0.0,
+            duration: 0.0,
+        }
+    }
+
+    fn at(self, now: f64) -> (f32, f32) {
+        if self.is_settled(now) {
+            return (self.target, 0.0)
+        }
+        let t = (now - self.start).max(0.0) as f32;
+        let k = 10.0 / self.duration;
+        let decay = (-k * t).exp();
+        let d = self.from - self.target;
+        let change = self.speed + k * d;
+        (
+            self.target + (d + change * t) * decay,
+            (self.speed - k * change * t) * decay,
+        )
+    }
+
+    fn sample(self, now: f64) -> f32 {
+        self.at(now).0
+    }
+
+    fn is_settled(self, now: f64) -> bool {
+        self.duration == 0.0 || now - self.start >= f64::from(self.duration) * 1.4
+    }
+
+    fn retarget(self, target: f32, duration: f32, now: f64) -> Self {
+        if self.target == target {
+            return self
+        }
+        let (from, speed) = self.at(now);
+        Self {
+            from,
+            speed,
+            target,
+            start: now,
+            duration,
+        }
+    }
+}
+
+struct Column {
+    key: String,
+    x: Track,
+    content: TextLayout,
+    position: Option<Track>,
+    enters: Option<f64>,
+}
+
+struct Strip {
+    key: String,
+    text: String,
+    font: TextStyle,
+    numbers: Vec<Magnitude>,
+    faces: Rc<Vec<TextLayout>>,
+    columns: Vec<Column>,
+    leaving: Vec<(Point, TextLayout)>,
+    time: f64,
+    duration: f64,
+    reverse: bool,
+}
+
+fn roll(previous: Track, digit: u8, trend: i32, duration: f32, now: f64) -> Track {
+    if previous.target.round().rem_euclid(10.0) == f32::from(digit) {
+        return previous
+    }
+    // At most one unseen lap in a burst. Rebasing to the painted face
+    // keeps fine motion even after many millions of updates.
+    let (shown, velocity) = previous.at(now);
+    let shown = shown.rem_euclid(10.0);
+    let anchor = if trend < 0 {
+        shown.ceil()
+    } else {
+        shown.floor()
+    };
+    let mut target = wheel::roll_target(anchor as i64, i64::from(digit), trend) as f32;
+    if trend > 0 && target < shown {
+        target += 10.0;
+    }
+    if trend < 0 && target > shown {
+        target -= 10.0;
+    }
+    let limit = 36.0f32.max(18.0 / duration);
+    Track {
+        from: shown,
+        target,
+        speed: velocity.clamp(-limit, limit),
+        start: now,
+        duration,
+    }
+}
+
+impl Strip {
+    fn active(&self, now: f64) -> bool {
+        (!self.leaving.is_empty() && now < self.time + self.duration * 0.65)
+            || self.columns.iter().any(|c| c
+                .enters
+                .is_some_and(|start| now < start + self.duration * 0.65)
+                || !c.x.is_settled(now)
+                || c.position.is_some_and(|p| !p.is_settled(now)))
+    }
+
+    fn paint(
+        &self,
+        list: &mut DisplayList,
+        layout: &TextLayout,
+        origin: Point,
+        color: Color,
+        now: f64,
+    ) {
+        if layout.lines().len() != 1 || layout.text() != self.text {
+            list.text(origin, layout.clone(), color);
+            return
+        }
+        let h = layout.height().max(1.0);
+        let sign = if self.reverse { -1.0 } else { 1.0 };
+        let fade = (1.0 - (now - self.time) / (self.duration * 0.65)).clamp(0.0, 1.0) as f32;
+        if fade > 0.0 {
+            for (at, label) in &self.leaving {
+                list.text(
+                    Point::new(origin.x + at.x, origin.y + at.y),
+                    label.clone(),
+                    color.alpha(color.a * fade),
+                );
+            }
+        }
+        for column in &self.columns {
+            let x = origin.x + column.x.sample(now);
+            let amount = column.enters.map_or(
+                1.0,
+                |t| ((now - t) / (self.duration * 0.65)).clamp(0.0, 1.0) as f32,
+            );
+            if amount == 0.0 {
+                continue
+            }
+            let ink = color.alpha(color.a * amount);
+            if let Some(position) = column.position {
+                let face = position.sample(now);
+                let lower = face.floor() as i32;
+                let width = column.content.width().max(1.0);
+                list.push_clip(Rect::new(x, origin.y, width, h), 0.0);
+                for i in lower..=lower + 1 {
+                    let y = origin.y + sign * h * (i as f32 - face + (1.0 - amount).powi(2));
+                    if (y - origin.y).abs() >= h {
+                        continue
+                    }
+                    let digit = &self.faces[i.rem_euclid(10) as usize];
+                    list.text(
+                        Point::new(x + (width - digit.width()) * 0.5, y),
+                        digit.clone(),
+                        ink,
+                    );
+                }
+                list.pop_clip();
+            } else {
+                list.text(Point::new(x, origin.y), column.content.clone(), ink);
+            }
+        }
+    }
+}
+
+/// Roll the digits of short counters when their text changes. The native text
+/// always carries the final value for measurement and assistive technology.
+pub struct RollingText<'a> {
+    key: String,
+    state: &'a RollingTextState,
+    text: String,
+    font: Option<TextStyle>,
+    color: Option<Color>,
+    cascade: Cascade,
+    duration: f32,
+    stagger: Option<f32>,
+    reverse: bool,
+}
+
+impl<'a> RollingText<'a> {
+    pub fn new(
+        key: impl Into<String>,
+        state: &'a RollingTextState,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            state,
+            text: text.into(),
+            font: None,
+            color: None,
+            cascade: Cascade::Outward,
+            duration: 0.5,
+            stagger: None,
+            reverse: false,
+        }
+    }
+
+    pub fn font(mut self, font: TextStyle) -> Self {
+        self.font = Some(font);
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    pub fn duration(mut self, seconds: f32) -> Self {
+        if seconds.is_finite() {
+            self.duration = if seconds <= 0.0 {
+                0.0
+            } else {
+                seconds.clamp(0.01, 10.0)
+            };
+        }
+        self
+    }
+
+    pub fn stagger(mut self, seconds: f32) -> Self {
+        if seconds.is_finite() {
+            self.stagger = Some(seconds.max(0.0));
+        }
+        self
+    }
+
+    pub fn cascade(mut self, cascade: Cascade) -> Self {
+        self.cascade = cascade;
+        self
+    }
+
+    pub fn reverse(mut self, yes: bool) -> Self {
+        self.reverse = yes;
+        self
+    }
+
+    fn plan(&self, prior: Option<&Strip>, font: TextStyle, now: f64) -> Option<Strip> {
+        let tokens::Split { tokens, numbers } = tokens::split(&self.text);
+        if tokens.len() > MAX_COLUMNS || numbers.is_empty() {
+            return None
+        }
+        let mut old: HashMap<&str, &Column> = HashMap::new();
+        if let Some(previous) = prior {
+            for column in &previous.columns {
+                old.insert(&column.key, column);
+            }
+        }
+        let faces = prior.map(|p| p.faces.clone()).unwrap_or_else(|| Rc::new(
+            (0..10)
+                .map(|n| TextLayout::new(&n.to_string(), font, None))
+                .collect(),
+        ));
+        let layout = TextLayout::new(&self.text, font, None);
+        let kept = tokens
+            .iter()
+            .map(|token| old.contains_key(token.key.as_str()))
+            .collect::<Vec<_>>();
+        let rank = wheel::entry_ranks(&kept, self.cascade);
+        let delay = self.stagger.unwrap_or(0.045 * self.duration).min(
+            0.30 * self.duration / (rank.iter().max().copied().unwrap_or(0).max(1) as f32),
+        );
+        let trends: Vec<_> = numbers
+            .iter()
+            .enumerate()
+            .map(|(i, value)| prior
+                .and_then(|p| p.numbers.get(i))
+                .map_or(0, |n| n.trend(value)))
+            .collect();
+        let mut columns = Vec::with_capacity(tokens.len());
+        for (token, rank) in tokens.into_iter().zip(rank) {
+            let previous = old.remove(token.key.as_str());
+            let offset = layout.caret(token.at).x;
+            let x = previous.map_or_else(
+                || Track::new(offset),
+                |c| c.x.retarget(offset, self.duration, now),
+            );
+            let mut enters = previous.and_then(|c| c.enters);
+            if previous.is_none() && prior.is_some() {
+                let hold = if matches!(token.kind,Kind::Digit(_)|Kind::Group) {
+                    self.duration * 0.14
+                } else {
+                    0.0
+                };
+                enters = Some(now + f64::from(hold + rank.saturating_sub(1) as f32 * delay));
+            }
+            let (content, position) = if let Some(digit) = token.kind.digit() {
+                let trend = trends[token.number];
+                let position = previous.and_then(|c| c.position).map_or_else(
+                    || Track::new(f32::from(digit)),
+                    |p| roll(p, digit, trend, self.duration, now),
+                );
+                (faces[digit as usize].clone(), Some(position))
+            } else {
+                (
+                    previous.map_or_else(
+                        || TextLayout::new(&token.text, font, None),
+                        |c| c.content.clone(),
+                    ),
+                    None,
+                )
+            };
+            columns.push(Column {
+                key: token.key,
+                x,
+                content,
+                position,
+                enters,
+            });
+        }
+        let leaving = prior.map_or_else(
+            Vec::new,
+            |p| p
+                .columns
+                .iter()
+                .filter(|c| old.contains_key(c.key.as_str()))
+                .map(|c| (Point::new(c.x.sample(now), 0.0), c.content.clone()))
+                .collect(),
+        );
+        Some(Strip {
+            key: self.key.clone(),
+            text: self.text.clone(),
+            font,
+            numbers,
+            faces,
+            columns,
+            leaving,
+            time: now,
+            duration: f64::from(self.duration),
+            reverse: self.reverse,
+        })
+    }
+
+    pub fn build<S>(self, k: &Kit, cx: &mut Cx<S>) -> El<S> {
+        let font = self.font.unwrap_or(k.ty.ui_medium);
+        let node = text(&self.text)
+            .key(&self.key)
+            .role("status")
+            .label(&self.text)
+            .font(font)
+            .color(self.color.unwrap_or(k.c.text_base))
+            .wrap_text(false);
+        if self.text.len() > MAX_BYTES
+            || self.duration <= 0.0
+            || cx.reduced_motion()
+            || self.text.contains(['\n', '\r'])
+            || tokens::bidi(&self.text)
+        {
+            self.state.clear();
+            return node
+        }
+        let now = cx.time();
+        let mut stored = self.state.current.borrow_mut();
+        let previous = stored
+            .as_deref()
+            .filter(|p| p.font == font && p.key == self.key);
+        if previous.is_none_or(|p| p.text != self.text) {
+            *stored = self.plan(previous, font, now).map(Rc::new);
+        }
+        let Some(strip) = stored.as_ref().filter(|p| p.active(now)).cloned() else {
+            return node
+        };
+        cx.request_frame();
+        node.render_text(move |list, layout, origin, color| strip.paint(
+            list, layout, origin, color, now,
+        ))
+    }
+}

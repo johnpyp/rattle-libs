@@ -1,0 +1,500 @@
+#![dialect(Rust)]
+
+mod fixture;
+
+use super::*;
+use crate::{overrides::OverrideBuilder, types::TypesBuilder};
+use fixture::TempDir;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+fn tree(files: &[(&str, &str)]) -> TempDir {
+    let root = TempDir::new().unwrap();
+    for &(name, contents) in files {
+        let file = root.path().join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, contents).unwrap();
+    }
+    root
+}
+
+fn local(root: &Path) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .parents(false)
+        .git_global(false)
+        .sort_by_file_name(|a, b| a.cmp(b));
+    builder
+}
+
+fn files(builder: &WalkBuilder, root: &Path) -> Vec<PathBuf> {
+    builder
+        .build()
+        .map(|e| e.unwrap())
+        .filter(|e| e.is_file())
+        .map(|e| e.path().strip_prefix(root).unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn defaults_are_available_without_an_active_filter() {
+    let mut defs = TypeDefinitions::with_defaults();
+    assert!(defs.build().unwrap().is_empty());
+    let types = defs.select("all").build().unwrap();
+    assert_eq!(
+        types.matched("src/lib.rs", false).decision(),
+        Decision::Include
+    );
+    assert_eq!(types.definitions().len(), 231);
+}
+
+#[test]
+fn custom_types_preserve_selection_order_and_provenance() {
+    let mut defs = TypesBuilder::new();
+    defs.add_def("data:*.tsv")
+        .unwrap()
+        .add("data", "*.csv")
+        .unwrap();
+    defs.add_def("inputs:include:data")
+        .unwrap()
+        .add("private", "secret.*")
+        .unwrap();
+    let types = defs.select("inputs").negate("private").build().unwrap();
+    assert!(types.matched("db/records.csv", false).is_whitelist());
+    assert!(types.matched("secret.csv", true).is_none());
+    let hit = types.matched("db/secret.csv", false);
+    assert!(hit.is_ignore());
+    assert_eq!(
+        hit.inner().unwrap().file_type_def().unwrap().name(),
+        "private"
+    );
+    assert!(defs.select("missing").build().is_err());
+}
+
+#[test]
+fn short_builders_keep_the_failing_glob_or_file_type() {
+    let mut rules = RuleSet::new(".");
+    rules.add_line("*.log").unwrap();
+    let bad = "[z-a]";
+    assert!(matches!(rules.add_line(bad), Err(Error::Glob {glob: Some(pattern), ..}) if pattern == bad));
+    rules.add_line("!keep.log").unwrap();
+    assert_eq!(rules.matched("trace.log",false), Decision::Ignore);
+    assert_eq!(rules.matched("keep.log",false), Decision::Include);
+    assert_eq!(rules.matched("other",false), Decision::None);
+    assert_eq!(rules.matching_rule("keep.log",false).unwrap().line, 3);
+
+    assert!(matches!(Overrides::compile(".", &[], &[bad.into()], false), Err(Error::Glob {glob: Some(pattern), ..}) if pattern == bad));
+    assert!(matches!(Overrides::new(&[bad.into()]), Err(Error::Glob {glob: Some(pattern), ..}) if pattern == bad));
+    let invalid = Options {
+        globs: vec![bad.into()],
+        ..Options::default()
+    };
+    assert!(matches!(Walker::new(invalid), Err(Error::Glob {glob: Some(pattern), ..}) if pattern == bad));
+    let missing = Options {
+        type_changes: vec![TypeChange::Select("missing".into())],
+        ..Options::default()
+    };
+    assert!(matches!(Walker::new(missing), Err(Error::UnrecognizedFileType(name)) if name == "missing"));
+    let bad_def = Options {
+        type_changes: vec![TypeChange::Add("no-glob".into())],
+        ..Options::default()
+    };
+    assert!(matches!(Walker::new(bad_def), Err(Error::InvalidDefinition)));
+}
+
+#[test]
+fn corrupt_lines_preserve_valid_rules_and_original_locations() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join(".ignore");
+    fs::write(
+        &file,
+        b"\xef\xbb\xbf*.txt\r\n\xff\n[z-a]\n# hello\n!keep.txt\n",
+    )
+    .unwrap();
+    let (rules, errors) = Gitignore::new(&file);
+    let issue = errors.unwrap();
+    assert!(issue.is_partial());
+    let msg = issue.to_string();
+    assert!(msg.contains("line 2:") && msg.contains("line 3:"));
+    assert_eq!((rules.num_ignores(), rules.num_whitelists()), (1, 1));
+    assert!(rules.matched("sub/drop.txt", false).is_ignore());
+    let matched = rules.matched("sub/keep.txt", false);
+    let rule = matched.inner().unwrap();
+    assert!(matched.is_whitelist());
+    assert_eq!(rule.from(), Some(file.as_path()));
+    assert_eq!(rule.original(), "!keep.txt");
+    assert_eq!(rule.line, 5);
+}
+
+#[test]
+fn literal_markers_anchors_and_directory_rules() {
+    let mut builder = GitignoreBuilder::new("workspace");
+    builder
+        .add_str(None, "/top\ncache/\n\\#note\n\\!important\nend\\ \n")
+        .unwrap();
+    let git = builder.build().unwrap();
+    assert!(git.matched("workspace/top", false).is_ignore());
+    assert!(git.matched("workspace/sub/top", false).is_none());
+    assert!(git.matched("workspace/cache", false).is_none());
+    assert!(
+        git.matched_path_or_any_parents("workspace/sub/cache/data", false)
+            .is_ignore()
+    );
+    for name in ["#note", "!important", "end "] {
+        assert!(git.matched(name, false).is_ignore());
+    }
+    assert!(git.matched("end", false).is_none());
+}
+
+#[test]
+fn precedence_and_explicit_hidden_inclusions() {
+    let tmp = tree(&[
+        (".git/config", ""),
+        (".gitignore", "*.csv"),
+        (".ignore", "!public.csv\n*.txt\n"),
+        (".local", "!log.txt\n!private.csv\n"),
+        (".last", "private.csv\n"),
+        ("private.csv", ""),
+        ("public.csv", ""),
+        ("log.txt", ""),
+        (".hidden", ""),
+        ("work.log", ""),
+    ]);
+    let root = tmp.path();
+    let mut builder = local(root);
+    builder
+        .add_custom_ignore_filename(".local")
+        .add_custom_ignore_filename(".last");
+    assert_eq!(
+        files(&builder, root),
+        ["log.txt", "public.csv", "work.log"].map(PathBuf::from)
+    );
+    let mut direct = OverrideBuilder::new(root);
+    direct.add("private.csv").unwrap().add(".hidden").unwrap();
+    builder.overrides(direct.build().unwrap());
+    assert_eq!(
+        files(&builder, root),
+        [".hidden", "private.csv"].map(PathBuf::from)
+    );
+}
+
+#[test]
+fn worktree_uses_the_common_git_directory() {
+    let tmp = tree(&[
+        ("metadata/info/exclude", "*.log\n"),
+        ("metadata/worktrees/linked/commondir", "../..\n"),
+        ("linked/.git", "gitdir: ../metadata/worktrees/linked\n"),
+        ("linked/pass", ""),
+        ("linked/fail.log", ""),
+    ]);
+    let linked = tmp.path().join("linked");
+    assert_eq!(files(&local(&linked), &linked), ["pass"].map(PathBuf::from));
+}
+
+#[test]
+fn root_overrides_directory_filters_and_explicit_files_bypass_size_limit() {
+    let tmp = tree(&[
+        ("cache/readme", ""),
+        ("src/sub/note", ""),
+        ("src/large", "123"),
+        ("src/small", "x"),
+        ("README", ""),
+    ]);
+    let root = tmp.path();
+    let mut builder = local(root);
+    builder
+        .min_depth(Some(2))
+        .max_depth(Some(2))
+        .max_filesize(Some(1))
+        .filter_entry(|ent| ent.file_name() != OsStr::new("cache"));
+    assert_eq!(files(&builder, root), ["src/small"].map(PathBuf::from));
+    let mut explicit = local(&root.join("src/large"));
+    explicit.max_filesize(Some(1)).filter_entry(|_| false);
+    assert_eq!(files(&explicit, root), ["src/large"].map(PathBuf::from));
+}
+
+#[test]
+fn invalid_utf8_names_survive_matching_and_output() {
+    let tmp = tree(&[(".ignore", "*.tmp\n")]);
+    let root = tmp.path();
+    let keep = OsStr::from_bytes(b"ok-\xff.dat");
+    fs::write(root.join(keep), b"").unwrap();
+    fs::write(root.join(OsStr::from_bytes(b"ok-\xff.tmp")), b"").unwrap();
+    assert_eq!(files(&local(root), root), [PathBuf::from(keep)]);
+}
+
+#[test]
+fn symlinks_report_loops_but_suppress_ignored_missing_targets() {
+    let tmp = tree(&[(".ignore", "broken\n"), ("nested/file", "")]);
+    let root = tmp.path();
+    symlink("..", root.join("nested/back")).unwrap();
+    symlink("missing", root.join("broken")).unwrap();
+    symlink("nested/file", root.join("alias")).unwrap();
+    let mut builder = local(root);
+    assert_eq!(files(&builder, root), ["nested/file"].map(PathBuf::from));
+    let mut errors = Vec::new();
+    let mut aliases = Vec::new();
+    for item in builder.follow_links(true).build() {
+        match item {
+            Err(error) => errors.push(error),
+            Ok(entry) if entry.path_is_symlink() => aliases.push(entry.into_path()),
+            _ => {}
+        }
+    }
+    assert_eq!(aliases, [root.join("alias")]);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].depth(), Some(2));
+    assert!(errors[0].to_string().contains("loop"));
+}
+
+#[test]
+fn incremental_matches_share_a_snapshot_until_invalidated() {
+    let tmp = tree(&[
+        ("source/.ignore", "*.tmp\n"),
+        ("source/file.tmp", ""),
+        ("source/valid", ""),
+    ]);
+    let root = tmp.path();
+    let mut builder = local(root);
+    let mut matcher = builder.max_depth(Some(2)).build_matchers().pop().unwrap();
+    assert_eq!(
+        matcher.normalize(root.join("source/../source/file.tmp")),
+        Some(PathBuf::from("source/file.tmp"))
+    );
+    assert!(matcher.normalize(root.join("../outside")).is_none());
+    assert!(matcher.matched("source/file.tmp", false).is_ignore());
+    assert!(!matcher.matched("source/subdir", true).should_descend());
+    assert!(
+        !matcher
+            .matched("source/subdir/deep", false)
+            .is_within_depth()
+    );
+    fs::write(root.join("source/.ignore"), b"valid\n").unwrap();
+    assert!(matcher.matched("source/file.tmp", false).is_ignore());
+    matcher.clear_cache();
+    assert!(matcher.matched("source/file.tmp", false).is_none());
+    assert!(matcher.matched("source/valid", false).is_ignore());
+}
+
+#[test]
+fn diagnostics_name_the_winning_rule_and_keep_traversal_errors_separate() {
+    let tmp = tree(&[
+        (".ignore", "# comment\nskip\n"),
+        ("skip", ""),
+        ("pass", "ok"),
+        ("size", "too large"),
+    ]);
+    let root = tmp.path();
+    let skipped = Arc::new(Mutex::new(Vec::new()));
+    let sink = skipped.clone();
+    let walker = Walker::new(Options {
+        max_filesize: Some(3),
+        no_ignore_parent: true,
+        ..Options::default()
+    })
+    .unwrap()
+    .on_skip(move |p, reason| sink.lock().unwrap().push((p.to_owned(), reason.to_owned())));
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    walker.walk(
+        &[root.to_owned(), root.join("missing")],
+        |entry| {
+            found.push(entry.path);
+            true
+        },
+        |message, warning| {
+            assert!(!warning);
+            errors.push(message.to_owned());
+        },
+    );
+    assert_eq!(found, [root.join("pass")]);
+    assert_eq!(errors.len(), 1);
+    let skipped = skipped.lock().unwrap();
+    assert!(skipped.iter().any(|(path,reason)|*path==root.join("skip")&&reason.contains(".ignore:2 (skip)")));
+    assert!(
+        skipped
+            .iter()
+            .any(|(path, reason)| *path == root.join("size") && reason.contains("file size"))
+    );
+}
+
+#[test]
+fn directories_can_be_pruned_in_parallel() {
+    let tmp = tree(&[("prune/fail", ""), ("keep/ok", ""), ("root", "")]);
+    let count = AtomicUsize::new(0);
+    let mut builder = local(tmp.path());
+    let parallel = builder.threads(3).build_parallel();
+    parallel.run(|| {
+        Box::new(|item| {
+            let ent = item.unwrap();
+            if ent.file_name() == OsStr::new("prune") {
+                return WalkState::Skip;
+            }
+            assert_ne!(ent.file_name(), OsStr::new("fail"));
+            if ent.is_file() {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            WalkState::Continue
+        })
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    parallel.run(|| {
+        Box::new(|item| {
+            assert_eq!(item.unwrap().depth(), 0);
+            count.fetch_add(1, Ordering::Relaxed);
+            WalkState::Quit
+        })
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+}
+
+struct Count<'s>(&'s AtomicUsize);
+
+impl<'s> ParallelVisitorBuilder<'s> for Count<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(Count(self.0))
+    }
+}
+
+impl ParallelVisitor for Count<'_> {
+    fn visit(&mut self, item: Result<DirEntry, Error>) -> WalkState {
+        if item.unwrap().is_file() {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        WalkState::Continue
+    }
+}
+
+#[test]
+fn both_parallel_apis_drain_all_pending_work_once() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for directory in 0..16 {
+        let path = root.join(directory.to_string());
+        fs::create_dir(&path).unwrap();
+        for file in 0..16 {
+            fs::write(path.join(file.to_string()), b"x").unwrap();
+        }
+    }
+    let count = AtomicUsize::new(0);
+    local(root)
+        .threads(4)
+        .build_parallel()
+        .visit(&mut Count(&count));
+    assert_eq!(count.load(Ordering::Relaxed), 256);
+    let walker = Walker::new(Options::default()).unwrap();
+    walker.walk_parallel(
+        &[root.to_owned()],
+        4,
+        || {
+            |entry| {
+                assert_eq!(entry.depth, 2);
+                count.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        },
+        |_, _| panic!("no traversal error expected"),
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 512);
+}
+
+#[test]
+fn stdin_and_missing_roots() {
+    let count = AtomicUsize::new(0);
+    let mut builder = WalkBuilder::new("-");
+    builder.threads(2).max_depth(Some(2));
+    assert_eq!(builder.build().count(), 1);
+    builder.build_parallel().run(|| {
+        Box::new(|entry| {
+            assert!(entry.unwrap().is_stdin());
+            count.fetch_add(1, Ordering::Relaxed);
+            WalkState::Continue
+        })
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    let walker = Walker::new(Options::default()).unwrap();
+    let roots = vec![PathBuf::from("no such file")];
+    walker.walk_parallel(
+        &roots,
+        3,
+        || |_| panic!("unexpected file"),
+        |message, warning| {
+            assert!(!warning);
+            assert!(message.contains("no such file"));
+            count.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn directory_only_rules_never_shadow_a_lower_file_match() {
+    let mut builder = GitignoreBuilder::new("repo");
+    builder
+        .add_str(
+            None,
+            "*.tmp\nc/\nlog/\n.cache/\n/bin\n*.txt\n*.md\n!cache.tmp\ncache.tmp/\n",
+        )
+        .unwrap();
+    let rules = builder.build().unwrap();
+    assert_eq!(rules.num_ignores(), 8);
+    let file = rules.matched("repo/src/cache.tmp", false);
+    assert!(file.is_whitelist());
+    assert_eq!(file.inner().unwrap().line, 8);
+    let directory = rules.matched("repo/src/cache.tmp", true);
+    assert!(directory.is_ignore());
+    assert_eq!(directory.inner().unwrap().line, 9);
+}
+
+#[test]
+fn convenience_loader_tolerates_absent_files_but_builder_reports_io() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join(".gitignore");
+    let (matcher, error) = Gitignore::new(&path);
+    assert!(matcher.is_empty() && error.is_none());
+    let mut builder = GitignoreBuilder::new(tmp.path());
+    let error = builder.add(&path).unwrap();
+    assert!(error.is_io());
+    assert_eq!(error.path(), Some(path.as_path()));
+    assert_eq!(
+        error.into_io_error().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn relative_walks_report_the_requested_ignore_path_and_keep_valid_rules() {
+    let tmp = tree(&[
+        ("src/.ignore", "*.log\n[z-a]\n!keep.log\n"),
+        ("src/drop.log", ""),
+        ("src/keep.log", ""),
+    ]);
+    let walker = Walker::new(Options {
+        cwd: Some(tmp.path().to_owned()),
+        no_ignore_parent: true,
+        no_ignore_global: true,
+        ..Options::default()
+    })
+    .unwrap();
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    walker.walk(
+        &[PathBuf::from("src")],
+        |item| {
+            files.push(item.path);
+            true
+        },
+        |message, warning| {
+            assert!(warning);
+            warnings.push(message.to_owned());
+        },
+    );
+    assert_eq!(files,vec![PathBuf::from("src/keep.log")]);
+    assert_eq!(warnings.len(),1);
+    assert!(warnings[0].starts_with("src/.ignore: line 2:"));
+}

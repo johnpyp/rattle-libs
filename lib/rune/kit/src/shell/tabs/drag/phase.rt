@@ -1,0 +1,414 @@
+#![dialect(Rust)]
+
+//! Read-only phase queries and cancellation of a [`TabDragState`].
+
+use super::super::group::{GroupLane, Snapshot};
+use super::{
+    ActiveDrag, DropOntoDwell, DropState, Gesture, GroupDragActive, Lifted, PressTarget,
+    TabDragMode, TabDragPhase, TabDragState, TabGroupDragMode, TabGroupDragPhase,
+};
+
+impl TabDragState {
+    /// Where a single-tab gesture stands.
+    pub fn phase(&self) -> TabDragPhase {
+        match &self.gesture {
+            Gesture::Pressed {
+                target: PressTarget::Tab {
+                    index,
+                    pinned,
+                    tab_pitch,
+                    ..
+                },
+                ..
+            } => {
+                TabDragPhase::Pressed {
+                    index: *index,
+                    pinned: *pinned,
+                    tab_pitch: *tab_pitch,
+                }
+            }
+            Gesture::Dragging {
+                active: ActiveDrag::Tab { mode, .. },
+                ..
+            } => TabDragPhase::Dragging(*mode),
+            Gesture::Dropping {
+                drop: DropState::Tab { from, to },
+                ..
+            } => TabDragPhase::Dropping {
+                from: *from,
+                to: *to,
+            },
+            _ => TabDragPhase::Idle,
+        }
+    }
+    /// Where a tab-group gesture stands.
+    pub fn group_phase(&self) -> TabGroupDragPhase {
+        match &self.gesture {
+            Gesture::Pressed {
+                target: PressTarget::Group { id },
+                ..
+            } => TabGroupDragPhase::Pressed { id: id.clone() },
+            Gesture::Dragging {
+                active: ActiveDrag::Group(g),
+                ..
+            } => match g {
+                GroupDragActive::Reorder {
+                    id,
+                    from,
+                    to,
+                    delta,
+                    ..
+                } => TabGroupDragPhase::Dragging(TabGroupDragMode::Reorder {
+                    id: id.clone(),
+                    from: from.clone(),
+                    to: *to,
+                    delta: *delta,
+                }),
+                GroupDragActive::TearOut {
+                    id,
+                    from,
+                    offset,
+                    ..
+                } => TabGroupDragPhase::Dragging(TabGroupDragMode::TearOut {
+                    id: id.clone(),
+                    from: from.clone(),
+                    offset: *offset,
+                }),
+            },
+            Gesture::Dropping {
+                drop: DropState::Group { id, from, to },
+                ..
+            } => {
+                TabGroupDragPhase::Dropping {
+                    id: id.clone(),
+                    from: from.clone(),
+                    to: *to,
+                }
+            }
+            _ => TabGroupDragPhase::Idle,
+        }
+    }
+    /// The tab lifted by a single-tab drag (reordering or torn out), by its index.
+    pub fn dragging(&self) -> Option<usize> {
+        match &self.gesture {
+            Gesture::Dragging {
+                active: ActiveDrag::Tab {
+                    mode: TabDragMode::Reorder { from, .. } | TabDragMode::TearOut { from, .. },
+                    ..
+                },
+                ..
+            } => Some(*from),
+            _ => None,
+        }
+    }
+    /// The tab targeted for drop-onto during an active in-strip tab drag once hover dwell latches
+    /// on its middle band, by its index.
+    pub fn drop_onto_target(&self) -> Option<usize> {
+        match &self.gesture {
+            Gesture::Dragging {
+                active: ActiveDrag::Tab {
+                    mode: TabDragMode::Reorder { .. },
+                    ..
+                },
+                drop_onto: DropOntoDwell::Latched { target, .. },
+                ..
+            } => Some(*target),
+            _ => None,
+        }
+    }
+    /// The group lifted by a group drag (reordering or torn out), by its id.
+    pub fn dragging_group(&self) -> Option<&str> {
+        match &self.gesture {
+            Gesture::Dragging {
+                active: ActiveDrag::Group(
+                    GroupDragActive::Reorder { id, .. } | GroupDragActive::TearOut { id, .. },
+                ),
+                ..
+            } => Some(id.as_str()),
+            _ => None,
+        }
+    }
+    /// Whether a tab or group is torn out of the strip.
+    pub fn torn_out(&self) -> bool {
+        matches!(
+            self.gesture,
+            Gesture::Dragging {
+                active: ActiveDrag::Tab { mode: TabDragMode::TearOut { .. }, .. } | ActiveDrag::Group(GroupDragActive::TearOut { .. }),
+                ..
+            }
+        )
+    }
+    /// The id of the group currently torn out of the strip, if any.
+    pub fn torn_out_group(&self) -> Option<&str> {
+        match &self.gesture {
+            Gesture::Dragging {
+                active: ActiveDrag::Group(GroupDragActive::TearOut { id, .. }),
+                ..
+            } => Some(id.as_str()),
+            _ => None,
+        }
+    }
+    /// The tab under the pointer, by id.
+    pub fn hovered(&self) -> Option<&str> {
+        self.hovered.as_deref()
+    }
+    /// Drops a gesture in flight (a layout switch, a rename starting): the tab or group springs back.
+    pub fn cancel(&mut self) {
+        if !matches!(self.gesture, Gesture::Idle { .. }) {
+            self.gesture = Gesture::default();
+        }
+    }
+    /// The torn-out tab or group now shows in a window of its own that follows the pointer
+    /// (`on_tear_move` / `on_group_tear_move`): the strip stops drawing it until the gesture ends,
+    /// or until it docks back into the strip.
+    pub fn hand_off(&mut self) {
+        if let Gesture::Dragging {
+            active: ActiveDrag::Tab {
+                mode: TabDragMode::TearOut { .. },
+                ..
+            }
+            | ActiveDrag::Group(GroupDragActive::TearOut { .. }),
+            lifted,
+            ..
+        } = &mut self.gesture
+        {
+            lifted.handed_off = true;
+        }
+    }
+    /// Whether the torn-out tab or group shows in a window of its own ([`Self::hand_off`]).
+    pub fn handed_off(&self) -> bool {
+        matches!(self.gesture, Gesture::Dragging { lifted: Lifted { handed_off: true, .. }, .. })
+    }
+
+    /// Reconciles an in-flight gesture against a published strip snapshot (idempotent).
+    pub(in crate::shell::tabs) fn reconcile_snapshot(&mut self, snap: &Snapshot) -> bool {
+        let ids = &snap.ids;
+        let groups = &snap.groups;
+        let hidden = &snap.hidden;
+        let partitions = &snap.partitions;
+        let pinned_flags = &snap.pinned;
+        let clear_hover = self.hovered.as_ref().is_some_and(|id| !ids
+            .iter()
+            .enumerate()
+            .any(|(i, key)| key == id && !hidden[i]));
+        if clear_hover {
+            self.hovered = None;
+        }
+        let mut reset = false;
+        let changed = match &mut self.gesture {
+            Gesture::Idle { .. } => false,
+            Gesture::Pressed {
+                target: PressTarget::Tab {
+                    id,
+                    index,
+                    pinned,
+                    ..
+                },
+                ..
+            } => {
+                match ids
+                    .iter()
+                    .position(|tid| tid == id.as_str())
+                    .filter(|&i| !hidden.get(i).copied().unwrap_or(false))
+                {
+                    Some(live) => {
+                        let live_pinned = pinned_flags.get(live).copied().unwrap_or(*pinned);
+                        let moved = *index != live || *pinned != live_pinned;
+                        *index = live;
+                        *pinned = live_pinned;
+                        moved
+                    }
+                    None => {
+                        reset = true;
+                        true
+                    }
+                }
+            }
+            Gesture::Pressed {
+                target: PressTarget::Group { id },
+                ..
+            } => {
+                if !groups.iter().any(|g| g.id == id.as_str()) {
+                    reset = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            Gesture::Dragging {
+                active: ActiveDrag::Tab { id, mode },
+                drop_onto,
+                ..
+            } => {
+                match ids
+                    .iter()
+                    .position(|tid| tid == id.as_str())
+                    .filter(|&i| !hidden.get(i).copied().unwrap_or(false))
+                {
+                    None => {
+                        reset = true;
+                        true
+                    }
+                    Some(live) => {
+                        let (lo, hi) = partitions.get(live).copied().unwrap_or((0, ids.len()));
+                        let live_pinned = pinned_flags.get(live).copied().unwrap_or(false);
+                        let mut dirty = false;
+                        match mode {
+                            TabDragMode::Reorder {
+                                from,
+                                to,
+                                pinned,
+                                ..
+                            } => {
+                                let prev_from = *from;
+                                let clamped_to = if hi > lo {
+                                    (*to).clamp(lo, hi - 1)
+                                } else {
+                                    live
+                                };
+                                if *from != live || *to != clamped_to || *pinned != live_pinned {
+                                    *from = live;
+                                    *to = clamped_to;
+                                    *pinned = live_pinned;
+                                    dirty = true;
+                                }
+                                match drop_onto {
+                                    DropOntoDwell::Latched { target, target_id } => {
+                                        let valid = ids
+                                            .iter()
+                                            .position(|tid| tid == target_id.as_str())
+                                            .filter(|&ti| {
+                                                ti != live
+                                                    && !hidden[ti]
+                                                    && snap.allow[ti]
+                                                    && (lo..hi).contains(&ti)
+                                                    && pinned_flags.get(ti).copied()
+                                                        == Some(live_pinned)
+                                            });
+                                        if let Some(ti) = valid {
+                                            if *target != ti {
+                                                *target = ti;
+                                                dirty = true;
+                                            }
+                                        } else {
+                                            *drop_onto = DropOntoDwell::None;
+                                            dirty = true;
+                                        }
+                                    }
+                                    DropOntoDwell::Pending {
+                                        target,
+                                        target_id,
+                                        ..
+                                    } => {
+                                        if prev_from != live
+                                            || *target == live
+                                            || *target >= ids.len()
+                                            || ids[*target] != *target_id
+                                            || !snap.allow[*target]
+                                            || hidden.get(*target).copied().unwrap_or(true)
+                                            || !(lo..hi).contains(target)
+                                            || pinned_flags.get(*target).copied()
+                                                != Some(live_pinned)
+                                        {
+                                            *drop_onto = DropOntoDwell::None;
+                                            dirty = true;
+                                        }
+                                    }
+                                    DropOntoDwell::None => {}
+                                }
+                            }
+                            TabDragMode::TearOut { from, .. } => {
+                                if *from != live {
+                                    *from = live;
+                                    dirty = true;
+                                }
+                            }
+                        }
+                        dirty
+                    }
+                }
+            }
+            Gesture::Dragging {
+                active: ActiveDrag::Group(g),
+                ..
+            } => {
+                let gid = match g {
+                    GroupDragActive::Reorder { id, .. } | GroupDragActive::TearOut { id, .. } =>
+                        id.as_str(),
+                };
+                match groups.iter().find(|g| g.id == gid) {
+                    None => {
+                        reset = true;
+                        true
+                    }
+                    Some(lane) => g.reconcile(lane),
+                }
+            }
+            Gesture::Dropping { drop, .. } => {
+                let stale = match drop {
+                    DropState::Tab { from, to } => *from >= ids.len() || *to >= ids.len(),
+                    DropState::Group { id, .. } => !groups.iter().any(|g| g.id == id.as_str()),
+                };
+                if stale {
+                    reset = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if reset {
+            self.gesture = Gesture::default();
+        }
+        changed || clear_hover
+    }
+}
+
+impl GroupDragActive {
+    fn reconcile(&mut self, lane: &GroupLane) -> bool {
+        let mut dirty = false;
+        if let Self::Reorder {
+            to_unit,
+            from_group,
+            to,
+            to_group,
+            ..
+        } = self
+        {
+            let bounded = (*to_unit).clamp(lane.lo_unit, lane.hi_unit - 1);
+            let (index, group) = lane.destination(bounded);
+            if *to_unit != bounded
+                || *from_group != lane.group_index
+                || *to != index
+                || *to_group != group
+            {
+                *to_unit = bounded;
+                *from_group = lane.group_index;
+                *to = index;
+                *to_group = group;
+                dirty = true;
+            }
+        }
+        let (unit, range, span) = match self {
+            Self::Reorder {
+                from_unit,
+                from,
+                drag_span,
+                ..
+            }
+            | Self::TearOut {
+                from_unit,
+                from,
+                drag_span,
+                ..
+            } => (from_unit, from, drag_span),
+        };
+        if *unit != lane.unit_index || *range != lane.range || *span != lane.drag_span {
+            *unit = lane.unit_index;
+            *range = lane.range.clone();
+            *span = lane.drag_span;
+            dirty = true;
+        }
+        dirty
+    }
+}

@@ -1,0 +1,476 @@
+#![dialect(Rust)]
+
+//! Checked wire primitives. The reader borrows bytes and keeps exact field ranges
+//! so a relay can forward new fields without interpreting their payloads.
+
+use crate::{Error, ErrorKind, Limits, Result};
+
+pub const MAX_FIELD_NUMBER: u32 = (1 << 29) - 1;
+
+pub(crate) fn check_number(number: u32) -> Result<()> {
+    if number == 0 || number > MAX_FIELD_NUMBER {
+        Err(Error::new(
+            ErrorKind::InvalidTag,
+            "Field number must be in 1..=536870911.",
+        )
+        .tag(number))
+    } else {
+        Ok(())
+    }
+}
+
+pub const fn zigzag32(value: i32) -> u32 {
+    ((value << 1) ^ (value >> 31)) as u32
+}
+pub const fn zigzag64(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+pub const fn unzigzag32(value: u32) -> i32 {
+    (value >> 1) as i32 ^ -((value & 1) as i32)
+}
+pub const fn unzigzag64(value: u64) -> i64 {
+    (value >> 1) as i64 ^ -((value & 1) as i64)
+}
+
+pub const fn varint_len(value: u64) -> usize {
+    ((64 - (value | 1).leading_zeros() + 6) / 7) as usize
+}
+
+pub fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 128 {
+        out.push(value as u8 | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// Decode the first varint and report the number of bytes consumed.
+pub fn decode_varint(input: &[u8]) -> Result<(u64, usize)> {
+    let mut pos = 0;
+    let value = varint(input, &mut pos, 0)?;
+    Ok((value, pos))
+}
+
+pub(crate) fn varint(input: &[u8], pos: &mut usize, base: usize) -> Result<u64> {
+    let mut value = 0u64;
+    for shift in (0..=63).step_by(7) {
+        let Some(&byte) = input.get(*pos) else {
+            return Err(Error::new(ErrorKind::Truncated, "Truncated varint.").at(base + *pos));
+        };
+        if shift == 63 && byte > 1 {
+            return Err(Error::new(ErrorKind::Overflow, "Varint exceeds 64 bits.").at(base + *pos));
+        }
+        *pos += 1;
+        value |= ((byte & 127) as u64) << shift;
+        if byte < 128 {
+            return Ok(value);
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) fn take<'a>(input: &'a [u8], pos: &mut usize, n: usize, base: usize) -> Result<&'a [u8]> {
+    if n > input.len() - *pos {
+        return Err(Error::new(ErrorKind::Truncated, "Truncated field payload.").at(base + *pos));
+    }
+    let start = *pos;
+    *pos += n;
+    Ok(&input[start..*pos])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WireType {
+    Varint = 0,
+    Fixed64 = 1,
+    LengthDelimited = 2,
+    StartGroup = 3,
+    EndGroup = 4,
+    Fixed32 = 5,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value<'a> {
+    Varint(u64),
+    Fixed64(u64),
+    Bytes(&'a [u8]),
+    Group(&'a [u8]),
+    Fixed32(u32),
+}
+
+impl Value<'_> {
+    pub fn wire_type(self) -> WireType {
+        match self {
+            Self::Varint(_) => WireType::Varint,
+            Self::Fixed64(_) => WireType::Fixed64,
+            Self::Bytes(_) => WireType::LengthDelimited,
+            Self::Group(_) => WireType::StartGroup,
+            Self::Fixed32(_) => WireType::Fixed32,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Field<'a> {
+    pub number: u32,
+    pub value: Value<'a>,
+    pub offset: usize,
+    pub payload_offset: usize,
+    raw: &'a [u8],
+}
+
+impl<'a> Field<'a> {
+    pub fn raw(&self) -> &'a [u8] {
+        self.raw
+    }
+    pub fn wire_type(&self) -> WireType {
+        self.value.wire_type()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Budget {
+    pub limits: Limits,
+    remaining: usize,
+}
+
+impl Budget {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            remaining: limits.max_fields,
+        }
+    }
+    pub fn count(&mut self) -> Result<()> {
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "Field or packed element count exceeds the limit.",
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn field<'a>(
+        &mut self,
+        input: &'a [u8],
+        pos: &mut usize,
+        base: usize,
+        depth: usize,
+    ) -> Result<Option<Field<'a>>> {
+        self.read(input, pos, base, depth, None)
+    }
+
+    fn read<'a>(
+        &mut self,
+        input: &'a [u8],
+        pos: &mut usize,
+        base: usize,
+        depth: usize,
+        end: Option<u32>,
+    ) -> Result<Option<Field<'a>>> {
+        let start = *pos;
+        let offset = base + start;
+        if start == input.len() {
+            if let Some(id) = end {
+                return Err(Error::new(ErrorKind::InvalidGroup, "Unterminated group.")
+                    .at(offset)
+                    .tag(id));
+            }
+            return Ok(None);
+        }
+        let key = varint(input, pos, base)?;
+        if key > u32::MAX as u64 {
+            return Err(Error::new(ErrorKind::InvalidTag, "Field key exceeds 32 bits.").at(offset));
+        }
+        let number = (key >> 3) as u32;
+        check_number(number).map_err(|e| e.at(offset))?;
+        if key & 7 == 4 {
+            return if end == Some(number) {
+                Ok(None)
+            } else {
+                Err(
+                    Error::new(ErrorKind::InvalidGroup, "Unmatched end-group tag.")
+                        .at(offset)
+                        .tag(number),
+                )
+            };
+        }
+        let annotate = |e: Error| e.tag(number).at(offset);
+        self.count().map_err(annotate)?;
+        let mut payload_offset = base + *pos;
+        let value = match key & 7 {
+            0 => Value::Varint(varint(input, pos, base).map_err(annotate)?),
+            1 => Value::Fixed64(u64::from_le_bytes(
+                take(input, pos, 8, base)
+                    .map_err(annotate)?
+                    .try_into()
+                    .unwrap(),
+            )),
+            2 => {
+                let n = varint(input, pos, base).map_err(annotate)?;
+                if n > i32::MAX as u64 {
+                    return Err(annotate(Error::new(
+                        ErrorKind::Overflow,
+                        "Length exceeds 2 GiB minus one byte.",
+                    )));
+                }
+                payload_offset = base + *pos;
+                Value::Bytes(take(input, pos, n as usize, base).map_err(annotate)?)
+            }
+            3 => {
+                self.limits.depth(depth + 1).map_err(annotate)?;
+                let body = *pos;
+                let limit = loop {
+                    let at = *pos;
+                    if self
+                        .read(input, pos, base, depth + 1, Some(number))?
+                        .is_none()
+                    {
+                        break at;
+                    }
+                };
+                Value::Group(&input[body..limit])
+            }
+            5 => Value::Fixed32(u32::from_le_bytes(
+                take(input, pos, 4, base)
+                    .map_err(annotate)?
+                    .try_into()
+                    .unwrap(),
+            )),
+            _ => {
+                return Err(annotate(Error::new(
+                    ErrorKind::WireType,
+                    "Unknown wire type.",
+                )));
+            }
+        };
+        Ok(Some(Field {
+            number,
+            value,
+            offset,
+            payload_offset,
+            raw: &input[start..*pos],
+        }))
+    }
+}
+
+pub struct Reader<'a> {
+    input: &'a [u8],
+    pos: usize,
+    budget: Budget,
+    failed: bool,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(input: &'a [u8]) -> Result<Self> {
+        Self::with_limits(input, Limits::default())
+    }
+    pub fn with_limits(input: &'a [u8], limits: Limits) -> Result<Self> {
+        limits.bytes(input.len())?;
+        Ok(Self {
+            input,
+            pos: 0,
+            budget: Budget::new(limits),
+            failed: false,
+        })
+    }
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+}
+
+impl<'a> Iterator for Reader<'a> {
+    type Item = Result<Field<'a>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let result = self.budget.field(self.input, &mut self.pos, 0, 0);
+        self.failed = result.is_err();
+        result.transpose()
+    }
+}
+
+/// A checked builder for arbitrary wire records. Fields retain insertion order.
+pub struct Writer {
+    out: Vec<u8>,
+    start: usize,
+    budget: Budget,
+}
+
+impl Default for Writer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Writer {
+    pub fn new() -> Self {
+        Self::with_limits(Limits::default())
+    }
+    pub fn with_limits(limits: Limits) -> Self {
+        Self::with_buffer(limits, Vec::new())
+    }
+    pub(crate) fn with_buffer(limits: Limits, out: Vec<u8>) -> Self {
+        Self {
+            start: out.len(),
+            out,
+            budget: Budget::new(limits),
+        }
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.out
+    }
+    pub fn finish(self) -> Vec<u8> {
+        self.out
+    }
+
+    fn space(&self, n: usize) -> Result<()> {
+        self.budget
+            .limits
+            .bytes((self.out.len() - self.start).saturating_add(n))
+    }
+
+    fn key(&mut self, id: Option<u32>, ty: WireType, extra: usize) -> Result<()> {
+        let key = if let Some(number) = id {
+            check_number(number)?;
+            ((number as u64) << 3) | ty as u64
+        } else {
+            0
+        };
+        self.space(extra.saturating_add(if key == 0 { 0 } else { varint_len(key) }))?;
+        self.budget.count()?;
+        if key != 0 {
+            encode_varint(key, &mut self.out)
+        }
+        Ok(())
+    }
+
+    pub(crate) fn integer(&mut self, id: Option<u32>, value: u64) -> Result<()> {
+        self.key(id, WireType::Varint, varint_len(value))?;
+        encode_varint(value, &mut self.out);
+        Ok(())
+    }
+
+    pub(crate) fn word32(&mut self, id: Option<u32>, value: u32) -> Result<()> {
+        self.key(id, WireType::Fixed32, 4)?;
+        self.out.extend_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    pub(crate) fn word64(&mut self, id: Option<u32>, value: u64) -> Result<()> {
+        self.key(id, WireType::Fixed64, 8)?;
+        self.out.extend_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    pub fn varint(&mut self, number: u32, value: u64) -> Result<()> {
+        self.integer(Some(number), value)
+    }
+    pub fn sint32(&mut self, number: u32, value: i32) -> Result<()> {
+        self.varint(number, zigzag32(value) as u64)
+    }
+    pub fn sint64(&mut self, number: u32, value: i64) -> Result<()> {
+        self.varint(number, zigzag64(value))
+    }
+    pub fn fixed32(&mut self, number: u32, value: u32) -> Result<()> {
+        self.word32(Some(number), value)
+    }
+    pub fn fixed64(&mut self, number: u32, value: u64) -> Result<()> {
+        self.word64(Some(number), value)
+    }
+    pub fn float(&mut self, number: u32, value: f32) -> Result<()> {
+        self.fixed32(number, value.to_bits())
+    }
+    pub fn double(&mut self, number: u32, value: f64) -> Result<()> {
+        self.fixed64(number, value.to_bits())
+    }
+    pub fn string(&mut self, number: u32, text: &str) -> Result<()> {
+        self.bytes(number, text.as_bytes())
+    }
+
+    pub fn bytes(&mut self, number: u32, bytes: &[u8]) -> Result<()> {
+        let n = bytes.len();
+        self.key(
+            Some(number),
+            WireType::LengthDelimited,
+            n.saturating_add(varint_len(n as u64)),
+        )?;
+        encode_varint(n as u64, &mut self.out);
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Emit one wire value with a canonical key and length.
+    pub fn write(&mut self, number: u32, value: Value<'_>) -> Result<()> {
+        match value {
+            Value::Varint(n) => self.varint(number, n),
+            Value::Fixed32(n) => self.fixed32(number, n),
+            Value::Fixed64(n) => self.fixed64(number, n),
+            Value::Bytes(bytes) => self.bytes(number, bytes),
+            Value::Group(body) => self.group(number, body),
+        }
+    }
+
+    /// Encode a deprecated group for compatibility with existing wire data.
+    pub fn group(&mut self, number: u32, body: &[u8]) -> Result<()> {
+        check_number(number)?;
+        self.budget.limits.depth(1)?;
+        let id = (number as u64) << 3;
+        self.space(body.len().saturating_add(2 * varint_len(id)))?;
+        let mut trial = self.budget.clone();
+        trial.count()?;
+        let mut pos = 0;
+        while trial.field(body, &mut pos, 0, 1)?.is_some() {}
+        self.budget = trial;
+        encode_varint(id | 3, &mut self.out);
+        self.out.extend_from_slice(body);
+        encode_varint(id | 4, &mut self.out);
+        Ok(())
+    }
+
+    /// Copy a sequence of complete fields after validating their boundaries and budget.
+    pub fn append_raw(&mut self, raw: &[u8]) -> Result<()> {
+        self.preserve(raw, 0)
+    }
+
+    pub(crate) fn preserve(&mut self, raw: &[u8], depth: usize) -> Result<()> {
+        self.space(raw.len())?;
+        let mut trial = self.budget.clone();
+        let mut pos = 0;
+        while trial.field(raw, &mut pos, 0, depth)?.is_some() {}
+        self.budget = trial;
+        self.out.extend_from_slice(raw);
+        Ok(())
+    }
+
+    /// Reserve one byte for the length. Short messages never need a move.
+    pub(crate) fn open(&mut self, id: u32) -> Result<usize> {
+        self.key(Some(id), WireType::LengthDelimited, 1)?;
+        self.out.push(0);
+        Ok(self.out.len() - 1)
+    }
+
+    pub(crate) fn close(&mut self, at: usize) -> Result<()> {
+        let start = at + 1;
+        let end = self.out.len();
+        let mut length = end - start;
+        let extra = varint_len(length as u64) - 1;
+        if extra > 0 {
+            // A stream prefix precedes the message and does not consume its byte budget.
+            if at >= self.start {
+                self.space(extra)?
+            }
+            self.out.resize(end + extra, 0);
+            self.out.copy_within(start..end, start + extra);
+        }
+        for i in 0..extra {
+            self.out[at + i] = length as u8 | 128;
+            length >>= 7;
+        }
+        self.out[at + extra] = length as u8;
+        Ok(())
+    }
+}

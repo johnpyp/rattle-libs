@@ -1,0 +1,204 @@
+#![dialect(Rust)]
+
+//! Exercise both sides of the upload protocol, including what the receiving
+//! decoder sees when a client runs out of bytes or hits a local limit.
+
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use crate::loopback::{limits, loopback};
+use crate::{Connection, Error, Limits, Request, codec};
+
+fn upload() -> Request {
+    Request::new("PUT", "/upload").with_header("Expect", "100-continue")
+}
+
+#[test]
+fn exact_prefix_can_span_buffers_and_leave_the_next_record_unread() {
+    loopback(limits(), |address| {
+        let mut client = Connection::connect(address, limits()).unwrap();
+        let bytes = vec![255; 16390];
+        let mut source = bytes.as_slice();
+        let reply = client.upload(upload(), &mut source, Some(16389)).unwrap();
+        assert_eq!(reply.headers.get("X-Framing"), Some("16389"));
+        assert_eq!(reply.body.as_slice(), &bytes[..16389]);
+        let empty = client.upload(upload(), &mut source, Some(0)).unwrap();
+        assert_eq!(empty.headers.get("X-Framing"), Some("0"));
+        assert!(empty.body.is_empty());
+        assert_eq!(source, &[255]);
+        assert!(client.reusable());
+    });
+}
+
+/// Interrupt every other call and supply one byte per successful read.
+struct Reader {
+    bytes: &'static [u8],
+    interrupt: bool,
+    fail_at_end: bool,
+}
+
+fn reader() -> Reader {
+    Reader {
+        bytes: b"\0\xffZ",
+        interrupt: false,
+        fail_at_end: false,
+    }
+}
+
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.interrupt = !self.interrupt;
+        if self.interrupt {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        if self.bytes.is_empty() && self.fail_at_end {
+            return Err(ErrorKind::Other.into());
+        }
+        self.bytes.read(&mut out[..1])
+    }
+}
+
+#[test]
+fn trailers_select_chunked_and_remain_separate_on_both_sides() {
+    loopback(limits(), |address| {
+        let mut client = Connection::connect(address, limits()).unwrap();
+        for length in [Some(3), None] {
+            let mut request = upload();
+            request.trailers.append("X-Tag", "done");
+            let mut sink = Vec::new();
+            let reply = client
+                .upload_into(request, &mut reader(), length, &mut sink)
+                .unwrap();
+            assert_eq!(reply.headers.get("x-framing"), Some("chunked"));
+            assert_eq!(reply.headers.get("x-tag"), None);
+            assert_eq!(reply.trailers.get("x-tag"), Some("done"));
+            assert!(reply.body.is_empty());
+            assert_eq!(sink.as_slice(), b"\0\xffZ");
+            assert!(client.reusable());
+        }
+    });
+}
+
+#[test]
+fn exact_payload_and_chunk_metadata_budgets_include_the_terminator() {
+    let options = Limits {
+        max_body_bytes: 3,
+        max_chunk_metadata_bytes: 20,
+        ..limits()
+    };
+    loopback(limits(), |address| {
+        let mut client = Connection::connect(address, options).unwrap();
+        let reply = client.upload(upload(), &mut reader(), None).unwrap();
+        assert_eq!(reply.headers.get("x-framing"), Some("chunked"));
+        assert_eq!(reply.body.as_slice(), b"\0\xffZ");
+        let mut empty = &b""[..];
+        let reply = client.upload(upload(), &mut empty, None).unwrap();
+        assert!(reply.body.is_empty());
+        assert!(client.reusable());
+    });
+}
+
+#[test]
+fn early_rejection_never_touches_the_source() {
+    loopback(limits(), |address| {
+        for length in [None, Some(3)] {
+            let mut client = Connection::connect(address, limits()).unwrap();
+            let mut source = &b"abc"[..];
+            let request = Request::new("POST", "/early").with_header("Expect", "100-continue");
+            let reply = client.upload(request, &mut source, length).unwrap();
+            assert_eq!(reply.status, 401);
+            assert_eq!(source, b"abc");
+            assert!(!client.reusable());
+        }
+    });
+}
+
+#[test]
+fn preflight_errors_preserve_the_reader_and_the_connection() {
+    loopback(limits(), |address| {
+        let options = Limits {
+            max_body_bytes: 3,
+            ..limits()
+        };
+        let mut client = Connection::connect(address, options).unwrap();
+        let mut source = &b"abc"[..];
+        for (request, length, error) in [
+            (upload(), Some(4), Error::BodyLimit),
+            (
+                upload().with_header("Content-Length", "3"),
+                None,
+                Error::AmbiguousLength,
+            ),
+            (
+                upload().with_header("Content-Length", "2"),
+                Some(3),
+                Error::ContentLength,
+            ),
+            (upload().with_body(vec![1]), Some(3), Error::UnexpectedBody),
+        ] {
+            assert_eq!(client.upload(request, &mut source, length).unwrap_err(), error);
+            assert_eq!(source, b"abc");
+            assert!(client.reusable());
+        }
+        let reply = client.upload(upload(), &mut source, Some(3)).unwrap();
+        assert_eq!(reply.body.as_slice(), b"abc");
+    });
+}
+
+fn aborted(source: &mut impl Read, length: Option<usize>, options: Limits, failure: Error) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(limits().read_timeout))
+            .unwrap();
+        codec::read_request(&mut BufReader::new(socket), &limits()).unwrap_err()
+    });
+    let mut client = Connection::connect(&address, options).unwrap();
+    let request = Request::new("PUT", "/upload");
+    assert_eq!(client.upload(request, source, length).unwrap_err(), failure);
+    assert!(!client.reusable());
+    assert_eq!(client.get("/").unwrap_err(), Error::Closed);
+    assert_eq!(peer.join().unwrap(), Error::Truncated);
+}
+
+#[test]
+fn interrupted_uploads_retire_the_socket_without_faking_completion() {
+    aborted(&mut reader(), Some(4), limits(), Error::Truncated);
+    let mut broken = reader();
+    broken.fail_at_end = true;
+    aborted(&mut broken, None, limits(), Error::Io(ErrorKind::Other));
+    let short_body = Limits {
+        max_body_bytes: 2,
+        ..limits()
+    };
+    aborted(&mut reader(), None, short_body, Error::BodyLimit);
+    let short_metadata = Limits {
+        max_chunk_metadata_bytes: 19,
+        ..limits()
+    };
+    aborted(&mut reader(), None, short_metadata, Error::ChunkLimit);
+}
+
+struct FailedSink;
+
+impl Write for FailedSink {
+    fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+        Err(ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn failed_response_sink_prevents_reuse() {
+    loopback(limits(), |address| {
+        let mut client = Connection::connect(address, limits()).unwrap();
+        let result = client.upload_into(upload(), &mut reader(), None, &mut FailedSink);
+        assert_eq!(result.unwrap_err(), Error::Io(ErrorKind::BrokenPipe));
+        assert!(!client.reusable());
+    });
+}

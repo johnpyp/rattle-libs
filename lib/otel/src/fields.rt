@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+
+//! Owned, bounded attributes. Duplicate keys replace their previous value.
+//! Conversion to OTLP AnyValue happens only on the exporter thread.
+
+use std::collections::BTreeMap;
+use rattle_json::{Json, Number, n, obj, s};
+
+const ATTRIBUTES: usize = 128;
+const FIELD_BYTES: usize = 8192;
+const TOTAL_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Text(String),
+    Integer(i64),
+    Double(f64),
+    Bool(bool),
+    Array(Vec<Value>),
+}
+
+impl Value {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Text(v) => v.len(),
+            Self::Double(v) if !v.is_finite() => FIELD_BYTES + 1,
+            Self::Array(items) => {
+                if items.len() > 256 || items.iter().any(|v| matches!(v, Self::Array(_))) {
+                    return FIELD_BYTES + 1;
+                }
+                items
+                    .iter()
+                    .fold(0usize, |size, item| size.saturating_add(item.bytes() + 1))
+            }
+            _ => 8,
+        }
+    }
+
+    fn wire(&self) -> Json {
+        match self {
+            Self::Text(v) => obj(vec![("stringValue", s(v))]),
+            Self::Integer(v) => obj(vec![("intValue", Json::String(v.to_string()))]),
+            Self::Double(v) => obj(vec![("doubleValue", double(*v))]),
+            Self::Bool(v) => obj(vec![("boolValue", Json::Bool(*v))]),
+            Self::Array(items) => {
+                let values = Json::Array(items.iter().map(Value::wire).collect());
+                obj(vec![("arrayValue", obj(vec![("values", values)]))])
+            }
+        }
+    }
+}
+
+pub(crate) fn double(value: f64) -> Json {
+    Number::try_from(value).map_or(Json::Null, Json::Number)
+}
+
+/// Implement for a domain type to choose what is safe to emit. Returning
+/// None rejects a value without converting it to text.
+pub trait Attribute {
+    fn attribute(&self) -> Option<Value>;
+}
+
+impl Attribute for Value {
+    fn attribute(&self) -> Option<Value> {
+        Some(self.clone())
+    }
+}
+
+impl Attribute for &str {
+    fn attribute(&self) -> Option<Value> {
+        (self.len() <= FIELD_BYTES).then(|| Value::Text((*self).to_owned()))
+    }
+}
+
+impl Attribute for String {
+    fn attribute(&self) -> Option<Value> {
+        self.as_str().attribute()
+    }
+}
+
+impl<T: Attribute> Attribute for &T {
+    fn attribute(&self) -> Option<Value> {
+        (**self).attribute()
+    }
+}
+
+macro_rules! integer {
+    ($($kind:ty),*) => {$(
+        impl Attribute for $kind {
+            fn attribute(&self) -> Option<Value> {
+                i64::try_from(*self).ok().map(Value::Integer)
+            }
+        }
+    )*};
+}
+
+integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+impl Attribute for bool {
+    fn attribute(&self) -> Option<Value> {
+        Some(Value::Bool(*self))
+    }
+}
+
+impl Attribute for f64 {
+    fn attribute(&self) -> Option<Value> {
+        self.is_finite().then_some(Value::Double(*self))
+    }
+}
+
+impl Attribute for f32 {
+    fn attribute(&self) -> Option<Value> {
+        (*self as f64).attribute()
+    }
+}
+
+impl<T: Attribute> Attribute for Vec<T> {
+    fn attribute(&self) -> Option<Value> {
+        if self.len() > 256 {
+            return None;
+        }
+        let mut items = Vec::with_capacity(self.len());
+        let mut bytes = 0;
+        for entry in self {
+            let value = entry.attribute()?;
+            bytes += value.bytes() + 1;
+            if bytes > FIELD_BYTES || matches!(value, Value::Array(_)) {
+                return None;
+            }
+            items.push(value);
+        }
+        Some(Value::Array(items))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fields {
+    entries: BTreeMap<String, Value>,
+    bytes: usize,
+    dropped: u32,
+}
+
+impl Fields {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with(mut self, key: &str, value: impl Attribute) -> Self {
+        self.set(key, value);
+        self
+    }
+
+    pub fn set(&mut self, key: &str, value: impl Attribute) -> &mut Self {
+        self.insert(key, value.attribute());
+        self
+    }
+
+    pub(crate) fn insert(&mut self, key: &str, value: Option<Value>) {
+        if let Some(value) = value {
+            let size = value.bytes();
+            let previous = self.entries.get(key);
+            let old = previous.map_or(0, |v| key.len() + v.bytes());
+            let total = self.bytes - old + key.len() + size;
+            if !key.is_empty()
+                && key.len() <= 255
+                && !key.chars().any(|c| c.is_control())
+                && size <= FIELD_BYTES
+                && total <= TOTAL_BYTES
+                && (previous.is_some() || self.entries.len() < ATTRIBUTES)
+            {
+                self.entries.insert(key.to_owned(), value);
+                self.bytes = total;
+                return;
+            }
+        }
+        self.dropped = self.dropped.saturating_add(1);
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.entries.get(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn dropped(&self) -> u32 {
+        self.dropped
+    }
+
+    pub(crate) fn extend(&mut self, other: Fields) {
+        if self.entries.is_empty() {
+            let prior = self.dropped;
+            *self = other;
+            self.dropped = self.dropped.saturating_add(prior);
+            return;
+        }
+        self.dropped = self.dropped.saturating_add(other.dropped);
+        for (key, value) in other.entries {
+            self.insert(&key, Some(value));
+        }
+    }
+
+    pub(crate) fn weight(&self) -> usize {
+        // Even a vector of empty strings owns an array of Value slots.
+        let mut weight = self.bytes + self.entries.len() * 64;
+        for value in self.entries.values() {
+            if let Value::Array(items) = value {
+                weight += items.len() * std::mem::size_of::<Value>();
+            }
+        }
+        weight
+    }
+
+    pub(crate) fn wire(&self) -> Json {
+        Json::Array(
+            self.entries
+                .iter()
+                .map(|(key, value)| { obj(vec![("key", s(key)), ("value", value.wire())]) })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn attach(&self, object: &mut Json) {
+        if !self.is_empty() {
+            object.put("attributes", self.wire());
+        }
+        if self.dropped > 0 {
+            object.put("droppedAttributesCount", n(self.dropped as u64));
+        }
+    }
+}
+
+/// Borrow the value expressions. No string formatting or inference from JSON.
+#[macro_export]
+macro_rules! fields {
+    () => { $crate::Fields::new() };
+    ($($key:ident = $value:expr),+ $(,)?) => {{
+        let mut attrs = $crate::Fields::new();
+        $(attrs.set(stringify!($key), &($value));)+
+        attrs
+    }};
+    ($($key:literal : $value:expr),+ $(,)?) => {{
+        let mut attrs = $crate::Fields::new();
+        $(attrs.set($key, &($value));)+
+        attrs
+    }};
+}

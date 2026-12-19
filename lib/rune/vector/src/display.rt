@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+//! Record directly into Rune's shared display list. Keep the path and its
+//! gradient in the same local coordinates until the paint transform is applied.
+
+use crate::{
+    Affine2, Gradient, GradientKind, Path, ResolvedPaint, VectorMatteMode, VectorSink,
+    rounded_rect_path, transform_path,
+};
+use rune_core::gradient::MAX_GRADIENT_STOPS;
+use rune_paint::{
+    Brush, Color, DisplayList, FillRule, Gradient as Ramp, Image, ImageStyle, SurfaceFit,
+    Path as PaintPath, Point, Rect, Stroke, Transform,
+};
+
+impl From<Affine2> for Transform {
+    fn from(affine: Affine2) -> Self {
+        let [a, b, c, d, tx, ty] = affine.0;
+        Self::new(a, b, c, d, tx, ty)
+    }
+}
+
+fn rect([x, y, w, h]: [f32; 4]) -> Rect {
+    Rect::new(x, y, w, h)
+}
+
+/// Rune's painter stretches an angled ramp across the local bounds. Map a
+/// start/end axis to this interval, keeping endpoint padding and hard stops.
+fn projected(
+    g: &Gradient,
+    bounds: Rect,
+    start: [f32; 2],
+    end: [f32; 2],
+) -> (f32, Vec<(f32, Color)>) {
+    let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
+    let sq = dx * dx + dy * dy;
+    let angle = dx.atan2(-dy);
+    let middle = bounds.center();
+    let center = ((middle.x - start[0]) * dx + (middle.y - start[1]) * dy) / sq;
+    let length = (dx.abs() * bounds.w + dy.abs() * bounds.h) / sq;
+    if !length.is_finite() || length <= 0.0 || !center.is_finite() {
+        return (angle, vec![(0.0,g.sample(1.0))])
+    }
+    let start = center - length * 0.5;
+    let end = start + length;
+    let mut stops = Vec::new();
+    if start > 0.0 {
+        stops.push((0.0, g.sample(start)));
+    }
+    for &(position, color) in g.stops() {
+        if position >= start && position <= end {
+            stops.push(((position - start) / length, color));
+        }
+    }
+    if end < 1.0 {
+        stops.push((1.0, g.sample(end)));
+    }
+    if stops.is_empty() {
+        stops.push((0.0, g.sample(center)));
+    }
+    (angle, stops)
+}
+
+fn ramp(angle: f32, stops: &[(f32, Color)]) -> Ramp {
+    if stops.len() <= MAX_GRADIENT_STOPS {
+        return Ramp::linear(angle, stops)
+    }
+    // Retain both ends when a file supplies more stops than the paint API.
+    let values: Vec<_> = (0..MAX_GRADIENT_STOPS)
+        .map(|index| stops[index * (stops.len() - 1) / (MAX_GRADIENT_STOPS - 1)])
+        .collect();
+    Ramp::linear(angle, values)
+}
+
+fn brush(paint: ResolvedPaint, bounds: Rect) -> Brush {
+    let g = match paint {
+        ResolvedPaint::Solid(c) => return Brush::Solid(c),
+        ResolvedPaint::Gradient(g) => g,
+    };
+    match g.kind() {
+        GradientKind::LinearAngle { angle } => Brush::Linear(ramp(angle, g.stops())),
+        GradientKind::Linear { start, end } => {
+            let (angle, values) = projected(&g, bounds, start, end);
+            Brush::Linear(ramp(angle, &values))
+        }
+        GradientKind::Radial { center, radius, .. } => Brush::Radial {
+            center: Point::new(center[0], center[1]),
+            rx: radius[0],
+            ry: radius[1],
+            stops: ramp(0.0, g.stops()),
+        },
+    }
+}
+
+fn rotation(paint: &ResolvedPaint) -> Option<(f32, [f32; 2])> {
+    let ResolvedPaint::Gradient(g) = paint else {
+        return None
+    };
+    if let GradientKind::Radial {
+        rotation,
+        center,
+        ..
+    } = g.kind()
+        && rotation != 0.0
+    {
+        Some((rotation, center))
+    } else {
+        None
+    }
+}
+
+/// Append a scene to an existing display list. The viewport determines the
+/// finite outside region of an inverted matte.
+pub struct DisplaySink<'a> {
+    list: &'a mut DisplayList,
+    viewport: [f32; 2],
+}
+
+impl<'a> DisplaySink<'a> {
+    pub fn new(list: &'a mut DisplayList, viewport: [f32; 2]) -> Self {
+        Self { list, viewport }
+    }
+}
+
+impl VectorSink for DisplaySink<'_> {
+    fn push_clip(&mut self, path: &Path, rule: FillRule, world: Affine2) {
+        let path = transform_path(path, world);
+        self.list.push_path_clip(PaintPath::from(&path), rule);
+    }
+
+    fn pop_clip(&mut self) {
+        self.list.pop_clip();
+    }
+
+    fn push_matte(&mut self, mode: VectorMatteMode, path: &Path, rule: FillRule, world: Affine2) {
+        // Geometric masks have no colour channel. Luma of an opaque white
+        // mask and alpha have the same support.
+        if matches!(mode,VectorMatteMode::AlphaInverted | VectorMatteMode::LumaInverted) {
+            let transformed = transform_path(path, world);
+            let mut mask = PaintPath::from(&transformed);
+            mask.rect(Rect::new(0., 0., self.viewport[0], self.viewport[1]));
+            self.list.push_path_clip(mask, FillRule::EvenOdd);
+        } else {
+            self.push_clip(path, rule, world);
+        }
+    }
+
+    fn pop_matte(&mut self) {
+        self.pop_clip();
+    }
+
+    fn fill_path(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        _aa: bool,
+        paint: ResolvedPaint,
+        mut world: Affine2,
+        opacity: f32,
+    ) {
+        if paint.is_invisible() || world.inverse().is_none() {
+            return
+        }
+        let rotated;
+        let path = if let Some((angle, center)) = rotation(&paint) {
+            world = world.concat(Affine2::rotate_about(angle, center));
+            rotated = path.rotated(-angle, center);
+            &rotated
+        } else {
+            path
+        };
+        let Some(bounds) = path.bounds() else { return };
+        let fill = brush(paint.with_opacity(opacity), rect(bounds));
+        self.list.push_transform(world.into());
+        self.list.fill_path_rule(PaintPath::from(path), rule, fill);
+        self.list.pop_transform();
+    }
+
+    fn fill_rect(
+        &mut self,
+        bounds: [f32; 4],
+        radii: [f32; 4],
+        aa: bool,
+        paint: ResolvedPaint,
+        world: Affine2,
+        opacity: f32,
+    ) {
+        if paint.is_invisible()
+            || world.inverse().is_none()
+            || bounds[2] <= 0.0
+            || bounds[3] <= 0.0
+        {
+            return
+        }
+        if rotation(&paint).is_some() {
+            let path = rounded_rect_path(bounds, radii);
+            self.fill_path(&path, FillRule::NonZero, aa, paint, world, opacity);
+            return
+        }
+        let bounds = rect(bounds);
+        self.list.push_transform(world.into());
+        self.list
+            .rect_corners(bounds, radii, brush(paint.with_opacity(opacity), bounds));
+        self.list.pop_transform();
+    }
+
+    fn stroke_path(
+        &mut self,
+        path: &Path,
+        mut style: Stroke,
+        color: Color,
+        scale: bool,
+        world: Affine2,
+        opacity: f32,
+    ) {
+        if path.is_empty() || world.inverse().is_none() {
+            return
+        }
+        if scale {
+            style.width *= world.stroke_scale();
+        }
+        if style.width <= 0.0 || !style.width.is_finite() {
+            return
+        }
+        let path = transform_path(path, world);
+        self.list.stroke_path(
+            PaintPath::from(&path),
+            style,
+            color.alpha(color.a * opacity),
+        );
+    }
+
+    fn image(&mut self, image: &Image, bounds: [f32; 4], world: Affine2, opacity: f32) {
+        if world.inverse().is_none() || bounds[2] <= 0.0 || bounds[3] <= 0.0 {
+            return
+        }
+        self.list.push_transform(world.into());
+        if opacity < 1.0 {
+            self.list.push_opacity(opacity);
+        }
+        self.list.image_with(
+            rect(bounds),
+            0.0,
+            image.clone(),
+            ImageStyle {
+                fit: SurfaceFit::Stretch,
+                ..ImageStyle::default()
+            },
+        );
+        if opacity < 1.0 {
+            self.list.pop_layer();
+        }
+        self.list.pop_transform();
+    }
+}

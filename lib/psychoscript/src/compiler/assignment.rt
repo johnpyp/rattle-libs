@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! Resolve an assignment target once. A reference's receiver and normalized
+//! computed key remain on the operand stack across getters, awaits and calls.
+
+use super::*;
+
+enum Reference {
+    Name(String),
+    Property(String),
+    Element,
+    Super,
+}
+
+impl Reference {
+    fn slots(&self) -> usize {
+        match self {
+            Self::Name(_) => 0,
+            Self::Property(_) | Self::Super => 1,
+            Self::Element => 2,
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Name(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    fn read(&self, compiler: &mut Compiler<'_>) -> Compile<()> {
+        match self.slots() {
+            1 => {
+                compiler.emit(Op::Dup)?;
+            }
+            2 => {
+                compiler.emit(Op::Dup2)?;
+            }
+            _ => {}
+        }
+        compiler.emit(match self {
+            Self::Name(name) => Op::Get(name.clone()),
+            Self::Property(name) => Op::GetProp(name.clone()),
+            Self::Element => Op::GetElem,
+            Self::Super => Op::GetSuper,
+        })?;
+        Ok(())
+    }
+
+    fn write(&self, compiler: &mut Compiler<'_>) -> Compile<()> {
+        compiler.emit(match self {
+            Self::Name(name) => Op::Set(name.clone()),
+            Self::Property(name) => Op::SetProp(name.clone()),
+            Self::Element => Op::SetElem,
+            Self::Super => Op::SetSuper,
+        })?;
+        Ok(())
+    }
+
+    /// Remove a retained reference underneath the result of a short circuit.
+    fn release(&self, compiler: &mut Compiler<'_>) -> Compile<()> {
+        match self.slots() {
+            1 => {
+                compiler.emit(Op::Swap)?;
+                compiler.emit(Op::Pop)?;
+            }
+            2 => {
+                compiler.emit(Op::Rot3)?;
+                compiler.emit(Op::PopN(2))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Compiler<'_> {
+    fn reference(&mut self, target: Expr) -> Compile<Reference> {
+        let tree = self.tree;
+        let target = tree.ungroup(target);
+        let node = tree.expr(target);
+        match &node.kind {
+            Expression::Name(name) => {
+                if self.frame.function.strict && matches!(name.as_str(), "eval" | "arguments") {
+                    return Err(self.error(
+                        node.start,
+                        "Assigning to a restricted identifier in strict mode",
+                    ))
+                }
+                Ok(Reference::Name(name.clone()))
+            }
+            Expression::Member { object, key, .. } => {
+                let mut cursor = target;
+                while let Expression::Member {
+                    object,
+                    optional,
+                    ..
+                }
+                | Expression::Call {
+                    callee: object,
+                    optional,
+                    ..
+                } = &tree.expr(cursor).kind
+                {
+                    if *optional {
+                        return Err(self.error(
+                            node.start,
+                            "Optional chaining cannot appear in left-hand side",
+                        ))
+                    }
+                    cursor = *object;
+                }
+                if matches!(tree.expr(*object).kind, Expression::Super) {
+                    self.key(key)?;
+                    return Ok(Reference::Super)
+                }
+                self.expression(*object)?;
+                match key {
+                    Key::Name(name) => Ok(Reference::Property(name.clone())),
+                    Key::Computed(_) => {
+                        self.key(key)?;
+                        Ok(Reference::Element)
+                    }
+                }
+            }
+            _ => Err(self.error(node.start, "Invalid left-hand side in assignment")),
+        }
+    }
+
+    pub(super) fn store_pattern_value(&mut self, target: Expr) -> Compile<()> {
+        // An unsupported target is catchable when the pattern reaches it.
+        // Don't evaluate a computed key or invoke a setter first.
+        if let Expression::Member { object, .. } = self.tree.expr(self.tree.ungroup(target)).kind
+            && matches!(self.tree.expr(object).kind, Expression::Super)
+        {
+            self.emit(Op::Unsupported("SuperPattern".into()))?;
+            return Ok(());
+        }
+        let reference = self.reference(target)?;
+        match reference.slots() {
+            1 => {
+                self.emit(Op::Swap)?;
+            }
+            2 => {
+                self.emit(Op::Rot3Back)?;
+            }
+            _ => {}
+        }
+        reference.write(self)?;
+        self.emit(Op::Pop)?;
+        Ok(())
+    }
+
+    pub(super) fn assign(&mut self, op: Option<Infix>, target: Expr, value: Expr) -> Compile<()> {
+        if op.is_none()
+            && matches!(self.tree.expr(target).kind, Expression::Array(_) | Expression::Object(_))
+        {
+            self.expression(value)?;
+            self.emit(Op::Dup)?;
+            return self.pattern(target, Mode::Assign)
+        }
+        let reference = self.reference(target)?;
+        if let Some(op) = op {
+            reference.read(self)?;
+            match op {
+                Infix::Binary(binary) => {
+                    self.expression(value)?;
+                    self.emit(Op::Binary(binary))?;
+                }
+                _ => {
+                    self.emit(Op::Dup)?;
+                    let assign = self.emit(match op {
+                        Infix::And => Op::JumpIfTrue(0),
+                        Infix::Or => Op::JumpIfFalse(0),
+                        Infix::Nullish => Op::JumpIfNullish(0),
+                        _ => unreachable!(),
+                    })?;
+                    reference.release(self)?;
+                    let skip = self.emit(Op::Jump(0))?;
+                    self.patch(assign);
+                    self.emit(Op::Pop)?;
+                    self.named_expression(value, reference.name())?;
+                    reference.write(self)?;
+                    self.patch(skip);
+                    return Ok(())
+                }
+            }
+        } else {
+            self.named_expression(value, reference.name())?;
+        }
+        reference.write(self)
+    }
+
+    pub(super) fn update(&mut self, op: Unary, prefix: bool, target: Expr) -> Compile<()> {
+        let reference = self.reference(target)?;
+        reference.read(self)?;
+        if prefix {
+            self.emit(Op::Unary(op))?;
+            return reference.write(self)
+        }
+        // Keep the converted prior value below the reference used by Set.
+        self.emit(Op::Unary(Unary::ToNumeric))?;
+        let width = reference.slots();
+        for _ in 0..=width {
+            self.emit(Op::Pick(width))?;
+        }
+        self.emit(Op::Unary(op))?;
+        reference.write(self)?;
+        self.emit(Op::Pop)?;
+        reference.release(self)
+    }
+}

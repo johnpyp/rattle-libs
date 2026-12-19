@@ -1,0 +1,243 @@
+#![dialect(Rust)]
+
+//! The word and grapheme timing curves follow Rune's RevealPhase. Only
+//! new boundaries join the queue. Old units retain their own fade duration
+//! even when a later chunk arrives with different timing.
+
+use super::{Frame, RevealUnit};
+use crate::TextLayout;
+use rattle_grapheme::grapheme_indices;
+use std::collections::{VecDeque, hash_map::DefaultHasher};
+use std::hash::Hasher;
+
+enum Prefix {
+    Current(TextLayout),
+    Parked { len: usize, hash: u64 },
+}
+
+fn fingerprint(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(text.as_bytes());
+    h.finish()
+}
+
+impl Prefix {
+    fn retained(&self, layout: &TextLayout) -> Option<usize> {
+        let text = layout.text();
+        match self {
+            Self::Current(old) => {
+                if old.same_shape(layout) || text.starts_with(old.text()) {
+                    Some(old.text().len())
+                } else {
+                    None
+                }
+            }
+            Self::Parked { len, hash } => (fingerprint(text.get(..*len)?) == *hash).then_some(*len),
+        }
+    }
+}
+
+struct Unit {
+    start: f64,
+    byte: u32,
+    fade: f32,
+}
+
+impl Unit {
+    fn alpha(&self, now: f64) -> f32 {
+        let x = ((now - self.start) / f64::from(self.fade)).clamp(0.0, 1.0) as f32;
+        1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Phase {
+    prefix: Option<Prefix>,
+    units: VecDeque<Unit>,
+}
+
+impl Phase {
+    /// Detached rows retain no strings, glyph data, live handles or callbacks.
+    pub fn park(&mut self) {
+        self.units.shrink_to_fit();
+        if let Some(Prefix::Current(layout)) = &self.prefix {
+            self.prefix = Some(Prefix::Parked {
+                len: layout.text().len(),
+                hash: fingerprint(layout.text()),
+            });
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.units.len()
+    }
+
+    pub fn advance(&mut self, now: f64, shift: f64) {
+        if shift != 0.0 {
+            for unit in &mut self.units {
+                unit.start += shift;
+            }
+        }
+        while self
+            .units
+            .front()
+            .is_some_and(|u| now - u.start >= f64::from(u.fade))
+        {
+            self.units.pop_front();
+        }
+    }
+
+    pub fn commit(
+        &mut self,
+        layout: &TextLayout,
+        fade: f32,
+        unit: RevealUnit,
+        entering: bool,
+        frame: Frame,
+        chain: &mut f64,
+    ) {
+        if fade < 0.0 {
+            self.park();
+            return
+        }
+        if fade == 0.0 {
+            self.units.clear();
+            self.prefix = Some(Prefix::Current(layout.clone()));
+            return
+        }
+        if let Some(Prefix::Current(old)) = &self.prefix
+            && old.same_shape(layout)
+        {
+            return
+        }
+        let from = match &self.prefix {
+            Some(prefix) => prefix.retained(layout),
+            None if entering => Some(0),
+            None => None,
+        };
+        self.prefix = Some(Prefix::Current(layout.clone()));
+        let Some(from) = from else {
+            self.units.clear();
+            return
+        };
+        if from >= layout.text().len() {
+            return
+        }
+        let fade = if frame.reduced { fade.min(0.15) } else { fade };
+        let starts = starts(layout, from, unit);
+        let now = frame.now;
+        let follow = frame.rate == 1.0 && !frame.reduced;
+        let chain_at = if follow && *chain - now <= f64::from(fade) {
+            chain.max(now)
+        } else {
+            now
+        };
+        let own = self.units.back().map_or(now, |u| u.start.max(now));
+        let pending = self
+            .units
+            .iter()
+            .rev()
+            .take_while(|u| u.start > now)
+            .count()
+            + starts.len();
+        let step = if frame.reduced {
+            0.0
+        } else {
+            stagger(unit, pending, chain_at - now)
+        };
+        let mut at = if chain_at > own {
+            chain_at + step
+        } else if unit == RevealUnit::Grapheme
+            && self.units.back().is_some_and(|u| u.start >= now)
+        {
+            own + step
+        } else {
+            own
+        };
+        for byte in starts {
+            self.units.push_back(Unit {
+                start: at,
+                byte,
+                fade,
+            });
+            at += step;
+        }
+        if follow
+            && let Some(last) = self.units.back()
+        {
+            *chain = chain.max(last.start);
+        }
+    }
+
+    pub fn sample(&self, now: f64, stops: &mut Vec<(usize, f32)>) -> Option<usize> {
+        stops.clear();
+        let mut previous = 1.0;
+        for unit in &self.units {
+            let alpha = unit.alpha(now);
+            if alpha != previous {
+                stops.push((unit.byte as usize, alpha));
+                previous = alpha;
+            }
+            // The rest of the queue has not started yet.
+            if alpha == 0.0 {
+                return Some(unit.byte as usize)
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn entries(&self) -> Vec<(usize, f64)> {
+        self.units
+            .iter()
+            .map(|u| (u.byte as usize, u.start))
+            .collect()
+    }
+}
+
+fn starts(layout: &TextLayout, from: usize, unit: RevealUnit) -> Vec<u32> {
+    let text = layout.text();
+    let mut starts = Vec::new();
+    match unit {
+        RevealUnit::Word => {
+            let mut space = text[..from]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace);
+            for (i, ch) in text[from..].char_indices() {
+                if space && !ch.is_whitespace() {
+                    starts.push((from + i) as u32)
+                }
+                space = ch.is_whitespace();
+            }
+        }
+        RevealUnit::Grapheme => {
+            // An append may have extended a previously visible cluster,
+            // including an emoji sequence joined across network chunks.
+            let start = layout.ceil(from);
+            for (i, g) in grapheme_indices(&text[start..]) {
+                if !g.chars().all(char::is_whitespace) {
+                    starts.push((start + i) as u32)
+                }
+            }
+        }
+    }
+    starts
+}
+
+fn stagger(unit: RevealUnit, pending: usize, queued: f64) -> f64 {
+    match unit {
+        RevealUnit::Word => {
+            let pending = pending + (queued / 0.0055) as usize;
+            let k = (pending as f32 / 24.0).min(1.0);
+            f64::from(0.020 + (0.0055 - 0.020) * k)
+        }
+        RevealUnit::Grapheme => {
+            let pending = pending + (queued / f64::from(0.004f32)) as usize;
+            let k = (pending as f32 / 48.0).min(1.0);
+            let base = f64::from(0.020 + (0.004 - 0.020) * k);
+            // A large unspaced paste should not introduce seconds of lag.
+            base.min(0.45 / pending.max(1) as f64)
+        }
+    }
+}

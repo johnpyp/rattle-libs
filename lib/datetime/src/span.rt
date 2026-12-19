@@ -1,0 +1,474 @@
+#![dialect(Rust)]
+
+//! Signed calendar components. The sign applies to the entire span, so
+//! `-1.hour().minutes(30)` represents negative ninety minutes.
+//! Adapted from Jiff 1.1.1 under the MIT license in ../LICENSE-MIT.
+
+use crate::round::{DAY, HOUR, MINUTE, SECOND, WEEK, nanos};
+use crate::{Error, SignedDuration, Unit};
+use std::hash::{Hash, Hasher};
+use std::ops::{Mul, Neg};
+use std::time::Duration;
+
+mod balance;
+mod options;
+mod relative;
+
+pub use options::{SpanArithmetic, SpanCompare, SpanRelativeTo, SpanRound, SpanTotal};
+
+/// A signed amount of calendar and clock time, with ten independent fields.
+///
+/// A month may have 28 or 31 days. A day may have 23 or 25 hours. Pass a
+/// date or a zoned date-time to compare, total, round, or add such spans.
+/// Use `fieldwise()` when only the original components matter.
+#[derive(Clone, Copy, Default)]
+pub struct Span {
+    words: [u64; 6],
+}
+
+// A span needs 48 bytes. Store each magnitude in one word, alongside
+// neighbors whose maximum values also fit there. The spare bits above
+// milliseconds hold both a bit for every nonzero field and the shared sign.
+#[derive(Clone, Copy)]
+struct Field {
+    word: usize,
+    shift: u32,
+    mask: u64,
+    max: i64,
+}
+
+impl Field {
+    const fn first(word: usize, max: i64) -> Self {
+        Self::new(word, 0, max)
+    }
+
+    const fn after(self, max: i64) -> Self {
+        Self::new(
+            self.word,
+            self.shift + (64 - self.mask.leading_zeros()),
+            max,
+        )
+    }
+
+    const fn new(word: usize, shift: u32, max: i64) -> Self {
+        let width = 64 - (max as u64).leading_zeros();
+        assert!(shift + width <= 64);
+        Self {
+            word,
+            shift,
+            max,
+            mask: (1u64 << width) - 1,
+        }
+    }
+
+    fn read(self, span: &Span) -> u64 {
+        (span.words[self.word] >> self.shift) & self.mask
+    }
+
+    fn write(self, span: &mut Span, magnitude: u64) {
+        let bits = &mut span.words[self.word];
+        *bits = (*bits & !(self.mask << self.shift)) | (magnitude << self.shift);
+    }
+}
+
+const YEARS: Field = Field::first(0, 19_998);
+const MONTHS: Field = YEARS.after(YEARS.max * 12);
+const SECONDS: Field = Field::first(1, 631_107_417_600);
+const DAYS: Field = SECONDS.after(SECONDS.max / 86_400);
+const MINUTES: Field = Field::first(2, SECONDS.max / 60);
+const MILLIS: Field = Field::first(3, SECONDS.max * 1_000);
+const ACTIVE: Field = MILLIS.after((1 << 10) - 1);
+const NEGATIVE: Field = ACTIVE.after(1);
+
+const FIELDS: [Field; 10] = [
+    Field::first(5, i64::MAX),
+    Field::first(4, MILLIS.max * 1_000),
+    MILLIS,
+    SECONDS,
+    MINUTES,
+    MINUTES.after(MINUTES.max / 60),
+    DAYS,
+    MONTHS.after(DAYS.max / 7),
+    MONTHS,
+    YEARS,
+];
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+macro_rules! impl_to_span {
+    ($ty:ty, $($plural:ident),+) => {
+        impl sealed::Sealed for $ty {}
+        impl ToSpan for $ty {
+            $(
+                fn $plural(self) -> Span {
+                    Span::new().$plural(self)
+                }
+            )+
+        }
+    };
+}
+
+// A single declaration keeps setters, fallible setters, typed accessors,
+// literal constructors and fieldwise hashing in the same order.
+macro_rules! components {
+    ($(($unit:ident, $one:ident, $set:ident, $try:ident, $get:ident, $ty:ty)),+ $(,)?) => {
+        impl Span {
+            $(
+                pub fn $set<I: Into<i64>>(self, value: I) -> Self {
+                    self.$try(value).expect(concat!("value for ", stringify!($set), " is out of bounds"))
+                }
+
+                pub fn $try<I: Into<i64>>(self, value: I) -> Result<Self, Error> {
+                    self.try_unit(Unit::$unit, value.into())
+                }
+
+                pub fn $get(&self) -> $ty {
+                    self.get_unit(Unit::$unit) as $ty
+                }
+            )+
+        }
+
+        // Hash the sign and magnitudes independently of their packing.
+        impl Hash for SpanFieldwise {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.signum().hash(state);
+                $(
+                    let field = FIELDS[Unit::$unit.as_usize()];
+                    (field.read(&self.0) as $ty).hash(state);
+                )+
+            }
+        }
+
+        /// Convert a signed integer to a single-field span.
+        pub trait ToSpan: Sized + sealed::Sealed {
+            $(
+                fn $set(self) -> Span;
+                fn $one(self) -> Span {
+                    self.$set()
+                }
+            )+
+        }
+
+        impl_to_span!(i8, $($set),+);
+        impl_to_span!(i16, $($set),+);
+        impl_to_span!(i32, $($set),+);
+        impl_to_span!(i64, $($set),+);
+    };
+}
+
+components!(
+    (Year, year, years, try_years, get_years, i16),
+    (Month, month, months, try_months, get_months, i32),
+    (Week, week, weeks, try_weeks, get_weeks, i32),
+    (Day, day, days, try_days, get_days, i32),
+    (Hour, hour, hours, try_hours, get_hours, i32),
+    (Minute, minute, minutes, try_minutes, get_minutes, i64),
+    (Second, second, seconds, try_seconds, get_seconds, i64),
+    (Millisecond, millisecond, milliseconds, try_milliseconds, get_milliseconds, i64),
+    (Microsecond, microsecond, microseconds, try_microseconds, get_microseconds, i64),
+    (Nanosecond, nanosecond, nanoseconds, try_nanoseconds, get_nanoseconds, i64),
+);
+
+impl Span {
+    /// Start with every component set to zero.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn max_component(unit: Unit) -> i64 {
+        FIELDS[unit.as_usize()].max
+    }
+
+    pub(crate) fn try_unit(mut self, unit: Unit, value: i64) -> Result<Self, Error> {
+        let field = FIELDS[unit.as_usize()];
+        if value < -field.max || value > field.max {
+            return Err(Error::range(format!(
+                "{} must be between {} and {}, got {value}",
+                unit.plural(),
+                -field.max,
+                field.max
+            )));
+        }
+        let bit = 1u64 << unit.as_usize();
+        let mut active = ACTIVE.read(&self);
+        if value == 0 {
+            active &= !bit;
+        } else {
+            active |= bit;
+        }
+        // Setting a positive field retains an earlier negative sign.
+        // Clearing the last field always restores the unique zero.
+        if active == 0 || value < 0 {
+            NEGATIVE.write(&mut self, (value < 0) as u64);
+        }
+        ACTIVE.write(&mut self, active);
+        field.write(&mut self, value.unsigned_abs());
+        Ok(self)
+    }
+
+    pub(crate) fn get_unit(&self, unit: Unit) -> i64 {
+        let magnitude = FIELDS[unit.as_usize()].read(self) as i64;
+        if self.is_negative() {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    pub fn abs(mut self) -> Self {
+        NEGATIVE.write(&mut self, 0);
+        self
+    }
+
+    pub fn negate(mut self) -> Self {
+        if !self.is_zero() {
+            let negative = NEGATIVE.read(&self);
+            NEGATIVE.write(&mut self, negative ^ 1);
+        }
+        self
+    }
+
+    pub fn signum(&self) -> i8 {
+        if self.is_zero() {
+            0
+        } else if self.is_negative() {
+            -1
+        } else {
+            1
+        }
+    }
+
+    pub fn is_positive(&self) -> bool {
+        !self.is_zero() && !self.is_negative()
+    }
+
+    pub fn is_negative(&self) -> bool {
+        NEGATIVE.read(self) != 0
+    }
+
+    pub fn is_zero(&self) -> bool {
+        ACTIVE.read(self) == 0
+    }
+
+    /// Compare and hash exact components. An hour and sixty minutes are distinct.
+    pub fn fieldwise(self) -> SpanFieldwise {
+        SpanFieldwise(self)
+    }
+
+    pub(crate) fn largest_unit(&self) -> Unit {
+        let active = ACTIVE.read(self);
+        if active == 0 {
+            return Unit::Nanosecond;
+        }
+        Unit::from_usize((63 - active.leading_zeros()) as usize).unwrap()
+    }
+
+    pub(crate) fn only_calendar(self) -> Self {
+        self.without_lower(Unit::Day)
+    }
+
+    pub(crate) fn only_time(self) -> Self {
+        self.keep((1 << Unit::Day.as_usize()) - 1)
+    }
+
+    pub(crate) fn without_lower(self, unit: Unit) -> Self {
+        self.keep(!((1 << unit.as_usize()) - 1))
+    }
+
+    fn keep(mut self, mask: u64) -> Self {
+        let active = ACTIVE.read(&self);
+        let keep = active & mask;
+        if keep == 0 {
+            return Span::new();
+        }
+        let mut clear = active & !keep;
+        while clear != 0 {
+            FIELDS[clear.trailing_zeros() as usize].write(&mut self, 0);
+            clear &= clear - 1;
+        }
+        ACTIVE.write(&mut self, keep);
+        self
+    }
+
+    /// Multiplication is fieldwise and never rebalances into larger units.
+    pub fn checked_mul(&self, rhs: i64) -> Result<Self, Error> {
+        if self.is_zero() || rhs == 0 {
+            return Ok(Self::new());
+        }
+        let mut out = Self::new();
+        let mut active = ACTIVE.read(self);
+        while active != 0 {
+            let unit = Unit::from_usize(active.trailing_zeros() as usize).unwrap();
+            let n = self.get_unit(unit).checked_mul(rhs).ok_or_else(|| {
+                Error::range(format!("span multiplication overflows {}", unit.plural()))
+            })?;
+            out = out.try_unit(unit, n)?;
+            active &= active - 1;
+        }
+        Ok(out)
+    }
+
+    /// Convert only clock fields. Dates may be variable-length.
+    pub(crate) fn time_nanos(self) -> i128 {
+        self.get_hours() as i128 * HOUR
+            + self.get_minutes() as i128 * MINUTE
+            + self.get_seconds() as i128 * SECOND
+            + self.get_milliseconds() as i128 * 1_000_000
+            + self.get_microseconds() as i128 * 1_000
+            + self.get_nanoseconds() as i128
+    }
+
+    pub(crate) fn invariant_nanos(self) -> i128 {
+        self.get_weeks() as i128 * WEEK + self.get_days() as i128 * DAY + self.time_nanos()
+    }
+
+    /// Balance a signed elapsed duration from the largest invariant unit down.
+    /// Weeks are produced only when explicitly requested as the largest unit.
+    pub(crate) fn from_time_nanos(mut n: i128, largest: Unit) -> Result<Self, Error> {
+        let mut answer = Self::new();
+        let top = if largest > Unit::Week {
+            Unit::Day
+        } else {
+            largest
+        };
+        let mut index = top.as_usize();
+        while n != 0 {
+            let unit = Unit::from_usize(index).unwrap();
+            let quantum = nanos(unit);
+            let count = i64::try_from(n / quantum).map_err(|_| {
+                Error::range(format!("duration exceeds the {} range", unit.plural()))
+            })?;
+            answer = answer.try_unit(unit, count)?;
+            n %= quantum;
+            if index == 0 {
+                break;
+            }
+            index -= 1;
+        }
+        Ok(answer)
+    }
+}
+
+impl Neg for Span {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        self.negate()
+    }
+}
+
+impl Mul<i64> for Span {
+    type Output = Self;
+
+    fn mul(self, rhs: i64) -> Self {
+        self.checked_mul(rhs).expect("span multiplication overflow")
+    }
+}
+
+impl Mul<Span> for i64 {
+    type Output = Span;
+
+    fn mul(self, rhs: Span) -> Span {
+        rhs * self
+    }
+}
+
+impl TryFrom<Duration> for Span {
+    type Error = Error;
+
+    fn try_from(d: Duration) -> Result<Self, Error> {
+        Self::from_time_nanos(d.as_nanos() as i128, Unit::Second)
+    }
+}
+
+impl TryFrom<SignedDuration> for Span {
+    type Error = Error;
+
+    fn try_from(d: SignedDuration) -> Result<Self, Error> {
+        Self::from_time_nanos(d.as_nanos(), Unit::Second)
+    }
+}
+
+impl TryFrom<Span> for SignedDuration {
+    type Error = Error;
+
+    fn try_from(span: Span) -> Result<Self, Error> {
+        relative::reference(None, span.largest_unit()).map_err(|e| e.context(
+            "failed to convert span to duration without relative datetime \
+             (must use `jiff::Span::to_duration` instead)",
+        ))?;
+        Ok(Self::from_nanos_i128(span.time_nanos()))
+    }
+}
+
+impl TryFrom<Span> for Duration {
+    type Error = Error;
+
+    fn try_from(span: Span) -> Result<Self, Error> {
+        if span.is_negative() {
+            return Err(Error::new("cannot convert a negative span to an unsigned duration"));
+        }
+        Ok(SignedDuration::try_from(span)?.unsigned_abs())
+    }
+}
+
+/// Opt in to structural equality without assigning a length to a month or day.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpanFieldwise(pub Span);
+
+impl Neg for SpanFieldwise {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        Self(-self.0)
+    }
+}
+
+impl PartialEq for SpanFieldwise {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.0.words == rhs.0.words
+    }
+}
+
+impl Eq for SpanFieldwise {}
+
+impl PartialEq<Span> for SpanFieldwise {
+    fn eq(&self, rhs: &Span) -> bool {
+        *self == rhs.fieldwise()
+    }
+}
+
+impl PartialEq<SpanFieldwise> for Span {
+    fn eq(&self, rhs: &SpanFieldwise) -> bool {
+        self.fieldwise() == *rhs
+    }
+}
+
+impl PartialEq<SpanFieldwise> for &SpanFieldwise {
+    fn eq(&self, rhs: &SpanFieldwise) -> bool {
+        **self == *rhs
+    }
+}
+
+impl PartialEq<SpanFieldwise> for &Span {
+    fn eq(&self, rhs: &SpanFieldwise) -> bool {
+        self.fieldwise() == *rhs
+    }
+}
+
+impl From<Span> for SpanFieldwise {
+    fn from(value: Span) -> Self {
+        Self(value)
+    }
+}
+
+impl From<SpanFieldwise> for Span {
+    fn from(value: SpanFieldwise) -> Self {
+        value.0
+    }
+}
+
+#[cfg(test)]
+mod tests;

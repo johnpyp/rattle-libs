@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+
+use super::{Binding, Edit, Model, model::limits};
+use crate::date_time::{
+    DateSegment,
+    DateTimeSegment,
+    TimeSegment,
+    SegmentEditEvent as Input,
+    SegmentEditEffect as Effect,
+    machine::{neighbor, apply_no_effect},
+    step_segment_phase,
+    seg_key,
+};
+use rune_runtime::{Event, Key, Tx};
+
+impl<S, T: Model<V>, V: Copy + Eq> Binding<S, T, V> {
+    pub(super) fn notify(&self, s: &mut S, tx: &mut Tx, old: Option<V>, commit: bool) {
+        let field = (self.access)(s);
+        let changed = field.accepted() != old;
+        let valid = !field.invalid();
+        if changed
+            && let Some(f) = &self.changed
+        {
+            f(s, tx);
+        }
+        if commit
+            && valid
+            && let Some(f) = &self.committed
+        {
+            f(s, tx);
+        }
+    }
+
+    // A short prefix of a leap year may describe a non-leap year.
+    // Keep those digits in the edit phase until the segment settles.
+    fn finish_year(&self, field: &mut T, p: T::Part) {
+        if T::slot(p) == DateTimeSegment::Date(DateSegment::Year)
+            && let Some((value, _)) = field.phase().typing_for(p)
+            && value > 0
+        {
+            field.action(p, &self.spec, Edit::Digit(value));
+        }
+    }
+
+    pub(super) fn focus(&self, s: &mut S, tx: &mut Tx, p: T::Part, yes: bool) {
+        let field = (self.access)(s);
+        if yes {
+            apply_no_effect(field.phase(), Input::SegmentFocused(p));
+        } else if field.phase().active_segment() == Some(p) {
+            let old = field.accepted();
+            if !self.read_only {
+                self.finish_year(field, p);
+                field.action(p, &self.spec, Edit::Commit);
+            }
+            apply_no_effect(field.phase(), Input::SegmentBlurred(p));
+            self.notify(s, tx, old, false);
+        }
+    }
+
+    fn advance(
+        &self,
+        field: &mut T,
+        tx: &mut Tx,
+        p: T::Part,
+        direction: isize,
+        auto: bool,
+    ) -> T::Part {
+        if let Some(next) = neighbor(&self.parts, p, direction) {
+            let phase = if auto {
+                Input::AutoAdvanced(next)
+            } else {
+                Input::SegmentFocused(next)
+            };
+            apply_no_effect(field.phase(), phase);
+            tx.focus(seg_key(&self.key, T::slot(next).key_suffix()));
+            next
+        } else {
+            p
+        }
+    }
+
+    fn type_text(&self, field: &mut T, tx: &mut Tx, mut p: T::Part, text: &str) -> bool {
+        if text.len() > 64 {
+            return false
+        }
+        let mut handled = false;
+        for ch in text.chars() {
+            let id = T::slot(p);
+            let input = if let Some(digit) = ch.to_digit(10) {
+                let Some((max_digits, min, max, zero_to_max)) = limits(
+                    id,
+                    self.cfg.cycle,
+                    field.max_day(),
+                ) else {
+                    continue
+                };
+                Input::Digit {
+                    segment: p,
+                    digit,
+                    max_digits,
+                    min,
+                    max,
+                    zero_to_max,
+                }
+            } else if matches!(ch,':'|'/'|'.'|'-'|' ')
+                || self.cfg.format.separator(0).contains(ch)
+                || self.cfg.format.separator(1).contains(ch)
+            {
+                self.finish_year(field, p);
+                Input::Separator(p)
+            } else if id == DateTimeSegment::Time(TimeSegment::Period)
+                && matches!(ch,'a'|'A'|'p'|'P')
+            {
+                field.action(p, &self.spec, Edit::Digit(u32::from(matches!(ch,'p'|'P'))));
+                handled = true;
+                continue
+            } else {
+                continue
+            };
+            handled = true;
+            for effect in step_segment_phase(field.phase(), input) {
+                match effect {
+                    Effect::ApplyDigit { value, advance, .. } => {
+                        if advance || id != DateTimeSegment::Date(DateSegment::Year) {
+                            field.action(p, &self.spec, Edit::Digit(value));
+                        }
+                        if advance {
+                            p = self.advance(field, tx, p, 1, true);
+                        }
+                    }
+                    Effect::AdvanceFocus => p = self.advance(field, tx, p, 1, false),
+                    Effect::CommitField => field.action(p, &self.spec, Edit::Commit),
+                }
+            }
+        }
+        handled
+    }
+
+    pub(super) fn event(&self, s: &mut S, tx: &mut Tx, p: T::Part, event: &Event) -> bool {
+        let field = (self.access)(s);
+        let old = field.accepted();
+        let commit = match event {
+            Event::KeyDown(key)
+                if !(key.mods.cmd || key.mods.ctrl || key.mods.alt || key.mods.logo) => {
+                let edit = match key.logical() {
+                    Key::Left | Key::Right => {
+                        let dir = if (key.key == "ArrowRight") != self.rtl {
+                            1
+                        } else {
+                            -1
+                        };
+                        self.finish_year(field, p);
+                        self.advance(field, tx, p, dir, false);
+                        self.notify(s, tx, old, false);
+                        return true
+                    }
+                    _ if self.read_only => return false,
+                    Key::Up => Edit::Step(1),
+                    Key::Down => Edit::Step(-1),
+                    Key::PageUp => Edit::Step(10),
+                    Key::PageDown => Edit::Step(-10),
+                    Key::Home => Edit::Limit(false),
+                    Key::End => Edit::Limit(true),
+                    Key::Delete | Key::Backspace => Edit::Clear,
+                    Key::Enter if !key.repeat => Edit::Commit,
+                    _ => return false,
+                };
+                self.finish_year(field, p);
+                apply_no_effect(field.phase(), Input::Settled(p));
+                field.action(p, &self.spec, edit);
+                true
+            }
+            Event::Text(value) if !self.read_only => {
+                if !self.type_text(field, tx, p, value) {
+                    return false
+                }
+                false
+            }
+            Event::Paste(value) if !self.read_only => {
+                if !field.paste(&self.spec, value) {
+                    return true
+                }
+                apply_no_effect(field.phase(), Input::Settled(p));
+                true
+            }
+            _ => return false,
+        };
+        self.notify(s, tx, old, commit);
+        true
+    }
+}

@@ -1,0 +1,301 @@
+#![dialect(Rust)]
+
+//! The virtual list captures the press, so recycling the first row of a
+//! long selection cannot strand the gesture or deliver a second click.
+
+use std::rc::Rc;
+use std::time::Duration;
+use rune_runtime::{Drag, Event, KeyEvent, Phase, Point, Tx};
+use crate::selection::{Column, LineEvent, LineSelection};
+use super::View;
+use super::super::{
+    DiffAction, DiffEdit, DiffLine, DiffMode, DiffSelectEvent, DiffSelectPhase, DiffState,
+    LineRange, Side, edit::Action,
+};
+
+impl<S: 'static> View<S> {
+    pub(super) fn key_down(&self, s: &mut S, tx: &mut Tx, event: &KeyEvent) -> bool {
+        let review = self.state_mut(s);
+        if self.def.caret && review.text.move_focus(event) {
+            if let Some(end) = review.text.document.focus() {
+                tx.reveal_row(&self.def.key, end.row);
+            }
+            return true;
+        }
+        let active = review
+            .cursor()
+            .map_or_else(|| review.visible_file(), |p| p.file);
+        match review.handle_key(event, tx) {
+            DiffAction::Ignored => false,
+            DiffAction::Handled => true,
+            DiffAction::Select(selected) => {
+                let file = selected.map_or(active, |r| r.file);
+                self.report(s, file, DiffSelectPhase::Ended(selected), tx);
+                true
+            }
+            DiffAction::Comment(range) => self.comment(s, range, tx),
+        }
+    }
+
+    pub(super) fn commentable(&self, at: DiffLine) -> bool {
+        self.def.bind.on_comment.is_some()
+            && self
+                .def
+                .bind
+                .comment_filter
+                .as_ref()
+                .is_none_or(|allow| allow(at.file, at.at))
+    }
+
+    fn comment(&self, s: &mut S, range: LineRange, tx: &mut Tx) -> bool {
+        if self.commentable(DiffLine {
+            file: range.file,
+            at: range.end,
+        })
+            && let Some(comment) = &self.def.bind.on_comment
+        {
+            comment(s, range, tx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn comment_at(&self, s: &mut S, at: DiffLine, tx: &mut Tx) {
+        self.comment(s, self.state(s).comment_range(at), tx);
+    }
+
+    fn report(&self, s: &mut S, file: usize, phase: DiffSelectPhase, tx: &mut Tx) {
+        if let DiffSelectPhase::Ended(range) = phase
+            && let Some(select) = &self.def.bind.on_select
+        {
+            select(s, range, tx);
+        }
+        if let Some(event) = &self.def.bind.on_select_event {
+            event(s, DiffSelectEvent { file, phase }, tx);
+        }
+    }
+
+    pub(super) fn select_one(&self, s: &mut S, at: DiffLine, tx: &mut Tx) {
+        let review = self.state_mut(s);
+        review.set_cursor(Some(at));
+        let line = LineRange::line(at.file, at.at);
+        let next = (review.selection() != Some(line)).then_some(line);
+        review.set_selection(next);
+        self.report(s, at.file, DiffSelectPhase::Ended(next), tx);
+    }
+
+    fn point(&self, review: &DiffState, drag: &Drag, index: usize) -> Option<(DiffLine, Column)> {
+        let row = review.layout.rows.get(index)?;
+        let split = review.mode == DiffMode::Split && review.single_column(row.file).is_none();
+        let right = split && drag.x >= drag.w * 0.5;
+        let x = if right { drag.x - drag.w * 0.5 } else { drag.x };
+        let width = self.look.number_width(review.ui[row.file].digits);
+        let old = if split {
+            !right
+        } else {
+            review.mode == DiffMode::Unified && x < width + 3.0
+        };
+        let side = if old { Side::Old } else { Side::New };
+        let at = if split {
+            row.at(side)?
+        } else {
+            row.address(side)?
+        };
+        let gutter = 3.0
+            + width
+                * if review.mode == DiffMode::Unified {
+                    2.0
+                } else {
+                    1.0
+                };
+        Some((
+            DiffLine { file: row.file, at },
+            if x < gutter {
+                Column::Numbers
+            } else {
+                Column::Text
+            },
+        ))
+    }
+
+    pub(super) fn gesture(&self, s: &mut S, drag: &mut Drag, tx: &mut Tx) {
+        let point = Point::new(tx.rect.x + drag.x, tx.rect.y + drag.y);
+        let review = self.state_mut(s);
+        let index = if self.def.whole {
+            review.text.geometry.iter().find_map(|rows| {
+                let rows = rows.borrow();
+                let hit = rows.hit_test(point)?;
+                let bounds = rows.bounds(hit.row)?;
+                (point.y >= bounds.y && point.y < bounds.bottom()).then_some(hit.row)
+            })
+        } else {
+            tx.row_at_pointer()
+        };
+        let hit = index.and_then(|index| self.point(review, drag, index));
+        if drag.phase == Phase::Move && (review.selection.tracking() || review.text.dragging()) {
+            let next = if drag.y < 0.0 {
+                review.visible.start.checked_sub(1)
+            } else if drag.y >= drag.h && review.visible.end < review.row_count() {
+                Some(review.visible.end)
+            } else {
+                None
+            };
+            if let Some(index) = next {
+                tx.reveal_row(&self.def.key, index);
+                drag.repeat_after(Duration::from_millis(35));
+            }
+        }
+
+        if drag.phase == Phase::Down {
+            let Some((at, column)) = hit else {
+                tx.live_only();
+                return
+            };
+            if self.def.focusable {
+                tx.focus(&self.def.key);
+            }
+            if column == Column::Text && !self.def.touch {
+                if let Some(edit) = &review.edit
+                    && at.at.side == Side::New
+                    && review.can_edit(at.file)
+                {
+                    let byte = review.text.geometry[Side::New as usize]
+                        .borrow()
+                        .hit_test(point)
+                        .map_or(0, |p| p.byte);
+                    let (was, options) = (edit.file, edit.options);
+                    if was != at.file {
+                        let target = review.files[at.file].new_path.clone();
+                        if let Some(hook) = &self.def.bind.on_edit {
+                            hook(s, was, DiffEdit::Left, tx);
+                        }
+                        // A host callback may have refreshed, removed or
+                        // replaced the files. Recheck the target before editing.
+                        let review = self.state_mut(s);
+                        if review
+                            .files
+                            .get(at.file)
+                            .is_none_or(|f| f.new_path != target)
+                            || !review.start_edit(at.file, at.at.line, options)
+                        {
+                            return;
+                        }
+                    }
+                    let state = self.state_mut(s);
+                    if let Some(edit) = &mut state.edit {
+                        edit.place(&mut state.field, at.at.line, byte);
+                    }
+                    state.focus_edit(tx);
+                    if at.file != was
+                        && let Some(hook) = &self.def.bind.on_edit
+                    {
+                        hook(s, at.file, DiffEdit::Started, tx);
+                    }
+                    return;
+                }
+                review.selection = LineSelection::default();
+                review.set_cursor(Some(at));
+                review.text_gesture(drag, point, at.at.side, self.def.word_space);
+                return;
+            }
+            review.before_drag = review.cursor();
+            review.text.document.clear();
+            let mut lines = std::mem::take(&mut review.selection);
+            let _ = lines.step(
+                LineEvent::Press {
+                    at,
+                    column,
+                    shift: drag.press_mods().shift,
+                },
+                |p| review.position(*p).map(|n| n as u32),
+            );
+            review.selection = lines;
+            review.set_cursor(Some(at));
+            let selected = review.selection();
+            self.report(s, at.file, DiffSelectPhase::Active(selected), tx);
+            return;
+        }
+        if review.text.dragging() {
+            review.text_gesture(drag, point, review.text.side, self.def.word_space);
+            return;
+        }
+        if !review.selection.tracking() {
+            tx.live_only();
+            return;
+        }
+        let Some(cursor) = review.cursor() else {
+            return
+        };
+        if drag.phase == Phase::Move {
+            if let Some((at, _)) = hit
+                && at.file == cursor.file
+            {
+                let before = review.selection();
+                let _ = review.selection.step(LineEvent::Move { at }, |_| None);
+                review.set_cursor(Some(at));
+                let selected = review.selection();
+                if selected != before {
+                    self.report(s, at.file, DiffSelectPhase::Active(selected), tx);
+                }
+            }
+            return;
+        }
+        let reclick = matches!(review.selection,LineSelection::Unselecting{..});
+        let event = if drag.cancelled() {
+            LineEvent::Cancel
+        } else {
+            LineEvent::Release
+        };
+        let _ = review.selection.step(event, |_| None);
+        let before = review.before_drag.take();
+        if drag.cancelled() {
+            review.set_cursor(before);
+        }
+        let selected = review.selection();
+        if reclick && !drag.cancelled() {
+            self.report(
+                s,
+                cursor.file,
+                DiffSelectPhase::SingleLineReclick(LineRange::line(cursor.file, cursor.at)),
+                tx,
+            );
+        }
+        self.report(s, cursor.file, DiffSelectPhase::Ended(selected), tx);
+    }
+
+    pub(super) fn edited(&self, s: &mut S, tx: &mut Tx, action: Action) -> bool {
+        let review = self.state_mut(s);
+        let Some(file) = review.editing() else {
+            return false
+        };
+        match action {
+            Action::Pass => return false,
+            Action::Kept => review.focus_edit(tx),
+            Action::Escape => {
+                if let Some(edit) = &self.def.bind.on_edit {
+                    edit(s, file, DiffEdit::Escape, tx);
+                } else {
+                    review.stop_edit();
+                    tx.focus(&self.def.key);
+                }
+            }
+            Action::Changed => {
+                review.apply_edit();
+                review.focus_edit(tx);
+                if let Some(edit) = &self.def.bind.on_edit {
+                    edit(s, file, DiffEdit::Changed, tx);
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn edit_event(self: &Rc<Self>, s: &mut S, tx: &mut Tx, event: &Event) -> bool {
+        let review = self.state_mut(s);
+        let Some(edit) = review.edit.as_mut() else {
+            return false
+        };
+        let action = edit.event(&mut review.field, event);
+        self.edited(s, tx, action)
+    }
+}

@@ -1,0 +1,303 @@
+#![dialect(Rust)]
+
+//! Jiff's strptime and strftime pattern language. Parse a partial value first,
+//! then decide which representation to construct. This keeps the distinction
+//! between a missing field and an explicit zero.
+//!
+//! ```rattle
+//! use rattle_datetime::fmt::strtime;
+//!
+//! let tm = strtime::parse("%G-W%V-%u %R", "2020-W53-5 13:30")?;
+//! assert_eq!(tm.to_string("%a %F %I:%M %p")?, "Fri 2021-01-01 01:30 PM");
+//! ```
+//!
+//! `%F` is a calendar date. `%G-W%V-%u` is its ISO week date, `%Y-%j`
+//! its ordinal date. `%T%.f` prints seconds with an optional fraction,
+//! `%T%.3f` truncates to milliseconds. `%s` represents epoch seconds.
+//!
+//! `%Q` carries a time-zone name such as `America/New_York`. Include
+//! `%:z` alongside it to specify which occurrence of a repeated civil
+//! time you mean. `%Z` is an abbreviation for display only.
+//!
+//! `Config::new().custom(PosixCustom::new())` selects POSIX spellings
+//! for `%x`, `%X`, `%r` and `%c`. Implement `Custom` for another locale.
+//! The display adapter leaves unavailable directives literal. `format`
+//! returns an error for the same pattern.
+//!
+//! Adapted from Jiff 1.1.1 under the MIT license in ../../LICENSE-MIT.
+
+use crate::{
+    Error,
+    Timestamp,
+    ZonedDateTime,
+    civil::{Date, DateTime, ISOWeekDate, Time, Weekday},
+    fmt::{StdFmtWrite, Write},
+    tz::{Offset, TimeZone},
+};
+use std::fmt;
+
+mod convert;
+mod custom;
+mod directive;
+mod escape;
+mod parse;
+mod printer;
+
+pub use custom::{Config, Custom, DefaultCustom, PosixCustom};
+pub use directive::Extension;
+
+// RFC 2822 uses the same ASCII English vocabulary.
+pub(super) use directive::{MONTHS, WEEKDAYS};
+pub(super) use escape::{Byte, Bytes};
+pub(super) use parse::{choice, invalid_digit};
+
+/// Parse an entire byte string. Use `BrokenDownTime::parse_prefix` to
+/// continue reading a larger input after the matched time.
+pub fn parse(format: impl AsRef<[u8]>, input: impl AsRef<[u8]>) -> Result<BrokenDownTime, Error> {
+    BrokenDownTime::parse(format, input)
+}
+
+/// Format a date, time, timestamp, borrowed zoned datetime or parsed fields.
+/// An invalid or incomplete pattern returns an error.
+pub fn format(
+    format: impl AsRef<[u8]>,
+    broken_down_time: impl Into<BrokenDownTime>,
+) -> Result<String, Error> {
+    let tm: BrokenDownTime = broken_down_time.into();
+    tm.to_string(format)
+}
+
+/// Independently present calendar, clock, zone and instant fields.
+/// Setters validate each component. Conversion validates relationships,
+/// such as a weekday matching the supplied day of the month.
+#[derive(Debug, Default)]
+pub struct BrokenDownTime {
+    year: Option<i16>,
+    month: Option<i8>,
+    day: Option<i8>,
+    day_of_year: Option<i16>,
+    iso_week_year: Option<i16>,
+    iso_week: Option<i8>,
+    week_sun: Option<i8>,
+    week_mon: Option<i8>,
+    hour: Option<i8>,
+    minute: Option<i8>,
+    second: Option<i8>,
+    subsec: Option<i32>,
+    offset: Option<Offset>,
+    weekday: Option<Weekday>,
+    meridiem: Option<Meridiem>,
+    timestamp: Option<Timestamp>,
+    tz: Option<TimeZone>,
+    iana: Option<String>,
+    iana_from_tz: bool,
+}
+
+macro_rules! field {
+    ($name:ident, $($rest:tt)*) => {
+        field!($name => $name, $($rest)*);
+    };
+    ($name:ident => $member:ident, $set:ident, $ty:ty, $label:literal, $min:expr, $max:expr) => {
+        pub fn $name(&self) -> Option<$ty> { self.$member }
+        pub fn $set(&mut self, value: Option<$ty>) -> Result<(), Error> {
+            if let Some(n) = value {
+                if n < $min || n > $max {
+                    return Err(Error::bounds($label, $min, $max));
+                }
+            }
+            self.$member = value;
+            Ok(())
+        }
+    };
+}
+
+impl BrokenDownTime {
+    field!(year, set_year, i16, "year", -9999, 9999);
+    field!(month, set_month, i8, "month", 1, 12);
+    field!(day, set_day, i8, "day", 1, 31);
+    field!(day_of_year, set_day_of_year, i16, "day-of-year", 1, 366);
+    field!(iso_week_year, set_iso_week_year, i16, "iso-year", -9999, 9999);
+    field!(iso_week, set_iso_week, i8, "iso-week", 1, 53);
+    field!(sunday_based_week => week_sun, set_sunday_based_week, i8, "week-number", 0, 53);
+    field!(monday_based_week => week_mon, set_monday_based_week, i8, "week-number", 0, 53);
+    field!(minute, set_minute, i8, "minute", 0, 59);
+    field!(second, set_second, i8, "second", 0, 59);
+    field!(subsec_nanosecond => subsec, set_subsec_nanosecond, i32, "subsecond nanosecond", 0, 999_999_999);
+
+    pub fn hour(&self) -> Option<i8> {
+        self.hour
+    }
+
+    pub fn offset(&self) -> Option<Offset> {
+        self.offset
+    }
+
+    pub fn weekday(&self) -> Option<Weekday> {
+        self.weekday
+    }
+
+    pub fn meridiem(&self) -> Option<Meridiem> {
+        self.meridiem
+    }
+
+    pub fn timestamp(&self) -> Option<Timestamp> {
+        self.timestamp
+    }
+
+    pub fn iana_time_zone(&self) -> Option<&str> {
+        if self.iana_from_tz {
+            return self.tz.as_ref().and_then(|tz| tz.iana_name());
+        }
+        self.iana.as_deref()
+    }
+
+    pub fn set_hour(&mut self, hour: Option<i8>) -> Result<(), Error> {
+        if let Some(n) = hour {
+            if n < 0 || n > 23 {
+                return Err(Error::bounds("hour", 0, 23));
+            }
+        }
+        self.hour = match self.meridiem {
+            Some(period) => hour.map(|h| period.adjust_hour(h)),
+            None => hour,
+        };
+        Ok(())
+    }
+
+    pub fn set_offset(&mut self, offset: Option<Offset>) {
+        self.offset = offset;
+    }
+
+    pub fn set_weekday(&mut self, weekday: Option<Weekday>) {
+        self.weekday = weekday;
+    }
+
+    pub fn set_timestamp(&mut self, timestamp: Option<Timestamp>) {
+        self.timestamp = timestamp;
+    }
+
+    pub fn set_iana_time_zone(&mut self, id: Option<String>) {
+        self.iana = id;
+        self.iana_from_tz = false;
+    }
+
+    pub fn set_meridiem(&mut self, meridiem: Option<Meridiem>) {
+        if let Some(period) = meridiem {
+            self.hour = self.hour.map(|h| period.adjust_hour(h));
+        }
+        self.meridiem = meridiem;
+    }
+
+    pub fn parse(
+        format: impl AsRef<[u8]>,
+        input: impl AsRef<[u8]>,
+    ) -> Result<BrokenDownTime, Error> {
+        let input = input.as_ref();
+        let (tm, len) = Self::parse_prefix(format, input)?;
+        if len != input.len() {
+            return Err(Error::new(format!(
+                "strptime expects to consume the entire input, but `{}` remains unparsed",
+                Bytes(&input[len..])
+            )));
+        }
+        Ok(tm)
+    }
+
+    /// Return the number of consumed input bytes alongside the fields.
+    pub fn parse_prefix(
+        format: impl AsRef<[u8]>,
+        input: impl AsRef<[u8]>,
+    ) -> Result<(BrokenDownTime, usize), Error> {
+        parse::parse(format.as_ref(), input.as_ref()).map_err(|e| e.context(
+            "strptime parsing failed",
+        ))
+    }
+
+    pub fn format<W: Write>(&self, format: impl AsRef<[u8]>, mut wtr: W) -> Result<(), Error> {
+        self.format_with_config(&Config::new(), format, &mut wtr)
+    }
+
+    /// Write the configured representation to a UTF-8 text sink.
+    pub fn format_with_config<C: Custom>(
+        &self,
+        config: &Config<C>,
+        format: impl AsRef<[u8]>,
+        wtr: &mut dyn Write,
+    ) -> Result<(), Error> {
+        printer::print(self, config, format.as_ref(), wtr).map_err(|e| e.context(
+            "strftime formatting failed",
+        ))
+    }
+
+    pub fn to_string(&self, format: impl AsRef<[u8]>) -> Result<String, Error> {
+        self.to_string_with_config(&Config::new(), format)
+    }
+
+    pub fn to_string_with_config<C: Custom>(
+        &self,
+        config: &Config<C>,
+        format: impl AsRef<[u8]>,
+    ) -> Result<String, Error> {
+        let format = format.as_ref();
+        let mut buf = String::with_capacity(format.len());
+        self.format_with_config(config, format, &mut buf)?;
+        Ok(buf)
+    }
+}
+
+/// Lenient strftime adapter. Unrecognized directives remain visible.
+pub struct Display<'f> {
+    format: &'f [u8],
+    tm: BrokenDownTime,
+}
+
+impl<'f> Display<'f> {
+    pub(crate) fn new(format: &'f [u8], tm: BrokenDownTime) -> Self {
+        Self { format, tm }
+    }
+}
+
+impl fmt::Debug for Display<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Display")
+            .field("fmt", &Bytes(self.format))
+            .field("tm", &self.tm)
+            .finish()
+    }
+}
+
+impl fmt::Display for Display<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.tm
+            .format_with_config(
+                &Config::new().lenient(true),
+                self.format,
+                &mut StdFmtWrite(f),
+            )
+            .map_err(|_| fmt::Error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Meridiem {
+    AM,
+    PM,
+}
+
+impl Meridiem {
+    fn adjust_hour(self, hour: i8) -> i8 {
+        match self {
+            Meridiem::AM => hour % 12,
+            Meridiem::PM => (hour % 12) + 12,
+        }
+    }
+}
+
+impl From<Time> for Meridiem {
+    fn from(t: Time) -> Self {
+        if t.hour() < 12 { Self::AM } else { Self::PM }
+    }
+}
+
+#[cfg(test)]
+mod tests;

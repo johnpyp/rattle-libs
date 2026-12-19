@@ -1,0 +1,301 @@
+#![dialect(Rust)]
+
+//! Picks the prediction modes for the luma of a macroblock that get the least distortion for their rate.
+
+use crate::kernels::{Edges, Macroblock, forward, predict, prediction, samples, texture, walsh};
+use super::border::{self, Border, joined};
+use super::candidates::{MACROBLOCK_MODES, Decoded, border as decoded_border};
+use super::cost::{
+    FLATNESS_PENALTY, LUMA_MODE_COSTS, LevelCosts, MIN_DIAGONAL_MODE_COSTS, MIN_SUBBLOCK_MODE_COST,
+    SUBBLOCK_MODE_COSTS, SUBBLOCK_MODES_COST,
+};
+use super::segments::Coding;
+use super::tokens::Residual;
+use crate::lossy::{BlockType, MacroblockMode, SUBBLOCK_MODES, SubblockMode};
+
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Whole(MacroblockMode),
+    Subblocks([[SubblockMode; 4]; 4]),
+}
+
+impl Mode {
+    pub(super) fn bottom(self) -> [SubblockMode; 4] {
+        match self {
+            Self::Whole(mode) => [mode.into(); 4],
+            Self::Subblocks([.., bottom]) => bottom,
+        }
+    }
+
+    pub(super) fn right(self) -> [SubblockMode; 4] {
+        match self {
+            Self::Whole(mode) => [mode.into(); 4],
+            Self::Subblocks(rows) => rows.map(|[.., right]| right),
+        }
+    }
+}
+
+/// What a macroblock leaves to the one below it, or to the one on its right.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Neighbor {
+    pub(super) samples: Border,
+    /// For the blocks along the border.
+    modes: [SubblockMode; 4],
+    non_zero: [bool; 4],
+    /// Of the last macroblock in this direction that has such a block.
+    y2_non_zero: bool,
+}
+
+impl Default for Neighbor {
+    fn default() -> Self {
+        Self {
+            samples: None,
+            modes: [SubblockMode::Dc; 4],
+            non_zero: [false; 4],
+            y2_non_zero: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Around {
+    pub(super) above: Neighbor,
+    pub(super) left: Neighbor,
+    pub(super) above_left: Border,
+    pub(super) above_right: Border,
+}
+
+pub(super) struct Choice {
+    pub(super) mode: Mode,
+    pub(super) mode_cost: i32,
+    /// Only for `Mode::Whole`.
+    pub(super) y2: Residual,
+    pub(super) residuals: [Residual; 16],
+    pub(super) bottom: Neighbor,
+    pub(super) right: Neighbor,
+    /// The biggest step between blocks that have nothing but a DC.
+    pub(super) edge: u16,
+}
+
+impl Default for Choice {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Whole(MacroblockMode::Dc),
+            mode_cost: 0,
+            y2: Residual::default(),
+            residuals: Default::default(),
+            bottom: Neighbor::default(),
+            right: Neighbor::default(),
+            edge: 0,
+        }
+    }
+}
+
+struct Source {
+    blocks: [[u8; 16]; 16],
+    textures: [i32; 16],
+}
+
+pub(super) fn choose(
+    picture: &Macroblock,
+    around: &Around,
+    coding: &Coding,
+    costs: &[LevelCosts; 4],
+    out: &mut Choice,
+) {
+    let (above, left) = (&around.above, &around.left);
+    let edges = border::luma_edges(above.samples, left.samples, around.above_left);
+    let blocks = picture.luma.each_ref().map(samples);
+    let source = Source {
+        blocks,
+        textures: blocks.map(texture),
+    };
+    let score = choose_whole(&source, around, &edges, coding, costs, out);
+    let mut subblocks = Choice::default();
+    let costs = &costs[BlockType::LumaWithDc as usize];
+    if choose_subblocks(
+        around,
+        &edges,
+        coding,
+        costs,
+        score,
+        &source,
+        &mut subblocks,
+    ) {
+        subblocks.bottom.y2_non_zero = above.y2_non_zero;
+        subblocks.right.y2_non_zero = left.y2_non_zero;
+        subblocks.edge = out.edge;
+        *out = subblocks;
+    }
+    out.bottom.modes = out.mode.bottom();
+    out.right.modes = out.mode.right();
+    out.bottom.non_zero = [12, 13, 14, 15].map(|n| out.residuals[n].is_non_zero());
+    out.right.non_zero = [3, 7, 11, 15].map(|n| out.residuals[n].is_non_zero());
+}
+
+/// Predict the whole 16x16 block. Its sixteen DC coefficients form one
+/// more block, Y2, so reconstruct that block before measuring distortion.
+fn choose_whole(
+    source: &Source,
+    around: &Around,
+    edges: &Edges,
+    coding: &Coding,
+    costs: &[LevelCosts; 4],
+    out: &mut Choice,
+) -> i64 {
+    let [ac_costs, y2_costs, ..] = costs;
+    let y2_context = u8::from(around.above.y2_non_zero) + u8::from(around.left.y2_non_zero);
+    let mut best = i64::MAX;
+    let mut score_to_beat = 0;
+    let mut flat = source.blocks == [[source.blocks[0][0]; 16]; 16];
+    for (mode, kind) in MACROBLOCK_MODES.into_iter().enumerate() {
+        let predictions: [_; 16] = core::array::from_fn(|i| prediction(edges, i, mode, false));
+        let mut coefficients: [_; 16] = core::array::from_fn(|i| forward(
+            source.blocks[i],
+            predictions[i],
+        ));
+        let mut y2 = walsh(coefficients.map(|block| block[0])).map(|v| (v >> 1) as i16);
+        let (residual, _) = coding.y2.apply(&mut y2, 0, y2_context);
+        let dc = walsh(y2).map(|v| ((v + 3) >> 3) as i16);
+        let mut candidate = Choice {
+            mode: Mode::Whole(kind),
+            mode_cost: i32::from(LUMA_MODE_COSTS[mode]),
+            y2: residual,
+            ..Choice::default()
+        };
+        let mut rate = candidate.mode_cost + y2_costs.rate(0, &candidate.y2);
+        let mut borders = [[0; 2]; 16];
+        let mut above = around.above.non_zero;
+        let mut left = around.left.non_zero;
+        let (mut error, mut difference, mut has_ac) = (0, 0, false);
+        for i in 0..16 {
+            let (x, y) = (i % 4, i / 4);
+            let context = u8::from(above[x]) + u8::from(left[y]);
+            let (residual, _) = coding.luma.apply(&mut coefficients[i], 1, context);
+            above[x] = residual.is_non_zero();
+            left[y] = above[x];
+            has_ac |= above[x];
+            rate += ac_costs.rate(1, &residual);
+            candidate.residuals[i] = residual;
+            coefficients[i][0] = dc[i];
+            let decoded = Decoded::new(source.blocks[i], predictions[i], coefficients[i]);
+            borders[i] = decoded.edges();
+            error += decoded.error;
+            difference += decoded.texture_difference(source.textures[i]);
+        }
+        flat &= !has_ac;
+        let factor = if flat { 2 } else { 1 };
+        let texture_cost = (coding.texture_lambda * difference + 128) >> 8;
+        let distortion = 256 * i64::from(factor * (error + texture_cost));
+        let score = |lambda: i64| i64::from(rate) * lambda + distortion;
+        if score(coding.luma_lambda) < best {
+            best = score(coding.luma_lambda);
+            score_to_beat = score(coding.mode_lambda);
+            if i64::from(factor * error) > coding.min_distortion && !has_ac {
+                let [_, a, _, _, b, c, ..] = candidate.y2.levels.map(i16::unsigned_abs);
+                candidate.edge = a.max(b).max(c);
+            }
+            candidate.bottom.samples = decoded_border(&borders, [12, 13, 14, 15], 0);
+            candidate.right.samples = decoded_border(&borders, [15, 11, 7, 3], 1);
+            candidate.bottom.y2_non_zero = candidate.y2.is_non_zero();
+            candidate.right.y2_non_zero = candidate.y2.is_non_zero();
+            *out = candidate;
+        }
+    }
+    score_to_beat
+}
+
+/// Score individual 4x4 directions, reusing the winning reconstruction
+/// along both edges for the blocks to its right and below.
+fn choose_subblocks(
+    around: &Around,
+    edges: &Edges,
+    coding: &Coding,
+    costs: &LevelCosts,
+    score_to_beat: i64,
+    source: &Source,
+    out: &mut Choice,
+) -> bool {
+    use SubblockMode::*;
+    const MODES: [SubblockMode; SUBBLOCK_MODES] = [
+        Dc, TrueMotion, Vertical, Horizontal, RightDown, VerticalRight, LeftDown, VerticalLeft, HorizontalDown, HorizontalUp,
+    ];
+    let lambda = coding.subblock_lambda;
+    let mut modes_cost = 16 * MIN_SUBBLOCK_MODE_COST;
+    let mut score = i64::from(SUBBLOCK_MODES_COST + modes_cost) * coding.mode_lambda;
+    let is_better = |score, modes_cost| score < score_to_beat
+        && modes_cost <= coding.max_subblock_modes_cost;
+    let above_right = match around.above_right {
+        Some([a, b, c, d, ..]) => [a, b, c, d],
+        None => [edges.above[15]; 4],
+    };
+    let parts = edges.above.as_chunks::<4>().0;
+    let mut above: [u32; 5] = core::array::from_fn(|x| u32::from_le_bytes(
+        *parts.get(x).unwrap_or(&above_right),
+    ));
+    let mut above_non_zero = around.above.non_zero;
+    let mut first_corner = edges.above_left[0];
+    let mut modes = [around.above.modes; 5];
+    let mut right = [0; 4];
+    for y in 0..4 {
+        let mut left = u32::from_le_bytes(edges.left.as_chunks::<4>().0[3 - y]);
+        let mut left_mode = around.left.modes[y];
+        let mut left_non_zero = around.left.non_zero[y];
+        let mut corner = core::mem::replace(&mut first_corner, left as u8);
+        for x in 0..4 {
+            if !is_better(score, modes_cost) {
+                return false;
+            }
+            let index = 4 * y + x;
+            let mut edge = [0; 13];
+            edge[..4].copy_from_slice(&left.to_le_bytes());
+            edge[4] = corner;
+            edge[5..9].copy_from_slice(&above[x].to_le_bytes());
+            edge[9..].copy_from_slice(&above[x + 1].to_le_bytes());
+            let context = u8::from(above_non_zero[x]) + u8::from(left_non_zero);
+            let (top, side) = (modes[y][x] as usize, left_mode as usize);
+            let mode_costs = &SUBBLOCK_MODE_COSTS[top][side];
+            let lower_bound = (i32::from(MIN_DIAGONAL_MODE_COSTS[top][side]) + FLATNESS_PENALTY)
+                * lambda;
+            let (mut best, mut rate, mut mode, mut border) = (i32::MAX, 0, 0, [0; 2]);
+            for direction in 0..SUBBLOCK_MODES {
+                // Even a flat diagonal pays this much. A non-flat diagonal
+                // costs at least the price of its signs alone.
+                if direction == 4 && best <= lower_bound {
+                    break;
+                }
+                let prediction = predict(&edge, direction);
+                let mut coefficients = forward(source.blocks[index], prediction);
+                let (residual, ac) = coding.luma.apply(&mut coefficients, 0, context);
+                let mut bits = i32::from(mode_costs[direction]) + costs.rate(0, &residual);
+                if direction != 0 && ac <= 3 {
+                    bits += FLATNESS_PENALTY;
+                }
+                let decoded = Decoded::new(source.blocks[index], prediction, coefficients);
+                let difference = decoded.texture_difference(source.textures[index]);
+                let distortion = decoded.error + ((coding.texture_lambda * difference + 128) >> 8);
+                let value = bits * lambda + 256 * distortion;
+                if value < best {
+                    (best, rate, mode, border) = (value, bits, direction, decoded.edges());
+                    out.residuals[index] = residual;
+                }
+            }
+            score += i64::from(best - rate * lambda);
+            score += i64::from(rate - MIN_SUBBLOCK_MODE_COST) * coding.mode_lambda;
+            modes_cost += i32::from(mode_costs[mode]) - MIN_SUBBLOCK_MODE_COST;
+            corner = (above[x] >> 24) as u8;
+            [above[x], left] = border;
+            left_mode = MODES[mode];
+            modes[y + 1][x] = left_mode;
+            left_non_zero = out.residuals[index].is_non_zero();
+            above_non_zero[x] = left_non_zero;
+        }
+        right[3 - y] = left;
+    }
+    let ([bottom @ .., _], [_, modes @ ..]) = (above, modes);
+    out.mode = Mode::Subblocks(modes);
+    out.mode_cost = modes_cost + SUBBLOCK_MODES_COST;
+    out.bottom.samples = Some(joined(bottom));
+    out.right.samples = Some(joined(right));
+    is_better(score, modes_cost)
+}

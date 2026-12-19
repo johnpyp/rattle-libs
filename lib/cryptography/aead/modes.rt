@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+
+//! CCM (NIST SP 800-38C) and GCM-SIV (RFC 8452) use the same AES key
+//! expansion and a different ABI for the nonce and tag.
+
+use super::{Aead, Error, Nonce, Tag, aes};
+use rattle_crypto_core::{Secret, cpu, wipe};
+
+type Schedule = [u8; 240];
+
+unsafe extern "C" {
+    fn vg_aes_expand_key(key: &[u8], schedule: &mut Schedule);
+    fn vg_aes_expand_key_aesni(key: &[u8], schedule: &mut Schedule);
+}
+
+struct Key {
+    schedule: Secret<240>,
+    rounds: usize,
+    accelerated: bool,
+}
+
+impl Key {
+    fn new(key: &[u8], allow_aes: bool) -> Result<Self, Error> {
+        let rounds = aes::rounds(key)?;
+        let accelerated = allow_aes && cpu::aes_pclmul();
+        let mut schedule = Secret::new([0; 240]);
+        // SAFETY: validated key length, exclusive output schedule and
+        // optional CPU features checked before use.
+        unsafe {
+            if accelerated {
+                vg_aes_expand_key_aesni(key, schedule.as_mut_bytes());
+            } else {
+                vg_aes_expand_key(key, schedule.as_mut_bytes());
+            }
+        }
+        Ok(Self {
+            schedule,
+            rounds,
+            accelerated,
+        })
+    }
+}
+
+macro_rules! mode {
+    ($name:ident, $nonce:ty, $tag:ty, $aad:expr, $data:expr,
+        $seal:ident, $open:ident, $fast_seal:ident, $fast_open:ident) => {
+        unsafe extern "C" {
+            fn $seal(schedule: &Schedule, rounds: usize, nonce: &$nonce, aad: &[u8],
+                     data: &mut [u8], tag: &mut $tag);
+            fn $open(schedule: &Schedule, rounds: usize, nonce: &$nonce, aad: &[u8],
+                     data: &mut [u8], tag: &$tag) -> u32;
+            fn $fast_seal(schedule: &Schedule, rounds: usize, nonce: &$nonce, aad: &[u8],
+                          data: &mut [u8], tag: &mut $tag);
+            fn $fast_open(schedule: &Schedule, rounds: usize, nonce: &$nonce, aad: &[u8],
+                          data: &mut [u8], tag: &$tag) -> u32;
+        }
+
+        impl Aead for $name {
+            fn check_lengths(&self, aad: usize, data: usize) -> Result<(), Error> {
+                if aad > $aad || data > $data { Err(Error::InputTooLong) } else { Ok(()) }
+            }
+
+            fn encrypt_in_place(&self, nonce: &Nonce, aad: &[u8], data: &mut [u8]) -> Result<Tag, Error> {
+                self.check_lengths(aad.len(), data.len())?;
+                let mut tag = [0; 16];
+                let key = &self.0;
+                let schedule = key.schedule.as_bytes();
+                // SAFETY: initialized schedule, matching count, 12-byte nonce
+                // and full 16-byte tag. Data and tag are exclusive outputs.
+                unsafe {
+                    if key.accelerated {
+                        $fast_seal(schedule, key.rounds, nonce, aad, data, &mut tag);
+                    } else {
+                        $seal(schedule, key.rounds, nonce, aad, data, &mut tag);
+                    }
+                }
+                Ok(tag)
+            }
+
+            fn decrypt_in_place(
+                &self, nonce: &Nonce, aad: &[u8], data: &mut [u8], tag: &Tag,
+            ) -> Result<(), Error> {
+                self.check_lengths(aad.len(), data.len())?;
+                let key = &self.0;
+                let schedule = key.schedule.as_bytes();
+                // SAFETY: same parameter bounds as sealing. The ciphertext
+                // cannot alias any of the read-only inputs.
+                let valid = unsafe {
+                    if key.accelerated {
+                        $fast_open(schedule, key.rounds, nonce, aad, data, tag)
+                    } else {
+                        $open(schedule, key.rounds, nonce, aad, data, tag)
+                    }
+                };
+                if valid != 1 {
+                    wipe(data);
+                    return Err(Error::AuthenticationFailed);
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+/// AES-CCM with a 96-bit nonce, a 128-bit tag and a 128-, 192- or 256-bit key.
+pub struct AesCcm(Key);
+
+impl AesCcm {
+    pub fn new(key: &[u8]) -> Result<Self, Error> {
+        Ok(Self(Key::new(key, true)?))
+    }
+}
+
+// CCM's length field occupies 15 - 12 = 3 bytes. CCM takes dynamic lengths.
+mode!(AesCcm, [u8], [u8], usize::MAX, (1usize << 24) - 1,
+      vg_aes_ccm_seal, vg_aes_ccm_open, vg_aes_ccm_seal_aesni, vg_aes_ccm_open_aesni);
+
+/// AES-GCM-SIV (RFC 8452) with a 128- or 256-bit key.
+pub struct AesGcmSiv(Key);
+
+impl AesGcmSiv {
+    pub fn new(key: &[u8]) -> Result<Self, Error> {
+        if key.len() == 24 {
+            return Err(Error::InvalidKeyLength);
+        }
+        Ok(Self(Key::new(key, true)?))
+    }
+}
+
+// RFC 8452 §6. The GCM-SIV symbols take fixed-size nonce and tag pointers.
+mode!(AesGcmSiv, Nonce, Tag, 1usize << 36, 1usize << 36,
+      vg_aes_gcm_siv_seal_avx2, vg_aes_gcm_siv_open_avx2,
+      vg_aes_gcm_siv_seal_aesni_pclmul_avx, vg_aes_gcm_siv_open_aesni_pclmul_avx);
+
+#[cfg(test)]
+pub(super) fn portable_ccm(key: &[u8]) -> AesCcm {
+    AesCcm(Key::new(key, false).unwrap())
+}
+
+#[cfg(test)]
+pub(super) fn portable_siv(key: &[u8]) -> AesGcmSiv {
+    assert_ne!(key.len(), 24);
+    AesGcmSiv(Key::new(key, false).unwrap())
+}

@@ -1,0 +1,394 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn slices_and_readers_report_the_same_spans() -> Result<(), SearchError> {
+    let input = &b"unused\nneedle then needle\nneedle"[..];
+    for stream in [false, true] {
+        let mut found = Vec::new();
+        let visit = |r: Record<'_>| {
+            found.push((
+                r.line_number,
+                r.offset,
+                r.bytes.to_vec(),
+                r.matches.to_vec(),
+            ));
+            Ok(true)
+        };
+        let matcher = Literal(b"needle");
+        let opts = Options::default();
+        let stats = if stream {
+            search_reader(&matcher, input, &opts, visit)?
+        } else {
+            search_slice(&matcher, input, &opts, visit)?
+        };
+        assert_eq!(
+            stats,
+            Stats {
+                bytes_searched: 32,
+                matches: 3,
+                matched_lines: 2,
+                matched_records: 2,
+                ..Stats::default()
+            }
+        );
+        assert_eq!(
+            found,
+            vec![
+                (
+                    2,
+                    7,
+                    b"needle then needle\n".to_vec(),
+                    vec![Match::new(0, 6), Match::new(12, 18)]
+                ),
+                (3, 26, b"needle".to_vec(), vec![Match::new(0, 6)]),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    kind: Kind,
+    number: u64,
+    offset: u64,
+    lines: u64,
+    gap: bool,
+    bytes: Vec<u8>,
+    hits: Vec<Match>,
+}
+
+impl Seen {
+    fn from(event: Record<'_>) -> Self {
+        Self {
+            kind: event.kind,
+            number: event.line_number,
+            offset: event.offset,
+            lines: event.line_count,
+            gap: event.gap,
+            bytes: event.bytes.to_vec(),
+            hits: event.matches.to_vec(),
+        }
+    }
+}
+
+fn collect(matcher: &dyn Matcher, bytes: &[u8], opts: &Options) -> (Vec<Seen>, Stats) {
+    let mut things = Vec::new();
+    let stats = search_slice(matcher, bytes, opts, |r| {
+        things.push(Seen::from(r));
+        Ok(true)
+    })
+    .unwrap();
+    (things, stats)
+}
+
+#[test]
+fn spanning_blocks_merge_and_keep_local_captures() {
+    struct Tags;
+    impl Matcher for Tags {
+        fn find(&self, bytes: &[u8], start: usize) -> Result<Option<Match>, String> {
+            Ok(Literal(b"start\nend").find(bytes, start)?.map(|mut h| {
+                h.groups = vec![Some((h.start, h.end)), Some((h.end - 3, h.end)), None];
+                h
+            }))
+        }
+        fn capture_index(&self, name: &str) -> Option<usize> {
+            if name == "tail" { Some(1) } else { None }
+        }
+    }
+    let input = b"abc\nstart\nend + start\nend\n...\nstart\nend";
+    let opts = Options {
+        multiline: true,
+        ..Options::default()
+    };
+    let (events, stats) = collect(&Tags, input, &opts);
+    assert_eq!(stats.bytes_searched, input.len() as u64);
+    assert_eq!(
+        (stats.matches, stats.matched_lines, stats.matched_records),
+        (3, 5, 2)
+    );
+    assert_eq!(events.len(), 2);
+    let e = &events[0];
+    assert_eq!((e.number, e.offset, e.lines), (2, 4, 3));
+    assert_eq!((events[1].number, events[1].lines), (6, 2));
+    assert_eq!(e.bytes.as_slice(), b"start\nend + start\nend\n");
+    assert_eq!(e.hits[1].get(0), Some((12, 21)));
+    for event in events {
+        for hit in &event.hits {
+            let (a, b) = hit.get(Tags.capture_index("tail").unwrap()).unwrap();
+            assert_eq!(&event.bytes[a..b], b"end");
+            assert!(hit.get(2).is_none() && hit.get(100).is_none());
+        }
+    }
+}
+
+#[test]
+fn adjacent_multiline_records_respect_match_limit() {
+    let opts = Options {
+        multiline: true,
+        max_count: Some(1),
+        before: 1,
+        after: 1,
+        ..Options::default()
+    };
+    let data = b"before\nhello\nworld\nhello\nworld\nlast";
+    let (events, stats) = collect(&Literal(b"hello\nworld"), data, &opts);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.kind, e.number, e.lines))
+            .collect::<Vec<_>>(),
+        vec![
+            (Kind::Before, 1, 1),
+            (Kind::Match, 2, 2),
+            (Kind::After, 4, 1)
+        ]
+    );
+    assert_eq!(
+        (stats.matches, stats.matched_lines, stats.matched_records),
+        (1, 2, 1)
+    );
+    let (events, stats) = collect(
+        &Literal(b"hello\nworld"),
+        data,
+        &Options {
+            max_count: None,
+            ..opts
+        },
+    );
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1].lines, 4);
+    assert_eq!(stats.matches, 2);
+}
+
+#[test]
+fn inverted_multiline_visits_the_complement() {
+    let opts = Options {
+        multiline: true,
+        invert: true,
+        passthru: true,
+        ..Options::default()
+    };
+    let data = b"a\nhit\nnow\nb\nc\nhit\nnow";
+    let (events, stats) = collect(&Literal(b"hit\nnow"), data, &opts);
+    assert_eq!(events.len(), 7);
+    let chosen = events
+        .iter()
+        .filter(|e| e.kind == Kind::Match)
+        .map(|e| e.number)
+        .collect::<Vec<_>>();
+    assert_eq!(chosen, vec![1, 4, 5]);
+    assert_eq!(
+        (stats.matches, stats.matched_lines, stats.matched_records),
+        (0, 3, 3)
+    );
+    assert!(events.iter().all(|e| e.hits.is_empty()));
+}
+
+#[test]
+fn lines_preserve_terminators_and_invalid_bytes() {
+    let input = &b"a\r\n\n\xff\nb\r"[..];
+    let opts = Options {
+        crlf: true,
+        ..Options::default()
+    };
+    let raw = Lines::new(input, b'\n').collect::<Vec<_>>();
+    assert_eq!(
+        raw,
+        vec![&b"a\r\n"[..], &b"\n"[..], &b"\xff\n"[..], &b"b\r"[..]]
+    );
+    assert_eq!(opts.content(raw[0]), b"a");
+    assert_eq!(opts.content(raw[3]), b"b\r");
+    assert_eq!(Options::default().content(raw[0]), b"a\r");
+    assert!(Lines::new(b"", 0).next().is_none());
+    let (selected, _) = collect(&Literal(b"\r"), input, &opts);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].number, 4);
+    let opts = Options {
+        terminator: 0,
+        ..Options::default()
+    };
+    let (selected, _) = collect(&Literal(b"\n"), b"\0x\ny\0last\0", &opts);
+    assert_eq!((selected[0].number, selected[0].offset), (2, 1));
+    assert_eq!(selected[0].bytes.as_slice(), b"x\ny\0");
+}
+
+#[test]
+fn context_is_the_union_of_neighboring_windows() {
+    // Exhaustively compare the streaming state machine with a direct
+    // membership calculation over every six-line arrangement.
+    for mask in 0..64u32 {
+        let mut data = vec![];
+        for bit in 0..6 {
+            let line: &[u8] = if mask & (1 << bit) == 0 {
+                b"nonmatch\n"
+            } else {
+                b"yes\n"
+            };
+            data.extend_from_slice(line);
+        }
+        for invert in [false, true] {
+            for before in 0..=3usize {
+                for after in 0..=3usize {
+                    let opts = Options {
+                        before,
+                        after,
+                        invert,
+                        ..Options::default()
+                    };
+                    let (events, stats) = collect(&Literal(b"yes"), &data, &opts);
+                    let selected = |i: usize| (mask & (1 << i) != 0) != invert;
+                    let mut expected = Vec::new();
+                    let mut offset = 0;
+                    let mut last = None;
+                    for (i, line) in Lines::new(&data, b'\n').enumerate() {
+                        let kind = if selected(i) {
+                            Some(Kind::Match)
+                        } else if (i.saturating_sub(after)..i).any(|n| selected(n)) {
+                            Some(Kind::After)
+                        } else if (i + 1..6.min(i + 1 + before)).any(|n| selected(n)) {
+                            Some(Kind::Before)
+                        } else {
+                            None
+                        };
+                        if let Some(kind) = kind {
+                            let gap = before + after > 0 && last.is_some_and(|n| n != i);
+                            expected.push((kind, i as u64 + 1, offset, gap));
+                            last = Some(i + 1);
+                        }
+                        offset += line.len() as u64;
+                    }
+                    let actual = events
+                        .iter()
+                        .map(|e| (e.kind, e.number, e.offset, e.gap))
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, expected);
+                    assert_eq!(
+                        stats.matched_records,
+                        (0..6).filter(|i| selected(*i)).count() as u64
+                    );
+                    assert_eq!(stats.bytes_searched, data.len() as u64);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn max_count_does_not_extend_trailing_context() {
+    let opts = Options {
+        max_count: Some(1),
+        after: 2,
+        ..Options::default()
+    };
+    let (events, stats) = collect(&Literal(b"x"), b"x\nx\n.\nx\nx\n", &opts);
+    assert_eq!(
+        events.iter().map(|r| r.kind).collect::<Vec<_>>(),
+        vec![Kind::Match, Kind::Match, Kind::After]
+    );
+    assert_eq!(
+        (stats.matches, stats.matched_lines, stats.bytes_searched),
+        (2, 2, 4)
+    );
+    assert!(stats.stopped);
+
+    let (events, _) = collect(
+        &Literal(b"x"),
+        b"x\nx\n.\nx\nx\n",
+        &Options {
+            passthru: true,
+            ..opts
+        },
+    );
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[1].kind, Kind::Other);
+    assert!(events[1].hits.is_empty());
+    let opts = Options {
+        stop_on_nonmatch: true,
+        after: 3,
+        ..Options::default()
+    };
+    let (events, _) = collect(&Literal(b"x"), b"a\nx\nx\ny\nx\n", &opts);
+    assert_eq!(
+        events.iter().map(|e| e.number).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+}
+
+#[test]
+fn zero_width_is_finite_and_never_adds_a_phantom_line() {
+    for multiline in [false, true] {
+        let opts = Options {
+            multiline,
+            ..Options::default()
+        };
+        let (nothing, empty) = collect(&Literal(b""), b"", &opts);
+        assert!(nothing.is_empty());
+        assert_eq!(empty.matched_records, 0);
+        let (_, stats) = collect(&Literal(b""), b"\nabc\n\n", &opts);
+        assert_eq!(stats.matched_lines, 3);
+        assert_eq!(stats.matches, 6);
+        let (_, stats) = collect(&Literal(b""), b"abc", &opts);
+        assert_eq!(stats.matches, 3);
+    }
+    struct Lazy;
+    impl Matcher for Lazy {
+        fn find(&self, hay: &[u8], at: usize) -> Result<Option<Match>, String> {
+            Ok(Some(Match::new(at, hay.len())))
+        }
+    }
+    let (_, stats) = collect(&Lazy, b"abc\n\n", &Options::default());
+    assert_eq!(stats.matches, 2);
+}
+
+#[test]
+fn stop_and_failure_are_delivered_once() {
+    let mut calls = 0;
+    let stats = search_slice(
+        &Literal(b"a"),
+        b"x\na\na\n",
+        &Options {
+            before: 1,
+            ..Options::default()
+        },
+        |r| {
+            calls += 1;
+            assert_eq!(r.kind, Kind::Before);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert!(stats.stopped);
+    assert_eq!(stats.matched_records, 0);
+    let error = search_slice(&Literal(b"x"), b"x\nx\n", &Options::default(), |_| {
+        Err("stop".into())
+    })
+    .unwrap_err();
+    assert!(matches!(error, SearchError::Sink(message) if message == "stop"));
+}
+
+#[test]
+fn literal_matches_are_bounded_on_repetitive_input() {
+    let mut text = vec![b'a'; 180_000];
+    text.push(b'b');
+    text.push(b'a');
+    let mut needle = vec![b'a'; 32_768];
+    needle.push(b'b');
+    needle.push(b'a');
+    let hit = Literal(&needle).find(&text, 0).unwrap().unwrap();
+    assert_eq!(hit.start, text.len() - needle.len());
+    assert!(
+        Literal(&needle)
+            .find(&text, hit.start + 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(Literal(b"abc").find(b"a", 8).unwrap().is_none());
+}
+
+mod engine;
+mod sinks;
+mod streaming;

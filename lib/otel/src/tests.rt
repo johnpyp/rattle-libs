@@ -1,0 +1,556 @@
+#![dialect(Rust)]
+
+use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+use rattle_http::server::{Limits, Request, Response, Server};
+use rattle_json::{Json, n, s};
+use super::*;
+
+mod ambient;
+
+const TRACE: &str = "0123456789abcdef0123456789abcdef";
+const REMOTE: &str = "00-0123456789abcdef0123456789abcdef-0011223344556677-01";
+
+fn timeout() -> Duration {
+    Duration::from_secs(3)
+}
+
+fn records(batch: &Batch) -> Vec<Json> {
+    let (resource, scope, items) = batch.signal.keys();
+    let body = batch.json().unwrap();
+    let first = &body.get(resource).as_array().unwrap()[0];
+    let group = &first.get(scope).as_array().unwrap()[0];
+    assert_eq!(group.get("scope").get("name"), &s("test"));
+    group.get(items).as_array().unwrap().to_vec()
+}
+
+fn data(sink: &Memory, signal: Signal) -> Vec<Json> {
+    let mut result = Vec::new();
+    for batch in sink.batches() {
+        if batch.signal == signal {
+            result.extend(records(&batch));
+        }
+    }
+    result
+}
+
+#[test]
+fn propagation_refuses_invalid_parents_and_discards_only_invalid_vendor_state() {
+    for bad in [
+        "00-0123456789abcdef0123456789abcdef-0000000000000000-01",
+        "00-00000000000000000000000000000000-0011223344556677-01",
+        "00-0123456789abcdef0123456789abcdeF-0011223344556677-01",
+        "ff-0123456789abcdef0123456789abcdef-0011223344556677-01",
+        "00-0123456789abcdef0123456789abcdef-0011223344556677-01-extra",
+        "00-0123456789abcdef0123456789abcdef-0011223344556677-0x",
+        "00-invalid",
+    ] {
+        assert!(Context::extract(bad, "").is_none());
+    }
+    for bad in [
+        "duplicate=x,duplicate=y",
+        "Invalid=to",
+        "bad=",
+        "a=red=blue",
+        "k=a\nb",
+    ] {
+        let parent = Context::extract(REMOTE, bad).unwrap();
+        assert_eq!(parent.tracestate(), "");
+        assert_eq!(parent.traceparent(), REMOTE);
+    }
+    let remote = Context::extract(REMOTE, "a=x, 1tenant@vendor=y").unwrap();
+    assert!(remote.remote() && remote.sampled());
+    let mut headers = Vec::new();
+    remote.inject(|key, value| headers.push(format!("{key}:{value}")));
+    assert_eq!(headers, vec![format!("traceparent:{REMOTE}"), "tracestate:a=x,1tenant@vendor=y".into()]);
+}
+
+#[test]
+fn http_propagation_combines_ordered_state_and_replaces_reused_fields() {
+    let mut request = Request::new("GET", "/stock");
+    request.headers.append("TraceState", "a=x");
+    request.headers.append("TRACEPARENT", REMOTE);
+    request.headers.append("tracestate", "b=y,c=z");
+    let incoming = Context::from_headers(request.headers.fields()).unwrap();
+    assert_eq!(incoming.tracestate(), "a=x,b=y,c=z");
+    request.headers.append("TraceParent", REMOTE);
+    assert!(Context::from_headers(request.headers.fields()).is_none());
+
+    let mut outgoing = vec![
+        ("Accept".to_owned(), "application/json".to_owned()),
+        ("TraceParent".to_owned(), "old".to_owned()),
+        ("TraceState".to_owned(), "old=state".to_owned()),
+    ];
+    incoming.inject_headers(&mut outgoing);
+    incoming.inject_headers(&mut outgoing);
+    assert_eq!(outgoing.len(), 3);
+    assert_eq!(Context::from_headers(&outgoing), Some(incoming));
+
+    let large = "x".repeat(513);
+    let no_state = Context::from_headers(&[
+        ("TraceState", "ok=a"),
+        ("TraceState", large.as_str()),
+        ("TraceState", "more=b"),
+        ("TraceParent", REMOTE),
+    ])
+    .unwrap();
+    assert_eq!(no_state.tracestate(), "");
+    no_state.inject_headers(&mut outgoing);
+    assert_eq!(outgoing.len(), 2);
+    assert_eq!(&outgoing[0].0, "Accept");
+    assert_eq!(&outgoing[1].1, REMOTE);
+}
+
+#[test]
+fn logs_only_services_keep_the_selected_parent_and_isolate_new_roots() {
+    struct Logs(Memory);
+    impl Exporter for Logs {
+        fn enabled(&self, signal: Signal) -> bool {
+            signal == Signal::Logs
+        }
+        fn export(&mut self, batch: &Batch) -> Delivery {
+            self.0.export(batch)
+        }
+    }
+    let sink = Memory::default();
+    let telemetry = Telemetry::service("test")
+        .export(Logs(sink.clone()))
+        .unwrap();
+    let scope = telemetry.scope("test");
+    let remote = Context::extract(REMOTE, "warehouse=west").unwrap();
+    let other = Context::extract(
+        "00-11111111111111111111111111111111-2222222222222222-00",
+        "",
+    )
+    .unwrap();
+    other.in_scope(|| {
+        let request = scope.start("serve", Kind::Server, Some(&remote));
+        assert!(!request.recording());
+        log!(request, Level::Info, "Accepted");
+        request.in_scope(|| {
+            assert_eq!(scope.span("child").context(), Some(remote.clone()));
+            log!(scope, Level::Info, "Forwarding");
+            let root = scope.start("separate", Kind::Internal, None);
+            log!(root, Level::Info, "Separate");
+            root.in_scope(|| assert!(Context::current().is_none()));
+            assert_eq!(Context::current(), Some(remote.clone()));
+        });
+        assert_eq!(Context::current(), Some(other.clone()));
+    });
+    assert_eq!(telemetry.shutdown(timeout()).unwrap().exported, 3);
+    let logs = data(&sink, Signal::Logs);
+    assert_eq!(logs[0].get("spanId"), &s(&remote.span_id()));
+    assert_eq!(logs[1].get("traceId"), &s(TRACE));
+    assert!(logs[2].field("traceId").is_none());
+    assert!(data(&sink, Signal::Traces).is_empty());
+}
+
+#[test]
+fn nested_scopes_restore_context_and_cross_threads_only_when_propagated() {
+    let sink = Memory::default();
+    let telemetry = Telemetry::service("test").export(sink.clone()).unwrap();
+    let scope = telemetry.scope("test");
+    let remote = Context::extract(REMOTE, "vendor=test").unwrap();
+    let parent = scope.start("serve", Kind::Server, Some(&remote));
+    let current = parent.context().unwrap();
+    assert!(!current.remote());
+    let child = parent.in_scope(|| {
+        assert_eq!(Context::current(), Some(current.clone()));
+        let inner = scope.in_span("cache", |span| {
+            let ctx = span.context().unwrap();
+            assert_eq!(Context::current(), Some(ctx.clone()));
+            event!(span, "hit", "ok": true);
+            span.link(&remote, Fields::new())
+                .error("pending")
+                .ok()
+                .error("ignored");
+            log!(scope, Level::Warn, "Reused entry", "count": 3);
+            ctx
+        });
+        assert_eq!(Context::current(), Some(current.clone()));
+        inner
+    });
+    assert_eq!(Context::current(), None);
+    let worker = scope.clone();
+    let root = current.clone();
+    thread::spawn(move || {
+        assert_eq!(Context::current(), None);
+        root.in_scope(|| worker.span("child").finish());
+        assert_eq!(Context::current(), None);
+    })
+    .join()
+    .unwrap();
+    parent.finish();
+    assert_eq!(telemetry.shutdown(timeout()).unwrap().exported, 4);
+    let spans = data(&sink, Signal::Traces);
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[0].get("status").get("code"), &n(1));
+    assert_eq!(spans[0].get("events").as_array().unwrap()[0].get("name"), &s("hit"));
+    assert_eq!(spans[0].get("links").as_array().unwrap()[0].get("traceId"), &s(TRACE));
+    assert_eq!(spans[0].get("parentSpanId"), &s(&current.span_id()));
+    assert_eq!(spans[1].get("parentSpanId"), &s(&current.span_id()));
+    assert_eq!(spans[2].get("parentSpanId"), &s("0011223344556677"));
+    assert_eq!(spans[2].get("flags"), &n(769));
+    let logs = data(&sink, Signal::Logs);
+    assert_eq!(logs[0].get("spanId"), &s(&child.span_id()));
+    assert_eq!(logs[0].get("severityNumber"), &n(13));
+}
+
+#[test]
+fn typed_fields_borrow_values_and_reject_lossy_conversions() {
+    let name = "mélange".to_owned();
+    let mut values = fields! {
+        "name": name, "exact": 9007199254740993u64, "ratio": 0.125,
+        "labels": vec!["a", "b"], "truth": false, "truth": true,
+    };
+    values
+        .set("bad", f64::NAN)
+        .set("too-large", u64::MAX)
+        .set("", "value");
+    assert_eq!(values.dropped(), 3);
+    assert_eq!(values.len(), 5);
+    assert_eq!(values.get("truth"), Some(&Value::Bool(true)));
+    assert_eq!(values.get("name"), Some(&Value::Text(name)));
+    let encoded = values.wire().encode();
+    assert!(encoded.contains(r#""intValue":"9007199254740993""#));
+    assert!(encoded.contains(r#""arrayValue":{"values":["#));
+    assert!(encoded.contains(r#""doubleValue":0.125"#));
+}
+
+#[test]
+fn parent_sampling_propagates_without_exporting_or_evaluating_lazy_fields() {
+    let sink = Memory::default();
+    let telemetry = Telemetry::service("test")
+        .sample_ratio(0.0)
+        .export(sink.clone())
+        .unwrap();
+    let scope = telemetry.scope("test");
+    let mut evaluated = 0;
+    scope.in_span("root", |span| {
+        assert!(!span.recording() && !span.context().unwrap().sampled());
+        event!(span, "expensive", "item": { evaluated += 1; 1 });
+        log!(scope, Level::Debug, "debug", "item": { evaluated += 1; 2 });
+        assert!(!scope.span("below").recording());
+    });
+    assert_eq!(evaluated, 0);
+    let remote = Context::extract(REMOTE, "").unwrap();
+    scope.start("sampled", Kind::Server, Some(&remote)).finish();
+    assert_eq!(telemetry.shutdown(timeout()).unwrap().exported, 1);
+    assert_eq!(data(&sink, Signal::Traces)[0].get("traceId"), &s(TRACE));
+    assert!(!scope.enabled());
+    assert!(telemetry.shutdown(timeout()).is_ok());
+}
+
+#[test]
+fn macros_skip_disabled_expressions_and_target_an_explicit_span() {
+    let mut called = 0;
+    let off = Scope::default();
+    let closed = span!(off, "test", "id": { called += 1; 1 });
+    log!(closed, Level::Info, { called += 1; "unexpected" });
+    measure!(off.counter("ignored"), { called += 1; 1 }, "label": { called += 1; true });
+    assert_eq!(called, 0);
+
+    let sink = Memory::default();
+    let telemetry = Telemetry::service("test").export(sink.clone()).unwrap();
+    let scope = telemetry.scope("test");
+    let parent = span!(scope, "handle", "client": "fixture");
+    assert!(Context::current().is_none());
+    log!(parent, Level::Info, "Accepted", "count": 1);
+    let counter = scope.counter("requests");
+    measure!(&counter, 1, "route": "/");
+    measure!(scope.up_down_counter("connections"), -1);
+    measure!(scope.gauge("load"), 0.5);
+    measure!(scope.histogram("size"), 128.0);
+    parent.finish();
+    assert_eq!(telemetry.shutdown(timeout()).unwrap().exported, 6);
+    let span = &data(&sink, Signal::Traces)[0];
+    assert!(span.get("attributes").encode().contains("fixture"));
+    assert_eq!(data(&sink, Signal::Logs)[0].get("spanId"), span.get("spanId"));
+    assert_eq!(data(&sink, Signal::Metrics).len(), 4);
+}
+
+fn metric<'a>(metrics: &'a [Json], name: &str, kind: &str) -> &'a Json {
+    metrics
+        .iter()
+        .find(|m| m.get("name").as_str() == Some(name))
+        .unwrap()
+        .get(kind)
+}
+
+fn points(value: &Json) -> &[Json] {
+    value.get("dataPoints").as_array().unwrap()
+}
+
+#[test]
+fn cumulative_metrics_keep_exact_integers_upper_inclusive_buckets_and_exemplars() {
+    let sink = Memory::default();
+    let telemetry = Telemetry::service("test").export(sink.clone()).unwrap();
+    let scope = telemetry.scope("test");
+    let counter = scope.counter("requests");
+    let busy = scope.up_down_counter("busy");
+    let depth = scope.gauge("depth");
+    let latency = scope
+        .histogram("duration")
+        .unit("s")
+        .bounds(&[1.0, 2.0])
+        .unwrap();
+    scope.in_span("read", |span| {
+        counter.add(9007199254740993, Fields::new());
+        busy.add(-1, Fields::new());
+        depth.set(2.0, Fields::new());
+        depth.set(-0.5, Fields::new());
+        for value in [0.0, 1.0, 1.5, 2.0, 3.0] {
+            latency.record(value, Fields::new());
+        }
+        assert!(span.recording());
+    });
+    telemetry.flush(timeout()).unwrap();
+    let metrics = data(&sink, Signal::Metrics);
+    let hist = &points(metric(&metrics, "duration", "histogram"))[0];
+    assert_eq!(hist.get("bucketCounts").encode(), r#"["2","2","1"]"#);
+    assert_eq!(hist.get("sum").as_f64(), Some(7.5));
+    let exemplar = &hist.get("exemplars").as_array().unwrap()[0];
+    assert_eq!(exemplar.get("spanId"), data(&sink, Signal::Traces)[0].get("spanId"));
+    assert_eq!(points(metric(&metrics, "depth", "gauge"))[0].get("asDouble").as_f64(), Some(-0.5));
+    let sum = metric(&metrics, "requests", "sum");
+    assert_eq!(sum.get("isMonotonic"), &Json::Bool(true));
+    assert_eq!(sum.get("aggregationTemporality"), &n(2));
+    assert_eq!(points(sum)[0].get("asInt"), &s("9007199254740993"));
+    let updown = metric(&metrics, "busy", "sum");
+    assert_eq!(updown.get("isMonotonic"), &Json::Bool(false));
+    assert_eq!(points(updown)[0].get("asInt"), &s("-1"));
+    let _ = sink.take();
+    counter.increment();
+    let _ = telemetry.shutdown(timeout()).unwrap();
+    let next = data(&sink, Signal::Metrics);
+    assert_eq!(next.len(), 1);
+    let updated = &points(metric(&next, "requests", "sum"))[0];
+    assert_eq!(updated.get("asInt"), &s("9007199254740994"));
+    assert_eq!(updated.get("startTimeUnixNano"), points(sum)[0].get("startTimeUnixNano"));
+    assert!(updated.field("exemplars").is_none());
+}
+
+#[test]
+fn timers_use_seconds_and_preserve_the_wrapped_result() {
+    let sink = Memory::default();
+    let otel = Telemetry::service("test").export(sink.clone()).unwrap();
+    let timer = otel.scope("test").timer("request.duration");
+    let response = timer.time(fields! {}, || Ok::<usize, &str>(42));
+    assert_eq!(response, Ok(42));
+    let _ = otel.shutdown(timeout()).unwrap();
+    let values = data(&sink, Signal::Metrics);
+    assert_eq!(values[0].get("unit"), &s("s"));
+    let histogram = metric(&values, "request.duration", "histogram");
+    let first = &points(histogram)[0];
+    assert_eq!(first.get("explicitBounds").as_array().unwrap()[1].as_f64(), Some(0.005));
+    assert_eq!(first.get("count"), &s("1"));
+}
+
+#[test]
+fn high_cardinality_uses_one_overflow_series_and_rejects_conflicting_descriptors() {
+    let sink = Memory::default();
+    let telemetry = Telemetry::service("test")
+        .series_limit(2)
+        .export(sink.clone())
+        .unwrap();
+    let scope = telemetry.scope("test");
+    let hits = scope.counter("hits");
+    for key in ["a", "b", "c", "a"] {
+        hits.add(1, fields! {"key": key});
+    }
+    scope.gauge("HITS").set(0.0, Fields::new());
+    scope.counter("hits").unit("ms").increment();
+    scope.histogram("sizes").record(-1.0, Fields::new());
+    assert!(scope.histogram("invalid").bounds(&[2.0, 2.0]).is_err());
+    let stats = telemetry.shutdown(timeout()).unwrap();
+    assert_eq!(stats.overflowed, 2);
+    assert_eq!(stats.invalid, 3);
+    let values = data(&sink, Signal::Metrics);
+    let points = points(metric(&values, "hits", "sum"));
+    assert_eq!(points.len(), 2);
+    assert!(points.iter().all(|v| v.get("asInt") == &s("2")));
+    assert_eq!(points.iter().filter(|v| v.encode().contains("otel.metric.overflow")).count(), 1);
+}
+
+#[test]
+fn finished_batches_obey_encoded_size_even_with_escaped_text() {
+    let sink = Memory::default();
+    let telemetry = Telemetry::service("test")
+        .batch_bytes(640)
+        .export(sink.clone())
+        .unwrap();
+    let scope = telemetry.scope("test");
+    for index in 0..12 {
+        scope
+            .counter("runs")
+            .add(1, fields! {"group": index, "notes": "\"".repeat(32)});
+    }
+    let stats = telemetry.shutdown(timeout()).unwrap();
+    assert_eq!(stats.exported, 12);
+    assert!(sink.batches().len() > 1);
+    for batch in sink.take() {
+        assert!(batch.body.len() <= 640);
+        assert!(batch.json().is_ok());
+    }
+}
+
+struct Held {
+    entered: mpsc::SyncSender<()>,
+    release: mpsc::Receiver<()>,
+    mocked: bool,
+}
+
+impl Exporter for Held {
+    fn export(&mut self, _: &Batch) -> Delivery {
+        if !self.mocked {
+            self.mocked = true;
+            self.entered.send(()).unwrap();
+            self.release.recv_timeout(timeout()).unwrap();
+        }
+        Delivery::Accepted
+    }
+}
+
+#[test]
+fn a_stalled_collector_cannot_block_recording_or_exceed_the_queue() {
+    let (entered, started) = mpsc::sync_channel(1);
+    let (wake, release) = mpsc::sync_channel(1);
+    let exporter = Held {
+        entered,
+        release,
+        mocked: false,
+    };
+    let telemetry = Telemetry::service("test")
+        .batch_size(1)
+        .queue_capacity(1)
+        .export(exporter)
+        .unwrap();
+    let scope = telemetry.scope("test");
+    scope.span("held").finish();
+    started.recv_timeout(timeout()).unwrap();
+    for _ in 0..100 {
+        scope.span("next").finish();
+    }
+    assert_eq!(telemetry.stats().dropped, 99);
+    assert!(telemetry.flush(Duration::from_millis(10)).is_err());
+    assert!(telemetry.enabled());
+    assert!(telemetry.shutdown(Duration::from_millis(10)).is_err());
+    assert!(!telemetry.enabled() && !scope.enabled());
+    scope.span("closed").finish();
+    assert_eq!(telemetry.stats().submitted, 2);
+    wake.send(()).unwrap();
+    assert_eq!(telemetry.shutdown(timeout()).unwrap().exported, 2);
+    assert!(telemetry.flush(Duration::ZERO).is_ok());
+}
+
+#[test]
+fn no_export_without_an_endpoint_or_an_explicit_exporter() {
+    let off = Telemetry::configure("test", |_| None).unwrap();
+    assert!(!off.enabled() && !off.scope("test").enabled());
+    let off = Telemetry::configure("test", |key| match key {
+        "OTEL_SDK_DISABLED" => Some("true".into()),
+        "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("invalid".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(!off.enabled());
+    let logs = Telemetry::configure("test", |key| match key {
+        "OTEL_LOGS_EXPORTER" => Some("console".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(logs.scope("test").records(Signal::Logs));
+    assert!(!logs.scope("test").records(Signal::Traces));
+    assert!(logs.shutdown(timeout()).is_ok());
+}
+
+#[test]
+fn collector_retries_unchanged_json_and_never_replays_partial_success() {
+    let server = Server::bind("127.0.0.1:0", Limits::default()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = stopping.clone();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let saved = received.clone();
+    let serving = thread::spawn(move || server.serve_until(
+        || stop.load(Ordering::Acquire),
+        move |request| {
+            let mut incoming = saved.lock().unwrap();
+            incoming.push(request);
+            let (status, payload) = match incoming.len() {
+                1 => (503, "{}"),
+                2 => (
+                    200,
+                    r#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"private"}}"#,
+                ),
+                3 => (400, "{}"),
+                _ => (200, "{}"),
+            };
+            Response::new(status)
+                .with_header("Content-Type", "application/json")
+                .with_header("Retry-After", "0")
+                .with_body(payload.as_bytes().to_vec())
+        },
+    ));
+    let telemetry = Telemetry::configure("test", |key| match key {
+        "OTEL_EXPORTER_OTLP_ENDPOINT" => Some(format!("http://{addr}/prefix/")),
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" => Some(format!("http://{addr}/custom-log")),
+        "OTEL_EXPORTER_OTLP_HEADERS" => Some("x-token=fixture%20token".into()),
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS" => Some("x-token=per-log".into()),
+        "OTEL_SERVICE_NAME" => Some("configured".into()),
+        _ => None,
+    })
+    .unwrap();
+    let scope = telemetry.scope("test");
+    scope.span("first").finish();
+    scope.span("second").finish();
+    scope.log(Level::Info, "log", Fields::new());
+    scope.counter("test.calls").increment();
+    let stats = telemetry.shutdown(timeout()).unwrap();
+    stopping.store(true, Ordering::Release);
+    serving.join().unwrap().unwrap();
+    let requests = received.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].body, requests[1].body);
+    assert_eq!(requests[0].target, "/prefix/v1/traces");
+    assert_eq!(requests[0].headers.get("x-token"), Some("fixture token"));
+    assert_eq!(requests[2].target, "/custom-log");
+    assert_eq!(requests[2].headers.get("x-token"), Some("per-log"));
+    assert_eq!(requests[3].target, "/prefix/v1/metrics");
+    for request in &*requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.headers.get("content-type"), Some("application/json"));
+        let payload = std::str::from_utf8(&request.body).unwrap();
+        assert!(payload.contains("configured") && !payload.contains("fixture token"));
+        assert!(rattle_json::parse_input(payload).is_ok());
+    }
+    assert_eq!(stats.retries, 1);
+    assert_eq!(stats.rejected, 1);
+    assert_eq!(stats.failed, 1);
+    assert_eq!(stats.exported, 2);
+}
+
+#[test]
+fn invalid_configuration_never_echoes_credentials() {
+    for url in [
+        "http://key:private@host",
+        "https://x/query?token=private",
+        "file:///private",
+        "https://x:99999",
+        "http://:8000",
+        "https://x#private",
+    ] {
+        let error = Otlp::http(url).err().unwrap();
+        assert!(!error.contains("private"));
+    }
+    let error = Telemetry::configure("test", |key| match key {
+        "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("http://127.0.0.1:4318".into()),
+        "OTEL_EXPORTER_OTLP_HEADERS" => Some("x=private%0D%0Aother".into()),
+        _ => None,
+    })
+    .err()
+    .unwrap();
+    assert!(!error.contains("private"));
+}

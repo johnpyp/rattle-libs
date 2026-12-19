@@ -1,0 +1,316 @@
+#![dialect(Rust)]
+
+use crate::{CompileOptions, DiagnosticKind, Limits, Run, Runtime, Step, Translate};
+use rattle_json::json;
+
+fn restored(runtime: &Runtime, run: &Run) -> Run {
+    let bytes = run.snapshot().unwrap();
+    let copy = runtime.restore(&bytes).unwrap();
+    assert_eq!(copy.steps(), run.steps());
+    assert_eq!(copy.heap_bytes(), run.heap_bytes());
+    assert_eq!(copy.pending(), run.pending());
+    assert_eq!(copy.snapshot().unwrap(), bytes);
+    copy
+}
+
+#[test]
+fn checkpoint_restores_reactions_objects_closures_and_inflight_host_calls() {
+    let runtime = Runtime::new().sync("text").function("tools.run");
+    let mut run = runtime
+        .start(
+            "
+        const state = {count: 0};
+        Object.defineProperty(state, 'self', {value: state});
+        const add = x => { state.count += x; text(state.count); return state.count; };
+        const values = await Promise.all([1, 2].map(async x => add(await tools.run({x}))));
+        return [state === state.self, state.count, values];
+    ",
+        )
+        .unwrap();
+    let mut run = restored(&runtime, &run);
+    let Step::Waiting(calls) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(calls.len(), 2);
+    let mut run = restored(&runtime, &run);
+    run.resolve(2, json!(7)).unwrap();
+    let mut run = restored(&runtime, &run);
+    let Step::Sync(first) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(first.args, vec![json!(7)]);
+    let mut run = restored(&runtime, &run);
+    run.resolve(1, json!(3)).unwrap();
+    run.resolve_undefined(first.id).unwrap();
+    let mut run = restored(&runtime, &run);
+    let Step::Sync(last) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(last.args, vec![json!(10)]);
+    run.resolve_undefined(last.id).unwrap();
+    let done = Step::Done(json!([true, 10, [10, 7]]));
+    assert_eq!(run.advance(|| false).unwrap(), done);
+    assert_eq!(restored(&runtime, &run).advance(|| false).unwrap(), done);
+}
+
+#[test]
+fn persistent_cells_recompile_prior_closures_and_keep_clock_and_pending_finally() {
+    let runtime = Runtime::new()
+        .compile_options(CompileOptions::new().last_expression(true))
+        .sync("save");
+    let mut run = runtime
+        .start(
+            "
+        let count = 0;
+        function tick() { try { return ++count; } finally { save(Date.now()) } }
+        tick()
+    ",
+        )
+        .unwrap();
+    run.set_now_ms(1234);
+    for n in 1..=2 {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(call.args, vec![json!(1234)]);
+        run = restored(&runtime, &run);
+        run.resolve_undefined(call.id).unwrap();
+        assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!(n)));
+        run = restored(&runtime, &run);
+        run.next_cell("tick()").unwrap();
+    }
+}
+
+#[test]
+fn restore_binds_authority_profile_and_rejects_missing_or_trailing_bytes() {
+    let runtime = Runtime::new().authority("v1").sync("write");
+    let mut run = runtime.start("write('one')").unwrap();
+    run.advance(|| false).unwrap();
+    let bytes = run.snapshot().unwrap();
+    assert!(Runtime::new().authority("v1").restore(&bytes).is_err());
+    assert!(runtime.clone().authority("v2").restore(&bytes).is_err());
+    assert!(runtime.clone().function("write").restore(&bytes).is_err());
+    assert!(runtime.restore(&bytes[..bytes.len() - 1]).is_err());
+    let mut extra = bytes.clone();
+    extra.push(0);
+    assert!(runtime.restore(&extra).is_err());
+    let mut limits = Limits::default();
+    limits.max_snapshot_bytes = bytes.len() / 2;
+    let small = runtime.limits(limits);
+    assert!(matches!(small.restore(&bytes), Err(error) if error.kind == DiagnosticKind::SnapshotLimitExceeded));
+    let mut run = small.start("write('one')").unwrap();
+    run.advance(|| false).unwrap();
+    assert_eq!(run.snapshot().unwrap_err().kind, DiagnosticKind::SnapshotLimitExceeded);
+}
+
+#[test]
+fn decimal_arguments_retain_their_spelling_and_charge_across_handoffs() {
+    let runtime = Runtime::new().sync("read").sync("send");
+    let source = "
+        const numbers = [1.25, 0.000001, 1e-7, 1e+24, 9007199254740992, 5e-324];
+        send({numbers, get tail() { return read() }});
+        for (let i=0; i<8; ++i) send(numbers);
+        return numbers;
+    ";
+    let values = rattle_json::parse("[1.25,0.000001,1e-7,1e+24,9007199254740992,5e-324]").unwrap();
+    let mut run = runtime.start(source).unwrap();
+    let mut direct = runtime.start(source).unwrap();
+    for _ in 0..10 {
+        let step = run.advance(|| false).unwrap();
+        assert_eq!(step, direct.advance(|| false).unwrap());
+        let Step::Sync(call) = step else { panic!() };
+        run = restored(&runtime, &run);
+        run.resolve_undefined(call.id).unwrap();
+        direct.resolve_undefined(call.id).unwrap();
+        assert_eq!(run.heap_bytes(), direct.heap_bytes());
+    }
+    let done = Step::Done(values);
+    assert_eq!(run.advance(|| false).unwrap(), done);
+    assert_eq!(restored(&runtime, &run).advance(|| false).unwrap(), done);
+}
+
+#[test]
+fn restore_rejects_inconsistent_pending_ids_storage_and_binary_paths() {
+    let runtime = Runtime::new().sync("write").translate(Translate {
+        binary: true,
+        ..Translate::default()
+    });
+    let mut run = runtime
+        .start("write(undefined, {bytes: new Uint8Array([1,2])}, true)")
+        .unwrap();
+    let Step::Sync(call) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    let saved = run.snapshot().unwrap();
+    assert!(run.reject(call.id + 1, "late").is_err());
+    assert_eq!(saved, run.snapshot().unwrap());
+
+    let check = |state: &Run| {
+        let bytes = state.snapshot().unwrap();
+        assert!(matches!(runtime.restore(&bytes), Err(error) if error.kind == DiagnosticKind::SnapshotError));
+    };
+    run.state.next_id = call.id;
+    check(&run);
+    let mut run = runtime.restore(&saved).unwrap();
+    run.state.heap_bytes = run.programs[0].bytes();
+    check(&run);
+    for wrong in ["/0", "/1/absent", "/2"] {
+        let mut run = runtime.restore(&saved).unwrap();
+        let binary = &mut run.state.pending[0].call.binary;
+        let data = binary.remove("/1/bytes").unwrap();
+        binary.insert(wrong.into(), data);
+        check(&run);
+    }
+}
+
+#[test]
+fn result_projection_resumes_getters_and_to_json_without_repeated_access() {
+    let runtime = Runtime::new().sync("read").function("lookup");
+    let mut run = runtime
+        .start(
+            "
+        let sequence = 0;
+        return {
+            get count() { return read(++sequence) },
+            custom: { toJSON(key) { return [key, lookup(++sequence)]; } },
+            skipped() {},
+            list: [undefined, () => 1, NaN, new Set([1, 2])]
+        };
+    ",
+        )
+        .unwrap();
+    let Step::Sync(first) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(first.args, vec![json!(1)]);
+    run = restored(&runtime, &run);
+    run.resolve(first.id, json!(42)).unwrap();
+    let Step::Waiting(calls) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(calls[0].args, vec![json!(2)]);
+    run = restored(&runtime, &run);
+    run.resolve(calls[0].id, json!(7)).unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!({
+        "count": 42, "custom":["custom",7], "list":[null,null,null,[1,2]]
+    })));
+}
+
+#[test]
+fn property_overrides_are_isolated_per_realm_and_restored_by_identity() {
+    let runtime = Runtime::new().sync("pause");
+    let mut run = runtime
+        .start(
+            "
+        Array.prototype[0] = 'inherited';
+        BigInt.prototype.toJSON = function (key) { return String(this) + '@' + key };
+        pause();
+        return [[,][0], {value: 3n}];
+    ",
+        )
+        .unwrap();
+    let Step::Sync(call) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    let mut copy = restored(&runtime, &run);
+    copy.resolve_undefined(call.id).unwrap();
+    assert_eq!(copy.advance(|| false).unwrap(), Step::Done(json!(["inherited",{"value":"3@value"}])));
+    let mut fresh = runtime
+        .start("return [[,][0], typeof BigInt.prototype.toJSON];")
+        .unwrap();
+    assert_eq!(fresh.advance(|| false).unwrap(), Step::Done(json!([null,"undefined"])));
+}
+
+#[test]
+fn namespace_missing_calls_never_escape_to_the_embedder() {
+    let runtime = Runtime::new().namespace("tools").function("tools.read");
+    let mut run = runtime
+        .start(
+            "
+        let missing;
+        try { await tools.unknown.write(1); } catch (error) { missing = error.message; }
+        return [missing, Object.keys(tools), await tools.read()];
+    ",
+        )
+        .unwrap();
+    let Step::Waiting(calls) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, 1);
+    assert_eq!(calls[0].name, "tools.read");
+    let mut copy = restored(&runtime, &run);
+    copy.resolve(1, json!("yes")).unwrap();
+    assert_eq!(copy.advance(|| false).unwrap(), Step::Done(json!([
+        "No function at tools.unknown.write.", ["read"], "yes"
+    ])));
+}
+
+#[test]
+fn host_random_requests_are_explicit_and_replayable() {
+    let source = "
+        const a = new Uint8Array(5);
+        const view = a.subarray(1, 4);
+        return [crypto.getRandomValues(view) === view, [...a], crypto.randomUUID()];
+    ";
+    let mut closed = Runtime::new().start("return typeof crypto;").unwrap();
+    assert_eq!(closed.advance(|| false).unwrap(), Step::Done(json!("undefined")));
+    let runtime = Runtime::new().web_crypto(true);
+    let mut run = runtime.start(source).unwrap();
+    let Step::Sync(fill) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(fill.random_bytes, Some(3));
+    assert!(run.resolve_undefined(fill.id).is_err());
+    assert!(run.resolve_random_bytes(fill.id, &[1, 2]).is_err());
+    run = restored(&runtime, &run);
+    run.resolve_random_bytes(fill.id, &[7, 8, 9]).unwrap();
+    let Step::Sync(uuid) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(uuid.random_bytes, Some(16));
+    run = restored(&runtime, &run);
+    run.resolve_random_bytes(uuid.id, &[0; 16]).unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([
+        true, [0,7,8,9,0], "00000000-0000-4000-8000-000000000000"
+    ])));
+}
+
+#[test]
+fn imports_never_fall_back_to_external_modules() {
+    let mut run = Runtime::new()
+        .modules(true)
+        .global("data", json!({"x":1}))
+        .start(
+            "
+        import { x } from 'data';
+        return [x, require('node:data').x, await import('fs').catch(e => e.name)];
+    ",
+        )
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([1, 1, "TypeError"])));
+}
+
+#[test]
+fn old_checkpoints_and_changed_dynamic_source_grammars_fail_before_resuming() {
+    use crate::compiler::Goal;
+    let runtime = Runtime::new().sync("pause");
+    let mut run = runtime.start("const f = Function('return pause()'); return f();").unwrap();
+    let Step::Sync(call) = run.advance(|| false).unwrap() else { panic!() };
+    let bytes = run.snapshot().unwrap();
+    let mut previous = rattle_cbor::parse(&bytes).unwrap();
+    *previous.field_mut("version").unwrap() = rattle_cbor::Value::Integer(1);
+    *previous.field_mut("sources").unwrap() = rattle_cbor::Value::Array(vec![
+        rattle_cbor::Value::Text("pause()".into())
+    ]);
+    let Err(error) = runtime.restore(&previous.encode().unwrap()) else { panic!() };
+    assert_eq!(error.kind, DiagnosticKind::SnapshotError);
+    assert!(error.message.contains("Unsupported checkpoint version"));
+    run.programs[1].goal = Goal::Function(0);
+    let Err(error) = runtime.restore(&run.snapshot().unwrap()) else { panic!() };
+    assert_eq!(error.kind, DiagnosticKind::SnapshotError);
+    let mut recovered = runtime.restore(&bytes).unwrap();
+    assert_eq!(recovered.advance(|| false).unwrap(), Step::Sync(call.clone()));
+    recovered.resolve(call.id, json!(5)).unwrap();
+    assert_eq!(recovered.advance(|| false).unwrap(), Step::Done(json!(5)));
+}

@@ -1,0 +1,322 @@
+#![dialect(Rust)]
+
+//! Measure terminal summaries against their headings, totals and visible
+//! labels. An explicit width or per-file report keeps space for long paths.
+
+use crate::console::{Console, cell, visible};
+use crate::options::{Numbers, Options};
+use crate::layout::Layout;
+use rattle_tokei::{CodeStats, Config, Language, Languages, Report, Sort};
+use rattle_width::width;
+use std::io::{self, Write};
+
+const MIN_COLUMNS: usize = 81;
+const CHILD: &str = " |-";
+
+impl Numbers {
+    fn render(self, value: usize) -> String {
+        let digits = value.to_string();
+        let separator = match self {
+            Self::Plain => return digits,
+            Self::Commas => ',',
+            Self::Dots => '.',
+            Self::Underscores => '_',
+        };
+        let mut out = String::new();
+        for (index, digit) in digits.char_indices() {
+            if index > 0 && (digits.len() - index) % 3 == 0 {
+                out.push(separator);
+            }
+            out.push(digit);
+        }
+        out
+    }
+}
+
+pub struct Table {
+    layout: Layout,
+    console: Console,
+    columns: usize,
+    widths: Vec<usize>,
+    file_width: usize,
+    auto: bool,
+    numbers: Numbers,
+    files: bool,
+    compact: bool,
+    sort: Option<Sort>,
+    reverse: bool,
+}
+
+impl Table {
+    pub fn new(args: &Options, config: &Config, console: Console) -> Self {
+        let layout = Layout {
+            classic: args.classic,
+        };
+        let terminal = if args.files { console.columns } else { None };
+        let columns = config
+            .columns
+            .or(terminal)
+            .unwrap_or(MIN_COLUMNS)
+            .clamp(MIN_COLUMNS, u16::MAX as usize);
+        Self {
+            layout,
+            console,
+            columns,
+            widths: vec![if layout.classic {12} else {10}; layout.labels().len()],
+            file_width: 8,
+            auto: config.columns.is_none() && !args.files && (console.tty || !layout.classic),
+            numbers: args.num_format,
+            files: args.files,
+            compact: args.compact,
+            sort: config.sort,
+            reverse: args.rsort.is_some(),
+        }
+    }
+
+    // Width of the outer margins and all numeric columns except Files.
+    fn fixed(&self) -> usize {
+        self.widths.iter().fold(2, |n, &width| n + 1 + width)
+    }
+
+    fn measure(&mut self, languages: &Languages, files: usize, total: &CodeStats) {
+        let mut label = "Language".len();
+        for (kind, lang) in languages.iter().filter(|(_, lang)| !lang.is_empty()) {
+            label = label.max(width(kind.name()) + if lang.inaccurate { 3 } else { 0 });
+            if !self.compact {
+                for child in lang.children.keys() {
+                    label = label.max(CHILD.len() + width(child.name()));
+                }
+            }
+        }
+        self.file_width = "Files".len().max(self.numbers.render(files).len());
+        let values = self.layout.values(total);
+        for ((size, title), count) in self.widths.iter_mut().zip(self.layout.labels()).zip(values) {
+            *size = title.len().max(self.numbers.render(count).len());
+        }
+        let minimum = self.fixed() + 1 + self.file_width;
+        let available = if self.console.tty {
+            self.console.columns.unwrap_or(MIN_COLUMNS)
+        } else {
+            // A pipe has no display boundary, even when stderr points at a terminal.
+            minimum + label + 2 * (self.widths.len() + 1)
+        };
+        // At most three spaces between columns even on an ultrawide display.
+        // Spend padding before abbreviating a language name.
+        let pad = (available.saturating_sub(minimum + label) / (self.widths.len() + 1)).min(2);
+        for width in &mut self.widths {
+            *width += pad;
+        }
+        self.file_width += pad;
+        let numeric = self.fixed() + 1 + self.file_width;
+        let room = available.saturating_sub(numeric).max("Language".len());
+        self.columns = numeric + label.min(room);
+    }
+
+    pub fn print(mut self, out: &mut impl Write, languages: &mut Languages) -> io::Result<()> {
+        let total = languages.summary_counts();
+        let files = languages.iter().map(|(_, lang)| lang.reports.len()).sum();
+        if self.auto {
+            self.measure(languages, files, &total);
+        }
+        if self.files {
+            for (_, language) in languages.iter_mut() {
+                language.sort_by(self.sort.unwrap_or(Sort::Files));
+            }
+        }
+        let mut rows: Vec<_> = languages
+            .iter()
+            .filter(|(_, lang)| !lang.is_empty())
+            .collect();
+        if let Some(column) = self.sort {
+            let key = |lang: &Language| match column {
+                Sort::Blanks => lang.blanks,
+                Sort::Code => lang.code,
+                Sort::Comments => lang.comments,
+                Sort::Files => lang.reports.len(),
+                Sort::Lines => lang.lines(),
+                Sort::Tests => lang.summary_counts().tests,
+                Sort::Production => lang.summary_counts().production(),
+            };
+            rows.sort_by(|a, b| key(b.1).cmp(&key(a.1)));
+            if self.reverse {
+                rows.reverse();
+            }
+        }
+        let inaccurate = languages.iter().any(|(_, lang)| lang.inaccurate);
+        if inaccurate {
+            writeln!(out, "Note: results can be inaccurate for languages marked with '(!)'")?;
+        }
+        let rule = "━".repeat(self.columns);
+        let separator = self.console.paint("2", &"─".repeat(self.columns));
+        writeln!(out, "{rule}")?;
+        let header = |s: &str| self.console.paint("1;34", s);
+        let files_header = if self.auto { self.file_width } else { 14 };
+        let name = cell(
+            "Language",
+            self.columns - self.fixed() - 1 - files_header,
+            "|",
+            false,
+        );
+        write!(out, " {} {}", header(&name), header(&format!("{:>files_header$}", "Files")))?;
+        for (label, &width) in self.layout.labels().iter().zip(&self.widths) {
+            write!(out, " {}", header(&format!("{label:>width$}")))?;
+        }
+        writeln!(out, "\n{rule}")?;
+
+        // Embedded languages form a second group, preserving sort order
+        // inside each group. Compact mode keeps a single group.
+        let mut first = true;
+        for children in [false, true] {
+            for &(kind, lang) in &rows {
+                if children != (!self.compact && !lang.children.is_empty()) {
+                    continue;
+                }
+                if !first && (children || self.files) {
+                    writeln!(out, "{separator}")?;
+                }
+                first = false;
+                let stats = if self.compact && !self.layout.classic {
+                    lang.summary_counts()
+                } else {
+                    lang.counts()
+                };
+                self.summary(
+                    out,
+                    self.name(kind.name(), "", lang.inaccurate),
+                    lang.reports.len(),
+                    &stats,
+                    false,
+                )?;
+                if children {
+                    self.breakdown(out, lang)?;
+                }
+                if self.files {
+                    writeln!(out, "{separator}")?;
+                    self.reports(out, kind.name(), lang)?;
+                }
+            }
+        }
+        writeln!(out, "{rule}")?;
+        self.summary(out, self.name("Total", "", inaccurate), files, &total, true)?;
+        writeln!(out, "{rule}")
+    }
+
+    fn name(&self, name: &str, prefix: &str, inaccurate: bool) -> String {
+        let warning = if inaccurate { "(!)" } else { "" };
+        let cells = self.columns
+            - self.fixed()
+            - 1
+            - self.file_width
+            - prefix.len()
+            - warning.len();
+        let marker = if self.console.tty { "…" } else { "|" };
+        let label = self
+            .console
+            .paint("1;35", &cell(name, cells, marker, false));
+        format!("{prefix} {label}{warning}")
+    }
+
+    fn summary(
+        &self,
+        out: &mut impl Write,
+        label: String,
+        files: usize,
+        counts: &CodeStats,
+        total: bool,
+    ) -> io::Result<()> {
+        let color = |n: String| if total {
+            self.console.paint("34", &n)
+        } else {
+            n
+        };
+        let digits = self.file_width;
+        write!(out, "{label} {}", color(format!("{:>digits$}", self.numbers.render(files))))?;
+        for (n, &width) in self.layout.values(counts).zip(&self.widths) {
+            write!(out, " {}", color(format!("{:>width$}", self.numbers.render(n))))?;
+        }
+        writeln!(out)
+    }
+
+    fn breakdown(&self, out: &mut impl Write, lang: &Language) -> io::Result<()> {
+        for (kind, reports) in &lang.children {
+            let mut stats = CodeStats::default();
+            for report in reports {
+                stats += &report.stats.summarise();
+            }
+            self.summary(
+                out,
+                self.name(kind.name(), CHILD, false),
+                reports.len(),
+                &stats,
+                false,
+            )?;
+        }
+        write!(out, " {}", cell("(Total)", self.columns - self.fixed(), "|", false))?;
+        self.counts(out, &lang.summary_counts(), self.numbers)
+    }
+
+    fn counts(&self, out: &mut impl Write, stats: &CodeStats, numbers: Numbers) -> io::Result<()> {
+        for (n, &width) in self.layout.values(stats).zip(&self.widths) {
+            write!(out, " {:>width$}", numbers.render(n))?;
+        }
+        writeln!(out)
+    }
+
+    fn reports(&self, out: &mut impl Write, label: &str, lang: &Language) -> io::Result<()> {
+        let mut first = true;
+        for report in &lang.reports {
+            if self.compact || report.stats.blobs.is_empty() {
+                self.file(out, report, Numbers::Plain)?;
+                first = false;
+            }
+        }
+        if self.compact {
+            return Ok(());
+        }
+        for report in &lang.reports {
+            if report.stats.blobs.is_empty() {
+                continue;
+            }
+            let mut name = visible(&report.name);
+            let limit = self.columns - if first { 1 } else { 4 };
+            if width(&name) > limit {
+                name = cell(&name, limit, "|", true);
+            }
+            if first {
+                writeln!(out, " {name}")?;
+                first = false;
+            } else {
+                let padding = self.columns.saturating_sub(4 + width(&name));
+                writeln!(out, "-- {name} {}", "-".repeat(padding))?;
+            }
+            let parent = cell(label, self.columns - self.fixed() - CHILD.len(), "|", false);
+            write!(out, "{CHILD} {parent}")?;
+            self.counts(out, &report.stats, Numbers::Plain)?;
+            for (kind, stats) in &report.stats.blobs {
+                write!(out, "{}         ", self.name(kind.name(), CHILD, lang.inaccurate))?;
+                if self.layout.classic {
+                    self.counts(out, stats, self.numbers)?;
+                } else {
+                    self.counts(out, &stats.summarise(), self.numbers)?;
+                }
+            }
+            self.file(out, report, self.numbers)?;
+        }
+        Ok(())
+    }
+
+    fn file(&self, out: &mut impl Write, report: &Report, numbers: Numbers) -> io::Result<()> {
+        let name = cell(
+            &visible(&report.name),
+            self.columns - self.fixed(),
+            "|",
+            true,
+        );
+        write!(out, " {name}")?;
+        if self.layout.classic || report.stats.blobs.is_empty() {
+            self.counts(out, &report.stats, numbers)
+        } else {
+            self.counts(out, &report.stats.summarise(), numbers)
+        }
+    }
+}

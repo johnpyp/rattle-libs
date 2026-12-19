@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+//! The open block keeps just the state needed to update its next preview.
+
+mod blocks;
+mod fence;
+
+use fence::{OpenFence, begin as fence};
+use blocks::Frame;
+use super::{RenderedBlock, Row, Terminal, math, table};
+use super::inline::Paragraph;
+use super::row::unsafe_char;
+use super::wrap::{Piece, Wrap};
+use crate::{Append, Block, Event, Tag, Update};
+
+pub(super) enum Tail {
+    None,
+    Code { event: usize, state: Box<OpenFence> },
+    Group {
+        event: usize,
+        row: usize,
+        stack: Vec<Frame>,
+    },
+    Rich(Box<Paragraph>),
+    Table(Box<table::Table>),
+    Paragraph(usize, Piece),
+}
+
+/// The first line may contain a list marker. Subsequent lines reserve
+/// the same columns for continuation indentation or enclosing quotes.
+pub(super) struct Margin {
+    start: usize,
+    first: Row,
+    rest: Row,
+}
+
+fn prepend(row: &mut Row, mut prefix: Row) {
+    if !prefix.spans.is_empty() {
+        prefix.spans.append(&mut row.spans);
+        row.spans = prefix.spans;
+    }
+}
+
+pub(super) fn render(term: &Terminal, block: &Block, separate: bool) -> (RenderedBlock, Tail) {
+    if term.fence_preview.is_some() {
+        let final_term = Terminal {
+            fence_preview: None,
+            ..term.clone()
+        };
+        return render_block(&final_term, block, separate)
+    }
+    render_block(term, block, separate)
+}
+
+fn render_block(term: &Terminal, block: &Block, separate: bool) -> (RenderedBlock, Tail) {
+    let mut output = RenderedBlock::default();
+    if term.columns() == 0 {
+        return (output, Tail::None)
+    }
+    if separate {
+        output.rows.push(Row::new());
+    }
+    let rows = &mut output.rows;
+    let tail = match block.events.as_slice() {
+        [
+            Event::Start(Tag::CodeBlock { .. }),
+            Event::Text(_),
+            Event::End(_),
+        ] => fence(term, rows, &block.events, 1, None),
+        [Event::Start(Tag::Paragraph), Event::Text(s), Event::End(_)]
+            if !s.chars().any(unsafe_char) => paragraph(term, rows, s, None),
+        events => blocks::render(term, rows, events, 0, Vec::new()),
+    };
+    (output, tail)
+}
+
+/// Only the open tail needs to retain layouts across chunks.
+pub(super) fn preview(term: &Terminal, block: &Block, separate: bool) -> (RenderedBlock, Tail) {
+    let events = block.events.as_slice();
+    if term.columns() > 0
+        && let Some(Event::Start(Tag::Table(align))) = events.first()
+    {
+        let mut output = RenderedBlock::default();
+        if separate {
+            output.rows.push(Row::new());
+        }
+        let table = table::Table::start(
+            term,
+            align,
+            &events[1..events.len() - 1],
+            &mut output.rows,
+        );
+        return (
+            output,
+            table.map_or(Tail::None, |state| Tail::Table(Box::new(state))),
+        )
+    }
+    if term.columns() > 0
+        && events.len() > 3
+        && matches!(events[0],Event::Start(Tag::Paragraph))
+        && (events.len() >= 24
+            || events
+                .iter()
+                .any(|e| matches!(e,Event::Text(s) if s.len()>=256)))
+        && !events.iter().any(|e| math::block(e).is_some())
+    {
+        let mut output = RenderedBlock::default();
+        if separate {
+            output.rows.push(Row::new());
+        }
+        let mut line = Paragraph::new(output.rows.len());
+        line.update(term, &mut output.rows, &events[1..events.len() - 1], 0);
+        (output, Tail::Rich(Box::new(line)))
+    } else {
+        render_block(term, block, separate)
+    }
+}
+
+pub(super) fn revise(
+    term: &Terminal,
+    block: &Block,
+    rendered: &mut RenderedBlock,
+    tail: Tail,
+    update: &Update,
+) -> Option<(Tail, usize)> {
+    if update.stable > update.unchanged && term.fence_preview.is_some() {
+        // An implicit EOF never promotes a speculative frame to a final one.
+        if matches!(&tail, Tail::Code { state, .. } if state.live())
+            || matches!(&tail, Tail::Group { .. })
+        {
+            return None
+        }
+    }
+    match tail {
+        Tail::Table(mut state) => {
+            let kept = state.update(
+                term,
+                &block.events,
+                update.retained_events,
+                &mut rendered.rows,
+            )?;
+            Some((Tail::Table(state), kept))
+        }
+        Tail::Rich(mut line) if update.retained_events > 1 => {
+            let events = &block.events;
+            if events[update.retained_events..]
+                .iter()
+                .any(|e| math::block(e).is_some())
+            {
+                return None
+            }
+            let kept = line.update(
+                term,
+                &mut rendered.rows,
+                &events[1..events.len() - 1],
+                update.retained_events - 1,
+            );
+            Some((Tail::Rich(line), kept))
+        }
+        Tail::Group { event, row, stack } if event <= update.retained_events => {
+            rendered.rows.truncate(row);
+            let next = blocks::render(term, &mut rendered.rows, &block.events, event, stack);
+            Some((next, row))
+        }
+        tail => append(term, block, rendered, tail, update.append?),
+    }
+}
+
+pub(super) fn append(
+    term: &Terminal,
+    block: &Block,
+    rendered: &mut RenderedBlock,
+    tail: Tail,
+    change: Append,
+) -> Option<(Tail, usize)> {
+    let events = block.events.as_slice();
+    let Event::Text(s) = events.get(change.event)? else {
+        return None
+    };
+    match tail {
+        Tail::Code { event, mut state } if event == change.event => {
+            let Event::Start(Tag::CodeBlock { info, closed, .. }) = &events[event - 1] else {
+                return None
+            };
+            if *closed && (state.live() || term.fence_renderer.is_some()) {
+                return None
+            }
+            let kept = if !*closed && change.offset == s.len() {
+                rendered.rows.len()
+            } else {
+                state.update(term, &mut rendered.rows, info, s, change.offset, *closed)
+            };
+            let tail = if *closed {
+                Tail::None
+            } else {
+                Tail::Code { event, state }
+            };
+            Some((tail, kept))
+        }
+        Tail::Paragraph(row, piece)
+            if change.event == 1
+                && events.len() == 3
+                && !s[change.offset..].chars().any(unsafe_char) => {
+            if change.offset == s.len() {
+                return Some((tail, rendered.rows.len()))
+            }
+            rendered.rows.truncate(row);
+            Some((paragraph(term, &mut rendered.rows, s, Some(piece)), row))
+        }
+        _ => None,
+    }
+}
+
+/// The final word may move after a chunk arrives. Resume one visual row
+/// earlier to cover changes to the final grapheme's presentation width.
+fn paragraph(term: &Terminal, rows: &mut Vec<Row>, s: &str, resume: Option<Piece>) -> Tail {
+    let wrap = match resume {
+        Some(piece) => Wrap::resume(s, term.columns(), piece),
+        None => Wrap::new(s, term.columns()),
+    };
+    let mut tail = Tail::None;
+    let mut previous = None;
+    for piece in wrap {
+        let mark = (rows.len(), piece);
+        let (index, prior) = previous.unwrap_or(mark);
+        tail = Tail::Paragraph(index, prior);
+        previous = Some(mark);
+        let mut row = Row {
+            wrapped: piece.wrapped,
+            wrap_spaces: piece.spaces,
+            ..Row::new()
+        };
+        let text = if piece.replacement {
+            "�"
+        } else {
+            &s[piece.start..piece.end]
+        };
+        row.add(text, term.theme.text, &None, false);
+        rows.push(row);
+    }
+    tail
+}

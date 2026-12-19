@@ -1,0 +1,357 @@
+#![dialect(Rust)]
+
+//! Launch the interactive driver or replay the very same app without a display.
+
+use crate::devtools::Inspector;
+use crate::{AnyWindowSpec, AppSpec, Display, Env, FrameRgba, Headless, Script, Window, Windows};
+use rattle_cli::{Parser, Parsed};
+use rattle_json::to_string;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name="rune",about="Run a Rune window or drive its view without a display")]
+pub(crate) struct Options {
+    /// Select a window by key for a headless run
+    #[arg(long)]
+    window: Option<String>,
+    /// List window keys without opening a display
+    #[arg(long)]
+    list_windows: bool,
+    /// Run offscreen without opening a window
+    #[arg(long)]
+    headless: bool,
+    /// Show a local geometry and timing inspector
+    #[arg(long)]
+    inspect: bool,
+    /// Write numeric frame timings from an offscreen run
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    /// Write a PNG of the last frame
+    #[arg(long)]
+    snap: Option<PathBuf>,
+    /// Write the element and accessibility trees
+    #[arg(long)]
+    tree: Option<PathBuf>,
+    /// Replay a JSON input script
+    #[arg(long)]
+    script: Option<PathBuf>,
+    /// Record one JSON snapshot per sample
+    #[arg(long)]
+    trace: Option<PathBuf>,
+    /// Capture sampled frames side by side as a PNG
+    #[arg(long)]
+    strip: Option<PathBuf>,
+    /// Select an initial scene
+    #[arg(long)]
+    pub(crate) scene: Option<String>,
+    /// List scene names and exit
+    #[arg(long)]
+    list_scenes: bool,
+    /// Override the logical window size, WIDTHxHEIGHT
+    #[arg(long)]
+    size: Option<String>,
+    /// Pixels per logical point
+    #[arg(long)]
+    scale: Option<f32>,
+    /// Use the dark appearance
+    #[arg(long)]
+    dark: bool,
+    /// Use the light appearance
+    #[arg(long)]
+    light: bool,
+    /// Limit spatial movement
+    #[arg(long)]
+    reduced_motion: bool,
+    /// Advance to this time in seconds before the first sample
+    #[arg(long)]
+    at: Option<f64>,
+    /// Run active animations to rest before taking the last sample
+    #[arg(long)]
+    settle: bool,
+    /// Number of frames to advance
+    #[arg(long)]
+    frames: Option<u32>,
+    /// Sample every Nth frame
+    #[arg(long,default_value=1)]
+    every: u32,
+    /// Virtual frames per second
+    #[arg(long,default_value=60)]
+    fps: u32,
+}
+
+/// Parse Rune arguments from the process command line. For an existing CLI
+/// pass its Rune arguments to `run_with_args` or attach a driver directly.
+pub fn run<S: 'static>(spec: AppSpec<S>) -> Result<(), String> {
+    match Options::parse()? {
+        Some(options) => options.launch(spec),
+        None => Ok(())
+    }
+}
+
+pub fn run_with_args<S: 'static>(spec: AppSpec<S>, args: &[&str]) -> Result<(), String> {
+    match Options::parse_from(args).map_err(|e| e.to_string())? {
+        Parsed::Run(options) => options.launch(spec),
+        Parsed::Print(text) => {
+            print!("{text}");
+            Ok(())
+        }
+    }
+}
+
+/// Launch independent windows on one event loop, using the process CLI.
+/// A headless invocation supplies one virtual display to the same factory.
+pub fn run_windows<W: Into<AnyWindowSpec>, I: IntoIterator<Item = W>>(
+    factory: impl FnOnce(&[Display]) -> I,
+) -> Result<(), String> {
+    match Options::parse()? {
+        Some(options) => options.launch_windows(factory),
+        None => Ok(()),
+    }
+}
+
+/// Launch a window factory with explicit Rune arguments. Pass an empty
+/// slice when the embedding application has already consumed its CLI.
+pub fn run_windows_with_args<W: Into<AnyWindowSpec>, I: IntoIterator<Item = W>>(
+    factory: impl FnOnce(&[Display]) -> I,
+    args: &[&str],
+) -> Result<(), String> {
+    match Options::parse_from(args).map_err(|e| e.to_string())? {
+        Parsed::Run(options) => options.launch_windows(factory),
+        Parsed::Print(text) => {
+            print!("{text}");
+            Ok(())
+        }
+    }
+}
+
+impl Options {
+    fn launch_windows<W: Into<AnyWindowSpec>, I: IntoIterator<Item = W>>(
+        mut self,
+        factory: impl FnOnce(&[Display]) -> I,
+    ) -> Result<(), String> {
+        self.validate()?;
+        let capture = self.capturing()
+            || self.list_windows
+            || self.list_scenes
+            || self.window.is_some();
+        let mut windows = Windows::new();
+        let specs = move |displays: &[Display]| factory(displays)
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<AnyWindowSpec>>();
+        if capture {
+            let virtual_display = Display::headless(
+                self.dimensions()?.unwrap_or((1920, 1080)),
+                f64::from(self.scale.unwrap_or(1.)),
+            );
+            let specs = specs(&[virtual_display]);
+            windows.validate(&specs)?;
+            if self.list_windows {
+                for spec in specs {
+                    for key in spec.keys() {
+                        println!("{key}");
+                    }
+                }
+                return Ok(())
+            }
+            let key = match self.window.take() {
+                Some(k) => k,
+                None => specs
+                    .first()
+                    .ok_or("window factory produced no windows")?
+                    .key()
+                    .to_owned(),
+            };
+            let spec = specs
+                .into_iter()
+                .find(|s| s.contains(&key))
+                .ok_or_else(|| format!("unknown window {key:?}"))?;
+            self.headless = true;
+            return spec.capture(&key, self)
+        }
+        Display::with_connected(|displays| {
+            let specs = specs(&displays);
+            if specs.is_empty() {
+                return Err("window factory produced no windows".into())
+            }
+            windows.install(specs, Some(&self))
+        })?;
+        windows.run()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.dark && self.light {
+            return Err("choose one appearance".into())
+        }
+        if self
+            .scale
+            .is_some_and(|scale| !scale.is_finite() || scale <= 0.)
+        {
+            return Err("expected a positive scale".into())
+        }
+        Ok(())
+    }
+
+    fn dimensions(&self) -> Result<Option<(u32, u32)>, String> {
+        let Some(size) = &self.size else {
+            return Ok(None)
+        };
+        let (w, h) = size
+            .split_once('x')
+            .ok_or_else(|| "expected WIDTHxHEIGHT".to_string())?;
+        let dimension = |s: &str| s
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "expected a positive window dimension".to_string());
+        Ok(Some((dimension(w)?, dimension(h)?)))
+    }
+
+    fn capturing(&self) -> bool {
+        self.profile.is_some()
+            || self.headless
+            || self.snap.is_some()
+            || self.tree.is_some()
+            || self.script.is_some()
+            || self.trace.is_some()
+            || self.strip.is_some()
+            || self.at.is_some()
+            || self.frames.is_some()
+            || self.scale.is_some()
+            || self.settle
+    }
+
+    pub(crate) fn configure<S: 'static, I>(&self, spec: &mut AppSpec<S, I>) -> Result<(), String> {
+        if self.dark || self.light {
+            spec.window.dark = Some(self.dark);
+        }
+        spec.reduced_motion |= self.reduced_motion;
+        if let Some((w, h)) = self.dimensions()? {
+            spec.window.width = w;
+            spec.window.height = h;
+        }
+        if self.inspect || self.profile.is_some() {
+            let tools = spec
+                .inspector
+                .get_or_insert_with(|| Box::new(Inspector::new()));
+            if self.inspect {
+                tools.show(true);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn launch<S: 'static>(self, mut spec: AppSpec<S>) -> Result<(), String> {
+        if self.list_scenes {
+            for (name, _) in spec.scenes {
+                println!("{name}");
+            }
+            return Ok(())
+        }
+        self.validate()?;
+        if self.window.is_some() || self.list_windows {
+            return Err("window selection requires a window factory".into())
+        }
+        self.configure(&mut spec)?;
+        if !self.capturing() {
+            let mut window = Window::open(spec.window.clone())?;
+            return spec
+                .attach_scene(&window, self.scene.as_deref())?
+                .run(&mut window)
+        }
+        let scale = self.scale.unwrap_or(1.0);
+        let env = Env {
+            scale,
+            system_dark: spec.window.dark.unwrap_or(false),
+        };
+        let mut window = spec.test_window(env, self.scene.as_deref())?;
+        self.capture(&mut window)
+    }
+
+    fn capture<S>(&self, window: &mut Headless<S>) -> Result<(), String> {
+        let mut script = match &self.script {
+            Some(file) => Script::parse(&fs::read_to_string(file).map_err(|e| e.to_string())?)?,
+            None => Script::default(),
+        };
+        let frames = self.frames.unwrap_or(1);
+        if self.fps == 0 || self.every == 0 || frames == 0 || frames > 100_000 {
+            return Err("expected positive fps and stride, and 1 through 100000 frames".into())
+        }
+        let start = self.at.unwrap_or_else(|| if self.frames.is_some() {
+            0.0
+        } else {
+            script.end().unwrap_or(0.0)
+        });
+        let mut trace = self
+            .trace
+            .as_ref()
+            .map(File::create)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .map(BufWriter::new);
+        let mut strip = Vec::new();
+        let mut retained = 0usize;
+        for i in 0..frames {
+            script.play_until(window, start + i as f64 / self.fps as f64)?;
+            if self.settle && i + 1 == frames {
+                window.settle(600)?;
+            }
+            if i % self.every != 0 {
+                continue
+            }
+            if let Some(writer) = &mut trace {
+                let line = to_string(&window.snapshot()).map_err(|e| e.to_string())?;
+                writeln!(writer,"{line}").map_err(|e| e.to_string())?;
+            }
+            if self.strip.is_some() {
+                let frame = window.capture()?;
+                retained = retained.saturating_add(frame.rgba.len());
+                if retained > 128 * 1024 * 1024 {
+                    return Err("filmstrip exceeds the image budget".into())
+                }
+                strip.push(frame);
+            }
+        }
+        if let Some(writer) = trace.as_mut() {
+            writer.flush().map_err(|e| e.to_string())?;
+        }
+        if let (Some(path), Some(inspector)) = (&self.profile, window.inspector()) {
+            fs::write(path, inspector.recorder.report().json()?).map_err(|e| e.to_string())?;
+        }
+        if let Some(path) = &self.strip {
+            let bytes = filmstrip(&strip)?.png().map_err(|e| e.to_string())?;
+            fs::write(path, bytes).map_err(|e| e.to_string())?;
+        }
+        if let Some(path) = &self.snap {
+            fs::write(path, window.png()?).map_err(|e| e.to_string())?;
+        }
+        if let Some(path) = &self.tree {
+            fs::write(path, window.runtime().tree_json()?).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn filmstrip(frames: &[FrameRgba]) -> Result<FrameRgba, String> {
+    let first = frames.first().ok_or_else(|| "empty filmstrip".to_string())?;
+    if frames
+        .iter()
+        .any(|f| f.width != first.width || f.height != first.height)
+    {
+        return Err("filmstrip requires a fixed viewport".into())
+    }
+    let width = first
+        .width
+        .checked_mul(frames.len() as u32)
+        .ok_or_else(|| "filmstrip is too wide".to_string())?;
+    let stride = first.width as usize * 4;
+    let mut pixels = Vec::with_capacity(first.rgba.len() * frames.len());
+    for y in 0..first.height as usize {
+        for frame in frames {
+            pixels.extend_from_slice(&frame.rgba[y * stride..(y + 1) * stride]);
+        }
+    }
+    FrameRgba::new(width, first.height, pixels).map_err(|e| e.to_string())
+}

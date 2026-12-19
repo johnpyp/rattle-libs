@@ -1,0 +1,443 @@
+#![dialect(Rust)]
+
+//! Adapted from Anomaly Rune 95bb1eb0 under the MIT license in lib/rune/LICENSE.
+//! Time selection with canonical 24-hour values, minute steps and rollover.
+
+use super::{WheelOption, WheelPicker, WheelPickerState};
+use super::picker::{Style, appearance, composite};
+use crate::{Access, HourCycle, Kit, TimeValue};
+use rune_runtime::{El, Tx, hour_cycle, row, text};
+use std::rc::Rc;
+
+pub const fn normalize_minute_step(step: u8) -> u8 {
+    match step {
+        0 => 1,
+        60.. => 59,
+        s => s,
+    }
+}
+
+/// Builds the minute wheel options for `step` (`0, step, 2*step, ... < 60`).
+pub fn minute_options(step: u8) -> Vec<WheelOption<u8>> {
+    let step = usize::from(normalize_minute_step(step));
+    (0u8..60)
+        .step_by(step)
+        .map(|m| WheelOption::new(m, super::format_two_digits(m)))
+        .collect()
+}
+
+/// Snaps `minute` (`0..=59`) to the nearest valid option index and minute value on the `step`
+/// grid (`0, step, 2*step, ... < 60`). Exact ties resolve downward for determinism.
+pub fn snap_minute_step(minute: u8, step: u8) -> (usize, u8) {
+    let step = normalize_minute_step(step);
+    let clamped = minute.min(59);
+    // `min_by_key` keeps the first of equal minima, so exact ties resolve downward.
+    (0..usize::from(59 / step) + 1)
+        .map(|i| (i, (i as u8).saturating_mul(step)))
+        .min_by_key(|&(_, v)| v.abs_diff(clamped))
+        .unwrap_or((0, 0))
+}
+
+fn clamp_time(t: TimeValue, min: Option<TimeValue>, max: Option<TimeValue>) -> TimeValue {
+    let t = max.map_or(t, |hi| t.min(hi));
+    min.map_or(t, |lo| t.max(lo))
+}
+
+fn resolve_time_bounds(
+    min: Option<TimeValue>,
+    max: Option<TimeValue>,
+) -> (Option<TimeValue>, Option<TimeValue>) {
+    match (min, max) {
+        (Some(lo), Some(hi)) if lo > hi => (Some(hi), Some(lo)),
+        other => other,
+    }
+}
+
+fn span_out_of_range(
+    first: Option<TimeValue>,
+    last: Option<TimeValue>,
+    min_t: Option<TimeValue>,
+    max_t: Option<TimeValue>,
+) -> bool {
+    match (first, last) {
+        (Some(f), Some(l)) => min_t.is_some_and(|lo| l < lo) || max_t.is_some_and(|hi| f > hi),
+        _ => true,
+    }
+}
+
+/// App-owned state for a [`TimeWheel`] storing the canonical 24-hour [`TimeValue`] plus scroll
+/// state for its `hour`, `minute`, and `period` (AM/PM) columns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimeWheelState {
+    value: TimeValue,
+    /// Scroll state for the hour column (`0..24` in H24, `0..12` for `1..=12` in H12).
+    pub hour: WheelPickerState,
+    /// Scroll state for the minute column (`0..minute_options(step).len()`).
+    pub minute: WheelPickerState,
+    /// Scroll state for the AM/PM column (`0 = AM`, `1 = PM`).
+    pub period: WheelPickerState,
+}
+
+impl Default for TimeWheelState {
+    fn default() -> Self {
+        Self::new(TimeValue::MIDNIGHT)
+    }
+}
+
+impl TimeWheelState {
+    /// Creates a `TimeWheelState` positioned at `time` (defaults to 24-hour offset alignment;
+    /// switching [`TimeWheel::hour_cycle`] preserves `time` automatically).
+    pub fn new(time: TimeValue) -> Self {
+        Self {
+            value: time,
+            hour: WheelPickerState::at(usize::from(time.hour())),
+            minute: WheelPickerState::at(usize::from(time.minute())),
+            period: WheelPickerState::at(usize::from(time.is_pm())),
+        }
+    }
+
+    /// Current canonical 24-hour wall-clock time.
+    pub fn value(&self) -> TimeValue {
+        self.value
+    }
+
+    /// Updates `time` programmatically and aligns every wheel column for `cycle` and `minute_step`.
+    pub fn set_value(
+        &mut self,
+        time: TimeValue,
+        cycle: HourCycle,
+        minute_step: u8,
+        animated: bool,
+    ) -> TimeValue {
+        let step = normalize_minute_step(minute_step);
+        self.value = time;
+        let (h_idx, h_len) = match cycle {
+            HourCycle::H24 => (usize::from(time.hour()), 24),
+            HourCycle::H12 => {
+                let (h12, _) = time.hour12();
+                (usize::from(h12.saturating_sub(1)), 12)
+            }
+        };
+        let (m_idx, _) = snap_minute_step(time.minute(), step);
+        let m_len = ((59 / step) as usize) + 1;
+        let p_idx = usize::from(time.is_pm());
+        self.hour.scroll_to_index(h_idx, h_len, true, animated);
+        self.minute.scroll_to_index(m_idx, m_len, true, animated);
+        self.period.scroll_to_index(p_idx, 2, false, animated);
+        self.value
+    }
+
+    /// Sets the 24-hour hour (`0..=23`), preserving minute and second.
+    pub fn set_hour_24(&mut self, hour: u8) -> TimeValue {
+        let h = hour.min(23);
+        self.value = self.value.with_hour(h).unwrap_or(self.value);
+        self.hour.snap_to_index(usize::from(h));
+        self.period.snap_to_index(usize::from(self.value.is_pm()));
+        self.value
+    }
+
+    /// Sets the 12-hour clock hour (`1..=12`), preserving AM/PM, minute, and second.
+    pub fn set_hour_12(&mut self, hour12: u8) -> TimeValue {
+        let h12 = hour12.clamp(1, 12);
+        let pm = self.value.is_pm();
+        self.value = self.value.with_hour12(h12, pm).unwrap_or(self.value);
+        self.hour.snap_to_index(usize::from(h12 - 1));
+        self.value
+    }
+
+    /// Sets `minute` (`0..=59`), optionally rolling the hour forward/backward when wrapping
+    /// between the last step and `0` (`rollover_hour == true`).
+    pub fn set_minute_with_rollover(
+        &mut self,
+        new_minute: u8,
+        minute_step: u8,
+        rollover_hour: bool,
+        cycle: HourCycle,
+    ) -> TimeValue {
+        let step = normalize_minute_step(minute_step);
+        let (_, prev_m) = snap_minute_step(self.value.minute(), step);
+        let (new_idx, snapped_m) = snap_minute_step(new_minute, step);
+        let last_m = (59 / step) * step;
+
+        let mut hour = self.value.hour();
+        if rollover_hour && last_m > 0 {
+            if prev_m == last_m && snapped_m == 0 {
+                hour = (hour + 1) % 24;
+            } else if prev_m == 0 && snapped_m == last_m {
+                hour = (hour + 23) % 24;
+            }
+        }
+        self.value = TimeValue::new(hour, snapped_m, self.value.second()).unwrap_or(self.value);
+        self.minute.snap_to_index(new_idx);
+        let h_idx = match cycle {
+            HourCycle::H24 => usize::from(self.value.hour()),
+            HourCycle::H12 => usize::from(self.value.hour12().0 - 1),
+        };
+        self.hour.snap_to_index(h_idx);
+        self.period.snap_to_index(usize::from(self.value.is_pm()));
+        self.value
+    }
+
+    /// Steps minutes by `delta_steps` increments of `minute_step`, rolling the hour (and 12h
+    /// AM/PM period) across midnight when `rollover_hour` is `true`, or wrapping strictly inside
+    /// `0..60` when `false`.
+    pub fn step_minute_with_rollover(
+        &mut self,
+        delta_steps: i32,
+        minute_step: u8,
+        rollover_hour: bool,
+        cycle: HourCycle,
+    ) -> TimeValue {
+        let step = normalize_minute_step(minute_step);
+        let count = ((59 / step) as i64) + 1;
+        let (cur_idx, _) = snap_minute_step(self.value.minute(), step);
+        let total = cur_idx as i64 + i64::from(delta_steps);
+        let hour_carry = if rollover_hour {
+            total.div_euclid(count)
+        } else {
+            0
+        };
+        let next_idx = total.rem_euclid(count) as usize;
+        let next_m = (next_idx as u8).saturating_mul(step);
+        let next_h = (i64::from(self.value.hour()) + hour_carry).rem_euclid(24) as u8;
+        let next = TimeValue::new(next_h, next_m, self.value.second()).unwrap_or(self.value);
+        self.set_value(next, cycle, step, false)
+    }
+
+    /// Sets the AM (`false`) / PM (`true`) period, keeping the 12-hour clock hour intact.
+    pub fn set_pm(&mut self, pm: bool) -> TimeValue {
+        self.value = self.value.with_pm(pm);
+        self.period.snap_to_index(usize::from(pm));
+        self.value
+    }
+}
+
+/// Hour, minute and optional AM/PM wheels sharing one canonical time.
+pub struct TimeWheel<'a, S> {
+    key: String,
+    label: String,
+    state: &'a TimeWheelState,
+    access: Access<S, TimeWheelState>,
+    change: Option<Rc<dyn Fn(&mut S, TimeValue, &mut Tx)>>,
+    cycle: Option<HourCycle>,
+    locale: Option<HourCycle>,
+    step: u8,
+    rollover: bool,
+    labels: [String; 2],
+    separator: bool,
+    gap: f32,
+    style: Style,
+    min: Option<TimeValue>,
+    max: Option<TimeValue>,
+    hours: bool,
+    minutes: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Column {
+    Hour,
+    Minute,
+    Period,
+}
+
+impl<'a, S: 'static> TimeWheel<'a, S> {
+    pub fn new(
+        key: impl Into<String>,
+        state: &'a TimeWheelState,
+        access: impl Fn(&mut S) -> &mut TimeWheelState + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: "Time".into(),
+            state,
+            access: Rc::new(access),
+            change: None,
+            cycle: None,
+            locale: None,
+            step: 1,
+            rollover: false,
+            labels: ["AM".into(), "PM".into()],
+            separator: true,
+            gap: 6.0,
+            style: Style::default(),
+            min: None,
+            max: None,
+            hours: true,
+            minutes: true,
+        }
+    }
+
+    composite!(TimeValue);
+
+    pub fn hour_cycle(mut self, cycle: HourCycle) -> Self {
+        self.cycle = Some(cycle);
+        self
+    }
+
+    pub fn hour_12(self, yes: bool) -> Self {
+        self.hour_cycle(if yes { HourCycle::H12 } else { HourCycle::H24 })
+    }
+
+    pub fn locale(mut self, tag: &str) -> Self {
+        self.locale = hour_cycle::from_locale_tag(tag);
+        self
+    }
+
+    pub fn minute_step(mut self, step: u8) -> Self {
+        self.step = normalize_minute_step(step);
+        self
+    }
+
+    pub fn minute_rollover(mut self, yes: bool) -> Self {
+        self.rollover = yes;
+        self
+    }
+
+    pub fn period_labels(mut self, am: impl Into<String>, pm: impl Into<String>) -> Self {
+        self.labels = [am.into(), pm.into()];
+        self
+    }
+
+    pub fn loop_hours(mut self, on: bool) -> Self {
+        self.hours = on;
+        self
+    }
+
+    pub fn loop_minutes(mut self, on: bool) -> Self {
+        self.minutes = on;
+        self
+    }
+
+    pub fn show_separator(mut self, yes: bool) -> Self {
+        self.separator = yes;
+        self
+    }
+
+    pub fn build(self, k: &Kit) -> El<S> {
+        use Column::*;
+        let (lo, hi) = resolve_time_bounds(self.min, self.max);
+        let cycle = self.cycle.or(self.locale).unwrap_or_else(|| k.hour_cycle());
+        let h12 = cycle == HourCycle::H12;
+        let t = clamp_time(self.state.value(), lo, hi);
+        let step = self.step;
+        let rollover = self.rollover;
+        let segments: &[Column] = if h12 {
+            &[Hour, Minute, Period]
+        } else {
+            &[Hour, Minute]
+        };
+        let keys: Vec<String> = segments
+            .iter()
+            .map(|p| format!("{}-{}",self.key,
+            match p {Hour=>"hour",Minute=>"minute",Period=>"period"}))
+            .collect();
+        let mut group = row()
+            .key(&self.key)
+            .role("group")
+            .label(self.label)
+            .w_full()
+            .gap(self.gap)
+            .center_y();
+        for (i, &part) in segments.iter().enumerate() {
+            let (state, label, active, looping, items) = match part {
+                Hour => {
+                    let hours = if h12 { 1..=12u8 } else { 0..=23u8 };
+                    let items: Vec<_> = hours
+                        .map(|h| {
+                            let hour = if h12 {
+                                h % 12 + if t.is_pm() { 12 } else { 0 }
+                            } else {
+                                h
+                            };
+                            let out = span_out_of_range(
+                                TimeValue::new(hour, 0, 0),
+                                TimeValue::new(hour, 59, 59),
+                                lo,
+                                hi,
+                            );
+                            WheelOption::new(h, super::format_two_digits(h)).disabled(out)
+                        })
+                        .collect();
+                    let active = if h12 { t.hour12().0 } else { t.hour() };
+                    (&self.state.hour, "Hour", active, self.hours, items)
+                }
+                Minute => {
+                    if self.separator {
+                        group = group.child(
+                            text(":")
+                                .font(k.ty.body_medium)
+                                .color(k.c.text_muted)
+                                .aria_hidden(true),
+                        );
+                    }
+                    let mut items = minute_options(step);
+                    for item in &mut items {
+                        item.disabled = span_out_of_range(
+                            TimeValue::new(t.hour(), item.value, 0),
+                            TimeValue::new(t.hour(), item.value, 59),
+                            lo,
+                            hi,
+                        );
+                    }
+                    (
+                        &self.state.minute,
+                        "Minute",
+                        snap_minute_step(t.minute(), step).1,
+                        self.minutes,
+                        items,
+                    )
+                }
+                Period => {
+                    let items = vec![
+                        WheelOption::new(0u8,&self.labels[0]).disabled(lo.is_some_and(|v| v>=TimeValue::NOON)),
+                        WheelOption::new(1u8,&self.labels[1]).disabled(hi.is_some_and(|v| v<TimeValue::NOON)),
+                    ];
+                    (
+                        &self.state.period,
+                        "Period",
+                        u8::from(t.is_pm()),
+                        false,
+                        items,
+                    )
+                }
+            };
+            let edit = self.access.clone();
+            let get = self.access.clone();
+            let changed = self.change.clone();
+            let mut wheel = WheelPicker::shared(&keys[i], state, Rc::from(items), move |s| {
+                let st = edit(s);
+                match part {
+                    Hour => &mut st.hour,
+                    Minute => &mut st.minute,
+                    Period => &mut st.period
+                }
+            })
+            .value(active)
+            .label(label)
+            .looping(looping)
+            .neighbors(&keys, i)
+            .on_change_tx(move |s, v, tx| {
+                let st = get(s);
+                let before = st.value();
+                let raw = match part {
+                    Hour if h12 => st.set_hour_12(v),
+                    Hour => st.set_hour_24(v),
+                    Minute => st.set_minute_with_rollover(v, step, rollover, cycle),
+                    Period => st.set_pm(v != 0),
+                };
+                let value = clamp_time(raw, lo, hi);
+                if raw != value {
+                    st.set_value(value, cycle, step, false);
+                }
+                if value != before
+                    && let Some(f) = &changed
+                {
+                    f(s, value, tx);
+                }
+            });
+            wheel.style = self.style;
+            group = group.child(wheel.build(k).grow(1.0).basis(0.0));
+        }
+        group
+    }
+}

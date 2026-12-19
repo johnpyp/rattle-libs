@@ -1,0 +1,587 @@
+#![dialect(Rust)]
+
+//! Array indices, own descriptors and prototype lookup. Array holes have
+//! no descriptor, so inherited indices remain visible.
+
+use super::{Vm, keys::{index, symbol_key}};
+use crate::builtins::Continuation;
+use crate::error::{Fault, Result};
+use crate::object::{Descriptor, Kind};
+use crate::task::{Action, Frame, Invoke};
+use crate::strings;
+use crate::value::Value;
+use std::mem::size_of;
+
+pub(crate) enum Access {
+    Data(Value),
+    Getter(Invoke),
+}
+
+impl Vm<'_> {
+    pub fn descriptor(&self, value: &Value, key: &str) -> Result<Option<Descriptor>> {
+        match value {
+            Value::Null | Value::Undefined | Value::Hole => Err(Fault::type_error(
+                "Cannot read properties of a nullish value.",
+            )),
+            Value::String(s) => {
+                if key == "length" {
+                    return Ok(Some(Descriptor {
+                        value: Value::Number(strings::unit_len(s) as f64),
+                        ..Descriptor::default()
+                    }));
+                }
+                let Some(i) = index(key) else {
+                    return Ok(None);
+                };
+                Ok(strings::code_unit(s, i).map(|u| Descriptor {
+                    value: Value::String(strings::from_units(&[u])),
+                    enumerable: true,
+                    ..Descriptor::default()
+                }))
+            }
+            Value::Object(_) => {
+                let object = self.record(value)?;
+                if let Some(d) = object.props.get(key) {
+                    let mut descriptor = d.clone();
+                    if key == "stack" && d.value == Value::Hole {
+                        descriptor.value = self.stack_value(object)?;
+                    }
+                    return Ok(Some(descriptor));
+                }
+                if let Some(i) = index(key)
+                    && let Some(item) = self.read_element(value, i)?
+                {
+                    return Ok(Some(Descriptor::data(item)));
+                }
+                if let Kind::Array(array) = &object.kind {
+                    if key == "length" {
+                        return Ok(Some(Descriptor {
+                            value: Value::Number(array.length as f64),
+                            writable: array.writable_length,
+                            ..Descriptor::default()
+                        }));
+                    }
+                    if let Some(item) = index(key).and_then(|i| array.items.get(i)) {
+                        if *item != Value::Hole {
+                            return Ok(Some(Descriptor::data(item.clone())));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn lookup(&self, value: &Value, key: &str) -> Result<Option<Descriptor>> {
+        let mut current = value.clone();
+        for _ in 0..=self.limits().max_value_depth {
+            if let Some(own) = self.descriptor(&current, key)? {
+                return Ok(Some(own));
+            }
+            current = self.prototype(&current)?;
+            if current == Value::Null {
+                return Ok(None);
+            }
+        }
+        Err(Fault::range("Prototype chain is too deep."))
+    }
+
+    pub fn has(&self, value: &Value, key: &str) -> Result<bool> {
+        Ok(self.lookup(value, key)?.is_some())
+    }
+
+    pub fn has_own(&self, value: &Value, key: &str) -> Result<bool> {
+        Ok(self.descriptor(value, key)?.is_some())
+    }
+
+    pub(crate) fn access(&self, base: &Value, receiver: &Value, key: &str) -> Result<Access> {
+        let Some(d) = self.lookup(base, key)? else {
+            return Ok(Access::Data(Value::Undefined));
+        };
+        if !d.accessor() {
+            return Ok(Access::Data(d.value));
+        }
+        match d.get {
+            Some(get) if get != Value::Undefined => Ok(Access::Getter(Invoke::new(
+                get,
+                receiver.clone(),
+                Vec::new(),
+            ))),
+            _ => Ok(Access::Data(Value::Undefined)),
+        }
+    }
+
+    pub fn get(&mut self, object: &Value, key: &str) -> Result<Value> {
+        if key == "stack" {
+            self.cache_stack(object)?;
+        }
+        match self.access(object, object, key)? {
+            Access::Data(value) => Ok(value),
+            Access::Getter(call) => self.native_accessor(call),
+        }
+    }
+
+    pub fn get_async(&mut self, object: &Value, key: &str, next: Continuation) -> Result<Value> {
+        let action = match self.access(object, object, key)? {
+            Access::Data(value) => Action::Return(value),
+            Access::Getter(call) => Action::Call(call),
+        };
+        self.defer(action, vec![Frame::Builtin(next)])
+    }
+
+    pub(crate) fn assign(
+        &mut self,
+        base: &Value,
+        receiver: &Value,
+        key: &str,
+        value: Value,
+    ) -> Result<Option<Invoke>> {
+        let operation = if self.is_array(receiver) {
+            "Array assignment"
+        } else {
+            "Object assignment"
+        };
+        self.write_field(base, receiver, key, value, Some(operation))
+    }
+
+    fn write_field(
+        &mut self,
+        base: &Value,
+        receiver: &Value,
+        key: &str,
+        value: Value,
+        operation: Option<&str>,
+    ) -> Result<Option<Invoke>> {
+        if self.namespace_path(receiver).is_some() {
+            return Err(Fault::type_error("Only data fields may be assigned."));
+        }
+        if self.indexed_length(receiver).is_some()
+            && let Some(i) = numeric_index(key)
+        {
+            self.write_element(receiver, i, value)?;
+            return Ok(None);
+        }
+        if key == "__proto__" {
+            return Err(Fault::type_error("Prototype mutation is disabled."));
+        }
+        if let Some(descriptor) = self.lookup(base, key)? {
+            if descriptor.accessor() {
+                let Some(set) = descriptor.set.filter(|v| *v != Value::Undefined) else {
+                    let class = crate::builtins::describe(self, receiver);
+                    return Err(Fault::type_error(
+                        format!("Cannot set property '{key}' of {class} which has only a getter."),
+                    ));
+                };
+                return Ok(Some(Invoke::new(set, receiver.clone(), vec![value])));
+            }
+            if !descriptor.writable {
+                return Err(read_only(key));
+            }
+        }
+        if !matches!(receiver, Value::Object(_)) && !receiver.is_nullish() {
+            let contents = self.string(receiver)?;
+            let kind = self.typeof_value(receiver);
+            return Err(Fault::type_error(
+                format!("Cannot create property '{key}' on {kind} '{contents}'."),
+            ));
+        }
+        let mut own = self
+            .descriptor(receiver, key)?
+            .unwrap_or_else(|| Descriptor::data(Value::Undefined));
+        if !own.writable || own.accessor() {
+            return Err(read_only(key));
+        }
+        if let Some(name) = operation {
+            self.reject_cycle(receiver, &value, name)?;
+        }
+        own.value = value;
+        self.define(receiver, key, own)?;
+        Ok(None)
+    }
+
+    pub fn set(&mut self, object: &Value, key: &str, value: Value) -> Result<()> {
+        if let Some(call) = self.write_field(object, object, key, value, None)? {
+            self.native_accessor(call)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_async(
+        &mut self,
+        object: &Value,
+        key: &str,
+        value: Value,
+        next: Continuation,
+    ) -> Result<Value> {
+        let mut frames = vec![Frame::Builtin(next)];
+        let action = if let Some(call) = self.write_field(
+            object,
+            object,
+            key,
+            value.clone(),
+            Some("Object.assign"),
+        )? {
+            frames.push(Frame::Set(value));
+            Action::Call(call)
+        } else {
+            Action::Return(value)
+        };
+        self.defer(action, frames)
+    }
+
+    /// Guest descriptor definitions cannot partially change the shared
+    /// attributes of array elements. Internal seal/freeze operations update
+    /// the entire array together through define().
+    pub fn define_property(
+        &mut self,
+        target: &Value,
+        key: &str,
+        descriptor: Descriptor,
+    ) -> Result<()> {
+        let prior = self.descriptor(target, key)?;
+        if prior.is_none() && !self.extensible(target) {
+            return Err(Fault::type_error(
+                format!("Cannot define property {key}, object is not extensible"),
+            ));
+        }
+        if self.is_array(target) {
+            if index(key).is_some() {
+                if descriptor.accessor() {
+                    return Err(Fault::type_error(
+                        "Accessor properties are not supported on array elements; store the value or use a plain object.",
+                    ));
+                }
+                let writable = prior.as_ref().is_none_or(|d| d.writable);
+                let configurable = prior.as_ref().is_none_or(|d| d.configurable);
+                if !descriptor.enumerable
+                    || descriptor.writable != writable
+                    || descriptor.configurable != configurable
+                {
+                    return Err(Fault::type_error(
+                        "Array elements share their attributes; only writable, enumerable and configurable equal to the array's are supported.",
+                    ));
+                }
+            } else if key == "length"
+                && !descriptor.writable
+                && prior.as_ref().is_some_and(|d| d.writable)
+            {
+                return Err(Fault::type_error(
+                    "Making an array's length read-only is not supported; use Object.freeze.",
+                ));
+            }
+        }
+        self.define(target, key, descriptor)
+    }
+
+    pub fn define(&mut self, target: &Value, key: &str, descriptor: Descriptor) -> Result<()> {
+        self.check_string_length(key.len())?;
+        let object = self.record(target)?;
+        if object.locked {
+            return Err(read_only(key));
+        }
+        if self.indexed_length(target).is_some()
+            && let Some(i) = numeric_index(key)
+        {
+            if descriptor.accessor()
+                || !descriptor.enumerable
+                || !descriptor.writable
+                || !descriptor.configurable
+                || !self.write_element(target, i, descriptor.value)?
+            {
+                return Err(read_only(key));
+            }
+            return Ok(());
+        }
+        let old = self.descriptor(target, key)?;
+        if let Some(prior) = &old {
+            if !prior.configurable && !compatible(prior, &descriptor) {
+                return Err(Fault::type_error(format!("Cannot redefine property: {key}")));
+            }
+        } else if !object.extensible {
+            return Err(Fault::type_error(
+                format!("Cannot add property {key}, object is not extensible."),
+            ));
+        }
+        if !descriptor.accessor() {
+            self.mark_stored(&descriptor.value)?;
+        }
+        let old_bytes = old.as_ref().map_or(0, |d| d.value.bytes());
+        self.reserve(descriptor.value.bytes().saturating_sub(old_bytes))?;
+        if self.is_array(target) {
+            if key == "length" {
+                return self.array_length(target, descriptor);
+            }
+            if let Some(i) = index(key) {
+                if self.define_index(target, i, &descriptor)? {
+                    self.remove_property(target, key)?;
+                    return Ok(());
+                }
+            }
+        }
+        if !self.record(target)?.props.contains_key(key) {
+            self.reserve(size_of::<Descriptor>() + 96 + 2 * key.len())?;
+            self.record_mut(target)?.order.push(key.to_owned());
+        }
+        self.record_mut(target)?
+            .props
+            .insert(key.to_owned(), descriptor);
+        Ok(())
+    }
+
+    /// Keep the contiguous prefix cheap. Gaps and exceptional descriptors
+    /// cost one property each, independent of the highest index in use.
+    fn define_index(
+        &mut self,
+        target: &Value,
+        index: usize,
+        descriptor: &Descriptor,
+    ) -> Result<bool> {
+        let Kind::Array(array) = &self.record(target)?.kind else {
+            return Err(super::stack::invalid());
+        };
+        let length = index + 1;
+        if length > array.length {
+            if !array.writable_length {
+                return Err(read_only("length"));
+            }
+            self.check_logical_length(length)?;
+        }
+        let ordinary = !descriptor.accessor()
+            && descriptor.enumerable
+            && descriptor.writable
+            && descriptor.configurable;
+        let dense = ordinary && index <= array.items.len();
+        if dense && index == array.items.len() {
+            self.reserve(size_of::<Value>())?;
+        }
+        let Kind::Array(array) = &mut self.record_mut(target)?.kind else {
+            return Err(super::stack::invalid());
+        };
+        array.length = array.length.max(length);
+        if dense && index == array.items.len() {
+            array.items.push(descriptor.value.clone());
+        } else if let Some(slot) = array.items.get_mut(index) {
+            *slot = if dense {
+                descriptor.value.clone()
+            } else {
+                Value::Hole
+            };
+        }
+        Ok(dense)
+    }
+
+    pub(crate) fn resize_array(&mut self, target: &Value, length: usize) -> Result<()> {
+        self.check_logical_length(length)?;
+        let Kind::Array(array) = &self.record(target)?.kind else {
+            return Err(super::stack::invalid());
+        };
+        if !array.writable_length {
+            return Err(read_only("length"));
+        }
+        self.apply_length(target, length, true)
+    }
+
+    fn array_length(&mut self, target: &Value, descriptor: Descriptor) -> Result<()> {
+        let n = self.number(&descriptor.value)?;
+        if n != (n as u32) as f64 {
+            return Err(Fault::range("Invalid array length"));
+        }
+        let length = n as usize;
+        if descriptor.writable || self.array_size(target) != Some(length) {
+            self.check_array_length(length)?;
+        }
+        self.apply_length(target, length, descriptor.writable)
+    }
+
+    fn apply_length(&mut self, target: &Value, length: usize, writable: bool) -> Result<()> {
+        let o = self.record_mut(target)?;
+        if let Kind::Array(array) = &mut o.kind
+            && length >= array.length
+        {
+            array.length = length;
+            array.writable_length = writable;
+            return Ok(());
+        }
+        if o.props.iter().any(|(key, d)| !d.configurable && index(key).is_some_and(|i| i >= length))
+        {
+            return Err(Fault::type_error("Cannot remove a non-configurable array index."));
+        }
+        o.props
+            .retain(|key, _| index(key).is_none_or(|i| i < length));
+        o.order.retain(|key| index(key).is_none_or(|i| i < length));
+        if let Kind::Array(array) = &mut o.kind {
+            array.items.truncate(length);
+            array.length = length;
+            array.writable_length = writable;
+        }
+        Ok(())
+    }
+
+    fn remove_property(&mut self, target: &Value, key: &str) -> Result<()> {
+        let obj = self.record_mut(target)?;
+        if obj.props.remove(key).is_some() {
+            obj.order.retain(|k| k != key);
+        }
+        Ok(())
+    }
+
+    pub fn delete(&mut self, target: &Value, key: &str) -> Result<bool> {
+        if self.namespace_path(target).is_some() || matches!(target, Value::Symbol(_)) {
+            return Err(Fault::type_error("Only data fields may be deleted."));
+        }
+        let Some(prior) = self.descriptor(target, key)? else {
+            return Ok(true);
+        };
+        if !prior.configurable {
+            return Ok(false);
+        }
+        if self.indexed_length(target).is_some() && numeric_index(key).is_some() {
+            return Ok(false);
+        }
+        if !matches!(target, Value::Object(_)) {
+            return Ok(true);
+        }
+        let obj = self.record_mut(target)?;
+        if obj.locked {
+            return Ok(false);
+        }
+        if let Kind::Array(array) = &mut obj.kind {
+            if let Some(slot) = index(key).and_then(|i| array.items.get_mut(i)) {
+                *slot = Value::Hole;
+            }
+        }
+        self.remove_property(target, key)?;
+        Ok(true)
+    }
+
+    pub fn keys(&mut self, value: &Value) -> Result<Vec<String>> {
+        self.collect_keys(value, false)
+    }
+
+    pub fn own_keys(&mut self, value: &Value) -> Result<Vec<String>> {
+        self.collect_keys(value, true)
+    }
+
+    fn collect_keys(&mut self, value: &Value, all: bool) -> Result<Vec<String>> {
+        if let Some(path) = self.namespace_path(value)
+            && !self.profile.globals.contains_key(path)
+            && !self.profile.globals.keys().any(|key| key
+                .strip_prefix(path)
+                .is_some_and(|name| name.starts_with('.')))
+        {
+            return Err(Fault::error(format!("No namespace at {path}.")));
+        }
+        let mut keys = Vec::new();
+        match value {
+            Value::Null | Value::Undefined | Value::Hole => return Err(Fault::type_error(
+                "Expected an object.",
+            )),
+            Value::String(text) => {
+                let len = strings::unit_len(text);
+                self.check_array_length(len)?;
+                self.charge(len)?;
+                self.check_space(len.saturating_mul(size_of::<String>() + 8))?;
+                keys.extend((0..len).map(|i| i.to_string()));
+                if all {
+                    keys.push("length".to_owned());
+                }
+            }
+            Value::Object(_) => {
+                let object = self.record(value)?;
+                let typed = self.indexed_length(value);
+                let length = if let Kind::Array(array) = &object.kind {
+                    array.items.len()
+                } else {
+                    typed.unwrap_or(0)
+                };
+                self.charge(length + object.order.len())?;
+                let object = self.record(value)?;
+                let key_bytes = object
+                    .order
+                    .iter()
+                    .map(|key| size_of::<String>() + key.len())
+                    .sum::<usize>();
+                self.check_space(
+                    length
+                        .saturating_mul(size_of::<String>() + size_of::<usize>() + 8)
+                        .saturating_add(key_bytes),
+                )?;
+                let mut indices = Vec::new();
+                if let Some(count) = typed {
+                    indices.extend(0..count);
+                }
+                if let Kind::Array(array) = &object.kind {
+                    for (i, item) in array.items.iter().enumerate() {
+                        if *item != Value::Hole {
+                            indices.push(i);
+                        }
+                    }
+                }
+                let mut strings = Vec::new();
+                let mut symbols = Vec::new();
+                for key in &object.order {
+                    if !all && !object.props[key].enumerable {
+                        continue;
+                    }
+                    if let Some(i) = index(key) {
+                        indices.push(i);
+                    } else if symbol_key(key) {
+                        if all {
+                            symbols.push(key.clone());
+                        }
+                    } else {
+                        strings.push(key.clone());
+                    }
+                }
+                indices.sort_unstable();
+                keys.extend(indices.into_iter().map(|i| i.to_string()));
+                if all && matches!(object.kind, Kind::Array(_)) {
+                    keys.push("length".to_owned());
+                }
+                keys.extend(strings);
+                keys.extend(symbols);
+            }
+            _ => (),
+        }
+        Ok(keys)
+    }
+}
+
+/// Typed arrays reserve every canonical numeric key. Invalid indices are
+/// still numeric keys, so use an out-of-range sentinel for them.
+fn numeric_index(key: &str) -> Option<usize> {
+    if let Some(i) = index(key) {
+        return Some(i);
+    }
+    if key == "-0" {
+        return Some(usize::MAX);
+    }
+    let n = super::convert::parse_number(key);
+    (super::convert::number_string(n) == key).then_some(usize::MAX)
+}
+
+fn read_only(key: &str) -> Fault {
+    Fault::type_error(format!("Cannot assign to read only property '{key}'."))
+}
+
+fn compatible(before: &Descriptor, after: &Descriptor) -> bool {
+    if after.configurable
+        || before.enumerable != after.enumerable
+        || before.accessor() != after.accessor()
+    {
+        return false;
+    }
+    if before.accessor() {
+        return before.get == after.get && before.set == after.set;
+    }
+    if before.writable {
+        return true;
+    }
+    !after.writable
+        && match (&before.value, &after.value) {
+            (Value::Number(a), Value::Number(b)) if *a == 0.0 && *b == 0.0 => a.to_bits()
+                == b.to_bits(),
+            (left, right) => left.same_value_zero(right),
+        }
+}

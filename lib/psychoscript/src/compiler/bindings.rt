@@ -1,0 +1,238 @@
+#![dialect(Rust)]
+
+//! Collect the function's var declarations across blocks, stopping at nested
+//! functions. Lexical declarations start uninitialized in their own scope.
+
+use super::*;
+use crate::parser::{Declarator, Specifier};
+
+impl Compiler<'_> {
+    pub(super) fn duplicate(&self, name: &str, at: usize) -> Diagnostic {
+        self.error(at, format!("Identifier '{name}' has already been declared"))
+    }
+
+    fn declare(
+        &mut self,
+        names: &mut BTreeSet<String>,
+        name: &str,
+        mutable: bool,
+        at: usize,
+    ) -> Compile<()> {
+        if !names.insert(name.to_owned()) {
+            return Err(self.duplicate(name, at))
+        }
+        self.emit(Op::Declare(name.to_owned(), mutable))?;
+        Ok(())
+    }
+
+    pub(super) fn lexical(
+        &mut self,
+        target: Expr,
+        kind: VarKind,
+        declared: &mut BTreeSet<String>,
+    ) -> Compile<()> {
+        for (name, at) in self.names(target)? {
+            if name == "let" {
+                return Err(self.error(at, "let is disallowed as a lexically bound name"))
+            }
+            self.declare(declared, &name, kind == VarKind::Let, at)?;
+        }
+        Ok(())
+    }
+
+    fn vars(&self, body: &[Stmt]) -> Compile<Vec<(String, usize)>> {
+        let mut result = Vec::new();
+        let mut pending = body.to_vec();
+        while let Some(id) = pending.pop() {
+            match &self.tree.stmt(id).kind {
+                Statement::Variables(VarKind::Var, list) => {
+                    for item in list {
+                        result.extend(self.names(item.target)?);
+                    }
+                }
+                Statement::Block(list) => pending.extend_from_slice(list),
+                Statement::If(_, yes, no) => {
+                    pending.push(*yes);
+                    if let Some(no) = no {
+                        pending.push(*no)
+                    }
+                }
+                Statement::DoWhile(body, _)
+                | Statement::While(_, body)
+                | Statement::Label(_, body) => pending.push(*body),
+                Statement::For { init, body, .. } => {
+                    pending.push(*body);
+                    if let Some(init) = init {
+                        pending.push(*init)
+                    }
+                }
+                Statement::Each {
+                    target,
+                    declaration,
+                    body,
+                    ..
+                } => {
+                    pending.push(*body);
+                    if *declaration == Some(VarKind::Var) {
+                        result.extend(self.names(*target)?);
+                    }
+                }
+                Statement::Switch(_, cases) => {
+                    for case in cases {
+                        pending.extend_from_slice(&case.body)
+                    }
+                }
+                Statement::Try {
+                    body,
+                    handler,
+                    finalizer,
+                } => {
+                    pending.push(*body);
+                    if let Some(catch) = handler {
+                        pending.push(catch.body)
+                    }
+                    if let Some(end) = finalizer {
+                        pending.push(*end)
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn declarations(
+        &mut self,
+        body: &[Stmt],
+        function: bool,
+        params: &BTreeSet<String>,
+    ) -> Compile<()> {
+        let tree = self.tree;
+        let mut lexicals = BTreeSet::new();
+        let mut vars = Vec::new();
+        let saved = self.at;
+        for &id in body {
+            let node = tree.stmt(id);
+            self.at = node.start;
+            match &node.kind {
+                Statement::Variables(kind, list) if *kind != VarKind::Var => {
+                    for item in list {
+                        self.lexical(item.target, *kind, &mut lexicals)?;
+                    }
+                }
+                Statement::Function(name, _) if function => vars.push((name.clone(), self.at)),
+                Statement::Function(name, _) | Statement::Class(name, _) => {
+                    self.declare(&mut lexicals, name, true, self.at)?;
+                }
+                Statement::Import(_, specifiers) => {
+                    for spec in specifiers {
+                        self.declare(&mut lexicals, &spec.local, false, self.at)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for name in params {
+            if lexicals.contains(name) {
+                return Err(self.duplicate(name, self.at))
+            }
+        }
+        if function || !lexicals.is_empty() {
+            vars.extend(self.vars(body)?);
+        }
+        let mut defined = BTreeSet::new();
+        for (name, at) in vars {
+            if lexicals.contains(&name) {
+                return Err(self.duplicate(&name, at))
+            }
+            if function && !params.contains(&name) && defined.insert(name.clone()) {
+                self.at = at;
+                if self.frame.eval && !self.frame.function.strict {
+                    self.program.eval_vars.push(name);
+                } else {
+                    self.emit(Op::Variable(name, false))?;
+                }
+            }
+        }
+        for &id in body {
+            if let Statement::Import(module, specs) = &tree.stmt(id).kind {
+                self.at = tree.stmt(id).start;
+                self.imports(module, specs)?;
+            }
+        }
+        for &id in body {
+            if let Statement::Function(name, index) = &tree.stmt(id).kind {
+                self.at = tree.stmt(id).start;
+                self.closure(*index, None, false)?;
+                if function {
+                    self.emit(Op::Set(name.clone()))?;
+                    self.emit(Op::Pop)?;
+                } else {
+                    self.emit(Op::Initialize(name.clone()))?;
+                }
+            }
+        }
+        self.at = saved;
+        Ok(())
+    }
+
+    fn imports(&mut self, module: &str, specs: &[Specifier]) -> Compile<()> {
+        if specs.is_empty() {
+            self.emit(Op::Import(module.to_owned(), false))?;
+            self.emit(Op::Pop)?;
+            return Ok(())
+        }
+        // Default and named bindings read the same value. Keep it on the stack
+        // so the module path occurs once even in a very long import list.
+        // A trailing "* as name" requests a separate namespace projection.
+        let (bindings, namespace) = match specs.split_last() {
+            Some((last, rest)) if matches!(last.imported, ImportName::Namespace) => (
+                rest,
+                Some(last),
+            ),
+            _ => (specs, None),
+        };
+        if !bindings.is_empty() {
+            self.emit(Op::Import(module.to_owned(), false))?;
+            for (index, spec) in bindings.iter().enumerate() {
+                if index + 1 < bindings.len() {
+                    self.emit(Op::Dup)?;
+                }
+                if let ImportName::Named(name) = &spec.imported {
+                    self.emit(Op::GetProp(name.clone()))?;
+                }
+                self.emit(Op::Initialize(spec.local.clone()))?;
+            }
+        }
+        if let Some(spec) = namespace {
+            self.emit(Op::Import(module.to_owned(), true))?;
+            self.emit(Op::Initialize(spec.local.clone()))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn variables(&mut self, kind: VarKind, list: &[Declarator]) -> Compile<()> {
+        for item in list {
+            if let Some(initializer) = item.value {
+                let name = match &self.tree.expr(item.target).kind {
+                    Expression::Name(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                self.named_expression(initializer, name)?;
+            } else if kind == VarKind::Var {
+                continue
+            } else {
+                self.emit(Op::Undef)?;
+            }
+            self.pattern(
+                item.target,
+                if kind == VarKind::Var {
+                    Mode::Assign
+                } else {
+                    Mode::Initialize
+                },
+            )?;
+        }
+        Ok(())
+    }
+}

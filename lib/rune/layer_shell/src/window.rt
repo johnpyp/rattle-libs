@@ -1,0 +1,521 @@
+#![dialect(Rust)]
+
+//! A layer surface owns a private Wayland connection and one role. A layer
+//! role must be configured before any buffer is attached.
+
+use std::time::Duration;
+use rune_core::{Cursor, Env, Event, Rect};
+use rune_host::{Damage, Surface, WindowWake};
+use crate::{Geometry, Input, Keyboard, Layer, LayerOptions, Layout, Placement};
+
+mod globals;
+mod regions;
+
+use globals::Globals;
+use regions::Area;
+use crate::scale::{Scale, physical};
+use crate::input::Devices;
+use crate::clipboard::Clipboard;
+use crate::ime::TextInput;
+use crate::pixels::{Buffers, byte_count};
+use crate::wayland::{Arg, Connection, Proxy, Signal};
+
+fn layer_id(layer: Layer) -> u32 {
+    match layer {
+        Layer::Background => 0,
+        Layer::Bottom => 1,
+        Layer::Top => 2,
+        Layer::Overlay => 3
+    }
+}
+
+fn validate(layout: Layout, version: u32) -> Result<(), String> {
+    if layout.keyboard == Keyboard::OnDemand && version < 4 {
+        return Err("On-demand keyboard focus requires layer-shell v4".into());
+    }
+    let g = layout.geometry(None);
+    byte_count(g.size.0.max(1), g.size.1.max(1))?;
+    Ok(())
+}
+
+fn place(role: Proxy, geometry: Geometry) {
+    let m = geometry.margins;
+    role.send(2, &[Arg::i(geometry.exclusive_zone)]);
+    role.send(0, &[Arg::u(geometry.size.0), Arg::u(geometry.size.1)]);
+    role.send(1, &[Arg::u(geometry.anchors.bits())]);
+    role.send(
+        3,
+        &[
+            Arg::i(m.top),
+            Arg::i(m.right),
+            Arg::i(m.bottom),
+            Arg::i(m.left),
+        ],
+    );
+}
+
+fn keyboard(role: Proxy, mode: Keyboard) {
+    let value = match mode {
+        Keyboard::None => 0,
+        Keyboard::Exclusive => 1,
+        Keyboard::OnDemand => 2
+    };
+    role.send(4, &[Arg::u(value)]);
+}
+
+fn configured(requested: (u32, u32), size: (u32, u32)) -> Result<(u32, u32), String> {
+    let choose = |request, actual| if actual == 0 { request } else { actual };
+    let result = (choose(requested.0, size.0), choose(requested.1, size.1));
+    byte_count(result.0, result.1)?;
+    Ok(result)
+}
+
+/// Implements rune_host::Surface and can be passed directly to Rune's App::run.
+pub struct LayerSurface {
+    wire: Connection,
+    globals: Globals,
+    surface: Proxy,
+    role: Proxy,
+    options: LayerOptions,
+    geometry: Geometry,
+    logical: (u32, u32),
+    scale: u32,
+    scaling: Scale,
+    buffers: Buffers,
+    devices: Devices,
+    clipboard: Clipboard,
+    text_input: TextInput,
+    events: Vec<Event>,
+    closed: bool,
+    visible: bool,
+    areas: Vec<Area>,
+}
+
+impl LayerSurface {
+    /// Open the compositor explicitly named by WAYLAND_DISPLAY.
+    pub fn open(options: LayerOptions) -> Result<Self, String> {
+        let display = std::env::var("WAYLAND_DISPLAY").map_err(
+            |_| "no Wayland display was selected",
+        )?;
+        Self::open_on(&display, options)
+    }
+
+    /// Select a Wayland display by socket name or absolute path. Never opens a regular window.
+    pub fn open_on(display: &str, options: LayerOptions) -> Result<Self, String> {
+        if options.namespace.is_empty()
+            || options.namespace.len() > 512
+            || options.namespace.as_bytes().contains(&0)
+        {
+            return Err("layer namespace must contain 1–512 non-NUL bytes".into());
+        }
+        let mut wire = Connection::connect(display)?;
+        let mut globals = Globals::discover(&mut wire)?;
+        validate(options.layout, globals.shell.version())?;
+        let initial = wire.sync()?;
+        for event in &initial {
+            globals.outputs.update(event);
+        }
+        let output = globals.outputs.select(options.output.as_deref())?;
+        let geometry = options
+            .layout
+            .geometry(globals.outputs.area(globals.outputs.scale() as f32));
+        let surface = wire.create(
+            globals.compositor,
+            0,
+            "wl_surface",
+            globals.compositor.version(),
+            &[Arg::NIL],
+        )?;
+        let scaling = Scale::bind(&mut wire, surface, globals.fractional, globals.viewporter)?;
+        let role = wire.layer(
+            globals.shell,
+            surface,
+            output,
+            layer_id(options.layout.layer),
+            &options.namespace,
+        )?;
+        place(role, geometry);
+        keyboard(role, options.layout.keyboard);
+        regions::stage(
+            &wire,
+            globals.compositor,
+            surface,
+            options.layout.input,
+            &[],
+        )?;
+        surface.send(6, &[]); // Mandatory initial null-buffer commit.
+        let devices = Devices::new(globals.cursor);
+        let mut clipboard = Clipboard::new(globals.data);
+        let mut text_input = TextInput::default();
+        if let Some((_, seat)) = globals.seat {
+            clipboard.attach(&wire, seat)?;
+            text_input.attach(&wire, globals.ime, seat)?;
+        }
+        let mut window = Self {
+            wire,
+            globals,
+            surface,
+            role,
+            options,
+            geometry,
+            logical: (0, 0),
+            scale: 120,
+            scaling,
+            buffers: Buffers::default(),
+            devices,
+            clipboard,
+            text_input,
+            events: Vec::new(),
+            closed: false,
+            visible: true,
+            areas: Vec::new(),
+        };
+        window.receive(initial)?;
+        let first = window
+            .wire
+            .until(|e| matches!(e, Signal::Configure(..)|Signal::Closed))?;
+        window.receive(first)?;
+        if window.closed {
+            return Err("Wayland compositor closed the new layer".into());
+        }
+        Ok(window)
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.options.layout
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+
+    pub fn logical_size(&self) -> (u32, u32) {
+        self.logical
+    }
+
+    pub fn output_name(&self) -> Option<&str> {
+        self.globals.outputs.name()
+    }
+
+    pub fn output_size(&self) -> Option<(f32, f32)> {
+        self.globals.outputs.area(
+            self.scaling.effective(self.globals.outputs.scale()) as f32 / 120.,
+        )
+    }
+
+    pub fn supports_set_layer(&self) -> bool {
+        self.role.version() >= 2
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Change placement, layer, focus and input policy in one surface commit.
+    pub fn set_layout(&mut self, next: Layout) -> Result<(), String> {
+        if self.closed {
+            return Err("Wayland layer is closed".into());
+        }
+        let old = self.layout();
+        if old == next {
+            return Ok(());
+        }
+        validate(next, self.role.version())?;
+        if next.layer != old.layer && !self.supports_set_layer() {
+            return Err("live layer changes require layer-shell v2".into());
+        }
+        let geometry = next.geometry(self.output_size());
+        if !self.visible {
+            self.geometry = geometry;
+            self.options.layout = next;
+            return Ok(());
+        }
+        if next.input != old.input {
+            regions::stage(
+                &self.wire,
+                self.globals.compositor,
+                self.surface,
+                next.input,
+                &self.areas,
+            )?;
+        }
+        if next.layer != old.layer {
+            self.role.send(8, &[Arg::u(layer_id(next.layer))]);
+        }
+        if next.keyboard != old.keyboard {
+            keyboard(self.role, next.keyboard);
+        }
+        if geometry != self.geometry {
+            place(self.role, geometry);
+        }
+        self.geometry = geometry;
+        self.options.layout = next;
+        self.surface.send(6, &[]);
+        self.wire.flush()?;
+        Ok(())
+    }
+
+    /// Update an AtPointer placement from an explicit output-local sample.
+    pub fn set_pointer_anchor(&mut self, anchor: Option<(f32, f32)>) -> Result<(), String> {
+        let mut layout = self.layout();
+        let Placement::AtPointer { anchor: point, .. } = &mut layout.placement else {
+            return Err("this layer is not anchored to a pointer".into());
+        };
+        *point = anchor;
+        self.set_layout(layout)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible && !self.closed
+    }
+
+    fn close(&mut self) {
+        if !self.closed {
+            self.events.push(Event::Close);
+            self.closed = true;
+        }
+    }
+
+    fn receive(&mut self, batch: Vec<Signal>) -> Result<(), String> {
+        let mut next = None;
+        let old_output = self.output_size();
+        for event in batch {
+            self.clipboard.observe(&event);
+            match event {
+                Signal::TextInput(edit) => self
+                    .text_input
+                    .handle(self.surface, edit, &mut self.events),
+                Signal::Clipboard(transfer) => self.clipboard.handle(&self.wire, transfer),
+                Signal::Configure(serial, w, h) => next = Some((serial, w, h)),
+                Signal::Closed => self.close(),
+                Signal::PreferredScale(n) => self.scaling.prefer(n),
+                Signal::Release(buffer) => self.buffers.release(buffer),
+                Signal::Devices(seat, caps) if self.globals.seat.is_some_and(|s| s.1 == seat) => {
+                    self.devices
+                        .capabilities(&mut self.wire, seat, caps, &mut self.events)?;
+                }
+                Signal::Removed(id) => {
+                    if self.globals.seat.is_some_and(|s| s.0 == id)
+                        && let Some((_, seat)) = self.globals.seat.take()
+                    {
+                        self.clipboard.detach(&self.wire);
+                        self.text_input.detach(&self.wire, &mut self.events);
+                        self.devices
+                            .capabilities(&mut self.wire, seat, 0, &mut self.events)?;
+                        self.wire.destroy(seat, (seat.version() >= 5).then_some(3));
+                    }
+                    if self.globals.outputs.remove(&mut self.wire, id) {
+                        self.close();
+                    }
+                }
+                Signal::Global(id, name, version) if name == "wl_output" => {
+                    self.globals
+                        .outputs
+                        .bind(&mut self.wire, self.globals.registry, id, version)?;
+                }
+                Signal::Global(id, name, version)
+                    if name == "wl_seat" && self.globals.seat.is_none() => {
+                    let seat = self
+                        .wire
+                        .bind(self.globals.registry, id, &name, version.min(5))?;
+                    self.globals.seat = Some((id, seat));
+                    self.clipboard.attach(&self.wire, seat)?;
+                    self.text_input.attach(&self.wire, self.globals.ime, seat)?;
+                }
+                other => {
+                    self.globals.outputs.update(&other);
+                    self.devices.handle(other, &mut self.events);
+                }
+            }
+        }
+        if self.closed {
+            return Ok(());
+        }
+        if old_output != self.output_size() {
+            let geometry = self.layout().geometry(self.output_size());
+            if self.visible && geometry.margins != self.geometry.margins {
+                place(self.role, geometry);
+                self.surface.send(6, &[]);
+            }
+            self.geometry = geometry;
+        }
+        let mut logical = self.logical;
+        if let Some((serial, w, h)) = next {
+            logical = configured(self.geometry.size, (w, h))?;
+            self.role.send(6, &[Arg::u(serial)]);
+        }
+        let scale = self.scaling.effective(self.globals.outputs.scale());
+        if logical != (0, 0) && (logical != self.logical || scale != self.scale) {
+            let (w, h) = physical(logical, scale);
+            byte_count(w, h)?;
+            self.logical = logical;
+            self.scale = scale;
+            self.events.push(Event::Resize {
+                width: logical.0 as f32,
+                height: logical.1 as f32,
+                scale: scale as f32 / 120.0,
+            });
+        }
+        self.wire.flush()?;
+        Ok(())
+    }
+}
+
+impl Surface for LayerSurface {
+    fn waker(&self) -> Option<WindowWake> {
+        self.wire.waker()
+    }
+
+    fn set_size(&mut self, width: u32, height: u32) -> Result<(), String> {
+        byte_count(width, height)?;
+        self.set_layout(Layout {
+            size: (width as f32, height as f32),
+            ..self.layout()
+        })
+    }
+
+    fn set_visible(&mut self, visible: bool) -> Result<(), String> {
+        if self.closed {
+            return Err("Wayland layer is closed".into());
+        }
+        if self.visible == visible {
+            return Ok(());
+        }
+        if !visible {
+            self.visible = false;
+            self.surface.send(1, &[Arg::NIL, Arg::i(0), Arg::i(0)]);
+            self.surface.send(6, &[]);
+            let events = self.wire.sync()?;
+            return self.receive(events);
+        }
+
+        // An unmap resets the role to its creation state. Reapply all
+        // properties and wait for a fresh configure before reattaching.
+        let layout = self.layout();
+        if self.supports_set_layer() {
+            self.role.send(8, &[Arg::u(layer_id(layout.layer))]);
+        }
+        place(self.role, self.geometry);
+        keyboard(self.role, layout.keyboard);
+        regions::stage(
+            &self.wire,
+            self.globals.compositor,
+            self.surface,
+            layout.input,
+            &self.areas,
+        )?;
+        self.surface.send(6, &[]);
+        let first = self
+            .wire
+            .until(|e| matches!(e, Signal::Configure(..)|Signal::Closed))?;
+        self.visible = true;
+        self.logical = (0, 0);
+        self.receive(first)?;
+        if !self.closed && self.buffers.ready() && self.buffers.matches(self.size()) {
+            let (w, h) = self.size();
+            self.scaling.stage(self.surface, self.logical, self.scale);
+            self.buffers.attach(&mut self.wire, self.globals.shm, self.surface, (0, 0, w, h))?;
+            self.surface.send(6, &[]);
+            self.wire.flush()?;
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> (u32, u32) {
+        physical(self.logical, self.scale)
+    }
+
+    fn env(&self) -> Env {
+        Env {
+            scale: self.scale as f32 / 120.0,
+            system_dark: self.options.dark,
+        }
+    }
+
+    fn events(&mut self, timeout_ms: u32) -> Result<Vec<Event>, String> {
+        if self.events.is_empty() && !self.closed {
+            let batch = self.wire.dispatch(
+                self.devices.wait(Duration::from_millis(timeout_ms as u64)),
+                self.clipboard.pending(),
+            )?;
+            self.receive(batch)?;
+        }
+        if !self.closed {
+            self.clipboard.advance();
+            self.devices.fire(&mut self.events);
+        }
+        Ok(std::mem::take(&mut self.events))
+    }
+
+    fn present_region(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        damage: Option<Damage>,
+    ) -> Result<(), String> {
+        if self.closed {
+            return Err("Wayland layer is closed".into());
+        }
+        if self.size() != (width, height) {
+            return Err("frame size does not match the configured layer".into());
+        }
+        if !self.visible {
+            self.buffers.update(width, height, rgba, damage)?;
+            return Ok(());
+        }
+        if !self.buffers.ready() {
+            let batch = self
+                .wire
+                .until(|event| matches!(event, Signal::Release(_)|Signal::Closed))?;
+            self.receive(batch)?;
+            if self.closed || self.size() != (width, height) {
+                return Ok(());
+            }
+        }
+        if let Some(area) = self.buffers.update(width, height, rgba, damage)? {
+            self.scaling.stage(self.surface, self.logical, self.scale);
+            self.buffers
+                .attach(&mut self.wire, self.globals.shm, self.surface, area)?;
+        }
+        self.surface.send(6, &[]);
+        self.wire.flush()?;
+        Ok(())
+    }
+
+    fn clipboard(&self) -> Result<String, String> {
+        self.clipboard.paste(&self.wire)
+    }
+
+    fn copy(&self, text: &str) -> Result<(), String> {
+        self.clipboard.copy(&self.wire, text)
+    }
+
+    fn set_title(&mut self, _title: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_cursor(&mut self, cursor: Cursor) -> Result<(), String> {
+        self.devices.set_cursor(cursor);
+        Ok(())
+    }
+
+    fn text_input_rect(&mut self, rect: Rect) {
+        self.text_input.request(Some(rect), &mut self.events);
+    }
+
+    fn end_text_input(&mut self) {
+        self.text_input.request(None, &mut self.events);
+    }
+}
+
+#[test]
+fn an_unset_configure_axis_uses_the_requested_size() {
+    assert_eq!(configured((0,41), (900,0)).unwrap(), (900,41));
+    assert_eq!(configured((22,0), (0,300)).unwrap(), (22,300));
+    assert!(configured((0,41), (0,0)).is_err());
+    let mut layout = Layout::new(100.0, 50.0);
+    layout.keyboard = Keyboard::OnDemand;
+    assert!(validate(layout,3).is_err());
+    assert!(validate(layout,4).is_ok());
+}

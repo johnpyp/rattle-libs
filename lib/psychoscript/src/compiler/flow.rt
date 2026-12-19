@@ -1,0 +1,296 @@
+#![dialect(Rust)]
+
+//! Check branch destinations even in unreachable code, then walk reachable
+//! instruction edges once. All incoming edges must agree on operand depth.
+//! Exception handlers are seeded at their Try's saved depth, plus the thrown
+//! value for catch. Suspension has the same effect as eventual completion.
+
+use crate::bytecode::{Op, Program};
+use crate::Diagnostic;
+use rattle_psychoscript_flow::{depth, edge, unwind};
+
+type Check<T> = Result<T, usize>;
+
+/// Each nested body is introduced exactly once by its enclosing body.
+/// Validate even unreachable instructions because a restored closure can
+/// name a function directly. All offsets address the original UTF-8 source.
+pub(super) fn check_sources(program: &Program, source: &str) -> Result<(), Diagnostic> {
+    let invalid = |offset| Diagnostic::parse(source, offset, "Invalid generated source mapping.");
+    let mut introduced = vec![false; program.functions.len()];
+    let Some(entry) = introduced.first_mut() else {
+        return Err(invalid(0));
+    };
+    *entry = true;
+    for (index, body) in program.functions.iter().enumerate() {
+        if !introduced[index]
+            || source.get(body.start..body.end).is_none()
+            || body.ops.len() != body.offsets.len()
+        {
+            return Err(invalid(0));
+        }
+        for &pc in body.calls.keys() {
+            if !matches!(body.ops.get(pc), Some(Op::Call(_) | Op::CallSpread | Op::Eval(_) | Op::EvalSpread | Op::Construct(_) | Op::ConstructSpread))
+            {
+                return Err(invalid(body.start));
+            }
+        }
+        for (op, &at) in body.ops.iter().zip(&body.offsets) {
+            if at < body.start || at > body.end || !source.is_char_boundary(at) {
+                return Err(invalid(body.start));
+            }
+            let (nested, start, end) = match *op {
+                Op::Closure(child) => (child, body.start, body.end),
+                Op::Class(_, constructor, _, start, end) => {
+                    if start < body.start || end > body.end || source.get(start..end).is_none() {
+                        return Err(invalid(at));
+                    }
+                    let Some(child) = constructor else {
+                        continue;
+                    };
+                    (child, start, end)
+                }
+                _ => continue,
+            };
+            let Some(child) = program.functions.get(nested) else {
+                return Err(invalid(at));
+            };
+            if nested <= index || introduced[nested] || child.start < start || child.end > end {
+                return Err(invalid(at));
+            }
+            introduced[nested] = true;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    scopes: usize,
+    handlers: usize,
+    iterators: usize,
+    resume: usize,
+}
+
+struct Region {
+    end: usize,
+    finally: Option<usize>,
+    iterator: bool,
+}
+
+fn layout(code: &[Op]) -> Check<Vec<Site>> {
+    let mut sites = Vec::with_capacity(code.len());
+    let mut regions = Vec::<Region>::new();
+    let mut scopes = 0usize;
+    let mut iterators = 0usize;
+    for (pc, op) in code.iter().enumerate() {
+        while regions.last().is_some_and(|r| r.end == pc) {
+            if regions.pop().unwrap().iterator {
+                iterators -= 1
+            }
+        }
+        let resume = match op {
+            Op::EndTry => {
+                let region = regions.last().ok_or(pc)?;
+                region.finally.unwrap_or(region.end)
+            }
+            Op::EndFinally => regions.last().ok_or(pc)?.end,
+            _ => 0,
+        };
+        sites.push(Site {
+            scopes,
+            handlers: regions.len(),
+            iterators,
+            resume,
+        });
+        match *op {
+            Op::EnterScope | Op::EnterVariables => scopes += 1,
+            Op::LeaveScope => scopes = scopes.checked_sub(1).ok_or(pc)?,
+            Op::Try(catch, finally, end) => {
+                if end <= pc
+                    || end >= code.len()
+                    || regions.last().is_some_and(|region| end > region.end)
+                    || catch.is_none() && finally.is_none()
+                    || catch.is_some_and(|at| at <= pc || at >= finally.unwrap_or(end))
+                    || finally.is_some_and(|at| at <= pc || at >= end)
+                {
+                    return Err(pc)
+                }
+                let iterator = finally.is_some_and(|at| matches!(code[at], Op::IterClose));
+                if iterator {
+                    iterators += 1
+                }
+                regions.push(Region {
+                    end,
+                    finally,
+                    iterator,
+                });
+            }
+            Op::Jump(target)
+            | Op::JumpIfFalse(target)
+            | Op::JumpIfTrue(target)
+            | Op::JumpIfNullish(target)
+            | Op::JumpIfNotNullish(target)
+            | Op::JumpIfUndefined(target)
+            | Op::JumpIfNotUndefined(target)
+            | Op::Next(target)
+            | Op::AsyncNext(target)
+            | Op::Break(target, _, _)
+                if target >= code.len() => return Err(pc),
+            _ => {}
+        }
+    }
+    Ok(sites)
+}
+
+pub(super) fn check(code: &[Op]) -> Check<()> {
+    use Op::*;
+
+    if code.is_empty() {
+        return Err(0)
+    }
+    let sites = layout(code)?;
+    let mut depths = vec![None; code.len()];
+    depths[0] = Some(0);
+    let mut pending = vec![0usize];
+    while let Some(pc) = pending.pop() {
+        let before = depths[pc].ok_or(pc)?;
+        let here = sites[pc];
+        let mut send = |target: usize, pop: usize, push: usize| -> Check<()> {
+            let prior = depths.get(target).copied().flatten();
+            let after = edge(code.len(), target, before, pop, push, prior).ok_or(pc)?;
+            if prior.is_none() {
+                depths[target] = Some(after);
+                pending.push(target);
+            }
+            Ok(())
+        };
+        let effect = match code[pc] {
+            Jump(target) => {
+                send(target, 0, 0)?;
+                continue
+            }
+            Break(target, scopes, handlers) => {
+                let dest = sites[target];
+                if unwind(here.scopes, here.handlers, dest.scopes, dest.handlers)
+                    != Some((scopes, handlers))
+                {
+                    return Err(pc)
+                }
+                // Exiting an iterator drops the working copy at the stack
+                // mark and consumes the retained copy in its finally.
+                let exits = here.iterators.checked_sub(dest.iterators).ok_or(pc)?;
+                send(target, exits.checked_mul(2).ok_or(pc)?, 0)?;
+                continue
+            }
+            JumpIfFalse(target)
+            | JumpIfTrue(target)
+            | JumpIfNullish(target)
+            | JumpIfNotNullish(target)
+            | JumpIfUndefined(target)
+            | JumpIfNotUndefined(target) => {
+                send(target, 1, 0)?;
+                (1, 0)
+            }
+            Next(target) | AsyncNext(target) => {
+                send(target, 1, 0)?;
+                (1, 2)
+            }
+            Try(catch, finally, _) => {
+                if let Some(pc) = catch {
+                    send(pc, 0, 1)?
+                }
+                if let Some(pc) = finally {
+                    send(pc, 0, 0)?
+                }
+                (0, 0)
+            }
+            EndTry | EndFinally => {
+                send(here.resume, 0, 0)?;
+                continue
+            }
+            Throw | Return | DeleteSuper => {
+                depth(before, 1, 0, usize::MAX).ok_or(pc)?;
+                continue
+            }
+            Unsupported(_) | NewTarget | DeleteName => continue,
+            Nop | GeneratorStart | EnterScope | EnterVariables | LeaveScope | ReloadScope | Declare(..) | Variable(..) => (0, 0),
+            Pop | Initialize(_) | IterClose => (1, 0),
+            PopN(n) => (n, 0),
+            Dup | IterValue => (1, 2),
+            Dup2 => (2, 4),
+            Pick(n) => (n.checked_add(1).ok_or(pc)?, n.checked_add(2).ok_or(pc)?),
+            Swap => (2, 2),
+            Rot3 | Rot3Back => (3, 3),
+            Undef
+            | Null
+            | Bool(_)
+            | Number(_)
+            | String(_)
+            | BigInt(_)
+            | Regex(..)
+            | This
+            | Callee
+            | Arguments
+            | Argument(_)
+            | Rest(_)
+            | Get(_)
+            | GetOptional(_)
+            | Closure(_)
+            | NewObject
+            | NewArray
+            | Import(..)
+            | Template(..) => (0, 1),
+            Set(_)
+            | Unary(_)
+            | ArrayHole
+            | RequireCoercible
+            | GetProp(_)
+            | DeleteProp(_)
+            | PatternIterator
+            | Iterator(_)
+            | AsyncIterator
+            | IterRest
+            | Await
+            | Yield
+            | YieldStar
+            | DynamicImport
+            | Class(..)
+            | InitClass
+            | GetSuper
+            | SuperSpread => (1, 1),
+            Binary(_)
+            | ArrayPush
+            | ArraySpread
+            | ObjectSpread
+            | GetElem
+            | SetProp(_)
+            | DeleteElem
+            | DefineProp(_)
+            | ConstructSpread
+            | SetSuper => (2, 1),
+            SetElem
+            | DefineElem
+            | DefineAccessor(_)
+            | CallSpread
+            | EvalSpread
+            | DefineMethod(..)
+            | DefineField(_) => (3, 1),
+            ObjectRest(n) | Construct(n) => (n.checked_add(1).ok_or(pc)?, 1),
+            Call(n) | Eval(n) => (n.checked_add(2).ok_or(pc)?, 1),
+            SuperCall(n) => (n, 1),
+        };
+        send(pc + 1, effect.0, effect.1)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_dead_bad_targets_stack_conflicts_and_jumps_into_scopes() {
+    use Op::*;
+    assert_eq!(check(&[Undef, Return, Jump(3)]), Err(2));
+    assert_eq!(check(&[Pop, Undef, Return]), Err(0));
+    assert_eq!(check(&[Undef, JumpIfFalse(3), Undef, Undef, Return]), Err(2));
+    assert_eq!(check(&[Break(2, 0, 0), EnterScope, Undef, Return]), Err(0));
+    assert_eq!(check(&[Undef, Dup, JumpIfTrue(4), Jump(1), Return]), Ok(()));
+    assert_eq!(check(&[Try(Some(2), Some(3), 5), EndTry, EndTry, EndFinally, Undef]), Err(0));
+}

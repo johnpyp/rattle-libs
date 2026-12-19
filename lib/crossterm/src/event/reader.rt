@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+
+//! One reader owns incomplete sequences, user input and query replies. Never
+//! let a status query steal a keystroke that arrived in the same read.
+
+use super::decode::{Decoder, Report};
+use super::{Event, KeyboardEnhancementFlags};
+use crate::terminal::{Capabilities, RawModeGuard, WindowSize, is_raw_mode_enabled};
+use crate::tty::IsTty;
+use crate::unix;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+static READER: Mutex<Option<Reader>> = Mutex::new(None);
+
+pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const ESCAPE_DELAY: Duration = Duration::from_millis(25);
+// Polling dimensions also works after threads have started and leaves the
+// application's signal mask and SIGWINCH disposition untouched.
+const RESIZE_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interest {
+    Input,
+    Position,
+    Capabilities,
+}
+
+enum Ready {
+    Input,
+    External,
+    Position(u16, u16),
+    Capabilities(Capabilities),
+}
+
+struct Reader {
+    input: File,
+    size: Option<WindowSize>,
+    decoder: Decoder,
+    escape: Option<Instant>,
+    events: VecDeque<Event>,
+}
+
+fn reader(slot: &mut Option<Reader>) -> io::Result<&mut Reader> {
+    if let Some(reader) = slot {
+        return Ok(reader);
+    }
+    let input = unix::input()?;
+    let size = unix::window(input.as_raw_fd()).ok();
+    Ok(slot.insert(Reader {
+        input,
+        size,
+        decoder: Decoder::default(),
+        escape: None,
+        events: VecDeque::new(),
+    }))
+}
+
+impl Reader {
+    fn check_size(&mut self) {
+        if let Ok(size) = unix::window(self.input.as_raw_fd()) {
+            if let Some(last) = self.size.replace(size) {
+                if (last.columns, last.rows) != (size.columns, size.rows) {
+                    self.events
+                        .push_back(Event::Resize(size.columns, size.rows));
+                }
+            }
+        }
+    }
+
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        interest: Interest,
+        keyboard: &mut Option<KeyboardEnhancementFlags>,
+    ) -> io::Result<Option<Ready>> {
+        let raw = is_raw_mode_enabled()?;
+        let mut reply = None;
+        for &byte in bytes {
+            let query_cursor = interest == Interest::Position && reply.is_none();
+            if let Some(report) = self.decoder.push(byte, raw, query_cursor) {
+                match report {
+                    Report::Input(event) => self.events.push_back(event),
+                    Report::Cursor(x, y) if query_cursor => reply = Some(Ready::Position(x, y)),
+                    // A Kitty reply and the closing device attributes report
+                    // can arrive in separate reads. Consume both before the
+                    // next query so its answer cannot be mistaken for this one.
+                    Report::Keyboard(flags) if interest == Interest::Capabilities => {
+                        *keyboard = Some(flags);
+                    }
+                    Report::DeviceAttributes { sixel } if interest == Interest::Capabilities => {
+                        reply = Some(Ready::Capabilities(Capabilities { keyboard: *keyboard, sixel }));
+                    }
+                    _ => {},
+                }
+            }
+        }
+        self.escape = if self.decoder.pending_escape() {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        Ok(reply)
+    }
+
+    fn wait(
+        &mut self,
+        interest: Interest,
+        timeout: Duration,
+        external: Option<BorrowedFd<'_>>,
+    ) -> io::Result<Option<Ready>> {
+        let start = Instant::now();
+        let mut first = true;
+        let mut keyboard = None;
+        loop {
+            if self.events.is_empty() || interest != Interest::Input {
+                self.check_size();
+            }
+            let mut delay = RESIZE_INTERVAL;
+            if let Some(since) = self.escape {
+                let remaining = ESCAPE_DELAY.saturating_sub(since.elapsed());
+                if remaining.is_zero() {
+                    self.events.push_back(self.decoder.finish_escape());
+                    self.escape = None;
+                } else {
+                    delay = delay.min(remaining);
+                }
+            }
+            if interest == Interest::Input && !self.events.is_empty() {
+                return Ok(Some(Ready::Input));
+            }
+            let left = timeout.saturating_sub(start.elapsed());
+            // poll(Duration::ZERO) still performs a nonblocking OS poll.
+            if left.is_zero() && !first {
+                // Some emulators implement the flags query alone.
+                return Ok(keyboard.map(|flags| Ready::Capabilities(Capabilities { keyboard: Some(flags), sixel: false })));
+            }
+            first = false;
+            let ms = delay.min(left).as_nanos().div_ceil(1_000_000) as i32;
+            match unix::wait(&self.input, external, ms) {
+                Ok(unix::Readable::Terminal) => {},
+                Ok(unix::Readable::External) => return Ok(Some(Ready::External)),
+                Ok(unix::Readable::Timeout) => continue,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+            let mut bytes = [0u8; 4096];
+            match self.input.read(&mut bytes) {
+                Ok(0) => return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "terminal disconnected",
+                )),
+                Ok(count) => {
+                    if let Some(report) = self.feed(&bytes[..count], interest, &mut keyboard)? {
+                        return Ok(Some(report));
+                    }
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {},
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn lock_until(start: Instant, timeout: Duration) -> Option<MutexGuard<'static, Option<Reader>>> {
+    loop {
+        if let Ok(guard) = READER.try_lock() {
+            return Some(guard);
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1).min(left));
+    }
+}
+
+/// Which source the caller can service. Neither queue has been consumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    Event,
+    External,
+    Timeout,
+}
+
+fn poll_input(timeout: Duration, external: Option<BorrowedFd<'_>>) -> io::Result<Readiness> {
+    let start = Instant::now();
+    let Some(mut slot) = lock_until(start, timeout) else {
+        return Ok(Readiness::Timeout);
+    };
+    let reader = reader(&mut slot)?;
+    let left = timeout.saturating_sub(start.elapsed());
+    match reader.wait(Interest::Input, left, external)? {
+        Some(Ready::Input) => Ok(Readiness::Event),
+        Some(Ready::External) => Ok(Readiness::External),
+        None => Ok(Readiness::Timeout),
+        _ => Err(io::Error::from(ErrorKind::InvalidData)),
+    }
+}
+
+/// Check for a complete event without consuming it. A true result means the
+/// next read on the same thread will return immediately.
+pub fn poll(timeout: Duration) -> io::Result<bool> {
+    Ok(poll_input(timeout, None)? == Readiness::Event)
+}
+
+/// Wait for a terminal event or a readable file descriptor such as a pipe
+/// or eventfd. Terminal input takes priority when both are ready. Service
+/// the external source yourself, including hangup and error conditions.
+/// A partial terminal sequence survives an intervening external wake.
+pub fn poll_with(timeout: Duration, source: &impl AsFd) -> io::Result<Readiness> {
+    poll_input(timeout, Some(source.as_fd()))
+}
+
+/// Block until a key, mouse, focus, paste or resize event is available.
+/// Use one consumer for poll and read, and enable raw mode for immediate keys.
+pub fn read() -> io::Result<Event> {
+    let mut slot = READER.lock().unwrap();
+    let reader = reader(&mut slot)?;
+    loop {
+        if let Some(event) = reader.events.pop_front() {
+            return Ok(event);
+        }
+        reader.wait(Interest::Input, Duration::MAX, None)?;
+    }
+}
+
+fn query(interest: Interest, bytes: &[u8], budget: Duration) -> io::Result<Ready> {
+    let timeout = || {
+        let message = if budget == QUERY_TIMEOUT {
+            "no terminal response within two seconds"
+        } else {
+            "terminal query timed out"
+        };
+        io::Error::new(ErrorKind::TimedOut, message)
+    };
+    let start = Instant::now();
+    let mut slot = lock_until(start, budget).ok_or_else(timeout)?;
+    let reader = reader(&mut slot)?;
+    let raw = RawModeGuard::new()?;
+    let mut output = io::stdout();
+    if output.is_tty() {
+        output.write_all(bytes)?;
+        output.flush()?;
+    } else {
+        unix::controlling_terminal()?.write_all(bytes)?;
+    }
+    let reply = reader.wait(interest, budget.saturating_sub(start.elapsed()), None)?;
+    raw.restore()?;
+    reply.ok_or_else(timeout)
+}
+
+pub(crate) fn position() -> io::Result<(u16, u16)> {
+    match query(Interest::Position, b"\x1b[6n", QUERY_TIMEOUT)? {
+        Ready::Position(x, y) => Ok((x, y)),
+        _ => Err(io::Error::from(ErrorKind::InvalidData)),
+    }
+}
+
+pub(crate) fn query_capabilities(timeout: Duration) -> io::Result<Capabilities> {
+    // The second request gives older terminals a way to answer immediately.
+    match query(Interest::Capabilities, b"\x1b[?u\x1b[c", timeout)? {
+        Ready::Capabilities(report) => Ok(report),
+        _ => Err(io::Error::from(ErrorKind::InvalidData)),
+    }
+}

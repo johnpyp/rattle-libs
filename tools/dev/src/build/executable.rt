@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+
+//! A live compiler with a short-lived native linker. Only the linker opens
+//! the cached native image. Each build sees a new file or a diagnostic.
+
+use base::ItemIndex;
+use cli::arguments::Arguments;
+use cli::{disk, header};
+use link_versions::Versions;
+use object::Object;
+use pool::Pool;
+use rattle_process::{self, Cancel, Command, Exit};
+use std::env;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub struct Executable {
+    output: String,
+    current: Vec<Arc<Object>>,
+    started: Instant,
+}
+
+impl Executable {
+    pub fn new(path: &str) -> Self {
+        Executable {
+            output: path.to_owned(),
+            current: Vec::new(),
+            started: Instant::now(),
+        }
+    }
+
+    pub fn set_aside(&mut self) -> Result<(), String> {
+        self.started = Instant::now();
+        disk::remove_old_output(&self.output)
+    }
+
+    pub fn clean_up(&self) -> Result<(), String> {
+        disk::remove_old(&disk::partial_path(&self.output))
+    }
+
+    pub fn link(
+        &mut self,
+        objects: Vec<Arc<Object>>,
+        arguments: &Arguments<'_>,
+        pool: &Pool,
+    ) -> Result<(), String> {
+        let cache = setting("RATTLE_DEV_CACHE")?;
+        let mut files = Vec::new();
+        let previous = std::mem::take(&mut self.current);
+        for (index, object) in objects.iter().enumerate() {
+            let file = format!("{cache}/{index}.rts");
+            if !previous
+                .get(index)
+                .is_some_and(|old| Arc::ptr_eq(old, object))
+            {
+                write(&file, object, arguments, pool)?;
+            }
+            files.push(file);
+        }
+        self.current = objects;
+
+        let compiled = self.started.elapsed().as_millis();
+        link(&files, arguments)?;
+        let elapsed = self.started.elapsed().as_millis();
+        eprintln!("{} ready in {elapsed} ms ({compiled} ms compile, {} ms link)",
+                  self.output, elapsed.saturating_sub(compiled));
+        Ok(())
+    }
+}
+
+// Run the upstream hosted linker in its own process. It checks the native
+// imports against the image and releases its scratch memory on exit.
+fn link(files: &[String], arguments: &Arguments<'_>) -> Result<(), String> {
+    let image = setting("RATTLE_DEV_IMAGE")?;
+    let linker = setting("RATTLE_DEV_LINKER")?;
+    let mut argv = vec![
+        linker.as_str(), "link", "--unproved", "--threads", "6",
+        "--crate-name", arguments.crate_name, "--image", image.as_str(),
+        "--output", arguments.output,
+    ];
+    argv.extend(files.iter().map(|path| path.as_str()));
+    let command = Command {
+        argv: &argv,
+        cwd: ".",
+        stdin: &[],
+        header: None,
+        timeout_ms: 30_000,
+    };
+    let mut log = Vec::new();
+    let status = rattle_process::run(command, &Cancel::new(), |_, bytes| {
+        log.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    match status {
+        Exit::Code(0) => Ok(()),
+        Exit::TimedOut => Err("Link timed out. Restart the session or build the program with Bazel.".into()),
+        _ => {
+            let detail = String::from_utf8_lossy(&log);
+            Err(
+                format!("{detail}Link failed. Restart the Bazel session if native imports changed."),
+            )
+        }
+    }
+}
+
+fn setting(key: &str) -> Result<String, String> {
+    env::var(key).map_err(|_| format!("Missing {key}. Start the session with bazelisk run."))
+}
+
+// The in-memory round already checked versions. A hosted link loads whole
+// objects so it has no need for a sparse index of calls into native code.
+// disk::write_object retains its buffers until process exit.
+fn write(path: &str, object: &Object, args: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let mut chunks = vec![
+        header::new(header::Kind::Object, Versions::none()),
+        encoding::to_bytes(&args.limits),
+    ];
+    let mut body = object.to_file(&ItemIndex::new(), pool).map_err(
+        |_| format!("Object too large for {path}. Build the program directly with Bazel."),
+    )?;
+    chunks.append(&mut body);
+    disk::write_chunks(path, &chunks)
+}

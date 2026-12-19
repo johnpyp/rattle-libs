@@ -1,0 +1,430 @@
+#![dialect(Rust)]
+
+//! One request and one final response in wire order. The reactor owns
+//! ordinary writes. Explicit streaming readers and protocol handoffs may
+//! use the buffered socket directly for the duration of the handler.
+
+use std::io::{self, BufReader, Read, Write};
+use std::sync::Arc;
+use crate::encode::Frame;
+use crate::head::{Length, Plan};
+use crate::socket::Socket;
+use crate::{
+    Error, Headers, Limits, Request, RequestHead, Response, Result, Upgraded, body, encode, upgrade,
+};
+use super::{StreamStep, StreamWake, bounded_error};
+use super::buffer::Memory;
+use super::input::Received;
+use super::output::Output;
+use super::ready::Signal;
+
+pub(super) struct Feed {
+    pub source: Box<dyn FnMut(bool) -> Result<StreamStep> + Send>,
+    pub signal: Arc<Signal>,
+}
+
+pub(super) struct Reply {
+    pub input: BufReader<Socket>,
+    pub output: Option<Output>,
+    pub stream: Option<Feed>,
+    pub close: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    AwaitBody,
+    Reading,
+    Ready,
+    Writing,
+    Done,
+    Failed,
+}
+
+/// A single server request and its reply. Framing decisions stay private;
+/// modifying an application header cannot change how many bytes we consume.
+pub struct Exchange {
+    input: BufReader<Socket>,
+    limits: Limits,
+    method: String,
+    plan: Plan,
+    phase: Phase,
+    close: bool,
+    offered: Vec<String>,
+    received: Option<Received>,
+    signal: Arc<Signal>,
+    memory: Memory,
+    output: Option<Output>,
+    stream: Option<Feed>,
+}
+
+impl Exchange {
+    pub(super) fn new(
+        input: BufReader<Socket>,
+        limits: Limits,
+        head: &RequestHead,
+        plan: Plan,
+        last: bool,
+        received: Option<Received>,
+        signal: Arc<Signal>,
+        memory: Memory,
+    ) -> Self {
+        Self {
+            input,
+            limits,
+            plan,
+            received,
+            signal,
+            memory,
+            method: head.method.clone(),
+            phase: Phase::AwaitBody,
+            close: plan.close || plan.upgrading || last,
+            offered: if plan.upgrading {
+                upgrade::protocols(&head.headers)
+            } else {
+                Vec::new()
+            },
+            output: None,
+            stream: None,
+        }
+    }
+
+    pub(super) fn complete(
+        mut self,
+        outcome: Result<()>,
+        errors: &dyn Fn(Error) -> Response,
+    ) -> Option<Reply> {
+        match self.phase {
+            Phase::Done => {
+                if outcome.is_err() {
+                    self.close = true;
+                }
+            }
+            Phase::AwaitBody | Phase::Reading | Phase::Ready => {
+                let error = if self.stopping() {
+                    Error::Stopping
+                } else {
+                    outcome.err().unwrap_or(Error::InvalidState)
+                };
+                self.close = true;
+                let reply = bounded_error(errors(error), &self.limits);
+                let status = reply.status;
+                if self.send(reply).is_err() {
+                    self.send(Response::new(status)).ok()?;
+                }
+            }
+            // A partial direct write or abandoned stream cannot be repaired.
+            Phase::Writing | Phase::Failed => return None,
+        }
+        self.input.get_mut().set_nonblocking(true).ok()?;
+        Some(Reply {
+            input: self.input,
+            output: self.output,
+            stream: self.stream,
+            close: self.close,
+        })
+    }
+
+    /// A non-owning handle for notifying the source installed by stream().
+    pub fn waker(&self) -> StreamWake {
+        Signal::handle(&self.signal)
+    }
+
+    /// Return the connection to the reactor. Each callback produces at most
+    /// one chunk and must return promptly. The argument is true on shutdown.
+    /// HEAD never polls the source. Closing the peer drops the source.
+    pub fn stream(
+        &mut self,
+        status: u16,
+        headers: Headers,
+        source: impl FnMut(bool) -> Result<StreamStep> + Send + 'static,
+    ) -> Result<()> {
+        let frame = self.chunked_frame(status, headers)?;
+        self.output = Some(Output::head(frame.head, &self.memory)?);
+        if self.method != "HEAD" {
+            self.stream = Some(Feed {
+                source: Box::new(source),
+                signal: self.signal.clone(),
+            });
+        }
+        self.phase = Phase::Done;
+        Ok(())
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.input.get_ref().stopping()
+    }
+
+    /// After authenticating the request and verifying its protocol-specific
+    /// handshake, send 101 and retain the stream until the handler returns.
+    pub fn upgrade(&mut self, headers: &Headers) -> Result<Upgraded<'_>> {
+        if !self.plan.upgrading || self.phase != Phase::AwaitBody {
+            return Err(Error::InvalidState);
+        }
+        if self.stopping() {
+            return Err(Error::Stopping);
+        }
+        if upgrade::protocols(headers).iter().any(|protocol| {
+            !self
+                .offered
+                .iter()
+                .any(|offer| offer.eq_ignore_ascii_case(protocol))
+        }) {
+            return Err(Error::ProtocolSwitch);
+        }
+        let bytes = upgrade::response_bytes(headers, &self.limits)?;
+        self.phase = Phase::Failed;
+        let socket = self.input.get_mut();
+        socket.set_nonblocking(false)?;
+        socket.start_write();
+        socket.write_all(&bytes)?;
+        socket.flush()?;
+        self.phase = Phase::Done;
+        Ok(Upgraded::new(&mut self.input))
+    }
+
+    /// Receive a bounded body. The smaller of the route-specific and
+    /// server-wide limits is checked before sending 100 Continue.
+    pub fn receive(&mut self, head: RequestHead, max_body_bytes: usize) -> Result<Request> {
+        if let Some(received) = &mut self.received {
+            if self.phase != Phase::AwaitBody {
+                return Err(Error::InvalidState);
+            }
+            self.phase = Phase::Reading;
+            if received.body.len() > max_body_bytes {
+                return Err(Error::BodyLimit);
+            }
+            self.phase = Phase::Ready;
+            return Ok(head.complete(
+                std::mem::take(&mut received.body),
+                std::mem::take(&mut received.trailers),
+            ));
+        }
+        let mut body = Vec::new();
+        let trailers = self.receive_into(max_body_bytes, &mut body)?;
+        Ok(head.complete(body, trailers))
+    }
+
+    /// Stream a body to a sink and return the trailers. A failed transfer
+    /// may leave a prefix in the sink. Commit it only after success.
+    pub fn receive_into(
+        &mut self,
+        max_body_bytes: usize,
+        sink: &mut impl Write,
+    ) -> Result<Headers> {
+        if self.phase != Phase::AwaitBody {
+            return Err(Error::InvalidState);
+        }
+        self.phase = Phase::Reading;
+        let mut limits = self.limits;
+        limits.max_body_bytes = max_body_bytes.min(limits.max_body_bytes);
+        body::check_length(self.plan.length, limits.max_body_bytes)?;
+        if let Some(received) = &mut self.received {
+            if received.body.len() > limits.max_body_bytes {
+                return Err(Error::BodyLimit);
+            }
+            sink.write_all(&received.body)?;
+            self.phase = Phase::Ready;
+            return Ok(std::mem::take(&mut received.trailers));
+        }
+        self.input.get_mut().set_nonblocking(false)?;
+        if self.plan.expect_continue {
+            // A short, failed interim write leaves no valid point for a
+            // second response. Resume body handling only when the interim reply is complete.
+            self.phase = Phase::Failed;
+            let socket = self.input.get_mut();
+            socket.start_write();
+            socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            self.phase = Phase::Reading;
+        }
+        let trailers = body::read(&mut self.input, sink, self.plan.length, &limits)?;
+        self.phase = Phase::Ready;
+        Ok(trailers)
+    }
+
+    pub fn send(&mut self, mut reply: Response) -> Result<()> {
+        let bytes = std::mem::take(&mut reply.body);
+        let frame = self.prepare(reply, bytes.len())?;
+        self.output = Some(Output::response(frame, bytes, &self.memory)?);
+        self.phase = Phase::Done;
+        Ok(())
+    }
+
+    /// Copy a borrowed representation into the output queue. Prefer send()
+    /// for an owned body, which transfers the allocation without copying.
+    pub fn send_bytes(&mut self, status: u16, headers: Headers, bytes: &[u8]) -> Result<()> {
+        let mut reply = Response::new(status);
+        reply.headers = headers;
+        let frame = self.prepare(reply, bytes.len())?;
+        let body = if self.method == "HEAD" {
+            Vec::new()
+        } else {
+            bytes.to_vec()
+        };
+        self.output = Some(Output::response(frame, body, &self.memory)?);
+        self.phase = Phase::Done;
+        Ok(())
+    }
+
+    /// Send exactly the next n bytes with Some(n), or stream chunks to EOF
+    /// with None. HEAD sends the same headers without touching the source.
+    /// The response body and chunk metadata budgets apply to the whole read.
+    pub fn send_reader(
+        &mut self,
+        status: u16,
+        mut headers: Headers,
+        source: &mut impl Read,
+        length: Option<usize>,
+    ) -> Result<()> {
+        if !encode::permits_body(status) {
+            return Err(Error::UnexpectedBody);
+        }
+        if let (Some(expected), Some(value)) = (length, headers.get("content-length"))
+            && value.parse::<usize>().ok() != Some(expected)
+        {
+            return Err(Error::ContentLength);
+        }
+        if headers.get("transfer-encoding").is_none() {
+            match length {
+                None => headers.append("transfer-encoding", "chunked"),
+                Some(n) if headers.get("content-length").is_none() => {
+                    headers.append("content-length", &n.to_string());
+                }
+                Some(_) => {}
+            }
+        }
+        let mut reply = Response::new(status);
+        reply.headers = headers;
+        let frame = self.prepare(reply, length.unwrap_or(0))?;
+        self.phase = Phase::Failed;
+        let socket = self.input.get_mut();
+        socket.set_nonblocking(false)?;
+        socket.write_all(&frame.head)?;
+        if self.method != "HEAD" {
+            frame.write_upload(socket, source, length, &self.limits)?;
+        }
+        self.phase = Phase::Done;
+        Ok(())
+    }
+
+    /// Write synchronously on the current worker. Use stream() for an idle
+    /// or externally driven source. A complete response requires finish();
+    /// dropping the writer early closes the connection without a terminator.
+    /// On HEAD only the response headers go on the wire.
+    pub fn chunked(&mut self, status: u16, headers: Headers) -> Result<Chunks<'_>> {
+        let frame = self.chunked_frame(status, headers)?;
+        self.phase = Phase::Failed;
+        self.input.get_mut().set_nonblocking(false)?;
+        self.input.get_mut().write_all(&frame.head)?;
+        self.phase = Phase::Writing;
+        Ok(Chunks { exchange: self })
+    }
+
+    fn chunked_frame(&mut self, status: u16, mut headers: Headers) -> Result<Frame> {
+        if !encode::permits_body(status) {
+            return Err(Error::UnexpectedBody);
+        }
+        if headers.get("transfer-encoding").is_none() {
+            headers.append("transfer-encoding", "chunked");
+        }
+        let mut reply = Response::new(status);
+        reply.headers = headers;
+        self.prepare(reply, 0)
+    }
+
+    fn prepare(&mut self, mut reply: Response, len: usize) -> Result<Frame> {
+        if !matches!(self.phase, Phase::AwaitBody | Phase::Reading | Phase::Ready)
+            || reply.status < 200
+        {
+            return Err(Error::InvalidState);
+        }
+        // A head-only handler has already consumed the complete request when
+        // framing says zero bytes. Even an empty chunked body still needs its
+        // terminating chunk and trailers before reuse is safe.
+        let consumed = self.received.is_some()
+            || self.phase == Phase::Ready
+            || self.phase == Phase::AwaitBody && self.plan.length == Length::Fixed(0);
+        if !consumed || self.stopping() {
+            self.close = true;
+        }
+        if self.close {
+            reply.headers.set("connection", "close");
+        }
+        let frame = encode::response(&self.method, &reply, len, &self.limits)?;
+        self.close = self.close || frame.plan.close;
+        // The reactor already consumed a buffered body. Once released,
+        // even a failed send must not let a retry read the next request.
+        if self.received.take().is_some() {
+            self.phase = Phase::Ready;
+        }
+        self.input.get_mut().start_write();
+        Ok(frame)
+    }
+}
+
+pub struct Chunks<'a> {
+    exchange: &'a mut Exchange,
+}
+
+impl Chunks<'_> {
+    /// Empty writes are a no-op, never a terminator. A streaming response
+    /// can be long-lived; byte and time limits apply to each send.
+    pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.exchange.phase != Phase::Writing {
+            return Err(Error::InvalidState);
+        }
+        if self.exchange.method == "HEAD" {
+            return Ok(());
+        }
+        if bytes.len() > self.exchange.limits.max_body_bytes {
+            return Err(Error::BodyLimit);
+        }
+        self.exchange.phase = Phase::Failed;
+        let socket = self.exchange.input.get_mut();
+        socket.start_write();
+        body::chunk(socket, bytes)?;
+        self.exchange.phase = Phase::Writing;
+        Ok(())
+    }
+
+    pub fn finish(&mut self, trailers: &Headers) -> Result<()> {
+        if self.exchange.phase != Phase::Writing {
+            return Err(Error::InvalidState);
+        }
+        if self.exchange.method == "HEAD" {
+            trailers.validate(&self.exchange.limits, true)?;
+            self.exchange.phase = Phase::Done;
+            return Ok(());
+        }
+        let ending = encode::finish(trailers, &self.exchange.limits)?;
+        self.exchange.phase = Phase::Failed;
+        let socket = self.exchange.input.get_mut();
+        socket.start_write();
+        socket.write_all(&ending)?;
+        self.exchange.phase = Phase::Done;
+        Ok(())
+    }
+}
+
+/// Adapt standard writers and io::copy to a response stream. Flushing
+/// never ends the response. The handler still calls finish explicitly.
+impl Write for Chunks<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = if self.exchange.method == "HEAD" {
+            bytes.len()
+        } else {
+            bytes.len().min(self.exchange.limits.max_body_bytes)
+        };
+        if count == 0 && !bytes.is_empty() {
+            return Err(Error::BodyLimit.into_io());
+        }
+        self.send(&bytes[..count]).map_err(Error::into_io)?;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.exchange.phase != Phase::Writing {
+            return Err(Error::InvalidState.into_io());
+        }
+        self.exchange.input.get_mut().flush()
+    }
+}

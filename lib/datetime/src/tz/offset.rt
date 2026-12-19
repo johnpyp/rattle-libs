@@ -1,0 +1,250 @@
+#![dialect(Rust)]
+
+//! UTC displacements and daylight-saving indicators. Adapted from Jiff
+//! 1.1.1 under the MIT license in ../../LICENSE-MIT.
+
+use crate::civil::DateTime;
+use crate::round::{Increment, SECOND};
+use crate::{Error, RoundMode, SignedDuration, Span, Timestamp, Unit};
+use crate::tz::TimeZone;
+use std::fmt;
+
+mod conflict;
+
+pub use conflict::OffsetConflict;
+pub use crate::timestamp::OffsetArithmetic;
+
+/// Whether a zone is observing daylight saving time at a given instant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
+pub enum Dst {
+    No,
+    Yes,
+}
+
+impl Dst {
+    pub fn is_dst(self) -> bool {
+        self == Self::Yes
+    }
+
+    pub fn is_std(self) -> bool {
+        self == Self::No
+    }
+}
+
+impl From<bool> for Dst {
+    fn from(active: bool) -> Self {
+        if active { Self::Yes } else { Self::No }
+    }
+}
+
+/// A signed number of whole seconds east of UTC, up to 25:59:59.
+///
+/// ```rattle
+/// use rattle_datetime::{Timestamp, tz::Offset};
+///
+/// let nepal = Offset::from_seconds(5 * 3600 + 45 * 60)?;
+/// let local = nepal.to_datetime(Timestamp::UNIX_EPOCH);
+/// assert_eq!((local.hour(), local.minute()), (5, 45));
+/// assert_eq!(nepal.to_timestamp(local)?, Timestamp::UNIX_EPOCH);
+/// ```
+#[derive(Clone, Copy, Eq, PartialEq, PartialOrd, Ord, Hash)]
+pub struct Offset(i32);
+
+impl Offset {
+    pub const MIN: Self = Self(-93_599);
+    pub const MAX: Self = Self(93_599);
+    pub const UTC: Self = Self(0);
+    pub const ZERO: Self = Self::UTC;
+
+    pub const fn constant(hours: i8) -> Self {
+        Self::constant_seconds(hours as i32 * 3600)
+    }
+
+    pub(crate) const fn constant_seconds(seconds: i32) -> Self {
+        if seconds < Self::MIN.0 || seconds > Self::MAX.0 {
+            panic!("UTC offset must be between -25:59:59 and +25:59:59");
+        }
+        Self(seconds)
+    }
+
+    pub fn from_hours(hours: i8) -> Result<Self, Error> {
+        Self::from_seconds(hours as i32 * 3600)
+    }
+
+    pub fn from_seconds(seconds: i32) -> Result<Self, Error> {
+        if seconds < Self::MIN.0 || seconds > Self::MAX.0 {
+            return Err(Error::bounds(
+                "time zone offset total seconds",
+                Self::MIN.seconds(),
+                Self::MAX.seconds(),
+            ));
+        }
+        Ok(Self(seconds))
+    }
+
+    pub const fn seconds(self) -> i32 {
+        self.0
+    }
+
+    pub fn negate(self) -> Self {
+        Self(-self.0)
+    }
+
+    pub fn signum(self) -> i8 {
+        self.0.signum() as i8
+    }
+
+    pub fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+
+    pub fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn part_hours(self) -> i8 {
+        (self.0 / 3600) as i8
+    }
+
+    pub(crate) fn part_minutes(self) -> i8 {
+        (self.0 / 60 % 60) as i8
+    }
+
+    pub(crate) fn part_seconds(self) -> i8 {
+        (self.0 % 60) as i8
+    }
+
+    // Temporal and strtime formats sometimes require minute precision.
+    // At the range boundary, keep the greatest printable offset.
+    pub(crate) fn round_to_nearest_minute(self) -> (u8, u8) {
+        let minutes = ((self.0.abs() + 30) / 60).min(Self::MAX.0 / 60);
+        ((minutes / 60) as u8, (minutes % 60) as u8)
+    }
+
+    pub fn to_time_zone(self) -> TimeZone {
+        TimeZone::fixed(self)
+    }
+
+    /// Project onto the local calendar. Every instant can be viewed with
+    /// every offset, including the two extreme offsets.
+    pub fn to_datetime(self, timestamp: Timestamp) -> DateTime {
+        let local = rattle_datetime_disambiguation::local(
+            timestamp.as_second(),
+            timestamp.subsec_nanosecond(),
+            self.seconds(),
+        );
+        DateTime::from_epoch_nanos(local).expect(
+            "every timestamp with a valid offset fits the civil calendar",
+        )
+    }
+
+    /// Recover the instant. A civil datetime near either end of the
+    /// calendar can project beyond Timestamp's supported range.
+    pub fn to_timestamp(self, dt: DateTime) -> Result<Timestamp, Error> {
+        let instant = rattle_datetime_disambiguation::project(
+            dt.date().epoch_day(),
+            dt.time().day_nanos(),
+            self.seconds(),
+        );
+        self.projected_timestamp(instant)
+    }
+
+    pub(super) fn projected_timestamp(self, instant: i128) -> Result<Timestamp, Error> {
+        Timestamp::from_nanosecond(instant).map_err(|e| {
+            e.context(
+                format!("converting datetime with time zone offset `{self}` to timestamp overflowed"),
+            )
+        })
+    }
+
+    pub fn until(self, other: Self) -> Span {
+        Span::new().seconds(other.0 - self.0)
+    }
+
+    pub fn since(self, other: Self) -> Span {
+        other.until(self)
+    }
+
+    pub fn duration_until(self, other: Self) -> SignedDuration {
+        SignedDuration::from_secs((other.0 - self.0) as i64)
+    }
+
+    pub fn duration_since(self, other: Self) -> SignedDuration {
+        other.duration_until(self)
+    }
+
+    /// Round to a multiple of seconds, minutes or hours.
+    pub fn round<R: Into<OffsetRound>>(self, options: R) -> Result<Self, Error> {
+        let options: OffsetRound = options.into();
+        let step = Increment::for_offset(options.smallest, options.increment)?;
+        let duration = step.round(options.mode, SignedDuration::from(self))?;
+        Self::try_from(duration).map_err(|_| {
+            Error::bounds(
+                "time zone offset total seconds",
+                Self::MIN.seconds(),
+                Self::MAX.seconds(),
+            )
+            .context("rounding time zone offset resulted in a duration that overflows")
+        })
+    }
+}
+
+impl std::ops::Neg for Offset {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        self.negate()
+    }
+}
+
+impl std::ops::Sub for Offset {
+    type Output = Span;
+
+    fn sub(self, rhs: Self) -> Span {
+        self.since(rhs)
+    }
+}
+
+// Unlike adding an elapsed duration to an offset, converting the duration
+// itself rounds to the nearest second, with ties away from zero.
+impl TryFrom<SignedDuration> for Offset {
+    type Error = Error;
+
+    fn try_from(duration: SignedDuration) -> Result<Self, Error> {
+        let seconds = RoundMode::HalfExpand.round_by_i128(duration.as_nanos(), SECOND) / SECOND;
+        if seconds < Self::MIN.0 as i128 || seconds > Self::MAX.0 as i128 {
+            return Err(Error::new("signed duration exceeds the UTC offset range"));
+        }
+        Ok(Self(seconds as i32))
+    }
+}
+
+impl fmt::Debug for Offset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.is_negative() { "-" } else { "" };
+        write!(f, "{sign}{:02}:{:02}:{:02}", self.part_hours().abs(), self.part_minutes().abs(), self.part_seconds().abs())
+    }
+}
+
+impl fmt::Display for Offset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.is_negative() { "-" } else { "+" };
+        write!(f, "{sign}{:02}", self.part_hours().abs())?;
+        if self.part_minutes() != 0 || self.part_seconds() != 0 {
+            write!(f, ":{:02}", self.part_minutes().abs())?;
+        }
+        if self.part_seconds() != 0 {
+            write!(f, ":{:02}", self.part_seconds().abs())?;
+        }
+        Ok(())
+    }
+}
+
+crate::round::options!(OffsetRound, Unit::Second);
+
+#[cfg(test)]
+mod tests;

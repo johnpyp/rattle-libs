@@ -1,0 +1,398 @@
+#![dialect(Rust)]
+
+//! The runtime describes a realm. A run owns its mutable state. Compilation
+//! may be shared, but one run never inherits another run's global object.
+
+use crate::bytecode::{Function, Op, Program};
+use crate::compiler::{self, CompileOptions, Goal};
+use crate::error::{Diagnostic, DiagnosticKind};
+use crate::host::{Binary, Call, Reply, Step, Translate};
+use crate::state::{State, Terminal};
+use crate::vm::Vm;
+use crate::Limits;
+use rattle_json::Json;
+use rattle_serde::Serde;
+use std::collections::BTreeMap;
+use std::mem::size_of;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum Host {
+    Data(Json),
+    Namespace,
+    Async(usize),
+    Sync(usize),
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Profile {
+    pub limits: Limits,
+    pub options: CompileOptions,
+    pub globals: BTreeMap<String, Host>,
+    pub translate: Translate,
+    pub timers: bool,
+    pub console: bool,
+    pub web_crypto: bool,
+    pub modules: bool,
+    pub now_ms: i64,
+    pub seed: u64,
+    pub authority: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Runtime {
+    pub(crate) profile: Profile,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            profile: Profile {
+                limits: Limits::default(),
+                options: CompileOptions::default(),
+                globals: BTreeMap::new(),
+                translate: Translate::default(),
+                timers: false,
+                console: false,
+                web_crypto: false,
+                modules: false,
+                now_ms: 0,
+                seed: 0x8a394b6ac4d09c8d,
+                authority: String::new(),
+            },
+        }
+    }
+}
+
+impl Runtime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.profile.limits = limits;
+        self
+    }
+
+    pub fn compile_options(mut self, options: CompileOptions) -> Self {
+        self.profile.options = options;
+        self
+    }
+
+    /// Bind checkpoints to the embedder's permission or deployment version.
+    /// Use a public identifier. This is included in the saved state.
+    pub fn authority(mut self, key: &str) -> Self {
+        self.profile.authority = key.to_owned();
+        self
+    }
+
+    pub fn translate(mut self, options: Translate) -> Self {
+        self.profile.translate = options;
+        self
+    }
+
+    pub fn global(mut self, name: &str, value: Json) -> Self {
+        self.profile
+            .globals
+            .insert(name.to_owned(), Host::Data(value));
+        self
+    }
+
+    /// Expose a discoverable tree of functions. Unknown paths are inert
+    /// references. Calling one rejects locally without requesting authority.
+    pub fn namespace(mut self, name: &str) -> Self {
+        self.profile
+            .globals
+            .insert(name.to_owned(), Host::Namespace);
+        self
+    }
+
+    /// A call returns a promise. Awaiting it yields control to the embedder.
+    pub fn function(self, name: &str) -> Self {
+        self.function_with_arity(name, 1)
+    }
+
+    pub fn function_with_arity(mut self, name: &str, arity: usize) -> Self {
+        self.profile
+            .globals
+            .insert(name.to_owned(), Host::Async(arity));
+        self
+    }
+
+    /// Every invocation must receive its reply before the script can proceed.
+    pub fn sync(self, name: &str) -> Self {
+        self.sync_with_arity(name, 1)
+    }
+
+    pub fn sync_with_arity(mut self, name: &str, arity: usize) -> Self {
+        self.profile
+            .globals
+            .insert(name.to_owned(), Host::Sync(arity));
+        self
+    }
+
+    pub fn console(mut self, enabled: bool) -> Self {
+        self.profile.console = enabled;
+        self
+    }
+
+    /// Make explicit host bindings and the in-memory url, buffer and
+    /// util libraries importable. No filesystem module loader exists.
+    pub fn modules(mut self, enabled: bool) -> Self {
+        self.profile.modules = enabled;
+        self
+    }
+
+    /// Expose crypto.randomUUID and crypto.getRandomValues. The host must
+    /// provide and journal the requested bytes via Run::resolve_random_bytes.
+    pub fn web_crypto(mut self, enabled: bool) -> Self {
+        self.profile.web_crypto = enabled;
+        self
+    }
+
+    /// Timers produce host requests. The interpreter never sleeps.
+    pub fn timers(mut self, enabled: bool) -> Self {
+        self.profile.timers = enabled;
+        self
+    }
+
+    /// Set the guest clock. Execution does not read the machine clock.
+    pub fn now_ms(mut self, ms: i64) -> Self {
+        self.profile.now_ms = ms;
+        self
+    }
+
+    /// Select a reproducible sequence for Math.random.
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.profile.seed = seed;
+        self
+    }
+
+    pub fn compile(&self, source: &str) -> Result<Compiled, Diagnostic> {
+        self.profile.compile(source)
+    }
+
+    pub fn start(&self, source: &str) -> Result<Run, Diagnostic> {
+        self.program(&self.compile(source)?)
+    }
+
+    pub fn program(&self, code: &Compiled) -> Result<Run, Diagnostic> {
+        self.profile.limits.check()?;
+        self.profile.check_code(code)?;
+        // Parse nesting and array literal size are checked during lowering.
+        // A stricter profile must also be able to restore this source later.
+        let code = if code.checked_depth > self.profile.limits.max_compile_depth
+            || code.checked_array > self.profile.limits.max_array_length
+        {
+            self.compile(code.source())?
+        } else {
+            code.clone()
+        };
+        let mut run = Run {
+            profile: self.profile.clone(),
+            programs: vec![code],
+            state: State {
+                next_id: 1,
+                random: self.profile.seed,
+                current_ms: self.profile.now_ms,
+                ..State::default()
+            },
+        };
+        {
+            let mut never = || false;
+            let mut vm = Vm::new(&run.profile, &mut run.programs, &mut run.state, &mut never);
+            if let Err(fault) = vm.install().and_then(|_| vm.start_program(0)) {
+                return Err(vm.diagnostic(fault, None));
+            }
+        }
+        Ok(run)
+    }
+
+    pub fn restore(&self, bytes: &[u8]) -> Result<Run, Diagnostic> {
+        crate::snapshot::restore(&self.profile, bytes)
+    }
+}
+
+impl Profile {
+    pub fn compile(&self, source: &str) -> Result<Compiled, Diagnostic> {
+        self.compile_source(source, Goal::Cell)
+    }
+
+    pub(crate) fn compile_source(&self, source: &str, goal: Goal) -> Result<Compiled, Diagnostic> {
+        self.limits.check()?;
+        if source.len() > self.limits.max_source_bytes {
+            return Err(Diagnostic::new(
+                DiagnosticKind::InvalidDataValue,
+                "Source byte budget exceeded.",
+            ));
+        }
+        let program = compiler::compile(source, &self.options, &self.limits, goal)?;
+        let code = Compiled {
+            goal,
+            source: Arc::new(source.to_owned()),
+            locations: Arc::new(crate::location::Locations::new(source)),
+            program: Arc::new(program),
+            options: self.options.clone(),
+            checked_depth: self.limits.max_compile_depth,
+            checked_array: self.limits.max_array_length,
+        };
+        self.check_code(&code)?;
+        Ok(code)
+    }
+
+    fn check_code(&self, code: &Compiled) -> Result<(), Diagnostic> {
+        let functions = &code.program.functions;
+        let instructions = functions.iter().map(|f| f.ops.len()).sum::<usize>();
+        if functions.is_empty()
+            || code.source.len() > self.limits.max_source_bytes
+            || functions.len() > self.limits.max_functions
+            || instructions > self.limits.max_instructions
+        {
+            return Err(Diagnostic::new(
+                DiagnosticKind::InvalidDataValue,
+                "Compiled program exceeds its limits.",
+            ));
+        }
+        if code.options != self.options {
+            return Err(Diagnostic::new(
+                DiagnosticKind::InvalidDataValue,
+                "Compiled program uses different settings.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An immutable module shared between independent runs.
+#[derive(Clone, Debug)]
+pub struct Compiled {
+    pub(crate) goal: Goal,
+    pub(crate) source: Arc<String>,
+    pub(crate) locations: Arc<crate::location::Locations>,
+    pub(crate) program: Arc<Program>,
+    pub(crate) options: CompileOptions,
+    checked_depth: usize,
+    checked_array: usize,
+}
+
+impl Compiled {
+    pub fn source(&self) -> &str {
+        self.source.as_str()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Compiled>() + self.source.len()
+            + self.locations.bytes()
+            + self.program.eval_vars.iter().map(|s| size_of::<String>() + s.len()).sum::<usize>()
+            + self
+                .program
+                .functions
+                .iter()
+                .map(|function| {
+                    size_of::<Function>()
+                        + function.name.len()
+                        + function.ops.len() * (size_of::<Op>() + size_of::<usize>())
+                        + function.calls.values().map(String::len).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
+pub struct Run {
+    pub(crate) profile: Profile,
+    pub(crate) programs: Vec<Compiled>,
+    pub(crate) state: State,
+}
+
+impl Run {
+    pub fn steps(&self) -> u64 {
+        self.state.steps
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.state.heap_bytes
+    }
+
+    pub fn logs(&self) -> &[String] {
+        &self.state.logs
+    }
+
+    /// Advance or replace the synthetic clock explicitly. Checkpoints retain
+    /// this value independently of the runtime's initial clock setting.
+    pub fn set_now_ms(&mut self, ms: i64) {
+        self.state.current_ms = ms;
+    }
+
+    pub fn pending(&self) -> Vec<Call> {
+        self.state.pending.iter().map(|p| p.call.clone()).collect()
+    }
+
+    pub fn snapshot(&self) -> Result<Vec<u8>, Diagnostic> {
+        crate::snapshot::save(self)
+    }
+
+    pub fn advance(&mut self, mut stop: impl FnMut() -> bool) -> Result<Step, Diagnostic> {
+        Vm::new(&self.profile, &mut self.programs, &mut self.state, &mut stop).advance()
+    }
+
+    pub fn resolve(&mut self, id: u64, value: Json) -> Result<(), Diagnostic> {
+        self.complete(id, Reply::Return(Some(value)))
+    }
+
+    /// Return a new typed array, Buffer or ArrayBuffer without sharing
+    /// backing storage with a guest or keeping a borrowed host slice.
+    pub fn resolve_binary(&mut self, id: u64, data: Binary) -> Result<(), Diagnostic> {
+        self.complete(id, Reply::Binary(data))
+    }
+
+    /// Answer a Web Crypto request. Use the same bytes when replaying a
+    /// recorded reply. A wrong length leaves the request pending.
+    pub fn resolve_random_bytes(&mut self, id: u64, bytes: &[u8]) -> Result<(), Diagnostic> {
+        self.complete(id, Reply::Random(bytes))
+    }
+
+    pub fn resolve_undefined(&mut self, id: u64) -> Result<(), Diagnostic> {
+        self.complete(id, Reply::Return(None))
+    }
+
+    pub fn reject(&mut self, id: u64, message: &str) -> Result<(), Diagnostic> {
+        self.complete(id, Reply::Error(message))
+    }
+
+    /// Reject with a plain JS value. In contrast, reject() constructs an Error.
+    pub fn reject_value(&mut self, id: u64, reason: Json) -> Result<(), Diagnostic> {
+        self.complete(id, Reply::Reject(reason))
+    }
+
+    fn complete(&mut self, id: u64, result: Reply<'_>) -> Result<(), Diagnostic> {
+        Vm::new(
+            &self.profile,
+            &mut self.programs,
+            &mut self.state,
+            &mut || false,
+        )
+        .complete(id, result)
+    }
+
+    /// Explicitly reuse the previous cell's realm. Ordinary start() calls
+    /// instead create independent realms even when sharing Compiled.
+    pub fn next_cell(&mut self, source: &str) -> Result<(), Diagnostic> {
+        if !matches!(&self.state.terminal, Some(Terminal::Done(_))) {
+            return Err(Diagnostic::new(
+                DiagnosticKind::InvalidDataValue,
+                "Finish the previous cell first.",
+            ));
+        }
+        let id = self.programs.len();
+        let code = self.profile.compile(source)?;
+        self.programs.push(code);
+        let mut never = || false;
+        let mut vm = Vm::new(&self.profile, &mut self.programs, &mut self.state, &mut never);
+        if let Err(fault) = vm.start_program(id) {
+            let diagnostic = vm.diagnostic(fault, None);
+            self.programs.pop();
+            return Err(diagnostic);
+        }
+        Ok(())
+    }
+}

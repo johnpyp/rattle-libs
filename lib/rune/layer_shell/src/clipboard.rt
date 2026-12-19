@@ -1,0 +1,207 @@
+#![dialect(Rust)]
+
+//! The regular Wayland selection, scoped to the seat supplying this
+//! surface's input serial. The application initiates every paste.
+
+mod pipe;
+
+use std::cell::RefCell;
+use std::ffi::CString;
+use std::rc::Rc;
+use crate::wayland::{Arg, Connection, Fd, Proxy, Signal};
+use pipe::Write;
+
+pub(crate) const MAX_WRITES: usize = 4;
+const LIMIT: usize = 8 * 1024 * 1024;
+const UTF8: &str = "text/plain;charset=utf-8";
+const PLAIN: &str = "text/plain";
+
+pub(crate) enum Transfer {
+    Offer(Proxy),
+    Mime(Proxy, String),
+    Selection(Option<Proxy>),
+    Send(Proxy, String, Fd),
+    Cancel(Proxy),
+    Drag(Option<Proxy>),
+}
+
+struct Offer {
+    proxy: Proxy,
+    mime: Option<String>,
+}
+
+struct Source {
+    proxy: Proxy,
+    text: Rc<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Clipboard {
+    manager: Option<Proxy>,
+    device: Option<Proxy>,
+    serial: Option<u32>,
+    offers: Vec<Offer>,
+    selected: Option<Proxy>,
+    owned: RefCell<Option<Source>>,
+    writes: Vec<Write>,
+}
+
+impl Clipboard {
+    pub fn new(manager: Option<Proxy>) -> Self {
+        Self {
+            manager,
+            ..Self::default()
+        }
+    }
+
+    pub fn attach(&mut self, wire: &Connection, seat: Proxy) -> Result<(), String> {
+        if let Some(manager) = self.manager {
+            self.device = Some(wire.create(
+                manager,
+                1,
+                "wl_data_device",
+                manager.version(),
+                &[Arg::NIL, seat.arg()],
+            )?);
+        }
+        Ok(())
+    }
+
+    pub fn detach(&mut self, wire: &Connection) {
+        for offer in self.offers.drain(..) {
+            wire.destroy(offer.proxy, Some(2));
+        }
+        self.selected = None;
+        self.serial = None;
+        if let Some(source) = self.owned.borrow_mut().take() {
+            wire.destroy(source.proxy, Some(1));
+        }
+        if let Some(device) = self.device.take() {
+            wire.destroy(device, (device.version() >= 2).then_some(2));
+        }
+    }
+
+    pub fn observe(&mut self, event: &Signal) {
+        match event {
+            Signal::Button(serial, _, true)
+            | Signal::Key(serial, _, true)
+            | Signal::TouchDown(serial, ..) => self.serial = Some(*serial),
+            Signal::Focus(false) => self.serial = None,
+            _ => {}
+        }
+    }
+
+    pub fn copy(&self, wire: &Connection, text: &str) -> Result<(), String> {
+        let (Some(manager), Some(device)) = (self.manager, self.device) else {
+            return Err("Wayland clipboard is unavailable".into())
+        };
+        let serial = self
+            .serial
+            .ok_or("copy needs a recent keyboard, pointer or touch press")?;
+        if text.len() > LIMIT {
+            return Err("Wayland clipboard exceeds 8 MiB".into());
+        }
+        let source = wire.create(manager, 0, "wl_data_source", manager.version(), &[Arg::NIL])?;
+        for mime in [UTF8, PLAIN] {
+            let mime = CString::new(mime).unwrap();
+            source.send(0, &[Arg::string(mime.as_ptr())]);
+        }
+        device.send(1, &[source.arg(), Arg::u(serial)]);
+        let next = Source {
+            proxy: source,
+            text: Rc::new(text.to_owned()),
+        };
+        if let Some(previous) = self.owned.borrow_mut().replace(next) {
+            wire.destroy(previous.proxy, Some(1));
+        }
+        wire.flush()?;
+        Ok(())
+    }
+
+    pub fn paste(&self, wire: &Connection) -> Result<String, String> {
+        // A read from our own offer would need this same event loop to service the pipe.
+        if let Some(source) = self.owned.borrow().as_ref() {
+            return Ok((*source.text).clone());
+        }
+        let Some(selected) = self.selected else {
+            return Ok(String::new())
+        };
+        let Some(mime) = self
+            .offers
+            .iter()
+            .find(|o| o.proxy == selected)
+            .and_then(|o| o.mime.as_deref())
+        else {
+            return Ok(String::new())
+        };
+        let mime = CString::new(mime).unwrap();
+        let (reader, writer) = pipe::pair()?;
+        selected.send(1, &[Arg::string(mime.as_ptr()), Arg::i(writer.0)]);
+        drop(writer);
+        if !wire.flush()? {
+            return Err("Wayland clipboard request is waiting for the compositor".into());
+        }
+        pipe::read(&reader)
+    }
+
+    pub fn advance(&mut self) {
+        self.writes.retain_mut(Write::pending);
+    }
+
+    pub fn pending(&self) -> impl Iterator<Item = i32> + '_ {
+        self.writes.iter().map(|w| w.fd.0)
+    }
+
+    fn forget(&mut self, wire: &Connection, proxy: Proxy) {
+        if let Some(i) = self.offers.iter().position(|o| o.proxy == proxy) {
+            self.offers.remove(i);
+            wire.destroy(proxy, Some(2));
+        }
+    }
+
+    pub fn handle(&mut self, wire: &Connection, event: Transfer) {
+        match event {
+            Transfer::Offer(proxy) => self.offers.push(Offer { proxy, mime: None }),
+            Transfer::Mime(proxy, mime) => {
+                if let Some(offer) = self.offers.iter_mut().find(|o| o.proxy == proxy) {
+                    // Preserve the peer's exact spelling in the receive request.
+                    if mime.eq_ignore_ascii_case(UTF8) || mime == PLAIN && offer.mime.is_none() {
+                        offer.mime = Some(mime);
+                    }
+                }
+            }
+            Transfer::Selection(next) => {
+                if self.selected != next
+                    && let Some(old) = self.selected.take()
+                {
+                    self.forget(wire, old);
+                }
+                self.selected = next;
+            }
+            // Reject drag offers without reading their contents.
+            Transfer::Drag(Some(proxy)) => self.forget(wire, proxy),
+            Transfer::Drag(None) => {},
+            Transfer::Send(proxy, mime, fd) => {
+                if self.writes.len() < MAX_WRITES
+                    && (mime == UTF8 || mime == PLAIN)
+                    && let Some(source) = self.owned.borrow().as_ref()
+                    && source.proxy == proxy
+                    && let Some(job) = Write::new(fd, source.text.clone())
+                {
+                    self.writes.push(job);
+                }
+            }
+            Transfer::Cancel(proxy) => {
+                if self
+                    .owned
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.proxy == proxy)
+                {
+                    self.owned.borrow_mut().take();
+                    wire.destroy(proxy, Some(1));
+                }
+            }
+        }
+    }
+}

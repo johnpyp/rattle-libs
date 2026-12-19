@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+use crate::frame::Code;
+use crate::receive::Receiver;
+use crate::send::Sender;
+use crate::{Close, Compression, Config, Deflate, Error, Message, Result, Role};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Open,
+    /// Local Close queued, still waiting for the peer's Close.
+    Closing,
+    /// Both Close frames accounted for. Flush pending output, then disconnect.
+    Closed,
+    /// Fatal error. A protocol Close may still need flushing.
+    Failed,
+}
+
+/// Incremental WebSocket messages on an already negotiated connection.
+/// Drain output after sends, receives and errors. Input is never retained
+/// except for unfinished frames and messages.
+pub struct Connection {
+    role: Role,
+    state: State,
+    config: Config,
+    deflate: Option<Deflate>,
+    pub(crate) protocol: Option<String>,
+    receiver: Receiver,
+    sender: Sender,
+}
+
+impl Connection {
+    pub fn new(role: Role, config: Config) -> Result<Self> {
+        Self::negotiated(role, config, None)
+    }
+
+    /// Use only after negotiating these exact settings with the peer.
+    pub fn negotiated(role: Role, config: Config, deflate: Option<Deflate>) -> Result<Self> {
+        config.validate()?;
+        if let Some(settings) = deflate {
+            settings.validate()?;
+        }
+        Ok(Self {
+            role,
+            state: State::Open,
+            config,
+            deflate,
+            protocol: None,
+            receiver: Receiver::new(role, deflate)?,
+            sender: Sender::new(role, config, deflate)?,
+        })
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn deflate(&self) -> Option<Deflate> {
+        self.deflate
+    }
+
+    pub fn protocol(&self) -> Option<&str> {
+        self.protocol.as_deref()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        matches!(self.state, State::Closed | State::Failed)
+    }
+
+    pub(crate) fn abort(&mut self) {
+        self.state = State::Failed;
+    }
+
+    pub fn output(&self) -> &[u8] {
+        self.sender.output()
+    }
+
+    pub fn pending_output(&self) -> usize {
+        self.output().len()
+    }
+
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.sender.take()
+    }
+
+    /// Remove exactly the bytes successfully written from output().
+    pub fn consume_output(&mut self, count: usize) -> Result<()> {
+        self.sender.advance(count)
+    }
+
+    fn open(&self) -> Result<()> {
+        match self.state {
+            State::Open => Ok(()),
+            State::Closing => Err(Error::Closing),
+            _ => Err(Error::Closed),
+        }
+    }
+
+    pub fn send(&mut self, message: Message) -> Result<()> {
+        self.send_with(message, Compression::Auto)
+    }
+
+    pub fn send_with(&mut self, message: Message, mode: Compression) -> Result<()> {
+        self.open()?;
+        match message {
+            Message::Text(text) => self.sender.message(Code::Text, text.as_bytes(), mode),
+            Message::Binary(data) => self.sender.message(Code::Binary, &data, mode),
+            Message::Ping(data) => self.ping(&data),
+            Message::Pong(data) => self.pong(&data),
+            Message::Close(info) => self.close(info),
+        }
+    }
+
+    pub fn send_text(&mut self, text: &str) -> Result<()> {
+        self.open()?;
+        self.sender
+            .message(Code::Text, text.as_bytes(), Compression::Auto)
+    }
+
+    pub fn send_binary(&mut self, bytes: &[u8]) -> Result<()> {
+        self.open()?;
+        self.sender.message(Code::Binary, bytes, Compression::Auto)
+    }
+
+    pub fn send_text_fragment(&mut self, text: &str, last: bool) -> Result<()> {
+        self.open()?;
+        self.sender.fragment(Code::Text, text.as_bytes(), last)
+    }
+
+    pub fn send_binary_fragment(&mut self, bytes: &[u8], last: bool) -> Result<()> {
+        self.open()?;
+        self.sender.fragment(Code::Binary, bytes, last)
+    }
+
+    pub fn ping(&mut self, data: &[u8]) -> Result<()> {
+        self.open()?;
+        self.sender.control(Code::Ping, data, false)
+    }
+
+    pub fn pong(&mut self, data: &[u8]) -> Result<()> {
+        self.open()?;
+        self.sender.control(Code::Pong, data, false)
+    }
+
+    /// Initiate close. Continue receiving until the peer replies or the
+    /// transport's close deadline expires.
+    pub fn close(&mut self, info: Option<Close>) -> Result<()> {
+        self.open()?;
+        if self.role == Role::Server && info.as_ref().is_some_and(|c| c.code == 1010) {
+            return Err(Error::Protocol("only clients initiate close with 1010"));
+        }
+        self.write_close(info.as_ref())?;
+        self.state = State::Closing;
+        Ok(())
+    }
+
+    fn write_close(&mut self, info: Option<&Close>) -> Result<()> {
+        match info {
+            Some(close) => self.sender.control(Code::Close, &close.encode()?, true),
+            None => self.sender.control(Code::Close, &[], true),
+        }
+    }
+
+    /// Consume until one complete message, a control frame, or exhaustion.
+    /// Ping and Close are reported after automatically queuing the reply.
+    pub fn next_message(&mut self, input: &mut &[u8]) -> Result<Option<Message>> {
+        if self.is_closed() {
+            if self.state == State::Closed && input.is_empty() {
+                return Ok(None);
+            }
+            return Err(Error::Closed);
+        }
+        let result = self.receive(input);
+        if let Err(error) = &result {
+            if self.state == State::Open
+                && let Some(code) = error.close_code()
+            {
+                let _ = self.sender.control(Code::Close, &code.to_be_bytes(), true);
+            }
+            self.state = State::Failed;
+        }
+        result
+    }
+
+    fn receive(&mut self, input: &mut &[u8]) -> Result<Option<Message>> {
+        let message = self.receiver.next(input, self.role, self.config)?;
+        match &message {
+            Some(Message::Ping(data)) => self.sender.control(Code::Pong, data, true)?,
+            Some(Message::Close(info)) => {
+                if self.state == State::Open {
+                    self.write_close(info.as_ref())?;
+                }
+                self.state = State::Closed;
+            }
+            _ => {}
+        }
+        Ok(message)
+    }
+
+    /// Signal transport EOF. A TCP FIN alone never implies a clean Close.
+    pub fn finish(&mut self) -> Result<()> {
+        if self.state == State::Closed {
+            return Ok(());
+        }
+        self.state = State::Failed;
+        Err(Error::UnexpectedEof)
+    }
+}

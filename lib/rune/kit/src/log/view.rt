@@ -1,0 +1,298 @@
+#![dialect(Rust)]
+
+//! A borrowed snapshot for small reports and a virtual projection for live streams.
+
+mod document;
+mod input;
+mod options;
+mod rows;
+
+use super::{AnsiLine, AnsiLog, AnsiPalette, AnsiResolved, Query};
+use crate::{Kit, ScrollBar, ScrollBarStyle};
+use crate::selection::{SelectionStyle, TextHighlight};
+use crate::search::FindHighlightColors;
+use document::Document;
+use input::viewport;
+use options::{Bar, Options, builders};
+use rows::Look;
+use rune_runtime::{Color, El, ScrollSpec, TextStyle, el};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+
+impl Options {
+    fn mount<S>(
+        &self,
+        mut node: El<S>,
+        look: &Look,
+        k: &Kit,
+        scroll: bool,
+        virtualized: bool,
+    ) -> El<S> {
+        let line = look.style.line_px().max(1.0);
+        let requested = self.height.or_else(|| self
+            .rows
+            .map(|rows| rows as f32 * line + 2.0 * self.pad_y));
+        if let Some(h) = requested {
+            node = node.h(h);
+        } else if virtualized {
+            node = node.grow(1.0).shrink().min_h(0.0);
+        }
+        if let Some(max) = self.max_height {
+            node = node.max_h(max);
+        }
+        node = match self.width {
+            Some(width) => node.w(width),
+            None => node.w_full()
+        };
+        if let Some(s) = &self.label {
+            node = node.label(s);
+        }
+        if let Some(s) = &self.description {
+            node = node.description(s);
+        }
+        if !self.plain {
+            node = node
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_muted)
+                .radius(k.radius.md);
+        }
+        if scroll {
+            node = node.scroll(ScrollSpec {
+                x: !self.wrap,
+                y: true,
+                stick_bottom: self.stick_bottom,
+            });
+            let style = match self.scroll_bar {
+                Bar::None => None,
+                Bar::Kit => Some(ScrollBarStyle::from_kit(k)),
+                Bar::Styled(style) => Some(style),
+            };
+            if let Some(style) = style {
+                node = if self.wrap {
+                    node.scroll_bar_styled(style)
+                } else {
+                    node.scroll_bars_xy_styled(style, style.horizontal())
+                };
+            }
+        }
+        node
+    }
+}
+
+/// A decoded report. For a large or frequently appended document, use [LogView].
+pub struct AnsiLogView<'a> {
+    log: &'a AnsiLog,
+    opts: Options,
+    by_line: bool,
+    internal_scroll: bool,
+    highlights: Vec<TextHighlight>,
+    active: Option<usize>,
+}
+
+impl<'a> AnsiLogView<'a> {
+    pub fn new(log: &'a AnsiLog) -> Self {
+        Self {
+            log,
+            opts: Options::default(),
+            by_line: true,
+            internal_scroll: true,
+            highlights: Vec::new(),
+            active: None,
+        }
+    }
+
+    builders!();
+
+    /// Shape individual lines independently. Numbered rows always do this.
+    pub fn by_line(mut self, yes: bool) -> Self {
+        self.by_line = yes;
+        self
+    }
+
+    pub fn internal_scroll(mut self, yes: bool) -> Self {
+        self.internal_scroll = yes;
+        self
+    }
+
+    /// Ranges use UTF-8 offsets into the decoded document.
+    pub fn text_highlights(mut self, items: impl IntoIterator<Item = TextHighlight>) -> Self {
+        self.highlights.extend(items);
+        self
+    }
+
+    pub fn active_match(mut self, index: Option<usize>) -> Self {
+        self.active = index;
+        self
+    }
+
+    pub fn build<S: 'static>(self, k: &Kit) -> El<S> {
+        let opts = &self.opts;
+        let look = Rc::new(Look::new(self.log, opts, k));
+        let by_line = self.by_line || opts.line_numbers;
+        let (decoded, resolved) = if by_line {
+            (self.log.plain_text(), AnsiResolved::default())
+        } else {
+            self.log
+                .resolve_with_options(&look.palette, look.bold, opts.span_budget)
+        };
+        let mut highlights = self.highlights;
+        look.highlights(&decoded, |i, _| self.active == Some(i), &mut highlights);
+        let (snapshot, single) = if by_line {
+            (Document::snapshot(decoded, true), None)
+        } else {
+            (Document::snapshot(decoded.clone(), false), Some(decoded))
+        };
+        let identity = (self.log.structure_version(), u64::from(by_line));
+        let mut node = viewport(opts, snapshot, look.clone(), identity).pad_y(opts.pad_y);
+        if let Some(single) = single {
+            node = node.child(look.row(0, 1, single, resolved, highlights));
+        } else {
+            let mut left = opts.span_budget;
+            let mut offset = 0;
+            highlights.sort_by_key(|h| h.start);
+            let mut first = 0;
+            for (i, line) in self.log.lines().enumerate() {
+                let end = offset + line.text().len();
+                while first < highlights.len() && (highlights[first].end as usize) < offset {
+                    first += 1;
+                }
+                let mut marks = Vec::new();
+                for mark in &highlights[first..] {
+                    let range = mark.range();
+                    if range.start > end {
+                        break
+                    }
+                    if range.end < offset {
+                        continue
+                    }
+                    marks.push(
+                        mark.clone().with_range(
+                            range.start.max(offset) - offset..range.end.min(end) - offset,
+                        ),
+                    );
+                }
+                node = node.child(
+                    look.line(line, i, &mut left, marks)
+                        .key(super::format_row_key(line.seq())),
+                );
+                offset = end + 1;
+            }
+        }
+        opts.mount(node, &look, k, self.internal_scroll, false)
+    }
+}
+
+type LogGetter<S> = Rc<dyn Fn(&S) -> &AnsiLog>;
+type LineHighlights<S> = Box<dyn Fn(&S, usize) -> Vec<TextHighlight>>;
+
+/// A window onto a potentially unbounded stream. Reads only the rows mounted
+/// by the runtime, including when searching or coloring visible lines.
+pub struct LogView<S> {
+    get: LogGetter<S>,
+    opts: Options,
+    active: Option<(usize, usize)>,
+    highlights: Option<LineHighlights<S>>,
+    version: Option<u64>,
+    at_bottom: Option<Box<dyn Fn(&mut S, bool)>>,
+}
+
+impl<S: 'static> LogView<S> {
+    pub fn new(get: impl Fn(&S) -> &AnsiLog + 'static) -> Self {
+        Self {
+            get: Rc::new(get),
+            opts: Options::default(),
+            active: None,
+            highlights: None,
+            version: None,
+            at_bottom: None,
+        }
+    }
+
+    builders!();
+
+    /// The active search hit is a retained line index and decoded byte offset.
+    pub fn active_match_at(mut self, target: Option<(usize, usize)>) -> Self {
+        self.active = target;
+        self
+    }
+
+    pub fn line_highlights(
+        mut self,
+        f: impl Fn(&S, usize) -> Vec<TextHighlight> + 'static,
+    ) -> Self {
+        self.highlights = Some(Box::new(f));
+        self
+    }
+
+    /// Permit memoization across remounts until the supplied version changes.
+    pub fn highlights_version(mut self, v: impl Hash) -> Self {
+        let mut hash = DefaultHasher::new();
+        v.hash(&mut hash);
+        self.version = Some(hash.finish());
+        self
+    }
+
+    pub fn on_at_bottom(mut self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+        self.at_bottom = Some(Box::new(f));
+        self
+    }
+
+    pub fn build(self, s: &S, k: &Kit) -> El<S> {
+        let Self {
+            get,
+            opts,
+            active,
+            highlights,
+            version,
+            at_bottom,
+        } = self;
+        let log = get(s);
+        let count = log.line_count();
+        let structure = log.structure_version();
+        let look = Rc::new(Look::new(log, &opts, k));
+        let doc = Document::Stream(get.clone());
+        let key = get.clone();
+        let visible = look.clone();
+        let budget = opts.span_budget;
+        let padding = opts.pad_y;
+        let mut node = viewport(&opts, doc, look.clone(), (structure, 2))
+            .virtual_rows(
+                count,
+                look.style.line_px(),
+                move |s, i| key(s).row_key(i).unwrap_or_else(|| i.to_string()),
+                move |s, i| {
+                    let Some(line) = get(s).line(i) else {
+                        return el().h(visible.style.line_px())
+                    };
+                    let mut marks = match (&highlights, version) {
+                        (Some(f), Some(v)) => {
+                            let key = (i, line.seq(), line.revision(), v);
+                            let mut state = visible.session.borrow_mut();
+                            state
+                                .highlights
+                                .entry(key)
+                                .or_insert_with(|| f(s, i))
+                                .clone()
+                        }
+                        (Some(f), None) => f(s, i),
+                        _ => Vec::new(),
+                    };
+                    visible.highlights(line.text(), |_, at| active == Some((i, at)), &mut marks);
+                    let mut left = budget;
+                    let mut row = visible.line(line, i, &mut left, marks);
+                    if i == 0 {
+                        row = row.pad_top(padding);
+                    }
+                    if i + 1 == count {
+                        row = row.pad_bottom(padding);
+                    }
+                    row
+                },
+            )
+            .virtual_rows_version(structure);
+        if let Some(f) = at_bottom {
+            node = node.on_at_bottom(move |s, end| f(s, end));
+        }
+        opts.mount(node, &look, k, true, true)
+    }
+}

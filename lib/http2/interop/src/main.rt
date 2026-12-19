@@ -1,0 +1,175 @@
+#![dialect(Rust)]
+
+//! Development peer for check.py. Stdio carries only HTTP/2 bytes.
+
+use std::io::{self, Read, Write};
+use rattle_http2::{Code, Config, Connection, Event, Headers, Role, StreamId};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn bytes(id: StreamId, length: usize) -> Vec<u8> {
+    (0..length).map(|i| i as u8 ^ id as u8).collect()
+}
+
+struct Exchange {
+    id: StreamId,
+    body: Vec<u8>,
+    sent: usize,
+    received: usize,
+    headers: bool,
+    trailers: bool,
+    complete: bool,
+}
+
+impl Exchange {
+    fn new(id: StreamId, length: usize) -> Self {
+        Self {
+            id,
+            body: bytes(id, length),
+            sent: 0,
+            received: 0,
+            headers: false,
+            trailers: false,
+            complete: false,
+        }
+    }
+
+    fn write(&mut self, peer: &mut Connection) -> Result<bool> {
+        if self.complete || !peer.is_open(self.id) {
+            return Ok(false);
+        }
+        if self.sent < self.body.len() {
+            let n = peer.send_data(self.id, &self.body[self.sent..], false)?;
+            self.sent += n;
+            return Ok(n > 0);
+        }
+        let mut trailers = Headers::new();
+        trailers.append("x-check", "complete");
+        peer.send_trailers(self.id, &trailers)?;
+        self.complete = true;
+        Ok(true)
+    }
+}
+
+fn run(mut input: impl Read, mut output: impl Write, role: Role) -> Result<()> {
+    let mut peer = Connection::new(
+        role,
+        Config {
+            initial_window_size: 24_577,
+            connection_window_size: 65_535,
+            header_table_size: 512,
+            ..Config::default()
+        },
+    )?;
+    let mut streams = [Exchange::new(1, 321_001), Exchange::new(3, 193_700)];
+    let mut cancelled = false;
+    if role == Role::Client {
+        for stream in &streams {
+            let mut h = Headers::request("POST", "https", "example.test", "/exchange");
+            h.append("x-large", &"z".repeat(27_000));
+            h.append("content-length", &stream.body.len().to_string());
+            assert_eq!(peer.open(&h, false)?, stream.id);
+        }
+        let id = peer.open(
+            &Headers::request("GET", "https", "example.test", "/cancel"),
+            false,
+        )?;
+        peer.reset(id, Code::CANCEL)?;
+        cancelled = true;
+    }
+    peer.ping(*b"rattleh2")?;
+    let mut pong = false;
+    let mut buf = [0; 3173];
+    loop {
+        while peer.pending_output() < 65_536 {
+            let a = streams[0].write(&mut peer)?;
+            let b = streams[1].write(&mut peer)?;
+            if !a && !b {
+                break;
+            }
+        }
+        output.write_all(&peer.take_output())?;
+        output.flush()?;
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return Err("reference peer disconnected".into());
+        }
+        let mut bytes = &buf[..n];
+        while let Some(event) = peer.next_event(&mut bytes)? {
+            match event {
+                Event::Pong(data) => {
+                    assert_eq!(data, *b"rattleh2");
+                    pong = true;
+                }
+                Event::Headers {
+                    stream_id,
+                    headers,
+                    end_stream,
+                } => {
+                    assert!(!end_stream);
+                    if stream_id == 5 {
+                        assert_eq!(headers.get(":path"), Some("/cancel"));
+                        continue;
+                    }
+                    let stream = &mut streams[(stream_id / 2) as usize];
+                    assert!(!stream.headers);
+                    stream.headers = true;
+                    assert_eq!(headers.get("x-large").unwrap(), "z".repeat(27_000));
+                    if role == Role::Server {
+                        assert_eq!(headers.get(":path"), Some("/exchange"));
+                        let mut h = Headers::response(200);
+                        h.append("x-large", &"z".repeat(27_000));
+                        h.append("content-length", &stream.body.len().to_string());
+                        peer.send_headers(stream_id, &h, false)?;
+                    } else {
+                        assert_eq!(headers.status(), Some(200));
+                    }
+                }
+                Event::Data {
+                    stream_id,
+                    data,
+                    end_stream,
+                } => {
+                    let stream = &mut streams[(stream_id / 2) as usize];
+                    assert!(stream.headers && !stream.trailers && !end_stream);
+                    let end = stream.received + data.len();
+                    assert_eq!(stream.body[stream.received..end], data);
+                    stream.received = end;
+                    peer.release_capacity(stream_id, data.len())?;
+                }
+                Event::Trailers { stream_id, headers } => {
+                    let stream = &mut streams[(stream_id / 2) as usize];
+                    assert_eq!(headers.get("x-check"), Some("complete"));
+                    assert_eq!(stream.received, stream.body.len());
+                    stream.trailers = true;
+                }
+                Event::Reset {
+                    stream_id: 5,
+                    code: Code::CANCEL,
+                } => cancelled = true,
+                Event::Goaway {
+                    code: Code::NO_ERROR,
+                    ..
+                } => {
+                    assert!(pong && cancelled);
+                    for stream in &streams {
+                        assert!(stream.complete && stream.trailers && !peer.is_open(stream.id));
+                    }
+                    peer.finish()?;
+                    return Ok(());
+                }
+                Event::Settings | Event::WindowUpdate { .. } => {}
+                _ => panic!("unexpected HTTP/2 event"),
+            }
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let role = match std::env::args().nth(1).as_deref() {
+        Some("client") => Role::Client,
+        Some("server") => Role::Server,
+        _ => return Err("expected client or server argument".into()),
+    };
+    run(io::stdin().lock(), io::stdout().lock(), role)
+}

@@ -1,0 +1,270 @@
+#![dialect(Rust)]
+
+//! Sequential encoding streams a single MCU at a time. Progressive encoding
+//! retains coefficients once, then traverses them in scan order to optimise
+//! the entropy tables and emit the luminance and chrominance scans.
+
+mod samples;
+
+use super::block::{Block, NATURAL_ORDER, ZERO, Zigzag};
+use super::huffman::{EncodeTable, Spec, STANDARD_AC, STANDARD_DC, categorize, categorize_ac};
+use super::marker::{APP0, DHT, DQT, EOI, JFIF, SOF0, SOF2, SOI, SOS};
+use crate::{Error, Limits, Options, Pixels, Result};
+use samples::Layout;
+
+struct Writer {
+    file: Vec<u8>,
+    max: usize,
+    bits: u32,
+    count: u32,
+}
+
+impl Writer {
+    fn room(&mut self, n: usize) -> Result<()> {
+        if n > self.max - self.file.len() {
+            return Err(Error::Limit("output bytes"))
+        }
+        if self.file.capacity() - self.file.len() < n {
+            self.file.try_reserve(n).map_err(|_| Error::Allocation)?;
+        }
+        Ok(())
+    }
+
+    fn marker(&mut self, tag: u8, parts: &[&[u8]]) -> Result<()> {
+        let length = parts.iter().map(|s| s.len()).sum::<usize>() + 2;
+        self.room(length + 2)?;
+        self.file.extend_from_slice(&[0xff, tag]);
+        self.file.extend_from_slice(&(length as u16).to_be_bytes());
+        for bytes in parts {
+            self.file.extend_from_slice(bytes)
+        }
+        Ok(())
+    }
+
+    fn tables(&mut self, specs: &[Spec; 4]) -> Result<[EncodeTable; 4]> {
+        for (spec, id) in specs.iter().zip([0, 0x10, 1, 0x11]) {
+            self.marker(DHT, &[&[id], &spec.counts, &spec.symbols[..spec.len()]])?;
+        }
+        Ok(std::array::from_fn(|i| EncodeTable::new(&specs[i])))
+    }
+
+    #[inline]
+    fn put(&mut self, value: u32, n: u32) -> Result<()> {
+        self.bits = (self.bits << n) | value;
+        self.count += n;
+        while self.count >= 8 {
+            self.count -= 8;
+            let byte = (self.bits >> self.count) as u8;
+            self.room(1 + usize::from(byte == 255))?;
+            self.file.push(byte);
+            if byte == 255 {
+                self.file.push(0)
+            }
+        }
+        Ok(())
+    }
+
+    fn align(&mut self) -> Result<()> {
+        if self.count != 0 {
+            let n = 8 - self.count;
+            self.put((1 << n) - 1, n)?;
+        }
+        Ok(())
+    }
+}
+
+trait Sink {
+    fn symbol(&mut self, table: usize, symbol: usize, extra: u32, length: u32) -> Result<()>;
+}
+
+struct Frequencies([[u64; 256]; 4]);
+
+impl Sink for Frequencies {
+    fn symbol(&mut self, table: usize, symbol: usize, _: u32, _: u32) -> Result<()> {
+        self.0[table][symbol] += 1;
+        Ok(())
+    }
+}
+
+struct Codes<'a> {
+    writer: &'a mut Writer,
+    tables: [EncodeTable; 4],
+}
+
+impl Sink for Codes<'_> {
+    #[inline]
+    fn symbol(&mut self, table: usize, symbol: usize, extra: u32, length: u32) -> Result<()> {
+        let (prefix, n) = self.tables[table].code(symbol);
+        if n == 0 {
+            return Err(Error::Invalid("JPEG entropy symbol"))
+        }
+        self.writer.put(prefix, n)?;
+        self.writer.put(extra, length)
+    }
+}
+
+fn dc(out: &mut impl Sink, component: usize, prev: &mut [i16; 3], block: &Block) -> Result<()> {
+    let diff = i32::from(block.dc()) - i32::from(prev[component]);
+    prev[component] = block.dc();
+    let (n, bits) = categorize(diff);
+    out.symbol(2 * usize::from(component != 0), n as usize, bits, n)
+}
+
+fn ac(out: &mut impl Sink, component: usize, block: &Block) -> Result<()> {
+    let table = if component == 0 { 1 } else { 3 };
+    let mut run = 0;
+    for k in 1..64 {
+        let value = block.at(k);
+        if value == 0 {
+            run += 1;
+            continue
+        }
+        while run >= 16 {
+            out.symbol(table, 0xf0, 0, 0)?;
+            run -= 16;
+        }
+        let (n, bits) = categorize_ac(value);
+        out.symbol(table, run * 16 + n as usize, bits, n)?;
+        run = 0;
+    }
+    if run > 0 {
+        out.symbol(table, 0, 0, 0)?;
+    }
+    Ok(())
+}
+
+fn dc_scan(out: &mut impl Sink, blocks: &[Block], layout: Layout) -> Result<()> {
+    let mut prev = [0; 3];
+    let n = layout.luma();
+    for mcu in blocks.chunks_exact(n + 2) {
+        for (slot, block) in mcu.iter().enumerate() {
+            dc(out, (slot + 1).saturating_sub(n), &mut prev, block)?;
+        }
+    }
+    Ok(())
+}
+
+fn ac_scan(out: &mut impl Sink, blocks: &[Block], layout: Layout, component: usize) -> Result<()> {
+    let (cols, rows) = layout.plane(component);
+    for y in 0..rows {
+        for x in 0..cols {
+            ac(out, component, &blocks[layout.index(x, y, component)])?;
+        }
+    }
+    Ok(())
+}
+
+fn progressive(
+    writer: &mut Writer,
+    layout: Layout,
+    frame: &Pixels,
+    quant: &[[u8; 64]; 2],
+    limits: &Limits,
+) -> Result<()> {
+    let count = layout.cols * layout.rows * (layout.luma() + 2);
+    let size = count
+        .checked_mul(std::mem::size_of::<Block>())
+        .and_then(|n| n.checked_add(32768))
+        .ok_or(Error::Limit("JPEG coefficients"))?;
+    limits.check_scratch(size)?;
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Allocation)?;
+    samples::visit(frame, layout, quant, |mcu| {
+        blocks.extend_from_slice(mcu);
+        Ok(())
+    })?;
+    let mut freq = Frequencies([[0; 256]; 4]);
+    dc_scan(&mut freq, &blocks, layout)?;
+    for c in 0..3 {
+        ac_scan(&mut freq, &blocks, layout, c)?;
+    }
+    let specs = std::array::from_fn(|i| Spec::optimal(&freq.0[i]));
+    let tables = writer.tables(&specs)?;
+    let mut codes = Codes { writer, tables };
+    codes
+        .writer
+        .marker(SOS, &[&[3, 1, 0, 2, 0x10, 3, 0x10, 0, 0, 0]])?;
+    dc_scan(&mut codes, &blocks, layout)?;
+    codes.writer.align()?;
+    for c in 0..3 {
+        codes
+            .writer
+            .marker(SOS, &[&[1, c as u8 + 1, u8::from(c != 0), 1, 63, 0]])?;
+        ac_scan(&mut codes, &blocks, layout, c)?;
+        codes.writer.align()?;
+    }
+    Ok(())
+}
+
+fn sequential(
+    writer: &mut Writer,
+    layout: Layout,
+    frame: &Pixels,
+    quant: &[[u8; 64]; 2],
+) -> Result<()> {
+    let tables = writer.tables(&[
+        STANDARD_DC[0],
+        STANDARD_AC[0],
+        STANDARD_DC[1],
+        STANDARD_AC[1],
+    ])?;
+    writer.marker(SOS, &[&[3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]])?;
+    let mut codes = Codes { writer, tables };
+    let mut prev = [0; 3];
+    samples::visit(frame, layout, quant, |blocks| {
+        for (k, block) in blocks.iter().enumerate() {
+            let c = (k + 1).saturating_sub(layout.luma());
+            dc(&mut codes, c, &mut prev, block)?;
+            ac(&mut codes, c, block)?;
+        }
+        Ok(())
+    })?;
+    writer.align()
+}
+
+/// Encode opaque RGB, ignoring the input alpha channel. Callers wanting a
+/// matte should composite the pixels onto their desired background first.
+pub fn encode(pixels: &Pixels, options: &Options, limits: &Limits) -> Result<Vec<u8>> {
+    if !(1..=100).contains(&options.quality) {
+        return Err(Error::BadOptions("JPEG quality must be 1 to 100"))
+    }
+    let (width, height) = (pixels.width(), pixels.height());
+    limits.rgba_len(width, height)?;
+    super::header::check_size(width, height)?;
+    limits.check_scratch(8192)?;
+    limits.check_output(2)?;
+    let layout = Layout::new(pixels, options.subsampling);
+    let quant = samples::quantization(options.quality);
+    let mut writer = Writer {
+        file: vec![255,SOI],
+        max: limits.max_output_bytes,
+        count: 0,
+        bits: 0,
+    };
+    writer.marker(APP0, &[&JFIF, &[1, 1, 0, 0, 1, 0, 1, 0, 0]])?;
+    for i in 0..2 {
+        let zigzag = NATURAL_ORDER.map(|k| quant[i][k as usize]);
+        writer.marker(DQT, &[&[i as u8], &zigzag])?;
+    }
+    let tag = if options.progressive { SOF2 } else { SOF0 };
+    let hv = (layout.h * 16 + layout.v) as u8;
+    writer.marker(
+        tag,
+        &[
+            &[8],
+            &(height as u16).to_be_bytes(),
+            &(width as u16).to_be_bytes(),
+            &[3, 1, hv, 0, 2, 0x11, 1, 3, 0x11, 1],
+        ],
+    )?;
+    if options.progressive {
+        progressive(&mut writer, layout, pixels, &quant, limits)?
+    } else {
+        sequential(&mut writer, layout, pixels, &quant)?
+    }
+    writer.room(2)?;
+    writer.file.extend_from_slice(&[255, EOI]);
+    Ok(writer.file)
+}

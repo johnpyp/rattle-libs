@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+//! Function.bind reads the target length and then its name. Keep the
+//! arguments with the pending read so a getter may suspend or throw without
+//! evaluating either property twice.
+
+use super::{Vm, properties::Access};
+use crate::error::{Diagnostic, Result};
+use crate::object::{Bound, Callable, Descriptor, Kind};
+use crate::snapshot::Check;
+use crate::task::{Action, Frame};
+use crate::value::{Value, bits};
+use rattle_serde::Serde;
+use std::mem::size_of;
+
+#[derive(Clone, Debug, Serde)]
+enum Property {
+    Length,
+    #[serde(with = bits)]
+    Name(f64),
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Bind {
+    bound: Bound,
+    property: Property,
+}
+
+impl Bind {
+    pub(super) fn start(
+        vm: &mut Vm,
+        callee: Value,
+        receiver: Value,
+        args: Vec<Value>,
+    ) -> Result<Value> {
+        let state = Self {
+            bound: Bound {
+                callee,
+                receiver,
+                args,
+            },
+            property: Property::Length,
+        };
+        vm.check_space(state.bytes())?;
+        state.read(vm)
+    }
+
+    fn read(self, vm: &mut Vm) -> Result<Value> {
+        let key = match self.property {
+            Property::Length => "length",
+            Property::Name(_) => "name",
+        };
+        let target = &self.bound.callee;
+        match vm.access(target, target, key)? {
+            Access::Data(value) => self.resume(vm, value),
+            Access::Getter(call) => vm.defer(Action::Call(call), vec![Frame::Bind(self)]),
+        }
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match self.property {
+            Property::Length => {
+                let length = match value {
+                    Value::Number(n) if n > 0.0 => (n.trunc() - self.bound.args.len() as f64).max(
+                        0.0,
+                    ),
+                    _ => 0.0,
+                };
+                self.property = Property::Name(length);
+                self.read(vm)
+            }
+            Property::Name(length) => {
+                let name = match value {
+                    Value::String(name) => name,
+                    _ => String::new(),
+                };
+                vm.check_string_length(name.len().saturating_add("bound ".len()))?;
+                vm.reserve(self.bytes())?;
+                let prototype = vm.class_prototype("Function")?;
+                let function = vm.allocate(
+                    "Function",
+                    prototype,
+                    Kind::Function(Callable::Bound(self.bound)),
+                )?;
+                vm.define(
+                    &function,
+                    "length",
+                    Descriptor {
+                        value: Value::Number(length),
+                        configurable: true,
+                        ..Descriptor::default()
+                    },
+                )?;
+                vm.define(
+                    &function,
+                    "name",
+                    Descriptor {
+                        value: Value::String(format!("bound {name}")),
+                        configurable: true,
+                        ..Descriptor::default()
+                    },
+                )?;
+                Ok(function)
+            }
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bound.receiver.bytes()
+            + self.bound.args.len() * size_of::<Value>()
+            + self.bound.args.iter().map(Value::bytes).sum::<usize>()
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> std::result::Result<(), Diagnostic> {
+        check.object(&self.bound.callee)?;
+        check.value(&self.bound.receiver)?;
+        check.values(&self.bound.args)?;
+        if let Property::Name(n) = self.property
+            && !(n >= 0.0 && n == n.trunc())
+        {
+            return Err(Diagnostic::snapshot("Invalid bound function length."));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn binding_resumes_each_metadata_read_once_with_receiver_and_arguments_intact() {
+    use crate::{Runtime, Step};
+    use rattle_json::json;
+
+    let runtime = Runtime::new().sync("read");
+    let mut run = runtime
+        .start(
+            "
+        function join(a, b) { return [this.key, a, b]; }
+        Object.defineProperty(join, 'length', { get() { return read('length'); } });
+        Object.defineProperty(join, 'name', { get() { return read('name'); } });
+        const bound = join.bind({key: 'base'}, 'first');
+        return [bound.name, bound.length, bound('last'), delete bound.name, delete bound.length];
+    ",
+        )
+        .unwrap();
+    for (key, reply) in [("length", json!(4)), ("name", json!("page.join"))] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(call.args, vec![json!(key)]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, reply).unwrap();
+    }
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([
+        "bound page.join", 3, ["base", "first", "last"], true, true
+    ])));
+}
+
+#[test]
+fn only_numbers_contribute_to_bound_arity_and_throwing_length_stops_before_name() {
+    use crate::{Runtime, Step};
+    use rattle_json::json;
+
+    let mut run = Runtime::new()
+        .start(
+            "
+        const values = [NaN, -1, 1.9, 3.2, '5', Infinity].map((length) => {
+            const f = Object.defineProperty(function(){}, 'length', { value: length });
+            const size = f.bind(null, 1).length;
+            return size === Infinity ? 'infinite' : size;
+        });
+        function fail() {}
+        Object.defineProperty(fail, 'length', { get() { throw 'length'; } });
+        Object.defineProperty(fail, 'name', { get() { throw 'name'; } });
+        try { fail.bind(null); } catch (error) { values.push(error); }
+        return values;
+    ",
+        )
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([
+        0, 0, 0, 2, 0, "infinite", "length"
+    ])));
+}

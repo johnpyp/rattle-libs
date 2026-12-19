@@ -1,0 +1,209 @@
+#![dialect(Rust)]
+
+use super::edit::{Command, Site, sites, snap};
+use rune_edit::{TextEdit, prev_backspace};
+
+const MAX_SCAN: usize = 64 * 1024;
+
+fn bracket(ch: u8) -> Option<(u8, bool)> {
+    Some(match ch {
+        b'(' => (b')', true),
+        b'[' => (b']', true),
+        b'{' => (b'}', true),
+        b')' => (b'(', false),
+        b']' => (b'[', false),
+        b'}' => (b'{', false),
+        _ => return None,
+    })
+}
+
+fn escaped(bytes: &[u8], at: usize) -> bool {
+    bytes[..at]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+fn skip_literal(bytes: &[u8], at: usize, forward: bool) -> Option<usize> {
+    // Skip a complete short character literal, but don't confuse a Rust
+    // lifetime such as 'a with the start of quoted text.
+    let open = if forward {
+        at
+    } else if at >= 3 && bytes[at - 2] == b'\\' && bytes[at - 3] == b'\'' {
+        at - 3
+    } else {
+        at.checked_sub(2)?
+    };
+    if bytes[open] != b'\'' || escaped(bytes, open) {
+        return None;
+    }
+    let length = match bytes.get(open + 1)? {
+        b'\\' => 3,
+        b'\n' | b'\'' => return None,
+        _ => 2,
+    };
+    let close = open + length;
+    if bytes.get(close) != Some(&b'\'') {
+        return None;
+    }
+    if forward {
+        Some(close)
+    } else if close == at {
+        Some(open)
+    } else {
+        None
+    }
+}
+
+/// A bounded lexical match. Prefer the bracket under the caret, then the
+/// preceding byte. An unrelated unmatched opener cannot block its neighbor.
+pub fn find_matching_bracket(text: &str, caret: usize) -> Option<(usize, usize)> {
+    let caret = snap(text, caret.min(text.len()));
+    let bytes = text.as_bytes();
+    for position in [Some(caret), caret.checked_sub(1)].into_iter().flatten() {
+        let Some(&start) = bytes.get(position) else {
+            continue;
+        };
+        let Some((mate, forward)) = bracket(start) else {
+            continue;
+        };
+        let mut i = position;
+        let mut depth = 1;
+        let mut quote = None;
+        while i.abs_diff(position) < MAX_SCAN {
+            if forward {
+                if i + 1 >= bytes.len() || i + 1 - position >= MAX_SCAN {
+                    break;
+                }
+                i += 1;
+            } else {
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q && !escaped(bytes, i) {
+                    quote = None;
+                }
+            } else if matches!(b,b'"'|b'\x60') && !escaped(bytes, i) {
+                quote = Some(b);
+            } else if b == b'\'' && !escaped(bytes, i) {
+                if let Some(next) = skip_literal(bytes, i, forward) {
+                    i = next;
+                }
+            } else if b == start {
+                depth += 1;
+            } else if b == mate {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((position.min(i), position.max(i)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pair(ch: char) -> Option<char> {
+    match ch {
+        '\'' | '"' | '\x60' => Some(ch),
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    }
+}
+
+fn auto_pair(ch: char, prev: Option<char>, next: Option<char>) -> bool {
+    if pair(ch) == Some(ch) {
+        let word = |c: char| c == '_' || c.is_alphanumeric();
+        !prev.is_some_and(|c| c == ch || word(c)) && !next.is_some_and(word)
+    } else {
+        next.is_none_or(|c| c.is_whitespace() || matches!(c,')'|']'|'}'|','|';'|':'))
+    }
+}
+
+pub(super) fn type_pair(edit: &mut TextEdit, ch: char) -> bool {
+    let closer = pair(ch);
+    if closer.is_none() && !matches!(ch,')'|']'|'}') {
+        return false;
+    }
+    let text = edit.text();
+    let mut command = Command::default();
+    let mut special = false;
+    let mut wrapped = false;
+    for site in sites(edit) {
+        let next = text[site.end..].chars().next();
+        if let Some(close) = closer
+            && site.start < site.end
+        {
+            let inside = &text[site.range()];
+            command.replace(site, format!("{ch}{inside}{close}"), 1, 1 + inside.len());
+            wrapped = true;
+            special = true;
+        } else if site.start == site.end
+            && (closer.is_none() || closer == Some(ch))
+            && next == Some(ch)
+        {
+            command.replace(site, String::new(), 1, 1);
+            special = true;
+        } else if let Some(close) = closer
+            && auto_pair(ch, text[..site.start].chars().next_back(), next)
+        {
+            command.replace(site, format!("{ch}{close}"), 1, 1);
+            special = true;
+        } else {
+            command.replace(site, ch.to_string(), 1, 1);
+        }
+    }
+    // If a pair would not fit, ordinary typing may still insert an opener.
+    // A failed wrap must never erase the user's selection.
+    special && (command.apply(edit) || wrapped)
+}
+
+pub(super) fn backspace(edit: &mut TextEdit) -> bool {
+    let text = edit.text();
+    let mut deletes = sites(edit);
+    let mut any = false;
+    for site in &mut deletes {
+        if site.start != site.end || site.start == 0 {
+            continue;
+        }
+        let prev = text[..site.start].chars().next_back();
+        let next = text[site.end..].chars().next();
+        if next.is_some() && prev.and_then(pair) == next {
+            site.start -= 1;
+            site.end += 1;
+            any = true;
+        } else {
+            site.start = prev_backspace(text, site.start);
+        }
+    }
+    if !any {
+        return false;
+    }
+    deletes.sort_unstable_by_key(|d| d.start);
+    let mut merged: Vec<Site> = Vec::new();
+    for site in deletes {
+        if let Some(previous) = merged.last_mut()
+            && site.start <= previous.end
+        {
+            previous.merge(site);
+        } else {
+            merged.push(site);
+        }
+    }
+    let mut command = Command::default();
+    for site in merged {
+        command.replace(site, String::new(), 0, 0);
+    }
+    command.apply(edit)
+}
+
+#[cfg(test)]
+mod tests;

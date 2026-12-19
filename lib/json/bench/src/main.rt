@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+//! Wall clock cost per event on two synthetic feeds. Each stage runs
+//! separately and then with the actual output of its predecessor.
+
+use rattle_http1::sse::{self, Decoder};
+use rattle_json::{Deserialize, Json, Optional, from_value, parse_input, to_string};
+use std::hint::black_box;
+use std::time::Instant;
+
+const TOKENS: [&str; 8] = [
+    " the",
+    "json",
+    "🌙",
+    " café",
+    "\n",
+    "=\"hello\";",
+    " path\\",
+    " 東京",
+];
+const FRAME_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Header {
+    #[serde(rename = "type")]
+    kind: Optional<String>,
+}
+
+#[derive(Deserialize)]
+struct Text {
+    #[serde(rename = "type")]
+    kind: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct Block {
+    index: u64,
+    delta: Text,
+}
+
+#[derive(Deserialize)]
+struct Output {
+    output_index: u64,
+    item_id: String,
+    delta: String,
+}
+
+// Read a routing tag, then a typed projection of the same document. Keep
+// the envelope intact for consumers that also need the unrecognized fields.
+fn project(doc: &Json) -> String {
+    let header: Header = from_value(doc).unwrap();
+    match header.kind.as_ref().unwrap().as_str() {
+        "content_block_delta" => {
+            let block: Block = black_box(from_value(doc).unwrap());
+            block.delta.text
+        }
+        "response.output_text.delta" => {
+            let output: Output = black_box(from_value(doc).unwrap());
+            output.delta
+        }
+        _ => unreachable!(),
+    }
+}
+
+struct Feed {
+    wire: Vec<u8>,
+    payloads: Vec<String>,
+    bytes: usize,
+}
+
+impl Feed {
+    fn new(count: usize, pieces: &[&str]) -> Self {
+        let mut wire = Vec::new();
+        let mut payloads = Vec::new();
+        let mut bytes = 0;
+        for i in 0..count {
+            let text = pieces[i % pieces.len()];
+            bytes += text.len();
+            let delta = to_string(&text).unwrap();
+            let (name, data) = if i < count / 2 {
+                let name = "content_block_delta";
+                let payload = format!(
+                    r#"{{"type":"{name}","index":0,"delta":{{"type":"text_delta","text":{delta}}}}}"#
+                );
+                (name, payload)
+            } else {
+                let name = "response.output_text.delta";
+                let payload = format!(
+                    r#"{{"type":"{name}","sequence_number":{i},"item_id":"msg_01a243568798","output_index":0,"content_index":0,"delta":{delta},"logprobs":[]}}"#
+                );
+                (name, payload)
+            };
+            if i % 64 == 0 {
+                wire.extend_from_slice(b": heartbeat\n\n");
+            }
+            wire.extend_from_slice(sse::encode(name, &data, None).unwrap().as_bytes());
+            payloads.push(data);
+        }
+        Self {
+            wire,
+            payloads,
+            bytes,
+        }
+    }
+
+    fn framed(&self, chunk: usize, mut read: impl FnMut(&str) -> usize) -> usize {
+        let mut decoder = Decoder::new(FRAME_LIMIT);
+        let mut sum = 0;
+        for mut part in self.wire.chunks(chunk) {
+            while let Some(frame) = decoder.next(&mut part).unwrap() {
+                sum += read(black_box(frame.data.trim()));
+            }
+        }
+        sum
+    }
+}
+
+fn measure(label: &str, feed: &Feed, loops: usize, mut job: impl FnMut() -> usize) {
+    let expected = black_box(job());
+    let mut times = [0u128; 7];
+    for elapsed in &mut times {
+        let mut sum = 0;
+        let start = Instant::now();
+        for _ in 0..loops {
+            sum += black_box(job());
+        }
+        *elapsed = start.elapsed().as_nanos();
+        assert_eq!(sum, expected * loops);
+    }
+    times.sort_unstable();
+    let ns = times[3] as f64 / (loops * feed.payloads.len()) as f64;
+    println!("{label:22} {ns:10.2} ns/event");
+}
+
+fn main() {
+    let feed = Feed::new(256, &TOKENS);
+    let prose = "Track the moon over 東京 and record its angle above the horizon. ".repeat(96);
+    let code = "  {\"label\":\"🌙\",\"path\":\"skies/東京\",\"visible\":true},\n".repeat(96);
+    let large = Feed::new(32, &[&prose, &code]);
+    let trees: Vec<_> = feed
+        .payloads
+        .iter()
+        .map(|s| parse_input(s).unwrap())
+        .collect();
+    println!("{} events, {} wire bytes", feed.payloads.len(), feed.wire.len());
+    measure("framing", &feed, 128, || feed.framed(512, str::len));
+    measure("parse", &feed, 96, || {
+        let mut count = 0;
+        for raw in &feed.payloads {
+            black_box(parse_input(black_box(raw)).unwrap());
+            count += 1;
+        }
+        count
+    });
+    measure("projection", &feed, 128, || {
+        trees.iter().map(|doc| project(black_box(doc)).len()).sum()
+    });
+    let pipeline = |feed: &Feed, chunk| feed.framed(
+        chunk,
+        |s| project(&parse_input(s).unwrap()).len(),
+    );
+    assert_eq!(pipeline(&feed, 512), feed.bytes);
+    assert_eq!(pipeline(&large, 4096), large.bytes);
+    measure("pipeline-512", &feed, 96, || pipeline(&feed, 512));
+    measure("pipeline-16", &feed, 64, || pipeline(&feed, 16));
+    measure("pipeline-1", &feed, 24, || pipeline(&feed, 1));
+    println!("{} events, {} wire bytes", large.payloads.len(), large.wire.len());
+    measure("large-4096", &large, 16, || pipeline(&large, 4096));
+}
+
+#[test]
+fn projections_recover_the_same_text_across_framing_boundaries() {
+    let feed = Feed::new(128, &TOKENS);
+    for chunk in [1, 15, 16, 17, 32, 96, 512, feed.wire.len()] {
+        let mut input = feed.payloads.iter().enumerate();
+        let bytes = feed.framed(chunk, |s| {
+            let (index, payload) = input.next().unwrap();
+            assert_eq!(s, payload);
+            let text = project(&parse_input(s).unwrap());
+            assert_eq!(text, TOKENS[index % TOKENS.len()]);
+            text.len()
+        });
+        assert_eq!(bytes, feed.bytes);
+        assert!(input.next().is_none());
+    }
+}

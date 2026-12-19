@@ -1,0 +1,312 @@
+#![dialect(Rust)]
+
+//! Clone one object graph in depth-first order. Register each destination
+//! before visiting its children. A getter can inspect the source, mutate
+//! later fields or suspend the execution without replaying prior reads.
+
+use super::{Continuation, Data, buffer, collections, describe, regexp};
+use super::validate::{Check, Checked, require};
+use crate::error::{Fault, Result};
+use crate::object::{Descriptor, Kind};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+use std::collections::BTreeMap;
+use std::mem::size_of;
+
+#[derive(Clone, Debug, Serde)]
+enum Entry {
+    Property(String),
+    Hidden(String),
+    MapKey(Value),
+    MapValue(Value),
+    Element(Value),
+}
+
+#[derive(Clone, Debug, Serde)]
+struct Frame {
+    source: Value,
+    target: Value,
+    entries: Vec<Entry>,
+    key: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serde)]
+struct Field {
+    name: String,
+    hidden: bool,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Graph {
+    root: Value,
+    copies: Copies,
+    stack: Vec<Frame>,
+    pending: Option<Field>,
+}
+
+pub(super) fn call(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let Some(source) = args.first() else {
+        return Err(Fault::type_error("structuredClone requires 1 argument"));
+    };
+    let mut graph = Graph {
+        root: Value::Undefined,
+        copies: Copies(BTreeMap::new()),
+        stack: Vec::new(),
+        pending: None,
+    };
+    graph.root = graph.copy(vm, source)?;
+    graph.advance(vm)
+}
+
+fn rejected(vm: &Vm, source: &Value) -> Fault {
+    Fault::type_error(format!("DataCloneError: {} could not be cloned.", describe(vm, source)))
+}
+
+fn fields(vm: &mut Vm, source: &Value) -> Result<Vec<Entry>> {
+    let names = vm.keys(source)?;
+    vm.reserve(names.iter().map(|key| size_of::<Entry>() + key.len()).sum())?;
+    Ok(names.into_iter().map(Entry::Property).collect())
+}
+
+// Map and Set take a snapshot of their entries before recursively cloning
+// them. A getter on a key may mutate the original collection.
+fn entries(vm: &mut Vm, source: &Value, map: bool) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    let mut at = 0;
+    while let Some((key, value)) = collections::table(vm, source)?.pair(&mut at) {
+        vm.charge(1)?;
+        vm.reserve(size_of::<Entry>() + key.bytes())?;
+        if map {
+            vm.reserve(size_of::<Entry>() + value.bytes())?;
+            entries.push(Entry::MapKey(key));
+            entries.push(Entry::MapValue(value));
+        } else {
+            entries.push(Entry::Element(key));
+        }
+    }
+    Ok(entries)
+}
+
+impl Graph {
+    fn copy(&mut self, vm: &mut Vm, source: &Value) -> Result<Value> {
+        vm.charge(1)?;
+        let id = match source {
+            Value::Symbol(_) | Value::Hole => return Err(rejected(vm, source)),
+            Value::Object(id) => *id,
+            primitive => return Ok(primitive.clone()),
+        };
+        if let Some(copy) = self.copies.0.get(&id) {
+            return Ok(copy.clone());
+        }
+        vm.reserve(96)?;
+        let object = vm.record(source)?;
+        let class = object.class.as_str();
+        let (target, mut todo) = match &object.kind {
+            Kind::Builtin(Data::Buffer(buffer::Data::Storage(_) | buffer::Data::View(_))) => {
+                return buffer::copy(vm, source, &mut self.copies.0);
+            }
+            Kind::Builtin(Data::Date(date)) => (
+                vm.builtin("Date", Data::Date(date.clone()))?,
+                vec![],
+            ),
+            Kind::Builtin(Data::RegExp(_)) => {
+                let copy = regexp::call(vm, "RegExp", Value::Undefined, &[source.clone()], true)?;
+                (copy, vec![])
+            }
+            Kind::Builtin(Data::Collection(_)) if matches!(class, "Map" | "Set") => {
+                let name = if class == "Map" { "Map" } else { "Set" };
+                (
+                    collections::new(vm, name)?,
+                    entries(vm, source, name == "Map")?,
+                )
+            }
+            Kind::Exception(_) | Kind::Ordinary
+                if class.ends_with("Error") && vm.state.prototypes.contains_key(class) => {
+                let class = class.to_owned();
+                let target = vm.error_value(&class, String::new())?;
+                let mut fields = vec![Entry::Hidden("message".into())];
+                if vm.has_own(source, "cause")? {
+                    fields.push(Entry::Hidden("cause".into()));
+                }
+                (target, fields)
+            }
+            Kind::Array(array) => {
+                let len = array.length;
+                (vm.holes(len)?, fields(vm, source)?)
+            }
+            Kind::Ordinary | Kind::Builtin(Data::Buffer(buffer::Data::Decoder(_))) => {
+                (vm.object(vec![])?, fields(vm, source)?)
+            }
+            _ => return Err(rejected(vm, source)),
+        };
+        self.copies.0.insert(id, target.clone());
+        if !todo.is_empty() {
+            if self.stack.len() >= vm.limits().max_value_depth {
+                return Err(Fault::range("Value exceeds the maximum depth for structuredClone."));
+            }
+            todo.reverse();
+            self.stack.push(Frame {
+                source: source.clone(),
+                target: target.clone(),
+                entries: todo,
+                key: None,
+            });
+        }
+        Ok(target)
+    }
+
+    fn write(&mut self, vm: &mut Vm, target: &Value, field: Field, value: Value) -> Result<()> {
+        let copy = if field.hidden && field.name == "message" {
+            Value::String(vm.string(&value)?)
+        } else {
+            self.copy(vm, &value)?
+        };
+        let desc = if field.hidden {
+            Descriptor::hidden(copy)
+        } else {
+            Descriptor::data(copy)
+        };
+        vm.define(target, &field.name, desc)
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        while let Some(frame) = self.stack.last_mut() {
+            vm.charge(1)?;
+            let Some(entry) = frame.entries.pop() else {
+                self.stack.pop();
+                continue;
+            };
+            let target = frame.target.clone();
+            let field = match entry {
+                Entry::Property(name) => Field {
+                    name,
+                    hidden: false,
+                },
+                Entry::Hidden(name) => Field { name, hidden: true },
+                Entry::MapKey(key) => {
+                    let parent = self.stack.len() - 1;
+                    let key = self.copy(vm, &key)?;
+                    self.stack[parent].key = Some(key);
+                    continue;
+                }
+                Entry::MapValue(value) => {
+                    let key = frame
+                        .key
+                        .take()
+                        .ok_or_else(|| Fault::type_error("Missing map key."))?;
+                    let copy = self.copy(vm, &value)?;
+                    collections::insert(vm, &target, key, copy)?;
+                    continue;
+                }
+                Entry::Element(key) => {
+                    let key = self.copy(vm, &key)?;
+                    collections::insert(vm, &target, key, Value::Undefined)?;
+                    continue;
+                }
+            };
+            let source = frame.source.clone();
+            let Some(desc) = vm.descriptor(&source, &field.name)? else {
+                continue;
+            };
+            if !field.hidden && !desc.enumerable {
+                continue;
+            }
+            if desc.accessor() {
+                let name = field.name.clone();
+                self.pending = Some(field);
+                return vm.get_async(&source, &name, Continuation::Clone(self));
+            }
+            self.write(vm, &target, field, desc.value)?;
+        }
+        Ok(self.root)
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        let (Some(frame), Some(field)) = (self.stack.last(), self.pending.take()) else {
+            return Err(Fault::type_error("Missing clone destination."));
+        };
+        self.write(vm, &frame.target.clone(), field, value)?;
+        self.advance(vm)
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.root)?;
+        let limit = check.limits();
+        require(
+            self.stack.len() <= limit.max_value_depth
+                && !self.stack.is_empty()
+                && self.copies.0.len() <= limit.max_objects
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|field| field.name.len() <= limit.max_string_bytes),
+            "clone traversal",
+        )?;
+        for (&id, copy) in &self.copies.0 {
+            check.object(&Value::Object(id))?;
+            check.object(copy)?;
+            require(*copy != Value::Object(id), "clone destination")?;
+        }
+        for frame in &self.stack {
+            let Value::Object(id) = frame.source else {
+                return require(false, "clone source");
+            };
+            require(self.copies.0.get(&id) == Some(&frame.target), "clone frame")?;
+            if let Some(key) = &frame.key {
+                check.value(key)?;
+            }
+            for entry in &frame.entries {
+                match entry {
+                    Entry::Property(name) | Entry::Hidden(name) => {
+                        require(name.len() <= limit.max_string_bytes, "clone field")?;
+                    }
+                    Entry::MapKey(value) | Entry::MapValue(value) | Entry::Element(value) =>
+                        check.value(value)?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Integer object IDs are not document keys. Preserve them as numbers in
+// checkpoints and reject duplicate mappings during restore.
+#[derive(Clone, Debug)]
+struct Copies(BTreeMap<usize, Value>);
+
+mod references {
+    use super::*;
+    use rattle_serde::{Deserialize, Deserializer, Error, Result, Serialize, Serializer};
+
+    #[derive(Serde)]
+    struct Link {
+        id: usize,
+        copy: Value,
+    }
+
+    impl Serialize for Copies {
+        fn serialize<S: Serializer>(&self, out: S) -> Result<S::Output> {
+            self.0
+                .iter()
+                .map(|(&id, copy)| Link {
+                    id,
+                    copy: copy.clone(),
+                })
+                .collect::<Vec<_>>()
+                .serialize(out)
+        }
+    }
+
+    impl Deserialize for Copies {
+        fn deserialize<D: Deserializer>(doc: &D) -> Result<Self> {
+            let mut map = BTreeMap::new();
+            for Link { id, copy } in Vec::<Link>::deserialize(doc)? {
+                if map.insert(id, copy).is_some() {
+                    return Err(Error::custom("Duplicate clone destination."));
+                }
+            }
+            Ok(Self(map))
+        }
+    }
+}

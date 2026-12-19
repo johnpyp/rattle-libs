@@ -1,0 +1,299 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn flow_indicator(b: u8) -> bool {
+    matches!(b, b',' | b'[' | b']' | b'{' | b'}')
+}
+
+fn delimiter(next: Option<&u8>, flow: bool) -> bool {
+    match next {
+        None => true,
+        Some(&b) => b == b' ' || b == b'\t' || flow && flow_indicator(b),
+    }
+}
+
+fn fold(out: &mut String, empty: usize, escaped: bool) {
+    if !escaped && empty == 0 {
+        out.push(' ');
+    } else {
+        for _ in 0..empty {
+            out.push('\n');
+        }
+    }
+}
+
+fn escape(code: u8) -> Option<char> {
+    Some(match code {
+        b'0' => '\0',
+        b'a' => '\u{7}',
+        b'b' => '\u{8}',
+        b't' | b'\t' => '\t',
+        b'n' => '\n',
+        b'v' => '\u{b}',
+        b'f' => '\u{c}',
+        b'r' => '\r',
+        b'e' => '\u{1b}',
+        b' ' => ' ',
+        b'"' => '"',
+        b'/' => '/',
+        b'\\' => '\\',
+        b'N' => '\u{85}',
+        b'_' => '\u{a0}',
+        b'L' => '\u{2028}',
+        b'P' => '\u{2029}',
+        _ => return None,
+    })
+}
+
+impl<'a> Reader<'a> {
+    fn plain_part(&mut self, flow: bool) -> &'a str {
+        let rest = self.tail();
+        let raw = rest.as_bytes();
+        let mut end = 0;
+        for (i, &b) in raw.iter().enumerate() {
+            if b == b':' && delimiter(raw.get(i + 1), flow)
+                || b == b'#' && (i == 0 || matches!(raw[i - 1], b' ' | b'\t'))
+                || flow && flow_indicator(b)
+            {
+                break;
+            }
+            if !matches!(b, b' ' | b'\t') {
+                end = i + 1;
+            }
+        }
+        self.col += end;
+        &rest[..end]
+    }
+
+    pub(super) fn plain_first(&mut self, flow: bool) -> Result<String> {
+        let Some(b) = self.peek() else {
+            return Err(self.syntax("Expected a plain scalar."));
+        };
+        if matches!(
+            b,
+            b',' | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'#'
+                | b'&'
+                | b'*'
+                | b'!'
+                | b'|'
+                | b'>'
+                | b'%'
+                | b'@'
+                | b'`'
+        ) || matches!(b, b'-' | b'?' | b':') && delimiter(self.tail().as_bytes().get(1), flow)
+        {
+            return Err(self.syntax("Quote a string that starts with a YAML indicator."));
+        }
+        Ok(self.plain_part(flow).to_owned())
+    }
+
+    /// A comment ends an unquoted scalar. Blank continuation lines are
+    /// committed only after seeing the next non-empty piece.
+    pub(super) fn plain_rest(&mut self, min: usize, flow: bool, value: &mut String) -> Result<()> {
+        while self.tail().trim_start_matches([' ', '\t']).is_empty() {
+            let mut row = self.row + 1;
+            while row < self.lines.len() && self.lines[row].body().is_empty() {
+                row += 1;
+            }
+            let Some(line) = self.lines.get(row).copied() else {
+                break;
+            };
+            if line.indent < min || line.body().starts_with('#') || line.boundary() {
+                break;
+            }
+            let saved = (self.row, self.col);
+            self.row = row;
+            self.col = line.content;
+            let next = self.plain_part(flow);
+            if next.is_empty() {
+                (self.row, self.col) = saved;
+                break;
+            }
+            fold(value, row - saved.0 - 1, false);
+            value.push_str(next);
+        }
+        Ok(())
+    }
+
+    fn quoted_break(&mut self, min: usize, escaped: bool, out: &mut String) -> Result<()> {
+        self.next();
+        let mut empty = 0;
+        while !self.eof() && self.line().body().is_empty() {
+            empty += 1;
+            self.next();
+        }
+        if self.eof() || self.line().boundary() {
+            return Err(self.syntax("Close the quoted string before ending the document."));
+        }
+        if self.line().indent < min {
+            return Err(self.syntax("Indent the continuation of the quoted string."));
+        }
+        self.col = self.line().content;
+        fold(out, empty, escaped);
+        Ok(())
+    }
+
+    fn hex_escape(&mut self, width: usize) -> Result<char> {
+        let mut value = 0;
+        for _ in 0..width {
+            let digit = self
+                .peek()
+                .and_then(|b| (b as char).to_digit(16))
+                .ok_or_else(|| self.syntax("Expected hexadecimal digits in this escape."))?;
+            value = value * 16 + digit;
+            self.col += 1;
+        }
+        char::from_u32(value).ok_or_else(|| self.syntax("Expected a Unicode scalar value."))
+    }
+
+    pub(super) fn quoted(&mut self, min: usize, quote: u8) -> Result<Kind> {
+        let single = quote == b'\'';
+        self.col += 1;
+        let mut out = String::new();
+        loop {
+            let tail = self.tail();
+            let end = tail
+                .bytes()
+                .position(|b| b == quote || !single && b == b'\\')
+                .unwrap_or(tail.len());
+            self.col += end;
+            if end == tail.len() {
+                out.push_str(tail.trim_end_matches([' ', '\t']));
+                self.quoted_break(min, false, &mut out)?;
+                continue;
+            }
+            out.push_str(&tail[..end]);
+            if self.consume(quote) {
+                if single && self.consume(quote) {
+                    out.push('\'');
+                    continue;
+                }
+                break;
+            }
+            // Escape after a backslash. The spaces before an escaped line
+            // break carry data, even though normal breaks trim whitespace.
+            self.col += 1;
+            if let Some(code) = self.peek() {
+                if !code.is_ascii() {
+                    return Err(self.syntax("Unknown YAML escape."));
+                }
+                self.col += 1;
+                out.push(match code {
+                    b'x' => self.hex_escape(2)?,
+                    b'u' => self.hex_escape(4)?,
+                    b'U' => self.hex_escape(8)?,
+                    _ => escape(code).ok_or_else(|| self.syntax("Unknown YAML escape."))?,
+                });
+            } else {
+                self.quoted_break(min, true, &mut out)?;
+            }
+        }
+        Ok(Kind::Scalar(
+            if single {
+                Style::SingleQuoted
+            } else {
+                Style::DoubleQuoted
+            },
+            out,
+        ))
+    }
+
+    fn scalar_indent(&self, min: usize) -> Result<usize> {
+        let mut largest = 0;
+        for line in &self.lines[self.row..] {
+            if line.boundary() {
+                break;
+            }
+            if line.indent == line.text.len() {
+                largest = largest.max(line.indent);
+                continue;
+            }
+            if largest > line.indent {
+                return Err(self.syntax("A leading empty line exceeds the block's indentation."));
+            }
+            return Ok(min.max(line.indent));
+        }
+        Ok(min.max(largest))
+    }
+
+    pub(super) fn block_scalar(&mut self, min: usize) -> Result<Kind> {
+        let folded = self.peek() == Some(b'>');
+        self.col += 1;
+        let mut chomp = None;
+        let mut size = None;
+        while let Some(b) = self.peek() {
+            match b {
+                b'+' | b'-' if chomp.is_none() => chomp = Some(b),
+                b'1'..=b'9' if size.is_none() => size = Some((b - b'0') as usize),
+                _ => break,
+            }
+            self.col += 1;
+        }
+        if !(self.space() && self.comment_or_end() || self.tail().is_empty()) {
+            return Err(self.syntax(
+                "A block header accepts one indentation digit and one chomping indicator.",
+            ));
+        }
+        self.next();
+        let indent = if let Some(size) = size {
+            min.saturating_sub(1) + size
+        } else {
+            self.scalar_indent(min)?
+        };
+        let mut out = String::new();
+        let mut breaks = 0usize;
+        let mut previous_more = false;
+        let mut content = false;
+        while !self.eof() && !self.line().boundary() {
+            let line = self.line();
+            if line.indent < indent && line.indent < line.text.len() {
+                if line.text.as_bytes()[line.indent] == b'\t' {
+                    return Err(self.syntax("Use spaces to indent block scalar text."));
+                }
+                break;
+            }
+            let text = line.text.get(indent..).unwrap_or("");
+            if !text.is_empty() {
+                let more = text.starts_with([' ', '\t']);
+                if content && folded && !more && !previous_more {
+                    fold(&mut out, breaks.saturating_sub(1), false);
+                } else {
+                    for _ in 0..breaks {
+                        out.push('\n');
+                    }
+                }
+                out.push_str(text);
+                previous_more = more;
+                content = true;
+                breaks = 0;
+            }
+            if line.newline || line.indent == line.text.len() {
+                breaks += 1;
+            }
+            self.next();
+        }
+        let keep = match chomp {
+            Some(b'+') => breaks,
+            Some(b'-') => 0,
+            _ if content => breaks.min(1),
+            _ => 0,
+        };
+        for _ in 0..keep {
+            out.push('\n');
+        }
+        self.skip_lines();
+        Ok(Kind::Scalar(
+            if folded {
+                Style::Folded
+            } else {
+                Style::Literal
+            },
+            out,
+        ))
+    }
+}

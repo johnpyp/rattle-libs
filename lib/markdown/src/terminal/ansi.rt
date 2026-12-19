@@ -1,0 +1,241 @@
+#![dialect(Rust)]
+
+//! The Markdown renderer never treats input as terminal commands. This
+//! separate adapter is for callers that already have ANSI-colored output.
+
+use std::fmt::{self, Write};
+use super::{Color, Row, Style};
+use super::row::unsafe_char;
+
+pub(super) fn write_row(out: &mut impl Write, row: &Row, ansi: bool, links: bool) -> fmt::Result {
+    let mut style = Style::default();
+    let mut link = None;
+    for span in &row.spans {
+        if ansi {
+            let next = span.link.as_deref();
+            if links && next != link {
+                if link.is_some() {
+                    out.write_str("\x1b]8;;\x1b\\")?;
+                }
+                if let Some(url) = next {
+                    write!(out,"\x1b]8;;{url}\x1b\\")?;
+                }
+                link = next;
+            }
+            if span.style != style {
+                style = span.style;
+                sgr(out, style)?;
+            }
+        }
+        out.write_str(&span.text)?;
+    }
+    if link.is_some() {
+        out.write_str("\x1b]8;;\x1b\\")?;
+    }
+    if style != Style::default() {
+        out.write_str("\x1b[0m")?;
+    }
+    Ok(())
+}
+
+fn sgr(out: &mut impl Write, style: Style) -> fmt::Result {
+    out.write_str("\x1b[0")?;
+    if style.bold {
+        out.write_str(";1")?;
+    }
+    if style.dim {
+        out.write_str(";2")?;
+    }
+    if style.italic {
+        out.write_str(";3")?;
+    }
+    if style.underline {
+        out.write_str(";4")?;
+    }
+    if style.reverse {
+        out.write_str(";7")?;
+    }
+    if style.strike {
+        out.write_str(";9")?;
+    }
+    if let Some(c) = style.fg {
+        color(out, c, 30)?;
+    }
+    if let Some(c) = style.bg {
+        color(out, c, 40)?;
+    }
+    out.write_str("m")
+}
+
+fn color(out: &mut impl Write, value: Color, base: u8) -> fmt::Result {
+    match value {
+        Color::Indexed(n) if n < 8 => write!(out,";{}",base+n),
+        Color::Indexed(n) if n < 16 => write!(out,";{}",base+52+n),
+        Color::Indexed(n) => write!(out,";{};5;{n}",base+8),
+        Color::Rgb(r, g, b) => write!(out,";{};2;{r};{g};{b}",base+8),
+    }
+}
+
+/// Convert already-colorized output to plain, styled rows. Recognizes SGR,
+/// CR rewrites, CRLF and tabs. Discards other escape sequences, including
+/// cursor movement, clipboard operations and embedded hyperlinks.
+pub fn parse_ansi(mut input: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut row = Row::new();
+    let mut style = Style::default();
+    let mut rewrite = false;
+    let mut column = 0;
+    while !input.is_empty() {
+        let n = input.find(unsafe_char).unwrap_or(input.len());
+        if n > 0 {
+            if rewrite {
+                row.spans.clear();
+                column = 0;
+                rewrite = false;
+            }
+            row.add(&input[..n], style, &None, false);
+            column += rattle_width::width(&input[..n]);
+            input = &input[n..];
+        }
+        let Some(c) = input.chars().next() else { break };
+        input = &input[c.len_utf8()..];
+        match c {
+            '\n' => {
+                rows.push(row);
+                row = Row::new();
+                rewrite = false;
+                column = 0;
+            }
+            '\r' => rewrite = true,
+            '\t' => {
+                if rewrite {
+                    row.spans.clear();
+                    column = 0;
+                    rewrite = false;
+                }
+                let tab = 8 - column % 8;
+                row.add(&"        "[..tab], style, &None, false);
+                column += tab;
+            }
+            '\x1b' => {
+                let Some(lead) = input.chars().next() else {
+                    break
+                };
+                input = &input[lead.len_utf8()..];
+                input = match lead {
+                    '[' => csi(input, &mut style),
+                    ']' | 'P' | 'X' | '^' | '_' => skip_string(input),
+                    ' '..='/' => skip_escape(input),
+                    _ => input,
+                };
+            }
+            '\u{9b}' => input = csi(input, &mut style),
+            '\u{90}' | '\u{98}' | '\u{9d}'..='\u{9f}' => input = skip_string(input),
+            _ => {}
+        }
+    }
+    if !row.spans.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+fn skip_escape(input: &str) -> &str {
+    for (i, c) in input.char_indices() {
+        if !(' '..='/').contains(&c) {
+            return &input[i + c.len_utf8()..]
+        }
+    }
+    ""
+}
+
+fn skip_string(input: &str) -> &str {
+    for (i, c) in input.char_indices() {
+        if c == '\x07' || c == '\u{9c}' {
+            return &input[i + c.len_utf8()..]
+        }
+        if c == '\x1b' && input[i + 1..].starts_with('\\') {
+            return &input[i + 2..]
+        }
+    }
+    ""
+}
+
+fn csi<'a>(input: &'a str, style: &mut Style) -> &'a str {
+    for (i, c) in input.char_indices() {
+        if ('@'..='~').contains(&c) {
+            if c == 'm' && i < 512 {
+                apply_sgr(&input[..i], style);
+            }
+            return &input[i + 1..]
+        }
+        if !(' '..='?').contains(&c) {
+            return &input[i..]
+        }
+    }
+    ""
+}
+
+fn apply_sgr(params: &str, style: &mut Style) {
+    let mut parts = params.split([';', ':']);
+    while let Some(part) = parts.next() {
+        let code = if part.is_empty() {
+            0
+        } else {
+            let Ok(code) = part.parse::<u8>() else { return };
+            code
+        };
+        match code {
+            0 => *style = Style::default(),
+            1 => style.bold = true,
+            2 => style.dim = true,
+            3 => style.italic = true,
+            4 | 21 => style.underline = true,
+            7 => style.reverse = true,
+            9 => style.strike = true,
+            22 => {
+                style.bold = false;
+                style.dim = false;
+            }
+            23 => style.italic = false,
+            24 => style.underline = false,
+            27 => style.reverse = false,
+            29 => style.strike = false,
+            30..=37 => style.fg = Some(Color::Indexed(code - 30)),
+            40..=47 => style.bg = Some(Color::Indexed(code - 40)),
+            90..=97 => style.fg = Some(Color::Indexed(code - 82)),
+            100..=107 => style.bg = Some(Color::Indexed(code - 92)),
+            39 => style.fg = None,
+            49 => style.bg = None,
+            38 | 48 => {
+                let Some(color) = extended(&mut parts) else {
+                    return
+                };
+                if code == 38 {
+                    style.fg = Some(color);
+                } else {
+                    style.bg = Some(color);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extended<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Option<Color> {
+    match parts.next()? {
+        "2" => {
+            let mut r = parts.next()?;
+            if r.is_empty() {
+                r = parts.next()?;
+            }
+            Some(Color::Rgb(
+                r.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            ))
+        }
+        "5" => Some(Color::Indexed(parts.next()?.parse().ok()?)),
+        _ => None,
+    }
+}

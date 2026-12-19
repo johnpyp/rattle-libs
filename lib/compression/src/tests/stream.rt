@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+
+use crate::{Error, Level, Result, deflate, gzip, zlib};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+
+struct Slow<'a> {
+    bytes: &'a [u8],
+    interrupted: bool,
+}
+
+impl Read for Slow<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.interrupted = !self.interrupted;
+        if self.interrupted {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let n = 2.min(out.len()).min(self.bytes.len());
+        out[..n].copy_from_slice(&self.bytes[..n]);
+        self.bytes = &self.bytes[n..];
+        Ok(n)
+    }
+}
+
+#[derive(Default)]
+struct Short {
+    bytes: Vec<u8>,
+    interrupted: bool,
+    flushed: usize,
+    flush_interrupt: bool,
+}
+
+impl Write for Short {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.interrupted = !self.interrupted;
+        if self.interrupted {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let n = 3.min(data.len());
+        self.bytes.extend_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_interrupt = !self.flush_interrupt;
+        if self.flush_interrupt {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        self.flushed += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn std_io_handles_short_transfers_and_interruptions() -> Result<()> {
+    let original = b"one two three ".repeat(6000);
+    let mut encoder = gzip::encoder(Short::default(), Level::Balanced)?;
+    for chunk in original.chunks(101) {
+        encoder.write_all(chunk)?;
+    }
+    encoder.flush()?;
+    assert_eq!(encoder.get_ref().flushed, 1);
+    let emitted = encoder.finish()?;
+    assert_eq!(emitted.flushed, 2);
+    let source = Slow {
+        bytes: &emitted.bytes,
+        interrupted: false,
+    };
+    let mut decoder = gzip::decoder(BufReader::with_capacity(5, source), original.len())?;
+    let mut restored = Vec::new();
+    io::copy(&mut decoder, &mut restored)?;
+    assert_eq!(original, restored);
+    Ok(())
+}
+
+#[test]
+fn short_reads_may_mix_with_borrowed_chunks() -> Result<()> {
+    let expected = b"ab".repeat(50000);
+    let wire = zlib::compress(&expected)?;
+    let mut decoder = zlib::decoder(wire.as_slice(), expected.len())?;
+    let mut output = Vec::new();
+    let mut first = [0u8; 3];
+    decoder.read_exact(&mut first)?;
+    output.extend_from_slice(&first);
+    let available = decoder.fill_buf()?;
+    assert!(!available.is_empty());
+    output.push(available[0]);
+    decoder.consume(1);
+    while let Some(chunk) = decoder.next_chunk()? {
+        output.extend_from_slice(chunk);
+    }
+    assert_eq!(output, expected);
+    assert_eq!(decoder.read(&mut first)?, 0);
+    assert_eq!(decoder.finish()?, b"");
+    Ok(())
+}
+
+#[test]
+fn no_read_ahead_past_member_or_trailer() -> Result<()> {
+    for length in 0..=64 {
+        let bytes = vec![0xc0; length];
+        let mut raw = deflate::compress(&bytes)?;
+        raw.extend_from_slice(b"next");
+        assert_eq!(deflate::decoder(raw.as_slice(), length).finish()?, b"next");
+        let mut wrapped = zlib::compress(&bytes)?;
+        wrapped.extend_from_slice(b"next");
+        assert_eq!(zlib::decoder(wrapped.as_slice(), length)?.finish()?, b"next");
+        let mut member = gzip::compress(&bytes)?;
+        member.extend_from_slice(b"next");
+        let source = BufReader::new(member.as_slice());
+        let mut source = gzip::single_decoder(source, length)?.finish()?;
+        assert_eq!(source.fill_buf()?, b"next");
+    }
+    Ok(())
+}
+
+#[test]
+fn output_is_independent_of_write_boundaries() -> Result<()> {
+    let data = b"independent chunks".repeat(4000);
+    let expected = zlib::compress(&data)?;
+    for size in [1, 3, 257, 1000, 32767, 32768, 32769] {
+        let mut encoder = zlib::encoder(Vec::new(), Level::Balanced)?;
+        for piece in data.chunks(size) {
+            encoder.push(piece)?;
+        }
+        assert_eq!(encoder.finish()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_flush_exposes_prefix_and_full_flush_forgets_it() -> Result<()> {
+    let data = b"shared content".repeat(100);
+    let mut encoder = deflate::encoder(Vec::new(), Level::Balanced);
+    encoder.push(&data)?;
+    encoder.sync_flush()?;
+    assert!(encoder.get_ref().ends_with(&[0, 0, 255, 255]));
+    let mut prefix = deflate::decoder(encoder.get_ref().as_slice(), data.len());
+    let mut read = vec![0u8; data.len()];
+    prefix.read_exact(&mut read)?;
+    assert_eq!(read, data);
+    let after_sync = encoder.get_ref().len();
+    encoder.push(&data)?;
+    encoder.full_flush()?;
+    let after_full = encoder.get_ref().len();
+    encoder.push(&data)?;
+    let wire = encoder.finish()?;
+    assert_eq!(deflate::decompress(&wire, data.len() * 3)?, data.repeat(3));
+    assert_eq!(deflate::decompress(&wire[after_sync..], data.len() * 2), Err(Error::InvalidDistance));
+    assert_eq!(deflate::decompress(&wire[after_full..], data.len())?, data);
+    Ok(())
+}
+
+#[test]
+fn failures_are_terminal_and_finish_checks_trailer() -> Result<()> {
+    let mut sink = [0u8; 1];
+    let mut encoder = deflate::encoder(&mut sink[..], Level::Balanced);
+    encoder.push(b"short output")?;
+    assert_eq!(encoder.sync_flush(), Err(Error::Io(ErrorKind::WriteZero)));
+    assert_eq!(encoder.push(b"retry"), Err(Error::Failed));
+    assert!(matches!(encoder.finish(), Err(Error::Failed)));
+    let mut decoder = deflate::decoder(&[7u8][..], 100);
+    assert_eq!(decoder.next_chunk(), Err(Error::InvalidBlock));
+    assert_eq!(decoder.next_chunk(), Err(Error::Failed));
+    let mut wire = gzip::compress(b"unfinished")?;
+    wire.pop();
+    let mut decoder = gzip::decoder(wire.as_slice(), 10)?;
+    let mut prefix = [0; 1];
+    decoder.read_exact(&mut prefix)?;
+    assert_eq!(prefix, [b'u']);
+    assert_eq!(decoder.finish(), Err(Error::Truncated));
+    Ok(())
+}

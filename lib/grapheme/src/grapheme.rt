@@ -1,0 +1,180 @@
+#![dialect(Rust)]
+
+use super::data::*;
+use super::{GraphemeCursor, lookup};
+
+/// Grapheme_Cluster_Break in the low nibble, with independent Indic and
+/// emoji flags. Hangul syllables alternate between LV and LVT every 28.
+pub(super) fn property(ch: char) -> u8 {
+    let n = ch as u32;
+    if n < 128 {
+        return match n {
+            10 => LF,
+            13 => CR,
+            0..=31 | 127 => CONTROL,
+            _ => OTHER,
+        }
+    }
+    if (0xac00..=0xd7a3).contains(&n) {
+        return if (n - 0xac00) % 28 == 0 { LV } else { LVT }
+    }
+    lookup(ch, CHANGES)
+}
+
+// Most decisions only need the adjacent pair. The other three rules can
+// use either the running state in Segmenter or a backwards scan in a cursor.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Rule {
+    Boundary(bool),
+    Indic,
+    Emoji,
+    Regional,
+}
+
+pub(super) fn pair(left: u8, right: u8, extended: bool) -> Rule {
+    use Rule::*;
+    match (left & 0xf, right & 0xf) {
+        // GB3–5. CRLF stays together. Other controls stand alone.
+        (CR, LF) => Boundary(false),
+        (CR | LF | CONTROL, _) | (_, CR | LF | CONTROL) => Boundary(true),
+        // GB6–8. Hangul jamo and syllables.
+        (L, L | V | LV | LVT) | (LV | V, V | T) | (LVT | T, T) => Boundary(false),
+        (_, EXTEND | ZWJ) => Boundary(false), // GB9
+        (_, SPACINGMARK) | (PREPEND, _) => Boundary(!extended), // GB9a/b
+        _ if extended && right & INCB_CONSONANT != 0 && left & (INCB_LINKER | INCB_EXTEND) != 0 =>
+            Indic, // GB9c
+        (ZWJ, _) if right & EXTENDED_PICTOGRAPHIC != 0 => Emoji, // GB11
+        (REGIONAL_INDICATOR, REGIONAL_INDICATOR) => Regional, // GB12/13
+        _ => Boundary(true),
+    }
+}
+
+/// Incremental extended segmentation across any number of UTF-8 chunks.
+/// The caller can retain the open cluster until a break or end of input.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Segmenter {
+    previous: Option<u8>,
+    odd_regional: bool,
+    pictograph: bool,
+    pictograph_zwj: bool,
+    consonant: bool,
+    linked: bool,
+}
+
+impl Segmenter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// True when ch starts a new extended cluster, including the first one.
+    pub fn push(&mut self, ch: char) -> bool {
+        self.push_mode(ch, true)
+    }
+
+    fn push_mode(&mut self, ch: char, extended: bool) -> bool {
+        let flags = property(ch);
+        let kind = flags & 0xf;
+        let boundary = match self.previous {
+            None => true,
+            Some(prev) => match pair(prev, flags, extended) {
+                Rule::Boundary(value) => value,
+                Rule::Indic => !self.linked,
+                Rule::Emoji => !self.pictograph_zwj,
+                Rule::Regional => !self.odd_regional,
+            },
+        };
+        self.previous = Some(flags);
+        self.odd_regional = kind == REGIONAL_INDICATOR && !self.odd_regional;
+        self.pictograph_zwj = kind == ZWJ && self.pictograph;
+        self.pictograph = flags & EXTENDED_PICTOGRAPHIC != 0 || (kind == EXTEND && self.pictograph);
+        if flags & INCB_CONSONANT != 0 {
+            self.consonant = true;
+            self.linked = false;
+        } else if flags & INCB_LINKER != 0 {
+            self.linked = self.consonant;
+        } else if flags & INCB_EXTEND == 0 {
+            self.consonant = false;
+            self.linked = false;
+        }
+        boundary
+    }
+}
+
+// ASCII can start a longer cluster if followed by a non-ASCII mark.
+// With two ASCII bytes the sole exception to a break is CRLF.
+pub(super) fn ascii_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= 2 && bytes[0] < 128 && bytes[1] < 128 {
+        Some(if bytes.starts_with(b"\r\n") { 2 } else { 1 })
+    } else {
+        None
+    }
+}
+
+/// Grapheme clusters paired with their original byte offsets.
+#[derive(Clone, Debug)]
+pub struct GraphemeIndices<'a> {
+    text: &'a str,
+    front: usize,
+    back: GraphemeCursor,
+    extended: bool,
+}
+
+impl<'a> GraphemeIndices<'a> {
+    pub(super) fn new(text: &'a str, extended: bool) -> Self {
+        Self {
+            text,
+            front: 0,
+            back: GraphemeCursor::new(text.len(), text.len(), extended),
+            extended,
+        }
+    }
+
+    /// The part of the input remaining between the two ends.
+    pub fn as_str(&self) -> &'a str {
+        &self.text[self.front..self.back.cur_cursor()]
+    }
+}
+
+impl<'a> Iterator for GraphemeIndices<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rest = self.as_str();
+        if rest.is_empty() {
+            return None
+        }
+        let start = self.front;
+        if let Some(n) = ascii_len(rest.as_bytes()) {
+            self.front += n;
+        } else {
+            let mut state = Segmenter::new();
+            for (i, ch) in rest.char_indices() {
+                if state.push_mode(ch, self.extended) && i != 0 {
+                    break
+                }
+                self.front += ch.len_utf8();
+            }
+        }
+        Some((start, &self.text[start..self.front]))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.as_str().len();
+        (n.min(1), Some(n))
+    }
+}
+
+impl<'a> DoubleEndedIterator for GraphemeIndices<'a> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let end = self.back.cur_cursor();
+        if self.front == end {
+            return None
+        }
+        let start = self.back.prev_boundary(self.text, 0).unwrap()?;
+        Some((start, &self.text[start..end]))
+    }
+}

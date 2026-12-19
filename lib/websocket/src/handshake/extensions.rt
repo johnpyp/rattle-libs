@@ -1,0 +1,203 @@
+#![dialect(Rust)]
+
+//! Parse the extension grammar even for unknown extensions. A syntactically
+//! valid, unsupported offer is declined (another offer can still succeed).
+//! A malformed field fails the handshake. See RFC 6455 §9 and RFC 7692 §7.
+
+use rattle_http::{Headers, field_name as token};
+use crate::{Deflate, Error, Result};
+
+const FIELD: &str = "sec-websocket-extensions";
+const NAME: &str = "permessage-deflate";
+const INVALID: Error = Error::Handshake("invalid extension negotiation");
+
+#[derive(Clone, Copy, Default)]
+struct Parameters {
+    server_reset: bool,
+    client_reset: bool,
+    server_bits: Option<u8>,
+    // None = absent. Some(None) advertises support without a preference.
+    client_bits: Option<Option<u8>>,
+}
+
+impl Parameters {
+    fn set(&mut self, name: &str, value: Option<&str>) -> Option<()> {
+        match name {
+            "server_no_context_takeover" if !self.server_reset && value.is_none() =>
+                self.server_reset = true,
+            "client_no_context_takeover" if !self.client_reset && value.is_none() =>
+                self.client_reset = true,
+            "server_max_window_bits" if self.server_bits.is_none() => self.server_bits = Some(
+                window(value?)?,
+            ),
+            "client_max_window_bits" if self.client_bits.is_none() => {
+                self.client_bits = Some(match value {
+                    None => None,
+                    Some(v) => Some(window(v)?)
+                });
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn render(self) -> String {
+        let mut value = String::from(NAME);
+        if self.server_reset {
+            value.push_str("; server_no_context_takeover");
+        }
+        if self.client_reset {
+            value.push_str("; client_no_context_takeover");
+        }
+        if let Some(n) = self.server_bits {
+            value.push_str(&format!("; server_max_window_bits={n}"));
+        }
+        if let Some(bits) = self.client_bits {
+            value.push_str("; client_max_window_bits");
+            if let Some(n) = bits {
+                value.push_str(&format!("={n}"));
+            }
+        }
+        value
+    }
+
+    fn settings(self) -> Deflate {
+        Deflate {
+            server_no_context_takeover: self.server_reset,
+            client_no_context_takeover: self.client_reset,
+            server_max_window_bits: self.server_bits.unwrap_or(15),
+            client_max_window_bits: self.client_bits.flatten().unwrap_or(15),
+        }
+    }
+
+    fn select(self, policy: Deflate) -> Option<Self> {
+        // A server may narrow its own window without an explicit offer.
+        // A client window can only be negotiated if the client offered it.
+        if self.client_bits.is_none() && policy.client_max_window_bits < 15 {
+            return None;
+        }
+        let server_bits = policy
+            .server_max_window_bits
+            .min(self.server_bits.unwrap_or(15));
+        let client_bits = policy
+            .client_max_window_bits
+            .min(self.client_bits.flatten().unwrap_or(15));
+        Some(Self {
+            server_reset: policy.server_no_context_takeover || self.server_reset,
+            client_reset: policy.client_no_context_takeover || self.client_reset,
+            server_bits: (server_bits < 15 || self.server_bits.is_some()).then_some(server_bits),
+            client_bits: (client_bits < 15).then_some(Some(client_bits)),
+        })
+    }
+}
+
+fn window(value: &str) -> Option<u8> {
+    if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u8>().ok().filter(|n| (8..=15).contains(n))
+}
+
+// Quoted parameter values must also be tokens after unescaping. Therefore a
+// comma or semicolon inside quotes cannot be part of a legal parameter.
+fn parameter(raw: &str) -> Result<String> {
+    if token(raw) {
+        return Ok(raw.to_owned());
+    }
+    let content = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or(INVALID)?;
+    let mut value = String::new();
+    let mut chars = content.chars();
+    while let Some(ch) = chars.next() {
+        value.push(if ch == '\\' {
+            chars.next().ok_or(INVALID)?
+        } else {
+            ch
+        });
+    }
+    if !token(&value) {
+        return Err(INVALID);
+    }
+    Ok(value)
+}
+
+fn parse(entry: &str) -> Result<Option<Parameters>> {
+    let mut pieces = entry.split(';');
+    let name = pieces.next().ok_or(INVALID)?.trim();
+    if !token(name) {
+        return Err(INVALID);
+    }
+    let mut valid = name == NAME;
+    let mut params = Parameters::default();
+    for raw in pieces {
+        let (name, value) = match raw.split_once('=') {
+            Some((key, value)) => (key.trim(), Some(parameter(value.trim())?)),
+            None => (raw.trim(), None),
+        };
+        if !token(name) {
+            return Err(INVALID);
+        }
+        if valid && params.set(name, value.as_deref()).is_none() {
+            valid = false;
+        }
+    }
+    Ok(valid.then_some(params))
+}
+
+pub(super) fn offer(headers: &mut Headers, policy: Deflate) {
+    let params = Parameters {
+        server_reset: policy.server_no_context_takeover,
+        client_reset: policy.client_no_context_takeover,
+        server_bits: (policy.server_max_window_bits < 15).then_some(policy.server_max_window_bits),
+        client_bits: Some(
+            (policy.client_max_window_bits < 15).then_some(policy.client_max_window_bits),
+        ),
+    };
+    headers.append(FIELD, &params.render());
+}
+
+pub(super) fn select(
+    request: &Headers,
+    response: &mut Headers,
+    policy: Option<Deflate>,
+) -> Result<Option<Deflate>> {
+    let mut selected = None;
+    for field in request.get_all(FIELD) {
+        for entry in field.split(',') {
+            if let Some(params) = parse(entry)?
+                && selected.is_none()
+                && let Some(policy) = policy
+            {
+                selected = params.select(policy);
+            }
+        }
+    }
+    if let Some(params) = selected {
+        response.append(FIELD, &params.render());
+    }
+    Ok(selected.map(Parameters::settings))
+}
+
+pub(super) fn verify(response: &Headers, policy: Option<Deflate>) -> Result<Option<Deflate>> {
+    let Some(field) = super::single(response, FIELD)? else {
+        return Ok(None);
+    };
+    let policy = policy.ok_or(INVALID)?;
+    let params = parse(field)?.ok_or(INVALID)?;
+    let mut settings = params.settings();
+    if params.client_bits == Some(None)
+        || settings.server_max_window_bits > policy.server_max_window_bits
+        || policy.server_no_context_takeover && !settings.server_no_context_takeover
+    {
+        return Err(INVALID);
+    }
+    // Client settings in the offer are hints. We can always use a smaller
+    // window or voluntarily reset our encoder if the server ignored them.
+    settings.client_max_window_bits = settings
+        .client_max_window_bits
+        .min(policy.client_max_window_bits);
+    settings.client_no_context_takeover |= policy.client_no_context_takeover;
+    Ok(Some(settings))
+}

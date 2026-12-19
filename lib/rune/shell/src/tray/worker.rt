@@ -1,0 +1,272 @@
+#![dialect(Rust)]
+
+//! One connection and one cancellable worker per tray item. The watcher
+//! may disappear or be replaced while the connection and menu stay live.
+
+use std::sync::atomic::Ordering;
+use std::result;
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
+use rattle_dbus::{
+    Connection, MatchRule, PollSource, Result, SubscriptionId, Value, VarDict, poll_until,
+};
+use super::{Service, TrayError, TrayHandle};
+use super::menu::ROOT;
+use super::protocol::{ITEM, ITEM_PATH, MENU, MENU_PATH, Item, MenuBar};
+
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
+const DBUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
+pub(super) const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+pub(super) const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+
+struct Link {
+    bus: Connection,
+    handle: TrayHandle,
+}
+
+impl Link {
+    fn stop(&self) {
+        self.handle.0.connected.store(false, Ordering::Release);
+        // Shutdown wakes both an idle poll and any RPC still waiting for its
+        // reply. The unique name goes away even if the callback is blocked.
+        self.bus.close();
+    }
+
+    fn stopped(&self) -> bool {
+        !self.handle.is_connected()
+    }
+}
+
+static LIVE: Mutex<Vec<Weak<Link>>> = Mutex::new(Vec::new());
+
+/// Unregister all live tray items immediately during application shutdown.
+pub fn remove_all() {
+    let links = std::mem::take(&mut *LIVE.lock().unwrap());
+    for weak in links {
+        if let Some(link) = weak.upgrade() {
+            link.stop();
+        }
+    }
+}
+
+pub(super) struct Worker {
+    link: Arc<Link>,
+    join: Option<JoinHandle<()>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Worker {
+    pub fn start(bus: Connection, service: Service) -> result::Result<Self, TrayError> {
+        let watch = Watch::subscribe(&bus)?;
+        bus.serve_at(ITEM_PATH, Item(service.clone()));
+        bus.serve_at(MENU_PATH, MenuBar(service.clone()));
+        let link = Arc::new(Link {
+            bus,
+            handle: service.handle.clone(),
+        });
+        let thread_link = link.clone();
+        let (finished, done) = mpsc::sync_channel(1);
+        let join = Builder::new().name("rune-tray".into()).spawn(move || {
+            let _ = watch.run(&thread_link, &service);
+            thread_link.bus.close();
+            if thread_link.handle.0.connected.swap(false, Ordering::AcqRel) {
+                service.host(false);
+            }
+            let _ = finished.send(());
+        })?;
+        LIVE.lock().unwrap().push(Arc::downgrade(&link));
+        Ok(Self {
+            link,
+            join: Some(join),
+            done,
+        })
+    }
+
+    pub fn bus_name(&self) -> &str {
+        self.link.bus.unique_name().unwrap_or_default()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.link.stop();
+        let this = Arc::downgrade(&self.link);
+        LIVE.lock().unwrap().retain(|weak| !weak.ptr_eq(&this));
+        if self.done.recv_timeout(Duration::from_millis(250)).is_ok()
+            && let Some(join) = self.join.take()
+        {
+            let _ = join.join();
+        }
+    }
+}
+
+struct Watch {
+    owners: SubscriptionId,
+    hosts: SubscriptionId,
+}
+
+impl Watch {
+    fn subscribe(bus: &Connection) -> Result<Self> {
+        let owners = bus.subscribe(
+            MatchRule::signal()
+                .sender(DBUS)
+                .path(BUS_PATH)
+                .interface(DBUS)
+                .member("NameOwnerChanged")
+                .arg(0, WATCHER),
+            TIMEOUT,
+        )?;
+        // One subscription preserves register/unregister ordering.
+        let hosts = bus.subscribe(
+            MatchRule::signal()
+                .sender(WATCHER)
+                .path(WATCHER_PATH)
+                .interface(WATCHER),
+            TIMEOUT,
+        )?;
+        Ok(Self { owners, hosts })
+    }
+
+    fn run(self, link: &Link, service: &Service) -> Result<()> {
+        let bus = &link.bus;
+        // Address the unique owner. An absent watcher must not launch a
+        // desktop service, and a replacement cannot inherit an old request.
+        let mut owner: Option<String> = bus
+            .call(
+                Some(DBUS),
+                BUS_PATH,
+                Some(DBUS),
+                "GetNameOwner",
+                &(WATCHER,),
+                TIMEOUT,
+            )
+            .ok();
+        let mut register = true;
+        while !link.stopped() {
+            service.handle.0.changed.clear();
+            publish(bus, service)?;
+
+            while let Some(signal) = bus.try_next_signal(self.owners) {
+                if signal.header.sender.as_deref() != Some(DBUS) {
+                    continue
+                }
+                let Ok((name, _, next)) = signal.decode_body::<(String, String, String)>() else {
+                    continue
+                };
+                if name != WATCHER {
+                    continue
+                }
+                let new_owner = (!next.is_empty()).then_some(next);
+                if new_owner != owner {
+                    owner = new_owner;
+                    register = true;
+                }
+            }
+            if register {
+                register = false;
+                let shown = owner
+                    .as_deref()
+                    .is_some_and(|name| register_item(bus, name));
+                if !link.stopped() {
+                    service.host(shown);
+                }
+                // Registration is re-entrant. It may have queued more owner
+                // or host signals before the bus socket became idle.
+                continue;
+            }
+            let mut queried = false;
+            while let Some(signal) = bus.try_next_signal(self.hosts) {
+                let Some(name) = owner.as_deref() else {
+                    continue
+                };
+                if signal.header.sender.as_deref() != Some(name) {
+                    continue
+                }
+                let shown = match signal.header.member.as_deref() {
+                    Some("StatusNotifierHostRegistered") => true,
+                    Some("StatusNotifierHostUnregistered") => {
+                        queried = true;
+                        // Another panel may still be rendering this icon.
+                        host_registered(bus, name)
+                    }
+                    _ => continue,
+                };
+                if !link.stopped() {
+                    service.host(shown);
+                }
+            }
+            if queried || link.stopped() {
+                continue
+            }
+            let mut sources = [
+                PollSource::read(bus.as_fd()),
+                PollSource::read(service.handle.0.changed.as_fd()),
+            ];
+            poll_until(&mut sources, None)?;
+            if sources[0].is_readable() {
+                bus.pump_incoming()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn register_item(bus: &Connection, owner: &str) -> bool {
+    let Some(name) = bus.unique_name() else {
+        return false
+    };
+    let registration = bus.call::<_, ()>(
+        Some(owner),
+        WATCHER_PATH,
+        Some(WATCHER),
+        "RegisterStatusNotifierItem",
+        &(name,),
+        TIMEOUT,
+    );
+    match registration {
+        Err(error) if error.is_service_unavailable() => false,
+        _ => host_registered(bus, owner),
+    }
+}
+
+fn host_registered(bus: &Connection, owner: &str) -> bool {
+    bus.get_property(
+        owner,
+        WATCHER_PATH,
+        WATCHER,
+        "IsStatusNotifierHostRegistered",
+        TIMEOUT,
+    )
+    .unwrap_or(false)
+}
+
+fn publish(bus: &Connection, service: &Service) -> Result<()> {
+    let (changes, revision, item_is_menu) = {
+        let mut model = service.handle.lock();
+        (
+            std::mem::take(&mut model.changes),
+            model.menu.revision,
+            model.item_is_menu(),
+        )
+    };
+    if changes.menu {
+        bus.emit_signal(None, MENU_PATH, MENU, "LayoutUpdated", &(revision, ROOT))?;
+    }
+    if changes.item_is_menu {
+        let mut values = VarDict::new();
+        values.insert("ItemIsMenu".into(), Value::Bool(item_is_menu));
+        bus.emit_properties_changed(ITEM_PATH, ITEM, values, &[])?;
+    }
+    for (changed, signal) in [
+        (changes.icon, "NewIcon"),
+        (changes.title, "NewTitle"),
+        (changes.tooltip, "NewToolTip"),
+    ] {
+        if changed {
+            bus.emit_signal(None, ITEM_PATH, ITEM, signal, &())?;
+        }
+    }
+    Ok(())
+}

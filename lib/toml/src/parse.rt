@@ -1,0 +1,410 @@
+#![dialect(Rust)]
+
+mod text;
+mod tree;
+
+use crate::{Datetime, Error, ErrorKind, Options, Result, Value, Version, scalar};
+use rattle_serde::{Deserialize, Deserializer, Segment, View};
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+type Fields = BTreeMap<String, Node>;
+type Path = Vec<(String, Range<usize>)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableKind {
+    Implicit,
+    Explicit,
+    Dotted,
+    Inline,
+}
+
+#[derive(Debug)]
+enum Kind {
+    Text(String),
+    Boolean(bool),
+    Number(scalar::Number),
+    Datetime(Datetime),
+    Array(Vec<Node>),
+    Tables(Vec<Node>),
+    Table(Fields, TableKind),
+}
+
+#[derive(Debug)]
+struct Node {
+    kind: Kind,
+    span: Range<usize>,
+}
+
+impl Node {
+    fn table(state: TableKind, span: Range<usize>) -> Self {
+        Self {
+            kind: Kind::Table(Fields::new(), state),
+            span,
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self.kind {
+            Kind::Text(s) => Value::String(s),
+            Kind::Boolean(b) => Value::Boolean(b),
+            Kind::Number(n) => n.into_value(),
+            Kind::Datetime(dt) => Value::Datetime(dt),
+            Kind::Array(a) | Kind::Tables(a) => {
+                Value::Array(a.into_iter().map(Node::into_value).collect())
+            }
+            Kind::Table(t, _) => {
+                Value::Table(t.into_iter().map(|(k, v)| (k, v.into_value())).collect())
+            }
+        }
+    }
+
+    fn field(&self, key: &str) -> Option<&Self> {
+        if let Kind::Table(fields, _) = &self.kind {
+            fields.get(key)
+        } else {
+            None
+        }
+    }
+
+    fn index(&self, index: usize) -> Option<&Self> {
+        match &self.kind {
+            Kind::Array(items) | Kind::Tables(items) => items.get(index),
+            _ => None,
+        }
+    }
+}
+
+impl Deserializer for Node {
+    fn view(&self) -> View<'_, Self> {
+        match &self.kind {
+            Kind::Text(s) => View::String(s),
+            Kind::Boolean(b) => View::Bool(*b),
+            Kind::Number(n) => View::Number(n.text()),
+            Kind::Datetime(dt) => View::Datetime(dt),
+            Kind::Array(a) | Kind::Tables(a) => View::Array(a),
+            Kind::Table(t, _) => View::Object(t),
+        }
+    }
+}
+
+/// A parsed document with a borrowed source and owned, decoded fields.
+/// A table defined by a header points at its brackets. An implicitly
+/// introduced parent points at the key that first established it.
+#[derive(Debug)]
+pub struct Document<'a> {
+    source: &'a str,
+    root: Node,
+}
+
+impl<'a> Document<'a> {
+    pub fn deserialize<T: Deserialize>(&self) -> Result<T> {
+        T::deserialize(&self.root).map_err(|error| {
+            let mut node = &self.root;
+            for segment in error.path() {
+                let next = match segment {
+                    Segment::Field(key) => node.field(key),
+                    Segment::Index(index) => node.index(*index),
+                };
+                let Some(found) = next else { break };
+                node = found;
+            }
+            let mut result = Error::at(
+                self.source,
+                node.span.clone(),
+                ErrorKind::Decode,
+                error.message(),
+            );
+            result.path = error.pointer();
+            result
+        })
+    }
+
+    /// Discard the ranges and move the decoded keys and strings into an editable table.
+    pub fn into_value(self) -> Value {
+        self.root.into_value()
+    }
+
+    pub fn as_str(&self) -> &'a str {
+        self.source
+    }
+
+    /// Resolve a decoded field or array element by RFC 6901 pointer.
+    pub fn span(&self, pointer: &str) -> Option<Range<usize>> {
+        let mut node = &self.root;
+        if !pointer.is_empty() {
+            for part in pointer.strip_prefix('/')?.split('/') {
+                node = match &node.kind {
+                    Kind::Table(_, _) => {
+                        let mut key = String::new();
+                        let mut chars = part.chars();
+                        while let Some(c) = chars.next() {
+                            if c != '~' {
+                                key.push(c);
+                            } else {
+                                key.push(match chars.next()? {
+                                    '0' => '~',
+                                    '1' => '/',
+                                    _ => return None,
+                                });
+                            }
+                        }
+                        node.field(&key)?
+                    }
+                    Kind::Array(_) | Kind::Tables(_) => {
+                        if (part.len() > 1 && part.starts_with('0'))
+                            || !part.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return None;
+                        }
+                        node.index(part.parse().ok()?)?
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(node.span.clone())
+    }
+
+    pub fn source(&self, pointer: &str) -> Option<&'a str> {
+        self.source.get(self.span(pointer)?)
+    }
+}
+
+pub(crate) fn document(source: &str, options: Options) -> Result<Document<'_>> {
+    if source.len() > options.max_bytes {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "TOML input exceeds the byte limit.",
+        ));
+    }
+    let mut parser = Parser {
+        source,
+        pos: if source.starts_with('\u{feff}') { 3 } else { 0 },
+        version: options.version,
+        depth: options.max_depth.min(128),
+        remaining: options.max_values,
+    };
+    let mut root = Node::table(TableKind::Explicit, 0..source.len());
+    parser.body(&mut root, 0)?;
+    while parser.peek().is_some() {
+        let (table, depth) = parser.header(&mut root)?;
+        parser.body(table, depth)?;
+    }
+    Ok(Document { source, root })
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    pos: usize,
+    version: Version,
+    depth: usize,
+    remaining: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.source.as_bytes().get(self.pos).copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn error(&self, kind: ErrorKind, message: &str) -> Error {
+        let len = self.source[self.pos..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+        Error::at(self.source, self.pos..self.pos + len, kind, message)
+    }
+
+    fn syntax(&self, message: &str) -> Error {
+        self.error(ErrorKind::Syntax, message)
+    }
+
+    fn expect(&mut self, byte: u8, message: &str) -> Result<()> {
+        if self.eat(byte) {
+            Ok(())
+        } else {
+            Err(self.syntax(message))
+        }
+    }
+
+    fn reserve(&mut self, depth: usize) -> Result<()> {
+        if depth > self.depth {
+            return Err(self.error(ErrorKind::Limit, "TOML nesting exceeds the depth limit."));
+        }
+        if self.remaining == 0 {
+            return Err(self.error(ErrorKind::Limit, "TOML input exceeds the value limit."));
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+
+    fn horizontal(&mut self) {
+        while self.eat(b' ') || self.eat(b'\t') {}
+    }
+
+    fn newline(&mut self) -> Result<bool> {
+        if self.eat(b'\r') {
+            self.expect(b'\n', "Expected a line feed after the carriage return.")?;
+            Ok(true)
+        } else {
+            Ok(self.eat(b'\n'))
+        }
+    }
+
+    fn line_end(&mut self) -> Result<bool> {
+        self.horizontal();
+        if self.eat(b'#') {
+            while let Some(b) = self.peek() {
+                match b {
+                    b'\r' | b'\n' => break,
+                    0..=8 | 11..=12 | 14..=31 | 127 => {
+                        return Err(self.syntax("Control character in comment."));
+                    }
+                    _ => self.pos += 1,
+                }
+            }
+        }
+        self.newline()
+    }
+
+    fn finish_line(&mut self) -> Result<()> {
+        if self.line_end()? || self.peek().is_none() {
+            Ok(())
+        } else {
+            Err(self.syntax("Expected a comment or end of line."))
+        }
+    }
+
+    fn skip_lines(&mut self) -> Result<()> {
+        while self.line_end()? {}
+        Ok(())
+    }
+
+    fn body(&mut self, table: &mut Node, depth: usize) -> Result<()> {
+        self.skip_lines()?;
+        while !matches!(self.peek(), None | Some(b'[')) {
+            self.assignment(table, depth)?;
+            self.finish_line()?;
+            self.skip_lines()?;
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Node> {
+        self.reserve(depth)?;
+        let start = self.pos;
+        let kind = match self.peek() {
+            Some(b'"' | b'\'') => Kind::Text(self.string(false)?),
+            Some(b'[') => self.array(depth)?,
+            Some(b'{') => self.inline(depth)?,
+            _ => self.atom()?,
+        };
+        Ok(Node {
+            kind,
+            span: start..self.pos,
+        })
+    }
+
+    fn atom(&mut self) -> Result<Kind> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}' | b'#') {
+                // A single space may separate a date and its local time.
+                if !(b == b' '
+                    && self.pos == start + 10
+                    && self.source.as_bytes()[start + 4] == b'-'
+                    && matches!(
+                        self.source.as_bytes().get(self.pos + 1..self.pos + 4),
+                        Some([b'0'..=b'9', b'0'..=b'9', b':'])
+                    ))
+                {
+                    break;
+                }
+            }
+            self.pos += 1;
+        }
+        let text = &self.source[start..self.pos];
+        match text {
+            "" => Err(self.syntax("Expected a TOML value.")),
+            "true" => Ok(Kind::Boolean(true)),
+            "false" => Ok(Kind::Boolean(false)),
+            _ if (text.as_bytes().get(4) == Some(&b'-') && text.as_bytes().get(7) == Some(&b'-'))
+                || text.contains(':') =>
+            {
+                scalar::datetime(text, self.version)
+                    .map(Kind::Datetime)
+                    .ok_or_else(|| {
+                        Error::at(
+                            self.source,
+                            start..self.pos,
+                            ErrorKind::Datetime,
+                            "Invalid TOML date or time.",
+                        )
+                    })
+            }
+            _ => scalar::number(text).map(Kind::Number).ok_or_else(|| {
+                Error::at(
+                    self.source,
+                    start..self.pos,
+                    ErrorKind::Number,
+                    "Invalid TOML number or unquoted value.",
+                )
+            }),
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Kind> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.skip_lines()?;
+        while !self.eat(b']') {
+            items.push(self.value(depth + 1)?);
+            self.skip_lines()?;
+            if self.eat(b']') {
+                break;
+            }
+            self.expect(b',', "Expected ',' or ']' after the array element.")?;
+            self.skip_lines()?;
+        }
+        Ok(Kind::Array(items))
+    }
+
+    fn inline_space(&mut self) -> Result<()> {
+        if self.version == Version::V1_1 {
+            self.skip_lines()
+        } else {
+            self.horizontal();
+            Ok(())
+        }
+    }
+
+    fn inline(&mut self, depth: usize) -> Result<Kind> {
+        self.pos += 1;
+        let mut node = Node::table(TableKind::Inline, self.pos - 1..self.pos);
+        self.inline_space()?;
+        if !self.eat(b'}') {
+            loop {
+                self.assignment(&mut node, depth)?;
+                self.inline_space()?;
+                if self.eat(b'}') {
+                    break;
+                }
+                self.expect(b',', "Expected ',' or '}' after the inline table entry.")?;
+                self.inline_space()?;
+                if self.version == Version::V1_1 && self.eat(b'}') {
+                    break;
+                }
+            }
+        }
+        Ok(node.kind)
+    }
+}

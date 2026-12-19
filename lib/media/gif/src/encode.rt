@@ -1,0 +1,325 @@
+#![dialect(Rust)]
+
+//! Encoded bytes go straight into length-delimited GIF
+//! sub-blocks, with a bounded dictionary independent of the canvas size.
+
+use crate::{Animation, Disposal, Error, Limits, Options, Pixels, Rect, Result, PROFILE};
+use rattle_media_codec::{animation::Budget, binary::allocate};
+use rattle_palette::Alpha;
+
+struct Blocks<'a> {
+    out: &'a mut Vec<u8>,
+    limits: &'a Limits,
+    block: [u8; 255],
+    count: usize,
+    bits: u32,
+    pending: u8,
+}
+
+impl Blocks<'_> {
+    fn flush(&mut self) -> Result<()> {
+        if self.count != 0 {
+            self.limits.check_output(self.out.len() + self.count + 3)?;
+            self.out
+                .try_reserve(self.count + 3)
+                .map_err(|_| Error::Allocation)?;
+            self.out.push(self.count as u8);
+            self.out.extend_from_slice(&self.block[..self.count]);
+            self.count = 0;
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, code: u32, width: u8) -> Result<()> {
+        self.bits |= code << self.pending;
+        self.pending += width;
+        while self.pending >= 8 {
+            self.block[self.count] = self.bits as u8;
+            self.count += 1;
+            if self.count == 255 {
+                self.flush()?;
+            }
+            self.bits >>= 8;
+            self.pending -= 8;
+        }
+        Ok(())
+    }
+}
+
+fn compress(out: &mut Vec<u8>, data: &[u8], bits: u8, limits: &Limits) -> Result<()> {
+    limits.check_scratch(data.len() + 8192 * 4 + 255)?;
+    let mut stream = Blocks {
+        out,
+        limits,
+        block: [0; 255],
+        count: 0,
+        bits: 0,
+        pending: 0,
+    };
+    let mut dictionary = [0u32; 8192];
+    let clear = 1u32 << bits;
+    let mut width = bits + 1;
+    let mut next = clear + 2;
+    let mut prefix = data[0] as u32;
+    stream.emit(clear, width)?;
+    for &literal in &data[1..] {
+        let key = (prefix << 8) | u32::from(literal);
+        let mut index = (key.wrapping_mul(0x9e3779b9) >> 19) as usize;
+        while dictionary[index] != 0 && dictionary[index] >> 12 != key {
+            index = (index + 1) & 8191;
+        }
+        if dictionary[index] != 0 {
+            prefix = dictionary[index] & 4095;
+            continue;
+        }
+        stream.emit(prefix, width)?;
+        // The decoder learns a dictionary entry one code later.
+        if next == 1 << width && width < 12 {
+            width += 1;
+        }
+        if next == 4096 {
+            stream.emit(clear, width)?;
+            dictionary.fill(0);
+            next = clear + 2;
+            width = bits + 1;
+        } else {
+            dictionary[index] = (key << 12) | next;
+            next += 1;
+        }
+        prefix = u32::from(literal);
+    }
+    stream.emit(prefix, width)?;
+    if next == 1 << width && width < 12 {
+        width += 1;
+    }
+    stream.emit(clear + 1, width)?;
+    if stream.pending > 0 {
+        stream.emit(0, 8 - stream.pending)?;
+    }
+    stream.flush()
+}
+
+// The global palette must precede any application extension. A sequence
+// with local palettes writes its profile once, before the loop extension.
+enum Table<'a> {
+    Global(Option<&'a [u8]>),
+    Local,
+    LocalWithClear,
+}
+
+/// A GIF rectangle always draws opaque samples over the previous canvas.
+/// Transparent samples leave the destination untouched.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameInput<'a> {
+    pub pixels: &'a Pixels,
+    pub x: u32,
+    pub y: u32,
+    pub duration_ms: u32,
+    pub disposal: Disposal,
+    pub user_input: bool,
+}
+
+impl<'a> FrameInput<'a> {
+    pub fn new(pixels: &'a Pixels, duration_ms: u32) -> Self {
+        Self {
+            pixels,
+            x: 0,
+            y: 0,
+            duration_ms,
+            disposal: Disposal::Keep,
+            user_input: false,
+        }
+    }
+
+    fn region(&self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            width: self.pixels.width(),
+            height: self.pixels.height(),
+        }
+    }
+
+    fn write(
+        &self,
+        out: &mut Vec<u8>,
+        table: Table<'_>,
+        options: &Options,
+        limits: &Limits,
+    ) -> Result<()> {
+        let local = !matches!(table, Table::Global(_));
+        let profile = match table {
+            Table::Global(icc) => icc,
+            _ => None,
+        };
+        let alpha = if matches!(table, Table::LocalWithClear) {
+            Alpha::ReserveTransparent
+        } else {
+            Alpha::Binary
+        };
+        let indexed = options.apply_with(self.pixels, alpha, limits)?;
+        let entries = indexed.palette.len().max(2).next_power_of_two();
+        let depth = entries.trailing_zeros() as u8;
+        let min_code = depth.max(2);
+        let transparent = indexed.palette[0][3] == 0;
+        let control = local || transparent;
+        let header = entries * 3
+            + if control { 8 } else { 0 }
+            + 11
+            + extension_len(profile, limits)?;
+        limits.check_output(out.len() + header + 4)?;
+        out.try_reserve(header + 4).map_err(|_| Error::Allocation)?;
+        let table = |out: &mut Vec<u8>| {
+            let end = out.len() + entries * 3;
+            for color in &indexed.palette {
+                out.extend_from_slice(&color[..3]);
+            }
+            out.resize(end, 0);
+        };
+        if !local {
+            out[10] |= 0x80 | (depth - 1);
+            table(out);
+            write_profile(out, profile);
+        }
+        if control {
+            let disposal = match self.disposal {
+                Disposal::Keep if !local => 0,
+                Disposal::Keep => 1,
+                Disposal::Background => 2,
+                Disposal::Previous => 3,
+            };
+            let flags = disposal << 2 | u8::from(self.user_input) << 1 | u8::from(transparent);
+            out.extend_from_slice(&[0x21, 0xf9, 4, flags]);
+            out.extend_from_slice(&((self.duration_ms / 10) as u16).to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+        }
+        out.push(0x2c);
+        for n in [self.x, self.y, self.pixels.width(), self.pixels.height()] {
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+        }
+        if local {
+            out.push(0x80 | (depth - 1));
+            table(out);
+        } else {
+            out.push(0);
+        }
+        out.push(min_code);
+        compress(out, &indexed.indices, min_code, limits)?;
+        out.push(0);
+        Ok(())
+    }
+}
+
+fn extension_len(profile: Option<&[u8]>, limits: &Limits) -> Result<usize> {
+    let Some(data) = profile else { return Ok(0) };
+    if data.is_empty() {
+        return Err(Error::BadOptions("empty GIF color profile"));
+    }
+    let size = 15 + data.len() + data.len().div_ceil(255);
+    limits.check_metadata(size)?;
+    Ok(size)
+}
+
+fn write_profile(out: &mut Vec<u8>, profile: Option<&[u8]>) {
+    if let Some(data) = profile {
+        out.extend_from_slice(&[0x21, 0xff, 11]);
+        out.extend_from_slice(PROFILE);
+        for block in data.chunks(255) {
+            out.push(block.len() as u8);
+            out.extend_from_slice(block);
+        }
+        out.push(0);
+    }
+}
+
+fn start(animation: Animation, limits: &Limits) -> Result<Vec<u8>> {
+    let width = u16::try_from(animation.width).map_err(|_| Error::Limit("GIF width"))?;
+    let height = u16::try_from(animation.height).map_err(|_| Error::Limit("GIF height"))?;
+    limits.rgba_len(animation.width, animation.height)?;
+    limits.check_output(14)?;
+    let mut out = allocate(14)?;
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&[0x70, 0, 0]);
+    Ok(out)
+}
+
+/// GIF uses binary transparency. Values below half opacity share a
+/// transparent index. Flatten over a chosen background for softer edges.
+pub fn encode(frame: &Pixels, options: &Options, limits: &Limits) -> Result<Vec<u8>> {
+    encode_with_profile(frame, options, None, limits)
+}
+
+/// Write an optional RGB ICC profile directly after the global palette.
+pub fn encode_with_profile(
+    frame: &Pixels,
+    options: &Options,
+    profile: Option<&[u8]>,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    let mut out = start(Animation::new(frame.width(), frame.height()), limits)?;
+    FrameInput::new(frame, 0).write(&mut out, Table::Global(profile), options, limits)?;
+    out.push(0x3b);
+    Ok(out)
+}
+
+/// Encode a local color table per frame. Durations must be representable
+/// exactly as unsigned 16-bit counts of hundredths of a second.
+pub fn encode_animation(
+    animation: &Animation,
+    frames: &[FrameInput<'_>],
+    options: &Options,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    encode_animation_with_profile(animation, frames, options, None, limits)
+}
+
+/// Write one optional RGB ICC profile for all frames in the animation.
+pub fn encode_animation_with_profile(
+    animation: &Animation,
+    frames: &[FrameInput<'_>],
+    options: &Options,
+    profile: Option<&[u8]>,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    if frames.is_empty() || animation.loop_count > 65_536 {
+        return Err(Error::BadOptions("GIF animation length or loop count"));
+    }
+    let mut out = start(*animation, limits)?;
+    let extra = extension_len(profile, limits)?;
+    limits.check_output(out.len() + extra)?;
+    out.try_reserve(extra).map_err(|_| Error::Allocation)?;
+    write_profile(&mut out, profile);
+    if animation.loop_count != 1 {
+        limits.check_output(out.len() + 20)?;
+        let repeats = animation.loop_count.saturating_sub(1) as u16;
+        out.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01");
+        out.extend_from_slice(&repeats.to_le_bytes());
+        out.push(0);
+    }
+    let mut budget = Budget::default();
+    for frame in frames {
+        if !frame.region().fits(animation.width, animation.height) {
+            return Err(Error::BadOptions("GIF frame outside canvas"));
+        }
+        if frame.duration_ms % 10 != 0 || frame.duration_ms > 655_350 {
+            return Err(Error::BadOptions("GIF frame duration"));
+        }
+        budget.consume(frame.pixels.width(), frame.pixels.height(), limits)?;
+    }
+    for (i, frame) in frames.iter().enumerate() {
+        let clear = frame.disposal == Disposal::Background
+            || i == 0
+                && (!frame.region().full(animation.width, animation.height)
+                    || frame.disposal == Disposal::Previous);
+        let table = if clear {
+            Table::LocalWithClear
+        } else {
+            Table::Local
+        };
+        frame.write(&mut out, table, options, limits)?;
+    }
+    out.push(0x3b);
+    Ok(out)
+}

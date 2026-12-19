@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+//! Borrow descriptors for ordinary maps. For a safe slice, pin the exact
+//! open file description across the immutability check and mmap.
+
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::linux;
+use std::{fmt, io};
+use super::{MmapOptions, invalid};
+
+/// An opaque Unix descriptor. The original owner still closes it.
+#[derive(Clone, Copy, Debug)]
+pub struct MmapRawDescriptor(pub(super) RawFd);
+
+/// Pass a raw descriptor or borrow a value implementing `AsRawFd`.
+pub trait MmapAsRawDesc {
+    fn as_raw_desc(&self) -> MmapRawDescriptor;
+}
+
+impl MmapAsRawDesc for RawFd {
+    fn as_raw_desc(&self) -> MmapRawDescriptor {
+        MmapRawDescriptor(*self)
+    }
+}
+
+impl<T: AsRawFd> MmapAsRawDesc for &T {
+    fn as_raw_desc(&self) -> MmapRawDescriptor {
+        MmapRawDescriptor(self.as_raw_fd())
+    }
+}
+
+impl<T: AsRawFd> MmapAsRawDesc for &mut T {
+    fn as_raw_desc(&self) -> MmapRawDescriptor {
+        MmapRawDescriptor(self.as_raw_fd())
+    }
+}
+
+/// Failure to establish immutability is distinct from a mapping failure.
+#[derive(Debug)]
+pub enum MapIfSafeError {
+    NotSafe(io::Error),
+    MapFailed(io::Error),
+}
+
+impl MapIfSafeError {
+    /// Linux supports checking for immutable files.
+    pub fn not_supported(&self) -> bool {
+        false
+    }
+
+    pub fn not_safe(&self) -> bool {
+        matches!(self, Self::NotSafe(_))
+    }
+
+    pub fn map_failed(&self) -> bool {
+        matches!(self, Self::MapFailed(_))
+    }
+}
+
+impl fmt::Display for MapIfSafeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSafe(error) | Self::MapFailed(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for MapIfSafeError {}
+
+impl From<MapIfSafeError> for io::Error {
+    fn from(error: MapIfSafeError) -> Self {
+        match error {
+            MapIfSafeError::NotSafe(reason) | MapIfSafeError::MapFailed(reason) => reason,
+        }
+    }
+}
+
+pub(super) struct FileLayout {
+    pub(super) size: u64,
+    pub(super) page: usize,
+}
+
+// Ordinary scans borrow without creating a second File owner or closing a
+// temporary descriptor (which could release the process's POSIX record locks).
+pub(super) fn layout(fd: RawFd) -> io::Result<FileLayout> {
+    // Linux x86-64 struct stat. st_mode is at byte 24 and st_size at 48.
+    let mut stat = [0u8; 144];
+    let result = linux::fstat(fd as u32, &mut stat);
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(-result as i32))
+    }
+    let mode = u32::from_ne_bytes(stat[24..28].try_into().unwrap());
+    if mode & 0o170000 != 0o100000 {
+        return Err(invalid("Choose a regular file for mapping."))
+    }
+    let length = i64::from_ne_bytes(stat[48..56].try_into().unwrap());
+    let size = u64::try_from(length).map_err(|_| invalid("The file size must be nonnegative."))?;
+    let mut page = super::linux::page_size();
+    // hugetlbfs, including MFD_HUGETLB, reports its page size in st_blksize.
+    // Do not mistake a large I/O block on another filesystem for a huge page.
+    let block = usize::from_ne_bytes(stat[56..64].try_into().unwrap());
+    if block > page {
+        const HUGETLBFS_MAGIC: u32 = 0x958458f6;
+        let mut fs = [0u8; 120];
+        let result = linux::fstatfs(fd as u32, &mut fs);
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(-result as i32))
+        }
+        if u32::from_ne_bytes(fs[..4].try_into().unwrap()) == HUGETLBFS_MAGIC {
+            if !block.is_power_of_two() {
+                return Err(invalid("Invalid hugetlbfs page size."))
+            }
+            page = block;
+        }
+    }
+    Ok(FileLayout { size, page })
+}
+
+const F_DUPFD_CLOEXEC: u32 = 1030;
+const F_GET_SEALS: u32 = 1034;
+const F_SEAL_SHRINK: isize = 2;
+const F_SEAL_WRITE: isize = 8;
+const AT_EMPTY_PATH: u32 = 0x1000;
+const STATX_BASIC_STATS: u32 = 0x7ff;
+const STATX_ATTR_VERITY: u64 = 0x00100000;
+
+fn immutable(fd: RawFd) -> bool {
+    let seals = linux::fcntl_get_seals(fd as u32, F_GET_SEALS);
+    if seals >= 0 {
+        let required = F_SEAL_SHRINK | F_SEAL_WRITE;
+        return seals & required == required
+    }
+
+    // Require a positive kernel attribute. An unavailable attribute or
+    // denied statx call cannot establish immutability.
+    let mut status = [0u8; 256];
+    if linux::statx(
+        fd as u32,
+        &[0],
+        AT_EMPTY_PATH,
+        STATX_BASIC_STATS,
+        &mut status,
+    ) != 0
+    {
+        return false
+    }
+    let attrs = u64::from_ne_bytes(status[8..16].try_into().unwrap());
+    let supported = u64::from_ne_bytes(status[56..64].try_into().unwrap());
+    attrs & supported & STATX_ATTR_VERITY != 0
+}
+
+pub(super) fn checked_file(
+    fd: RawFd,
+    opts: &MmapOptions,
+) -> Result<(File, FileLayout), MapIfSafeError> {
+    use MapIfSafeError::{MapFailed, NotSafe};
+
+    // A safe caller can pass a number whose owner closes it at any time.
+    // Duplicate it once, before inspecting the seals, to prevent fd reuse.
+    let duplicate = linux::fcntl_dupfd_cloexec(fd as u32, F_DUPFD_CLOEXEC, 3);
+    if duplicate < 0 {
+        return Err(MapFailed(io::Error::from_raw_os_error(-duplicate as i32)))
+    }
+    let file = unsafe { File::from_raw_fd(duplicate as RawFd) };
+    let pinned = file.as_raw_fd();
+    // Check the size only after the kernel guarantee. The file may shrink
+    // before the last required seal takes effect.
+    let guaranteed = immutable(pinned);
+    let info = layout(pinned).map_err(MapFailed)?;
+    let len = match opts.len {
+        Some(len) => len as u64,
+        None => info.size.checked_sub(opts.offset).ok_or_else(|| MapFailed(invalid(
+            "Mapping begins past the end of the file.",
+        )))?,
+    };
+    if len > isize::MAX as u64 {
+        return Err(MapFailed(invalid("The mapping is too large for a slice.")))
+    }
+    let end = opts
+        .offset
+        .checked_add(len)
+        .ok_or_else(|| MapFailed(invalid("The mapping range overflows.")))?;
+    if !guaranteed {
+        return Err(NotSafe(invalid(
+            "Mapping requires F_SEAL_WRITE and F_SEAL_SHRINK or fs-verity.",
+        )))
+    }
+    if end > info.size {
+        return Err(NotSafe(invalid("Mapping extends past the end of the file.")))
+    }
+    Ok((file, info))
+}

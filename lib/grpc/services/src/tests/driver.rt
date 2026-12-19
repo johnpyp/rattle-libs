@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind, Read, Write};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Link {
+    incoming: VecDeque<u8>,
+    outgoing: VecDeque<u8>,
+    blocked: bool,
+    eof: bool,
+}
+
+impl Read for Link {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        if self.incoming.is_empty() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let size = self.incoming.len().min(7).min(target.len());
+        for slot in &mut target[..size] {
+            *slot = self.incoming.pop_front().unwrap();
+        }
+        Ok(size)
+    }
+}
+
+impl Write for Link {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.blocked = !self.blocked;
+        if self.blocked {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let size = data.len().min(11);
+        self.outgoing.extend(data[..size].iter().copied());
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn nonblocking_driver_handles_partial_io_and_client_events() {
+    let method = Method::<Number, Text>::new("/demo.One/Read", Kind::Unary).unwrap();
+    let mut routes = Router::new();
+    routes
+        .unary(&method, |ctx, n| {
+            assert!(ctx.deadline().is_some());
+            assert_eq!(ctx.request().metadata.get("tenant"), Some("west"));
+            Ok(text(n.value))
+        })
+        .unwrap();
+    let mut server = Driver::new(routes.server());
+    let mut client = Driver::new(Client::new("test").timeout(Duration::from_secs(10)));
+    client.connection.intercept(|req| {
+        req.metadata.append("tenant", "west")?;
+        Ok(())
+    });
+    let call = client.connection.request(&method, &number(17)).unwrap();
+    let mut c = Link::default();
+    let mut s = Link::default();
+    let mut finished = false;
+    for _ in 0..1000 {
+        let step = client.poll(&mut c).unwrap();
+        if step == Step::Event(ClientEvent::Finished(call.id())) {
+            finished = true;
+            break;
+        }
+        s.incoming.append(&mut c.outgoing);
+        server.poll(&mut s).unwrap();
+        c.incoming.append(&mut s.outgoing);
+    }
+    assert!(finished);
+    assert_eq!(call.response(&mut client.connection).unwrap().unwrap().message.text, "17");
+    let interrupted = client.connection.request(&method, &number(1)).unwrap();
+    c.eof = true;
+    let mut reported = false;
+    for _ in 0..200 {
+        match client.poll(&mut c).unwrap() {
+            Step::Event(ClientEvent::Finished(id)) if id == interrupted.id() => reported = true,
+            Step::Closed => break,
+            _ => {}
+        }
+    }
+    assert!(reported);
+    assert_eq!(interrupted.status(&client.connection).unwrap().code, Code::Unavailable);
+}
+
+#[test]
+fn shutdown_stops_new_work_then_expires_pending_handlers() {
+    use crate::health::{Health, HealthCheckRequest, HealthMethods};
+    let mut router = Router::new();
+    Health::new().register(&mut router).unwrap();
+    let mut client = Client::new("test");
+    let mut server = router.server();
+    let methods = HealthMethods::new().unwrap();
+    let watch = methods
+        .watch(&mut client, &HealthCheckRequest::default())
+        .unwrap();
+    pump(&mut client, &mut server);
+    assert!(watch.next(&mut client).unwrap().is_some());
+    let deadline = Instant::now();
+    server.shutdown(deadline).unwrap();
+    assert!(server.is_draining());
+    assert_eq!(server.next_deadline(), Some(deadline));
+    pump(&mut client, &mut server);
+    assert_eq!(watch.status(&client).unwrap().code, Code::Unavailable);
+    assert!(server.is_drained());
+    assert!(client.is_draining());
+    assert!(methods.check(&mut client, &HealthCheckRequest::default()).is_err());
+}

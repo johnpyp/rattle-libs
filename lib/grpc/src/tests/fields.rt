@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_http2::Headers;
+use std::time::Duration;
+
+#[test]
+fn metadata_binary_joined_padded_unpadded_and_order() -> Result<()> {
+    let mut fields = Headers::new();
+    fields.append("item-bin", "AA==, AQ,\tAv8=");
+    fields.append("item", "not,split");
+    fields.append("item-bin", "");
+    fields.append("item", "again");
+    fields.append("grpc-future", "reserved");
+    fields.append_bytes("non-ascii", &[255]);
+    fields.append("tab", "a\tb");
+    let mut metadata = Metadata::read(&fields, 8192)?;
+    assert_eq!(metadata.len(), 6);
+    assert_eq!(metadata.get("item"), Some("not,split"));
+    assert_eq!(metadata.get("item-bin"), None);
+    assert_eq!(metadata.get_bin("item"), None);
+    assert_eq!(metadata.get_bin("item-bin"), Some(&[0][..]));
+    let bytes: Vec<_> = metadata.values("item-bin").map(|b| b.to_vec()).collect();
+    assert_eq!(bytes, vec![vec![0], vec![1], vec![2,255], vec![]]);
+    let mut out = Headers::new();
+    metadata.write(&mut out);
+    assert_eq!(out.get("item-bin"), Some("AA"));
+    assert_eq!(Metadata::read(&out, 8192)?, metadata);
+    metadata.remove("item-bin");
+    assert_eq!(metadata.len(), 2);
+    assert_eq!(metadata.values("item-bin").count(), 0);
+    Ok(())
+}
+
+#[test]
+fn metadata_must_be_safe_to_echo() {
+    let mut metadata = Metadata::new();
+    for key in [
+        "",
+        ":method",
+        "grpc-status",
+        "grpc-unknown",
+        "host",
+        "te",
+        "connection",
+        "content-type",
+        "transfer-encoding",
+        "content-length",
+        "X-Key",
+        "k+ey",
+        "key-bin",
+    ] {
+        assert_eq!(metadata.append(key, "value"), Err(Error::InvalidMetadata));
+    }
+    for value in [" leading", "trailing ", "embedded\t", "a\rb", "a\nb", "☁"] {
+        assert_eq!(metadata.append("key", value), Err(Error::InvalidMetadata));
+    }
+    assert_eq!(metadata.append_bin("key", b""), Err(Error::InvalidMetadata));
+    for value in ["+", "AQ=", "A===", "__8", "AB", "AA, A A"] {
+        let mut fields = Headers::new();
+        fields.append("data-bin", value);
+        assert_eq!(Metadata::read(&fields, 8192), Err(Error::InvalidMetadata));
+    }
+    assert!(metadata.is_empty());
+    metadata
+        .append("authorization", "Bearer private-test-value")
+        .unwrap();
+    assert!(!format!("{metadata:?}").contains("private-test-value"));
+}
+
+#[test]
+fn timeout_units_round_up_without_wrap() -> Result<()> {
+    let cases = [
+        ("1n", Duration::from_nanos(1)),
+        ("23u", Duration::from_micros(23)),
+        ("99m", Duration::from_millis(99)),
+        ("42S", Duration::from_secs(42)),
+        ("21M", Duration::from_secs(21 * 60)),
+        ("99999999H", Duration::from_secs(99_999_999 * 3600)),
+    ];
+    for (raw, duration) in cases {
+        assert_eq!(timeout::encode(duration)?, raw);
+        assert_eq!(timeout::decode(raw)?, duration);
+    }
+    let precision = Duration::from_nanos(100_000_001);
+    assert_eq!(timeout::encode(precision)?, "100001u");
+    for raw in [
+        "",
+        "0",
+        "m",
+        "1x",
+        "-1m",
+        "+1m",
+        "1s",
+        "1.0m",
+        " 1n",
+        "123456789H",
+        "🌍",
+    ] {
+        assert_eq!(timeout::decode(raw), Err(Error::InvalidTimeout));
+    }
+    assert_eq!(timeout::encode(Duration::from_secs(100_000_000 * 3600)), Err(Error::InvalidTimeout));
+    for n in [
+        1,
+        999,
+        1000,
+        100_000_001,
+        99_999_999_999,
+        123_456_789_012_345_678,
+        u64::MAX,
+    ] {
+        let duration = Duration::from_nanos(n);
+        let encoded = timeout::encode(duration)?;
+        assert!(encoded.len() <= 9);
+        assert!(timeout::decode(&encoded)? >= duration);
+    }
+    Ok(())
+}
+
+#[test]
+fn status_text_supports_reserved_non_ascii_and_invalid_escapes() -> Result<()> {
+    let status = Status::new(Code::DataLoss, " 25% +\r\n☃ ");
+    let mut headers = Headers::new();
+    status.write(&mut headers)?;
+    assert_eq!(headers.get("grpc-message"), Some("%2025%25 +%0D%0A%E2%98%83%20"));
+    assert_eq!(Status::read(&headers, 200, 8192), status);
+    let mut invalid = Headers::new();
+    invalid.append("grpc-status", "3");
+    invalid.append("grpc-message", "x%aF%%%2f%xx%2");
+    assert_eq!(Status::read(&invalid, 200, 8192).message, "x�%%/%xx%2");
+    Ok(())
+}
+
+#[test]
+fn canonical_and_unknown_codes() -> Result<()> {
+    for number in 0..=16 {
+        let code = Code::from_i32(number);
+        assert_eq!(code as i32, number);
+        let mut headers = Headers::new();
+        let status = Status::new(code, "a message");
+        status.write(&mut headers)?;
+        assert_eq!(Status::read(&headers, 200, 8192), status);
+        assert_eq!(status.into_result().is_ok(), number == 0);
+    }
+    for text in ["17", "9999999999999999999999"] {
+        let mut headers = Headers::new();
+        headers.append("grpc-status", text);
+        assert_eq!(Status::read(&headers, 200, 8192).code, Code::Unknown);
+    }
+    for text in ["", "-1", "+3", "03", " 1", "1.5", "3,4"] {
+        let mut headers = Headers::new();
+        headers.append("grpc-status", text);
+        assert_eq!(Status::read(&headers, 200, 8192).code, Code::Internal);
+    }
+    Ok(())
+}
+
+#[test]
+fn details_validate_every_embedded_code() -> Result<()> {
+    let details = vec![8, 5, 18, 2, b'h', b'i', 26, 0];
+    let mut extra = Metadata::new();
+    extra.append_bin("trace-bin", &[255, 0])?;
+    let status = Status::new(Code::NotFound, "missing")
+        .with_details(details)?
+        .with_metadata(extra);
+    let mut fields = Headers::new();
+    status.write(&mut fields)?;
+    assert_eq!(Status::read(&fields, 200, 8192), status);
+    fields.append("grpc-status", "5");
+    assert_eq!(Status::read(&fields, 200, 8192).code, Code::Internal);
+    assert_eq!(Status::ok().with_details(vec![8, 0]), Err(Error::InvalidDetails));
+    for details in [vec![8,3], vec![8,3,8,5], vec![10,1,5], vec![8], vec![0]] {
+        assert_eq!(Status::new(Code::NotFound, "").with_details(details), Err(Error::InvalidDetails));
+    }
+    let mut invalid = Headers::new();
+    invalid.append("grpc-status", "5");
+    invalid.append("grpc-status-details-bin", "CAM=");
+    assert_eq!(Status::read(&invalid, 200, 8192).code, Code::Internal);
+    Ok(())
+}
+
+#[test]
+fn http_fallback_and_reset_codes() {
+    for (http, code) in [
+        (200, Code::Unknown),
+        (400, Code::Internal),
+        (401, Code::Unauthenticated),
+        (403, Code::PermissionDenied),
+        (404, Code::Unimplemented),
+        (429, Code::Unavailable),
+        (500, Code::Unknown),
+        (502, Code::Unavailable),
+        (503, Code::Unavailable),
+        (504, Code::Unavailable),
+    ] {
+        assert_eq!(Status::missing(http).code, code);
+        let mut fields = Headers::new();
+        fields.append("grpc-status", "10");
+        assert_eq!(Status::read(&fields, http, 8192).code, Code::Aborted);
+    }
+    for (reset, expected) in [
+        (0, Code::Internal),
+        (1, Code::Internal),
+        (7, Code::Unavailable),
+        (8, Code::Cancelled),
+        (11, Code::ResourceExhausted),
+        (12, Code::PermissionDenied),
+        (500, Code::Internal),
+    ] {
+        assert_eq!(Status::reset(Http2Code(reset)).code, expected);
+    }
+}
+
+#[test]
+fn request_path_media_type_and_header_order() -> Result<()> {
+    let mut request = req()
+        .timeout(Duration::from_secs(2))
+        .content_type("application/grpc+proto");
+    request.message_type = Some("sample.v1.Hello".into());
+    request.metadata.append("x-echo", "hello")?;
+    request.metadata.append_bin("blob-bin", &[0, 1, 2])?;
+    let fields = request.headers(Config::default())?;
+    assert_eq!(fields.get(":method"), Some("POST"));
+    assert_eq!(fields.get("te"), Some("trailers"));
+    let keys: Vec<_> = fields.iter().map(|(key, _)| key).collect();
+    assert_eq!(keys[4], "grpc-timeout");
+    assert_eq!(keys.last().copied(), Some("blob-bin"));
+    assert!(request.is_protobuf());
+    for path in [
+        "",
+        "foo/Bar",
+        "/foo",
+        "/foo/",
+        "//Bar",
+        "/foo/Bar/Baz",
+        "/foo/M?q",
+    ] {
+        assert!(Request::new("host", path).headers(Config::default()).is_err());
+    }
+    for media in [
+        "application/grpc-web",
+        "application/grpc+",
+        "text/plain",
+        "application/grpc+bad name",
+    ] {
+        assert!(req().content_type(media).headers(Config::default()).is_err());
+    }
+    let custom = req().content_type("application/grpc+json; charset=utf-8");
+    assert!(!custom.is_protobuf());
+    let mut client = Connection::client();
+    let mut server = Connection::server();
+    let id = client.open(&custom)?;
+    assert_eq!(server.receive(&client.take_output())?, vec![Event::Request { id, request: custom }]);
+    Ok(())
+}
+
+#[test]
+fn joined_binary_metadata_obeys_the_expanded_header_budget() -> Result<()> {
+    let mut fields = Headers::new();
+    fields.append("grpc-status", "0");
+    fields.append("data-bin", "AA,AQ");
+    let expanded = fields.size() as u32 + 39;
+    assert_eq!(Metadata::read(&fields, expanded)?.len(), 2);
+    assert_eq!(Status::read(&fields, 200, expanded - 1).code, Code::ResourceExhausted);
+    let mut headers = req().headers(Config::default())?;
+    headers.append(&format!("{}-bin", "x".repeat(2000)), ",,,,");
+    let mut peer = rattle_http2::Connection::client();
+    let mut server = Connection::server();
+    peer.open(&headers, true)?;
+    assert!(server.receive(&peer.take_output())?.is_empty());
+    let events = peer.receive(&server.take_output())?;
+    assert!(events.iter().any(|event| match event {
+        rattle_http2::Event::Headers { headers, .. } => headers.get("grpc-status") == Some("8"),
+        _ => false,
+    }));
+    Ok(())
+}
+
+#[test]
+fn hostless_transport_does_not_invent_an_authority() -> Result<()> {
+    let mut client = Connection::client();
+    let mut server = Connection::server();
+    let request = Request::new("", "/demo.Hello/Call");
+    assert_eq!(request.headers(Config::default())?.get(":authority"), None);
+    let id = client.open(&request)?;
+    assert_eq!(server.receive(&client.take_output())?, vec![Event::Request { id, request }]);
+    Ok(())
+}

@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+use crate::{Decoder, Encoder, Error, Header, integer};
+
+const X: &[u8] = &[0x40, 1, b'x', 1, b'y'];
+
+#[test]
+fn size_changes_signal_the_minimum_and_final_capacity() {
+    let mut encoder = Encoder::new(4096);
+    let mut decoder = Decoder::new(4096, 256);
+    let header = [Header::new(b"x", b"y")];
+    assert_eq!(decoder.decode(&encoder.encode(&header)).unwrap(), header);
+    for size in [256, 0, 100, 50, 4096] {
+        encoder.set_max_table_size(size);
+        decoder.set_max_table_size(size);
+    }
+    let updates = encoder.encode(&[]);
+    assert_eq!(updates, [0x20, 0x3f, 0xe1, 0x1f]);
+    for byte in updates {
+        decoder.push(&[byte]).unwrap();
+    }
+    assert!(decoder.finish().unwrap().is_empty());
+    assert_eq!(encoder.encode(&header), X);
+    assert_eq!(decoder.decode(&[0xbe]), Err(Error::InvalidIndex));
+    encoder.set_max_table_size(128);
+    encoder.set_max_table_size(32);
+    encoder.set_max_table_size(32);
+    assert_eq!(encoder.encode(&[]), [0x3f, 1]);
+    assert_eq!(encoder.encode(&[]), []);
+}
+
+#[test]
+fn reductions_require_an_update_even_for_an_empty_block() {
+    for wire in [&[][..], &[0x82][..]] {
+        let mut decoder = Decoder::new(4096, 128);
+        decoder.set_max_table_size(16);
+        decoder.set_max_table_size(4096);
+        assert_eq!(decoder.decode(wire), Err(Error::MissingTableSizeUpdate));
+    }
+    let mut decoder = Decoder::new(4096, 128);
+    decoder.set_max_table_size(16);
+    decoder.set_max_table_size(4096);
+    assert_eq!(decoder.decode(&[0x31]), Err(Error::InvalidTableSize));
+
+    let mut decoder = Decoder::new(4096, 128);
+    decoder.decode(&[0x24]).unwrap();
+    // A higher allowed ceiling need not change the peer-selected size.
+    decoder.set_max_table_size(16);
+    assert!(decoder.decode(&[0x82]).is_ok());
+    assert_eq!(decoder.decode(&[0x31]), Err(Error::InvalidTableSize));
+}
+
+#[test]
+fn updates_can_only_appear_at_the_start() {
+    for wire in [[0x20, 0x82, 0x20], [0x20, 0x21, 0x22]] {
+        let mut decoder = Decoder::new(4096, 0);
+        assert_eq!(decoder.decode(&wire), Err(Error::UnexpectedTableSizeUpdate));
+    }
+}
+
+#[test]
+fn indexed_name_survives_eviction_and_oversized_insert_flushes() {
+    let mut decoder = Decoder::new(34, 256);
+    decoder.decode(X).unwrap();
+    let changed = [Header::new(b"x", b"z")];
+    assert_eq!(decoder.decode(&[0x7e, 1, b'z']).unwrap(), changed);
+    assert_eq!(decoder.decode(&[0xbe]).unwrap(), changed);
+    // This incremental insertion exceeds capacity by a single byte.
+    assert_eq!(decoder.decode(&[0x7e, 2, b'z', b'z']).unwrap(), [Header::new(b"x", b"zz")]);
+    assert_eq!(decoder.decode(&[0xbe]), Err(Error::InvalidIndex));
+}
+
+#[test]
+fn list_overflow_does_not_lose_later_table_entries() {
+    let mut decoder = Decoder::new(256, 34);
+    assert_eq!(decoder.decode(X).unwrap(), [Header::new(b"x", b"y")]);
+    decoder.push(&[0xbe; 1024]).unwrap();
+    decoder.push(&[0x7e, 1, b'z']).unwrap();
+    assert_eq!(decoder.finish(), Err(Error::HeaderListTooLarge));
+    assert_eq!(decoder.decode(&[0xbe]).unwrap(), [Header::new(b"x", b"z")]);
+    decoder.set_max_header_list_size(68);
+    assert_eq!(decoder.decode(&[0xbf, 0xbf]).unwrap().len(), 2);
+    decoder.set_max_header_list_size(67);
+    assert_eq!(decoder.decode(&[0xbf, 0xbf]), Err(Error::HeaderListTooLarge));
+    decoder.set_max_header_list_size(0);
+    assert!(decoder.decode(&[]).unwrap().is_empty());
+    assert_eq!(decoder.decode(&[0, 0, 0]), Err(Error::HeaderListTooLarge));
+}
+
+#[test]
+fn compressed_and_raw_literals_respect_uncompressed_limits() {
+    let header = [Header::new(b"big", &[b'a'; 2048])];
+    let size = header[0].size();
+    for compress in [false, true] {
+        let mut encoder = Encoder::new(4096);
+        encoder.set_huffman(compress);
+        let mut decoder = Decoder::new(4096, size - 1);
+        let wire = encoder.encode(&header);
+        for part in wire.chunks(3) {
+            decoder.push(part).unwrap();
+        }
+        assert_eq!(decoder.finish(), Err(Error::HeaderListTooLarge));
+        decoder.set_max_header_list_size(size);
+        assert_eq!(decoder.decode(&[0xbe]).unwrap(), header);
+    }
+}
+
+#[test]
+fn huge_declared_lengths_are_never_used_as_allocation_sizes() {
+    let mut decoder = Decoder::new(64, 34);
+    let mut start = vec![0x40, 1, b'x'];
+    integer::write(&mut start, 0, 0x7f, usize::MAX);
+    decoder.push(&start).unwrap();
+    decoder.push(&[0; 128]).unwrap();
+    assert_eq!(decoder.finish(), Err(Error::Truncated));
+}
+
+#[test]
+fn discarded_incremental_literal_still_clears_the_table() {
+    let mut decoder = Decoder::new(64, 34);
+    decoder.decode(X).unwrap();
+    let mut start = vec![0x7e];
+    integer::write(&mut start, 0, 0x7f, 1024 * 1024);
+    decoder.push(&start).unwrap();
+    for _ in 0..1024 {
+        decoder.push(&[0; 1024]).unwrap();
+    }
+    assert_eq!(decoder.finish(), Err(Error::HeaderListTooLarge));
+    assert_eq!(decoder.decode(&[0xbe]), Err(Error::InvalidIndex));
+}
+
+#[test]
+fn malformed_data_after_overflow_still_fails_the_connection() {
+    let mut decoder = Decoder::new(0, 0);
+    decoder.push(&[0x82, 0, 0, 0x84]).unwrap();
+    assert_eq!(decoder.push(&[0xff; 4]), Err(Error::InvalidHuffman));
+    assert_eq!(decoder.finish(), Err(Error::InvalidHuffman));
+}
+
+#[test]
+fn duplicate_insertions_and_long_indices_keep_wire_order() {
+    let mut decoder = Decoder::new(4096, 8192);
+    let pair = Header::new(b"x", b"y");
+    let mut wire = Vec::new();
+    for _ in 0..67 {
+        wire.extend_from_slice(X);
+    }
+    assert_eq!(decoder.decode(&wire).unwrap(), vec![pair.clone(); 67]);
+    // Index 128 is the oldest of 67 entries, including exact duplicates.
+    assert_eq!(decoder.decode(&[0xff, 1]).unwrap(), [pair]);
+    assert_eq!(decoder.decode(&[0xff, 2]), Err(Error::InvalidIndex));
+
+    let headers: Vec<Header> = (0..67u8).map(|n| Header::new(b"x", &[n])).collect();
+    let mut encoder = Encoder::new(4096);
+    let mut decoder = Decoder::new(4096, 8192);
+    assert_eq!(decoder.decode(&encoder.encode(&headers)).unwrap(), headers);
+    assert_eq!(encoder.encode(&headers[..1]), [0xff, 1]);
+    assert_eq!(decoder.decode(&[0xff, 1]).unwrap(), &headers[..1]);
+}

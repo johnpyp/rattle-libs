@@ -1,0 +1,430 @@
+#![dialect(Rust)]
+
+//! Immediate, fit-relative image gestures adapted from Anomaly Rune (MIT).
+//! A stage keeps the fitted footprint visible, including its letterboxing.
+//! It also allows zooming out past fit.
+use std::cell::Cell;
+use rune_runtime::machine::Effects;
+use super::math::{
+    clamp_f32, clamp_offset_f64, finite_point, level_percent, non_neg_f64, sanitize_scale,
+};
+use crate::zoom_pan::DRAG_THRESHOLD;
+/// The press on a zoomed image (`ImageStageGestureState`). `SuppressClick` follows a pan that
+/// moved: the click that ends it neither fits nor zooms.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum StageGesture {
+    #[default]
+    Idle,
+    Panning {
+        moved: bool,
+        /// Stage-local press point (fixed for the drag so rapid moves add `Drag::dx`/`dy`
+        /// without drifting against the painted rect).
+        press: [f32; 2],
+        /// Where the pan's pointer pressed, then where it was on its last move.
+        origin: [f32; 2],
+    },
+    SuppressClick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StageEvent {
+    PointerDown { zoomed: bool, at: [f32; 2] },
+    PointerMoved { at: [f32; 2] },
+    PointerUp,
+    PointerCancel,
+    /// Fit, a click, a pinch or a wheel zoom changed whether the image shows above fit.
+    ZoomChanged { zoomed: bool },
+    Click,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StageEffect {
+    Pan([f32; 2]),
+    /// The click that zooms to 100% or back to fit.
+    Toggle,
+}
+
+pub fn stage_step(state: &mut StageGesture, event: StageEvent) -> Effects<StageEffect> {
+    match (*state, event) {
+        (_, StageEvent::PointerDown { zoomed, at }) => {
+            if !finite_point(at) {
+                return Effects::none();
+            }
+            *state = if zoomed {
+                StageGesture::Panning {
+                    moved: false,
+                    press: at,
+                    origin: at,
+                }
+            } else {
+                StageGesture::Idle
+            };
+            Effects::none()
+        }
+        (
+            StageGesture::Panning {
+                moved,
+                press,
+                origin,
+            },
+            StageEvent::PointerMoved { at },
+        ) => {
+            if !finite_point(at) || !finite_point(origin) {
+                return Effects::none();
+            }
+            let dx = f64::from(at[0]) - f64::from(origin[0]);
+            let dy = f64::from(at[1]) - f64::from(origin[1]);
+            let delta = [clamp_f32(dx), clamp_f32(dy)];
+            if delta == [0.0, 0.0] || (!moved && dx.hypot(dy) < f64::from(DRAG_THRESHOLD)) {
+                return Effects::none();
+            }
+            *state = StageGesture::Panning {
+                moved: true,
+                press,
+                origin: at,
+            };
+            Effects::one(StageEffect::Pan(delta))
+        }
+        (StageGesture::Panning { moved, .. }, StageEvent::PointerUp) => {
+            *state = if moved {
+                StageGesture::SuppressClick
+            } else {
+                StageGesture::Idle
+            };
+            Effects::none()
+        }
+        (StageGesture::Panning { .. }, StageEvent::PointerCancel) => {
+            *state = StageGesture::Idle;
+            Effects::none()
+        }
+        (StageGesture::Panning { .. }, StageEvent::ZoomChanged { zoomed: false }) => {
+            *state = StageGesture::Idle;
+            Effects::none()
+        }
+        (StageGesture::SuppressClick, StageEvent::Click) => {
+            *state = StageGesture::Idle;
+            Effects::none()
+        }
+        (StageGesture::Idle, StageEvent::Click) => Effects::one(StageEffect::Toggle),
+        _ => Effects::none(),
+    }
+}
+
+/// One stage's zoom: 1 is the fit, `pan` points from the middle.
+#[derive(Debug)]
+pub struct StageZoom {
+    zoom: Cell<f32>,
+    pan: Cell<[f32; 2]>,
+    gesture: StageGesture,
+    press: Option<(f32,[f32;2])>,
+    geom:Cell<Geom>,
+}
+
+/// The fit, the stage's size and the image's natural size.
+#[derive(Clone, Copy, Debug)]
+struct Geom {
+    fit: f32,
+    size: [f32; 2],
+    natural: [f32; 2],
+}
+
+impl Default for StageZoom {
+    fn default() -> StageZoom {
+        StageZoom {
+            zoom: Cell::new(1.0),
+            pan: Cell::new([0.0, 0.0]),
+            gesture: StageGesture::Idle,
+            geom: Cell::new(Geom {
+                fit: 1.0,
+                size: [0.0; 2],
+                natural: [1.0; 2],
+            }),
+            press: None,
+        }
+    }
+}
+
+impl StageZoom {
+    /// Creates a stage zoom state at fit (`1.0`) with zero pan.
+    pub fn new() -> StageZoom {
+        StageZoom::default()
+    }
+
+    /// Whether the image currently shows above fit.
+    pub fn zoomed(&self) -> bool {
+        self.zoom.get() > 1.0
+    }
+
+    /// Current zoom relative to fit (`1.0` is fit).
+    pub fn scale(&self) -> f32 {
+        self.zoom.get()
+    }
+
+    /// Current zoom as a whole percentage of the image's natural pixel size.
+    pub fn level(&self) -> u32 {
+        level_percent(self.zoom.get(), self.geom.get().fit)
+    }
+
+    /// Current clamped pan offset `[x, y]` in points from the stage centre.
+    pub fn offset(&self) -> [f32; 2] {
+        self.clamped_pan()
+    }
+
+    /// Whether a drag pan currently holds the pointer.
+    pub fn panning(&self) -> bool {
+        matches!(self.gesture, StageGesture::Panning { .. })
+    }
+
+    fn inv_fit(&self) -> f32 {
+        let fit = self.geom.get().fit;
+        if fit.is_finite() && fit > 0.0 {
+            (1.0 / f64::from(fit)).min(f64::from(f32::MAX)) as f32
+        } else {
+            1.0
+        }
+    }
+
+    /// Smallest allowed fit-relative zoom (`0.25` or `100%` natural size, whichever is smaller).
+    pub fn min_zoom(&self) -> f32 {
+        0.25f32.min(self.inv_fit())
+    }
+
+    /// Largest allowed fit-relative zoom (`8×` fit or `100%` natural size, whichever is larger).
+    pub fn max_zoom(&self) -> f32 {
+        8.0f32.max(self.inv_fit())
+    }
+
+    /// Whether [`Self::scale`] is below [`Self::max_zoom`].
+    pub fn can_zoom_in(&self) -> bool {
+        self.zoom.get() < self.max_zoom()
+    }
+
+    /// Whether [`Self::scale`] is above [`Self::min_zoom`].
+    pub fn can_zoom_out(&self) -> bool {
+        self.zoom.get() > self.min_zoom()
+    }
+
+    /// Keeps the fitted footprint covered, its letterboxing included.
+    fn bound(&self, offset: f64, natural: f32) -> f32 {
+        let zoom = self.zoom.get();
+        let excess = if zoom.is_finite() {
+            (f64::from(zoom) - 1.0).max(0.0)
+        } else {
+            0.0
+        };
+        let limit = (non_neg_f64(natural) * non_neg_f64(self.geom.get().fit) * excess * 0.5).clamp(
+            0.0,
+            f64::from(f32::MAX),
+        );
+        clamp_offset_f64(offset, -limit, limit)
+    }
+
+    fn clamped_pan(&self) -> [f32; 2] {
+        let g = self.geom.get();
+        let pan = self.pan.get();
+        [
+            self.bound(f64::from(pan[0]), g.natural[0]),
+            self.bound(f64::from(pan[1]), g.natural[1]),
+        ]
+    }
+
+    fn set_pan(&mut self, pan: [f64; 2]) {
+        let n = self.geom.get().natural;
+        let clamped = [self.bound(pan[0], n[0]), self.bound(pan[1], n[1])];
+        self.pan.set(clamped);
+    }
+
+    fn set_zoom(&mut self, zoom: f32, pan: [f64; 2]) {
+        self.zoom.set(zoom);
+        self.set_pan(pan);
+        self.transition(StageEvent::ZoomChanged { zoomed: zoom > 1.0 });
+    }
+
+    /// Resets zoom to fit (`1.0`) and pan to zero.
+    pub fn reset(&mut self) {
+        self.set_zoom(1.0, [0.0, 0.0])
+    }
+
+    /// Fits the image inside the stage (alias for [`Self::reset`]).
+    pub fn fit(&mut self) {
+        self.reset()
+    }
+
+    /// Steps zoom in by `1.25×` about the stage centre.
+    pub fn zoom_in(&mut self) {
+        self.zoom_by(1.25)
+    }
+
+    /// Steps zoom out by `1 / 1.25×` about the stage centre.
+    pub fn zoom_out(&mut self) {
+        self.zoom_by(1.0 / 1.25)
+    }
+
+    /// Zooms to 100% of the image's natural pixel size (1:1) about the stage centre, clamped to
+    /// `[min_zoom, max_zoom]`.
+    pub fn actual_size(&mut self) {
+        let g = self.geom.get();
+        self.zoom_at(self.inv_fit(), [g.size[0] / 2.0, g.size[1] / 2.0]);
+    }
+
+    /// Pans by `delta` points, clamped to pan bounds. Ignores non-finite `delta`.
+    pub fn pan_by(&mut self, delta: [f32; 2]) {
+        if !delta[0].is_finite() || !delta[1].is_finite() {
+            return;
+        }
+        let pan = self.clamped_pan();
+        self.set_pan([
+            f64::from(pan[0]) + f64::from(delta[0]),
+            f64::from(pan[1]) + f64::from(delta[1]),
+        ]);
+    }
+
+    /// Zoom to `zoom` about `at` (points from the stage's top-left). Ignores `NaN` zoom or
+    /// non-finite `at`.
+    pub fn zoom_at(&mut self, zoom: f32, at: [f32; 2]) {
+        if zoom.is_nan() || !finite_point(at) {
+            return;
+        }
+        let next = zoom.clamp(self.min_zoom(), self.max_zoom());
+        let ratio = f64::from(next) / sanitize_scale(self.zoom.get());
+        let size = self.geom.get().size;
+        let pan = self.clamped_pan();
+        let ax = f64::from(at[0]) - non_neg_f64(size[0]) * 0.5;
+        let ay = f64::from(at[1]) - non_neg_f64(size[1]) * 0.5;
+        self.set_zoom(
+            next,
+            [
+                ax - (ax - f64::from(pan[0])) * ratio,
+                ay - (ay - f64::from(pan[1])) * ratio,
+            ],
+        );
+    }
+
+    /// Scales the current zoom by `factor` about the stage centre. Ignores non-finite `factor`.
+    pub fn zoom_by(&mut self, factor: f32) {
+        if !factor.is_finite() {
+            return;
+        }
+        let size = self.geom.get().size;
+        let center = [
+            non_neg_f64(size[0]) as f32 * 0.5,
+            non_neg_f64(size[1]) as f32 * 0.5,
+        ];
+        self.zoom_at(self.zoom.get() * factor, center);
+    }
+
+    fn transition(&mut self, event: StageEvent) -> bool {
+        for effect in stage_step(&mut self.gesture, event) {
+            match effect {
+                StageEffect::Pan(delta) => self.pan_by(delta),
+                StageEffect::Toggle => return true,
+            }
+        }
+        false
+    }
+
+    pub(super) fn press(&mut self, d: &rune_runtime::Drag) {
+        use rune_runtime::Phase;
+        let at = [d.x, d.y];
+        if d.phase == Phase::Down {
+            let [x, y, w, h] = self.rect();
+            if finite_point(at) && d.x >= x && d.x <= x + w && d.y >= y && d.y <= y + h {
+                self.press = Some((self.scale(), self.offset()));
+                self.transition(StageEvent::PointerDown {
+                    zoomed: self.zoomed(),
+                    at,
+                });
+            } else {
+                self.press = None;
+            }
+            return
+        }
+        let Some((scale, [x, y])) = self.press else {
+            return
+        };
+        if d.cancelled() || d.escaped() {
+            self.press = None;
+            self.transition(StageEvent::PointerCancel);
+            self.set_zoom(
+                scale.clamp(self.min_zoom(), self.max_zoom()),
+                [f64::from(x), f64::from(y)],
+            );
+            return
+        }
+        self.transition(StageEvent::PointerMoved { at });
+        if d.phase == Phase::Up {
+            self.press = None;
+            self.transition(StageEvent::PointerUp);
+            let toggle = self.transition(StageEvent::Click);
+            if toggle && finite_point(at) && d.data < DRAG_THRESHOLD {
+                if self.scale() != 1.0 {
+                    self.reset()
+                } else {
+                    self.zoom_at(self.inv_fit(), at)
+                }
+            }
+        }
+    }
+
+    /// The image's pan-zero rect in the stage, `[x, y, w, h]`.
+    pub fn base_rect(&self) -> [f32; 4] {
+        let g = self.geom.get();
+        let scale = non_neg_f64(g.fit) * sanitize_scale(self.zoom.get());
+        let w = clamp_f32(non_neg_f64(g.natural[0]) * scale);
+        let h = clamp_f32(non_neg_f64(g.natural[1]) * scale);
+        let x = clamp_f32((non_neg_f64(g.size[0]) - f64::from(w)) * 0.5);
+        let y = clamp_f32((non_neg_f64(g.size[1]) - f64::from(h)) * 0.5);
+        [x, y, w, h]
+    }
+
+    fn measure_geom(&self, geom: Geom) -> [f32; 4] {
+        self.geom.set(geom);
+        let cur = self.zoom.get();
+        let clamped_zoom = (if cur.is_finite() { cur } else { 1.0 }).clamp(
+            self.min_zoom(),
+            self.max_zoom(),
+        );
+        self.zoom.set(clamped_zoom);
+        let pan = self.clamped_pan();
+        self.pan.set(pan);
+        self.base_rect()
+    }
+
+    /// Measures an image of `natural` pixels fitted into a stage of `size` points (24 pt
+    /// padding per side, never grown past 1:1 unless `grows` is true), clamps pan and returns the image's pan-zero rect `[x, y, w, h]`.
+    pub fn measure(&self, size: [f32; 2], natural: [f32; 2], grows: bool) -> [f32; 4] {
+        let size = [
+            if size[0].is_finite() {
+                size[0].max(0.0)
+            } else {
+                0.0
+            },
+            if size[1].is_finite() {
+                size[1].max(0.0)
+            } else {
+                0.0
+            },
+        ];
+        let [nw, nh] = natural.map(|v| if v.is_finite() { v.max(1.0) } else { 1.0 });
+        let fit = (if grows { f32::INFINITY } else { 1.0 })
+            .min((size[0] - 48.0).max(1.0) / nw)
+            .min((size[1] - 48.0).max(1.0) / nh);
+        self.measure_geom(Geom {
+            fit,
+            size,
+            natural: [nw, nh],
+        })
+    }
+
+    /// The image's rect in the stage including pan, `[x, y, w, h]`.
+    pub fn rect(&self) -> [f32; 4] {
+        let [x, y, w, h] = self.base_rect();
+        let pan = self.clamped_pan();
+        [
+            clamp_f32(f64::from(x) + f64::from(pan[0])),
+            clamp_f32(f64::from(y) + f64::from(pan[1])),
+            w,
+            h,
+        ]
+    }
+}

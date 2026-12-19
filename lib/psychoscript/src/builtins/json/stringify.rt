@@ -1,0 +1,395 @@
+#![dialect(Rust)]
+
+use crate::builtins::validate::{Check, Checked, require};
+use crate::builtins::{Continuation, append, length};
+use crate::error::{DiagnosticKind, Fault, Result};
+use crate::strings;
+use crate::value::Value;
+use crate::vm::{Vm, keys::string_key};
+use rattle_json::{Json, Limits};
+use rattle_serde::Serde;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Serde)]
+struct Frame {
+    target: Value,
+    keys: Vec<String>,
+    array: bool,
+    len: usize,
+    index: usize,
+    written: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serde)]
+enum Phase {
+    Read,
+    Method,
+    ErrorPart,
+    Found,
+    Replace,
+    Write,
+    Children,
+}
+
+/// A single output buffer and an explicit stack survive program getters,
+/// toJSON and replacer calls. Never replay one of those calls on resume.
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Stringify {
+    replacer: Value,
+    properties: Option<Vec<String>>,
+    gap: String,
+    stack: Vec<Frame>,
+    text: String,
+    holder: Value,
+    key: String,
+    value: Value,
+    phase: Phase,
+}
+
+impl Stringify {
+    pub(super) fn start(
+        vm: &mut Vm,
+        input: &Value,
+        replacer: &Value,
+        space: &Value,
+    ) -> Result<Value> {
+        let properties = if vm.is_array(replacer) {
+            let count = length(vm, replacer)?;
+            let mut seen = BTreeSet::new();
+            let mut list = Vec::new();
+            for i in 0..count {
+                vm.charge(1)?;
+                let value = vm.get(replacer, &i.to_string())?;
+                if matches!(value, Value::Number(_) | Value::String(_)) {
+                    let key = vm.string(&value)?;
+                    if seen.insert(key.clone()) {
+                        vm.reserve(64 + key.len() * 2)?;
+                        list.push(string_key(&key));
+                    }
+                }
+            }
+            Some(list)
+        } else {
+            None
+        };
+        let gap = match space {
+            Value::Number(n) => " ".repeat((*n as usize).min(10)),
+            Value::String(text) => {
+                let mut count = 0;
+                text.chars()
+                    .take_while(|ch| {
+                        count += ch.len_utf16();
+                        count <= 10
+                    })
+                    .collect()
+            }
+            _ => String::new(),
+        };
+        let replacer = if vm.is_callable(replacer) {
+            vm.validate_callback("JSON.stringify", replacer)?;
+            replacer.clone()
+        } else {
+            Value::Undefined
+        };
+        let holder = vm.object(vec![(String::new(), input.clone())])?;
+        Self {
+            replacer,
+            properties,
+            gap,
+            stack: vec![],
+            text: String::new(),
+            holder,
+            key: String::new(),
+            value: input.clone(),
+            phase: Phase::Method,
+        }
+        .advance(vm)
+    }
+
+    fn newline(&mut self, vm: &mut Vm) -> Result<()> {
+        if !self.gap.is_empty() {
+            append(vm, &mut self.text, "\n")?;
+            for _ in 0..self.stack.len() {
+                append(vm, &mut self.text, &self.gap)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self, vm: &mut Vm, value: Value) -> Result<()> {
+        if self
+            .stack
+            .iter()
+            .any(|frame| frame.target.strict_eq(&value))
+        {
+            return Err(Fault::type_error("Converting circular structure to JSON."));
+        }
+        let array = vm.is_array(&value);
+        let keys = if array {
+            vec![]
+        } else if let Some(keys) = &self.properties {
+            vm.reserve(keys.iter().map(|key| 32 + key.len()).sum())?;
+            keys.clone()
+        } else if matches!(vm.record(&value)?.kind,crate::object::Kind::Exception(_)) {
+            let mut keys = vec![String::from("name"),String::from("message")];
+            keys.extend(
+                vm.keys(&value)?
+                    .into_iter()
+                    .filter(|k| !matches!(k.as_str(),"name"|"message")),
+            );
+            keys
+        } else {
+            vm.keys(&value)?
+        };
+        let len = if array {
+            length(vm, &value)?
+        } else {
+            keys.len()
+        };
+        // Depth counts traversed edges. A leaf may itself be an empty
+        // object or array. It never asks us to descend one more level.
+        if len != 0 && self.stack.len() >= vm.limits().max_stringify_depth {
+            return Err(Fault::range(format!(
+                "Value exceeds the maximum depth of {}.", vm.limits().max_stringify_depth
+            )));
+        }
+        append(vm, &mut self.text, if array { "[" } else { "{" })?;
+        self.stack.push(Frame {
+            target: value,
+            keys,
+            array,
+            len,
+            index: 0,
+            written: false,
+        });
+        Ok(())
+    }
+
+    fn write(&mut self, vm: &mut Vm) -> Result<()> {
+        let mut value = std::mem::take(&mut self.value);
+        if matches!(value, Value::Undefined | Value::Hole) || vm.is_callable(&value) {
+            if !self.stack.last().is_some_and(|frame| frame.array) {
+                return Ok(());
+            }
+            value = Value::Null;
+        }
+        if let Some(frame) = self.stack.last_mut() {
+            if frame.written {
+                append(vm, &mut self.text, ",")?;
+            }
+            frame.written = true;
+            let array = frame.array;
+            self.newline(vm)?;
+            if !array {
+                let key = vm.key_value(&self.key);
+                let text = vm.string(&key)?;
+                quote(vm, &mut self.text, text)?;
+                append(
+                    vm,
+                    &mut self.text,
+                    if self.gap.is_empty() { ":" } else { ": " },
+                )?;
+            }
+        }
+        match value {
+            Value::Bool(b) => append(vm, &mut self.text, if b { "true" } else { "false" }),
+            Value::Number(n) if n.is_finite() => {
+                let digits = vm.string(&Value::Number(n))?;
+                append(vm, &mut self.text, &digits)
+            }
+            Value::String(text) => quote(vm, &mut self.text, text),
+            // PsychoScript's well-known symbols expose no enumerable fields.
+            Value::Symbol(_) => append(vm, &mut self.text, "{}"),
+            Value::Object(_) => self.enter(vm, value),
+            Value::BigInt(_) => Err(Fault::type_error(
+                "Do not know how to serialize a BigInt; convert it first, e.g. `String(n)`.",
+            )),
+            _ => append(vm, &mut self.text, "null"),
+        }
+    }
+
+    fn next(&mut self, vm: &mut Vm) -> Result<bool> {
+        while let Some(frame) = self.stack.last_mut() {
+            if frame.index < frame.len {
+                self.holder = frame.target.clone();
+                self.key = if frame.array {
+                    frame.index.to_string()
+                } else {
+                    std::mem::take(&mut frame.keys[frame.index])
+                };
+                frame.index += 1;
+                return Ok(true);
+            }
+            let array = frame.array;
+            let written = frame.written;
+            self.stack.pop();
+            if written {
+                self.newline(vm)?;
+            }
+            append(vm, &mut self.text, if array { "]" } else { "}" })?;
+        }
+        Ok(false)
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        loop {
+            vm.charge(1)?;
+            match self.phase {
+                Phase::Read => {
+                    self.phase = Phase::Method;
+                    let desc = if vm.is_array(&self.holder) {
+                        vm.descriptor(&self.holder, &self.key)?
+                    } else {
+                        vm.lookup(&self.holder, &self.key)?
+                    }
+                    .unwrap_or_default();
+                    if !desc.accessor() {
+                        self.value = desc.value;
+                        continue;
+                    }
+                    let holder = self.holder.clone();
+                    let key = self.key.clone();
+                    return vm.get_async(&holder, &key, Continuation::Stringify(self));
+                }
+                Phase::Method
+                    if matches!(self.key.as_str(),"name"|"message")
+                        && matches!(vm.record(&self.holder)?.kind,crate::object::Kind::Exception(_)) =>
+                    {
+                        self.phase = Phase::ErrorPart;
+                        if matches!(self.value,Value::Object(_)) {
+                            let value = std::mem::take(&mut self.value);
+                            return crate::builtins::to_primitive(
+                                vm,
+                                value,
+                                "string",
+                                crate::task::Frame::Builtin(Continuation::Stringify(self)),
+                            );
+                        }
+                    }
+                Phase::ErrorPart => {
+                    let text = match &self.value {
+                        Value::Undefined if self.key == "name" => String::from("Error"),
+                        Value::Undefined => String::new(),
+                        value => vm.string(value)?,
+                    };
+                    self.value = Value::String(text);
+                    self.phase = Phase::Replace;
+                }
+                Phase::Method => {
+                    if vm.is_promise(&self.value) {
+                        return Err(Fault::type_error(
+                            "JSON.stringify received an un-awaited Promise. Await it first.",
+                        ));
+                    }
+                    if matches!(self.value, Value::Object(_) | Value::BigInt(_))
+                        && vm.has(&self.value, "toJSON")?
+                    {
+                        self.phase = Phase::Found;
+                        let value = self.value.clone();
+                        return vm.get_async(&value, "toJSON", Continuation::Stringify(self));
+                    }
+                    self.phase = Phase::Replace;
+                }
+                Phase::Replace => {
+                    if matches!(self.value,Value::Object(_)) {
+                        self.value = crate::builtins::web_json(vm, &self.value, false)?;
+                    }
+                    self.phase = Phase::Write;
+                    if !matches!(self.replacer, Value::Undefined) {
+                        let args = vec![vm.key_value(&self.key), std::mem::take(&mut self.value)];
+                        return vm.invoke(
+                            self.replacer.clone(),
+                            self.holder.clone(),
+                            args,
+                            Continuation::Stringify(self),
+                        );
+                    }
+                }
+                Phase::Write => {
+                    self.write(vm)?;
+                    self.phase = Phase::Children;
+                }
+                Phase::Children => {
+                    if !self.next(vm)? {
+                        return Ok(if self.text.is_empty() {
+                            Value::Undefined
+                        } else {
+                            Value::String(self.text)
+                        });
+                    }
+                    self.phase = Phase::Read;
+                }
+                Phase::Found => return Err(Fault::type_error("Missing JSON.stringify method.")),
+            }
+        }
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        if matches!(self.phase, Phase::Found) {
+            self.phase = Phase::Replace;
+            if vm.is_callable(&value) {
+                let args = vec![vm.key_value(&self.key)];
+                let receiver = std::mem::take(&mut self.value);
+                return vm.invoke(value, receiver, args, Continuation::Stringify(self));
+            }
+        } else {
+            self.value = value;
+        }
+        self.advance(vm)
+    }
+}
+
+fn quote(vm: &mut Vm, text: &mut String, value: String) -> Result<()> {
+    let limits = Limits {
+        max_bytes: vm.limits().max_string_bytes.saturating_sub(text.len()),
+        ..Limits::default()
+    };
+    let quoted = limits
+        .encode(&Json::String(value))
+        .map_err(|_| Fault::limit(
+            DiagnosticKind::StringLimitExceeded,
+            "String byte budget exceeded.",
+        ))?;
+    if !strings::has_mark(&quoted) {
+        return append(vm, text, &quoted);
+    }
+    let mut offset = 0;
+    let mut start = 0;
+    for point in strings::points(&quoted) {
+        if let Some(unit) = strings::lone(point) {
+            append(vm, text, &quoted[start..offset])?;
+            append(vm, text, &format!("\\u{unit:04x}"))?;
+            start = offset + point.len();
+        }
+        offset += point.len();
+    }
+    append(vm, text, &quoted[start..])
+}
+
+impl Stringify {
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.holder)?;
+        check.value(&self.value)?;
+        check.value(&self.replacer)?;
+        require(
+            self.stack.len() <= check.limits().max_stringify_depth
+                && self.text.len() <= check.limits().max_string_bytes
+                && self.gap.encode_utf16().count() <= 10
+                && !matches!(self.phase, Phase::Read | Phase::Children),
+            "stringify cursor",
+        )?;
+        for frame in &self.stack {
+            check.object(&frame.target)?;
+            require(
+                frame.index <= frame.len
+                    && if frame.array {
+                        frame.keys.is_empty() && frame.len <= check.limits().max_array_length
+                    } else {
+                        frame.keys.len() == frame.len
+                    },
+                "JSON container cursor",
+            )?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+
+use super::*;
+
+impl Compiler<'_> {
+    pub(super) fn while_loop(
+        &mut self,
+        test: Expr,
+        body: Stmt,
+        after: bool,
+        labels: Vec<String>,
+    ) -> Compile<()> {
+        self.begin(Target::Loop, labels);
+        let start = self.here();
+        if after {
+            self.statement(body)?;
+            let next = self.here();
+            self.expression(test)?;
+            self.emit(Op::JumpIfTrue(start))?;
+            self.end(next);
+        } else {
+            self.expression(test)?;
+            let done = self.emit(Op::JumpIfFalse(0))?;
+            self.statement(body)?;
+            self.emit(Op::Jump(start))?;
+            self.patch(done);
+            self.end(start);
+        }
+        Ok(())
+    }
+
+    pub(super) fn for_loop(
+        &mut self,
+        init: Option<Stmt>,
+        test: Option<Expr>,
+        update: Option<Expr>,
+        body: Stmt,
+        labels: Vec<String>,
+    ) -> Compile<()> {
+        let mut scoped = false;
+        let mut reload = false;
+        if let Some(id) = init {
+            if let Statement::Variables(kind, list) = &self.tree.stmt(id).kind
+                && *kind != VarKind::Var
+            {
+                scoped = true;
+                reload = *kind == VarKind::Let;
+                self.open_scope()?;
+                let mut names = BTreeSet::new();
+                for item in list {
+                    self.lexical(item.target, *kind, &mut names)?;
+                }
+            }
+            if let Statement::Expr(expr) = self.tree.stmt(id).kind {
+                self.expression(expr)?;
+                self.emit(Op::Pop)?;
+            } else {
+                self.statement(id)?;
+            }
+            if reload {
+                self.emit(Op::ReloadScope)?;
+            }
+        }
+        self.begin(Target::Loop, labels);
+        let start = self.here();
+        let done = if let Some(test) = test {
+            self.expression(test)?;
+            Some(self.emit(Op::JumpIfFalse(0))?)
+        } else {
+            None
+        };
+        self.statement(body)?;
+        let next = self.here();
+        if reload {
+            self.emit(Op::ReloadScope)?;
+        }
+        if let Some(update) = update {
+            self.expression(update)?;
+            self.emit(Op::Pop)?;
+        }
+        self.emit(Op::Jump(start))?;
+        if let Some(done) = done {
+            self.patch(done);
+        }
+        self.end(next);
+        if scoped {
+            self.close_scope()?
+        }
+        Ok(())
+    }
+
+    pub(super) fn each(
+        &mut self,
+        kind: Iteration,
+        declaration: Option<VarKind>,
+        target: Expr,
+        iterable: Expr,
+        body: Stmt,
+        labels: Vec<String>,
+    ) -> Compile<()> {
+        let lexical = declaration.filter(|kind| *kind != VarKind::Var);
+        // The head's lexical names are already in the TDZ on its right side.
+        if let Some(binding) = lexical {
+            self.open_scope()?;
+            self.lexical(target, binding, &mut BTreeSet::new())?;
+        }
+        self.expression(iterable)?;
+        if lexical.is_some() {
+            self.close_scope()?
+        }
+        self.emit(match kind {
+            Iteration::Async => Op::AsyncIterator,
+            _ => Op::Iterator(kind == Iteration::Keys),
+        })?;
+        // Keep the iterator below the handler's stack mark. Next consumes
+        // the working copy on exhaustion, and every other abrupt completion
+        // visits the same cleanup through normal finally unwinding.
+        let handler = self.emit(Op::Try(None, None, 0))?;
+        self.frame.handlers += 1;
+        self.begin(Target::Iterator, labels);
+        self.emit(Op::Dup)?;
+        let next = self.here();
+        let done = self.emit(if kind == Iteration::Async {
+            Op::AsyncNext(0)
+        } else {
+            Op::Next(0)
+        })?;
+        if let Some(binding) = lexical {
+            self.open_scope()?;
+            self.lexical(target, binding, &mut BTreeSet::new())?;
+            self.pattern(target, Mode::Initialize)?;
+        } else {
+            self.pattern(target, Mode::Assign)?;
+        }
+        self.statement(body)?;
+        if lexical.is_some() {
+            self.close_scope()?
+        }
+        self.emit(Op::Jump(next))?;
+        self.patch(done);
+        self.emit(Op::EndTry)?;
+        let finally = self.here();
+        self.emit(Op::IterClose)?;
+        self.emit(Op::EndFinally)?;
+        self.end(next);
+        self.frame.handlers -= 1;
+        self.frame.function.ops[handler] = Op::Try(None, Some(finally), self.here());
+        Ok(())
+    }
+
+    pub(super) fn switch(
+        &mut self,
+        value: Expr,
+        cases: &[Case],
+        labels: Vec<String>,
+    ) -> Compile<()> {
+        self.expression(value)?;
+        self.open_scope()?;
+        let mut body = Vec::new();
+        for case in cases {
+            body.extend_from_slice(&case.body)
+        }
+        self.declarations(&body, false, &BTreeSet::new())?;
+        self.begin(Target::Switch, labels);
+        let mut jumps = Vec::new();
+        let mut fallback = None;
+        for (index, case) in cases.iter().enumerate() {
+            if let Some(test) = case.test {
+                self.emit(Op::Dup)?;
+                self.expression(test)?;
+                self.emit(Op::Binary(Binary::StrictEq))?;
+                let miss = self.emit(Op::JumpIfFalse(0))?;
+                self.emit(Op::Pop)?;
+                jumps.push(self.emit(Op::Jump(0))?);
+                self.patch(miss);
+            } else {
+                fallback = Some(index);
+                jumps.push(0);
+            }
+        }
+        self.emit(Op::Pop)?;
+        let default = self.emit(Op::Jump(0))?;
+        if let Some(index) = fallback {
+            jumps[index] = default
+        }
+        for (index, case) in cases.iter().enumerate() {
+            self.patch(jumps[index]);
+            for &stmt in &case.body {
+                self.statement(stmt)?;
+            }
+        }
+        if fallback.is_none() {
+            self.patch(default)
+        }
+        self.end(0);
+        self.close_scope()?;
+        Ok(())
+    }
+}

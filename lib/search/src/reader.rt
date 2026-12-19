@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+//! A single read is enough to emit complete records. Keep an unfinished tail
+//! for the next fill, without copying all the complete lines in the chunk.
+
+use super::{Binary, ConfigError, Match, SearchError, Sink, scan::Scan};
+use std::io::{ErrorKind, Read};
+
+const BUFFER: usize = 64 * 1024;
+
+#[derive(Default)]
+pub(super) struct Buffers {
+    chunk: Vec<u8>,
+    hits: Vec<Match>,
+}
+
+impl<S: Sink> Scan<'_, S> {
+    pub fn slice(
+        &mut self,
+        input: &[u8],
+        scratch: &mut Buffers,
+    ) -> Result<(), SearchError<S::Error>> {
+        let bound = self
+            .opts
+            .max_bytes
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(input.len());
+        let input = &input[..input.len().min(bound)];
+        self.borrowed(input, &mut scratch.hits)
+    }
+
+    fn borrowed(
+        &mut self,
+        input: &[u8],
+        hits: &mut Vec<Match>,
+    ) -> Result<(), SearchError<S::Error>> {
+        if self.probe(&input[..input.len().min(BUFFER)], 0)? {
+            if self.opts.multiline {
+                self.multiline(input)?;
+            } else {
+                self.chunk(input, hits)?;
+            }
+        }
+        if let Some(offset) = self.stats.binary_offset {
+            self.stats.bytes_searched = self.stats.bytes_searched.min(offset);
+        }
+        Ok(())
+    }
+
+    pub fn reader(
+        &mut self,
+        input: &mut dyn Read,
+        scratch: &mut Buffers,
+    ) -> Result<(), SearchError<S::Error>> {
+        let opts = self.opts;
+        let Buffers { chunk, hits } = scratch;
+        hits.clear();
+        let limit = opts.heap_limit.unwrap_or(usize::MAX);
+        if opts.multiline {
+            chunk.clear();
+            input
+                .take((limit as u64).saturating_add(1))
+                .read_to_end(chunk)?;
+            if chunk.len() > limit {
+                return Err(ConfigError::HeapLimit(limit).into());
+            }
+            return self.borrowed(chunk, hits);
+        }
+        chunk.resize(limit.clamp(1, BUFFER), 0);
+        let mut offset = 0;
+        let mut filled = 0;
+        loop {
+            if filled == chunk.len() {
+                // No complete line fits. Grow geometrically up to the
+                // budget plus one byte to distinguish EOF from overflow.
+                let next = filled.saturating_mul(2).min(limit.saturating_add(1));
+                chunk.resize(next, 0);
+            }
+            let n = match input.read(&mut chunk[filled..]) {
+                Ok(0) => {
+                    if filled > 0 {
+                        self.chunk(&chunk[..filled], hits)?;
+                    }
+                    break;
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(SearchError::Io(e)),
+            };
+            let fresh = &mut chunk[filled..filled + n];
+            if !self.probe(fresh, offset)? {
+                break;
+            }
+            offset += n as u64;
+            if let Binary::Convert(marker) = opts.binary {
+                if self.stats.binary_offset.is_some() {
+                    for byte in fresh.iter_mut() {
+                        if *byte == marker {
+                            *byte = opts.terminator
+                        }
+                    }
+                }
+            }
+            // The retained prefix has no terminator. Scan only new bytes,
+            // even if a long record arrives one byte at a time.
+            let last = core::slice::words::rfind_byte(opts.terminator, fresh);
+            let complete = last.map_or(0, |i| filled + i + 1);
+            filled += n;
+            if complete > 0 {
+                if !self.chunk(&chunk[..complete], hits)? {
+                    break;
+                }
+                chunk.copy_within(complete..filled, 0);
+                filled -= complete;
+            }
+            self.budget(filled)?;
+        }
+        Ok(())
+    }
+}

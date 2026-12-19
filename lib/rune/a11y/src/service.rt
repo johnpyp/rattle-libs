@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+
+//! One registered application. Read methods use only the last public
+//! snapshot. Every mutation leaves this thread as a typed Rune request.
+
+mod objects;
+mod properties;
+mod text;
+mod events;
+
+use std::io;
+use rune_runtime::{AccessibilityRequest, Action};
+use crate::bus::Message;
+use crate::exchange::{Frame, Window};
+use crate::protocol::{
+    self, ACCESSIBLE, ACTION, APPLICATION, CACHE, CACHE_PATH, COMPONENT, EDITABLE, INTROSPECT,
+    PROPERTIES, SELECTION, TEXT,
+};
+use crate::tree::{Node, Tree, ROOT};
+
+const CACHE_ITEM: &str = "(so)(so)(so)iiassusau";
+const NULL: &str = "/org/a11y/atspi/null";
+
+#[derive(Clone, Copy)]
+pub(super) enum Confirmation {
+    Boolean,
+    Property,
+}
+
+pub(super) enum Answer {
+    Immediate(Message),
+    Deferred(AccessibilityRequest, Confirmation),
+}
+
+impl Answer {
+    fn boolean(call: &Message, value: bool) -> io::Result<Self> {
+        let mut reply = call.reply()?;
+        reply.boolean(value)?;
+        Ok(Self::Immediate(reply))
+    }
+
+    fn request(call: &Message, request: Option<AccessibilityRequest>) -> Result<Self> {
+        if let Some(request) = request {
+            Ok(Self::Deferred(request, Confirmation::Boolean))
+        } else {
+            Ok(Self::boolean(call, false)?)
+        }
+    }
+
+    fn action(call: &Message, node: &Node, action: Action) -> Result<Self> {
+        let request = node
+            .id()
+            .filter(|_| node.actions.contains(&action))
+            .map(|id| { AccessibilityRequest::Action { id, action } });
+        Self::request(call, request)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Error {
+    Object,
+    Interface,
+    Method,
+    Property,
+    ReadOnly,
+    Access,
+    Invalid,
+    Unsupported,
+    Failed,
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+impl From<io::Error> for Error {
+    fn from(_: io::Error) -> Self {
+        Self::Failed
+    }
+}
+
+impl Error {
+    fn reply(self, call: &Message) -> io::Result<Message> {
+        let (kind, reason) = match self {
+            Self::Object => ("UnknownObject", "This object is no longer exposed"),
+            Self::Interface => ("UnknownInterface", "Interface unavailable on this object"),
+            Self::Method => ("UnknownMethod", "Unrecognized AT-SPI method"),
+            Self::Property => ("UnknownProperty", "Unrecognized AT-SPI property"),
+            Self::ReadOnly => ("PropertyReadOnly", "This property is read-only"),
+            Self::Access => (
+                "AccessDenied",
+                "Only the accessibility registry can assign the application ID",
+            ),
+            Self::Invalid => ("InvalidArgs", "Invalid AT-SPI arguments"),
+            Self::Unsupported => ("NotSupported", "This operation is not available"),
+            Self::Failed => ("Failed", "AT-SPI operation failed"),
+        };
+        call.error(&format!("org.freedesktop.DBus.Error.{kind}"), reason)
+    }
+}
+
+pub(super) struct Service {
+    name: String,
+    registry: (String, String),
+    registry_owner: String,
+    application_id: i32,
+    tree: Tree,
+    ready: bool,
+}
+
+impl Service {
+    pub fn new(
+        name: String,
+        registry: (String, String),
+        registry_owner: String,
+        application: &str,
+    ) -> Self {
+        Self {
+            name,
+            registry,
+            registry_owner,
+            application_id: -1,
+            ready: false,
+            tree: Tree::build(application, Window::default(), Frame::default()),
+        }
+    }
+
+    pub fn respond(&mut self, call: &mut Message) -> io::Result<Answer> {
+        match self.dispatch(call) {
+            Ok(result) => Ok(result),
+            Err(error) => Ok(Answer::Immediate(error.reply(call)?)),
+        }
+    }
+
+    fn dispatch(&mut self, call: &mut Message) -> Result<Answer> {
+        let object = if call.path() == CACHE_PATH {
+            None
+        } else {
+            Some(self.tree.lookup(call.path()).ok_or(Error::Object)?)
+        };
+        let interface = call.interface().to_owned();
+        let method = call.member().to_owned();
+        let api = protocol::api(&interface).ok_or(Error::Interface)?;
+        if !matches!(interface.as_str(), PROPERTIES | INTROSPECT)
+            && !self.supports(object, &interface)
+        {
+            return Err(Error::Interface);
+        }
+        let (_, signature, _) = api
+            .methods
+            .iter()
+            .find(|(name, _, _)| *name == method)
+            .ok_or(Error::Method)?;
+        if call.signature() != *signature {
+            return Err(Error::Invalid);
+        }
+        if interface == PROPERTIES {
+            return self.properties(object, &method, call);
+        }
+        let mut out = call.reply()?;
+        if interface == INTROSPECT {
+            let names = match object {
+                Some(i) => self.tree.nodes[i].interfaces().collect::<Vec<_>>(),
+                None => vec![CACHE],
+            };
+            out.string(&protocol::xml(&names))?;
+            return Ok(Answer::Immediate(out));
+        }
+        if interface == CACHE {
+            out.group(b'a', "((so)(so)(so)iiassusau)", |out| {
+                for node in &self.tree.nodes {
+                    self.cache_item(out, node)?;
+                }
+                Ok(())
+            })?;
+            return Ok(Answer::Immediate(out));
+        }
+        let node = &self.tree.nodes[object.ok_or(Error::Object)?];
+        match interface.as_str() {
+            ACCESSIBLE => self.accessible(node, &method, call, &mut out)?,
+            APPLICATION => match method.as_str() {
+                "GetLocale" => out.string("C")?,
+                "GetApplicationBusAddress" => out.string("")?,
+                _ => return Err(Error::Method),
+            },
+            ACTION => return self.action(node, &method, call, out),
+            COMPONENT => return self.component(node, &method, call, out),
+            TEXT => return self.text(node, &method, call, out),
+            EDITABLE => return self.edit(node, &method, call),
+            SELECTION => return self.selection(node, &method, call, out),
+            _ => return Err(Error::Method),
+        }
+        Ok(Answer::Immediate(out))
+    }
+
+    fn supports(&self, object: Option<usize>, interface: &str) -> bool {
+        match object {
+            Some(i) => self.tree.nodes[i].supports(interface),
+            None => interface == CACHE,
+        }
+    }
+
+    fn parent(&self, out: &mut Message, node: &Node) -> io::Result<()> {
+        match node.parent {
+            Some(index) => out.reference(&self.name, &self.tree.nodes[index].path),
+            None => out.reference(&self.registry.0, &self.registry.1),
+        }
+    }
+
+    fn cache_item(&self, out: &mut Message, node: &Node) -> io::Result<()> {
+        out.group(b'r', CACHE_ITEM, |item| {
+            item.reference(&self.name, &node.path)?;
+            item.reference(&self.name, ROOT)?;
+            self.parent(item, node)?;
+            item.int(node.index)?;
+            item.int(node.children.len() as i32)?;
+            interfaces(item, node)?;
+            item.string(&node.name)?;
+            item.uint(node.role.0)?;
+            item.string(&node.description)?;
+            states(item, node.states)
+        })
+    }
+}
+
+fn states(out: &mut Message, bits: u64) -> io::Result<()> {
+    out.group(b'a', "u", |out| {
+        out.uint(bits as u32)?;
+        out.uint((bits >> 32) as u32)
+    })
+}
+
+fn interfaces(out: &mut Message, node: &Node) -> io::Result<()> {
+    out.group(b'a', "s", |out| {
+        for name in node.interfaces() {
+            out.string(name)?;
+        }
+        Ok(())
+    })
+}
+
+fn attribute(out: &mut Message, key: &str, value: &str) -> io::Result<()> {
+    out.group(b'e', "ss", |out| {
+        out.string(key)?;
+        out.string(value)
+    })
+}
+
+fn rect(out: &mut Message, values: [i32; 4]) -> io::Result<()> {
+    for value in values {
+        out.int(value)?;
+    }
+    Ok(())
+}

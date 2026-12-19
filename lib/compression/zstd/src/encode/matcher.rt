@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+
+//! A hash chain over the preceding block and the block being encoded.
+//! Keep at most one full block of lookback and cap work per position.
+
+use super::Level;
+use crate::BLOCK_SIZE;
+use crate::bytes::little;
+use crate::codes::{LITERAL_BASE, MATCH_BASE, offset_code};
+use crate::entropy::log2;
+
+pub(super) struct Sequence {
+    pub literal: usize,
+    pub offset: usize,
+    pub run: usize,
+    pub ll: usize,
+    pub of: usize,
+    pub ml: usize,
+}
+
+impl Sequence {
+    fn new(literal: usize, run: usize, distance: usize, recent: &mut [usize; 3]) -> Self {
+        let offset = offset_code(recent, distance, literal);
+        let ll = LITERAL_BASE.partition_point(|&n| n <= literal) - 1;
+        let ml = MATCH_BASE.partition_point(|&n| n <= run) - 1;
+        let of = log2(offset);
+        Self {
+            literal,
+            offset,
+            run,
+            ll,
+            of,
+            ml,
+        }
+    }
+}
+
+const MISSING: u32 = u32::MAX;
+
+pub(super) struct Matcher {
+    bytes: Vec<u8>,
+    heads: Vec<u32>,
+    links: Vec<u32>,
+    depth: usize,
+    indexed: usize,
+    pub literals: Vec<u8>,
+    pub pairs: Vec<Sequence>,
+}
+
+impl Matcher {
+    pub fn new(level: Level, dictionary: &[u8]) -> Self {
+        let depth = match level {
+            Level::Stored => 0,
+            Level::Fast => 1,
+            Level::Balanced => 6,
+            Level::Best => 32
+        };
+        Self {
+            bytes: dictionary[dictionary.len().saturating_sub(BLOCK_SIZE)..].to_vec(),
+            heads: Vec::new(),
+            links: Vec::new(),
+            depth,
+            indexed: 0,
+            literals: Vec::new(),
+            pairs: Vec::new(),
+        }
+    }
+
+    fn key(&self, i: usize) -> usize {
+        let word = little(&self.bytes[i..i + 4]) as u32;
+        (word.wrapping_mul(0x9e3779b1) >> (32 - self.heads.len().trailing_zeros())) as usize
+    }
+
+    fn insert(&mut self, i: usize) {
+        let key = self.key(i);
+        if self.depth > 1 {
+            self.links[i] = self.heads[key];
+        }
+        self.heads[key] = i as u32;
+    }
+
+    fn longest(&self, i: usize) -> (usize, usize) {
+        let bytes = &self.bytes;
+        let mut at = self.heads[self.key(i)] as usize;
+        let mut best = 3;
+        let mut distance = 0;
+        for _ in 0..self.depth {
+            if at >= i || i - at > BLOCK_SIZE {
+                break
+            }
+            if bytes[at + best] == bytes[i + best] && bytes[at..at + 4] == bytes[i..i + 4] {
+                let mut n = 4;
+                while i + n + 8 <= bytes.len()
+                    && bytes[at + n..at + n + 8] == bytes[i + n..i + n + 8]
+                {
+                    n += 8;
+                }
+                while i + n < bytes.len() && bytes[at + n] == bytes[i + n] {
+                    n += 1;
+                }
+                if n > best {
+                    best = n;
+                    distance = i - at;
+                    if i + n == bytes.len() || n >= 128 {
+                        break
+                    }
+                }
+            }
+            if self.depth == 1 {
+                break
+            }
+            at = self.links[at] as usize;
+        }
+        (best, distance)
+    }
+
+    pub fn parse(&mut self, block: &[u8], recent: &mut [usize; 3]) {
+        self.pairs.clear();
+        self.literals.clear();
+        self.store(block);
+        let end = self.bytes.len();
+        let start = end - block.len();
+        let buckets = end.next_power_of_two().clamp(256, 65536);
+        if buckets > self.heads.len() {
+            self.heads.resize(buckets, MISSING);
+            self.indexed = 0;
+        }
+        // A sync flush may be only a few bytes long. Extend the current
+        // index through the former end, including hashes across the cut.
+        if self.indexed == 0 {
+            self.heads.fill(MISSING);
+        }
+        if self.depth > 1 {
+            self.links.resize(end, MISSING);
+        }
+        for i in self.indexed..start {
+            self.insert(i);
+        }
+        let mut anchor = start;
+        let mut i = start;
+        while i + 4 <= end {
+            let (length, distance) = self.longest(i);
+            self.insert(i);
+            if distance == 0
+                || self.depth > 6 && i + 5 <= end && self.longest(i + 1).0 > length + 1
+            {
+                i += 1;
+                continue
+            }
+            self.literals.extend_from_slice(&self.bytes[anchor..i]);
+            self.pairs
+                .push(Sequence::new(i - anchor, length, distance, recent));
+            let next = i + length;
+            for pos in i + 1..next.min(end - 3) {
+                self.insert(pos);
+            }
+            i = next;
+            anchor = next;
+        }
+        self.literals.extend_from_slice(&self.bytes[anchor..]);
+        self.indexed = end - 3;
+    }
+
+    pub fn store(&mut self, block: &[u8]) {
+        if self.depth == 0 {
+            return
+        }
+        // Compact at most once per window, even for streams that flush
+        // after every small record. Positions outside the window are
+        // independently excluded during match lookup.
+        if self.bytes.len() + block.len() > BLOCK_SIZE * 2 {
+            let start = self.bytes.len() - BLOCK_SIZE;
+            self.bytes.copy_within(start.., 0);
+            self.bytes.truncate(BLOCK_SIZE);
+            self.indexed = 0;
+        }
+        self.bytes.extend_from_slice(block);
+    }
+}

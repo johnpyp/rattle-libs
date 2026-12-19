@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+
+use crate::{Runtime, Step};
+use rattle_json::{Json, json};
+
+fn value(source: &str) -> Json {
+    let mut run = Runtime::new().start(source).unwrap();
+    let Step::Done(result) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    result
+}
+
+#[test]
+fn construction_preserves_receiver_identity_through_arrow_and_checkpoint() {
+    let runtime = Runtime::new().sync("read");
+    let mut run = runtime
+        .start(
+            "
+        const log = [];
+        class Parent {
+            field = log.push('base');
+            constructor(n) { this.n = n; log.push('parent'); }
+            get label() { return this.n + ':' + this.flag; }
+        }
+        class Child extends Parent {
+            flag = read('child');
+            constructor() {
+                const before = () => this;
+                try { before(); } catch (e) { log.push(e.name); }
+                const object = super(read('parent'));
+                log.push(before() === object, super.label);
+                try { super(0); } catch (e) { log.push(e.name); }
+            }
+        }
+        const value = new Child();
+        return [value instanceof Parent, value.n, log];
+    ",
+        )
+        .unwrap();
+    for (key, reply) in [("parent", json!(7)), ("child", json!("ready"))] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(call.args, vec![json!(key)]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, reply).unwrap();
+    }
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([
+        true, 7, ["ReferenceError", "base", "parent", true, "7:ready", "ReferenceError"]
+    ])));
+}
+
+#[test]
+fn computed_keys_are_evaluated_once_and_methods_exist_before_static_fields_run() {
+    assert_eq!(value("
+        const names = [];
+        const key = name => (names.push(name), name);
+        class A {
+            static [key('label')] = this.name + this.count();
+            static count() { return names.length; }
+            [key('f')] = names.length;
+        }
+        const first = new A(), second = new A();
+        return [names, A.label, first.f, second.f];
+    "), json!([["label","f"],"A2",2,2]));
+}
+
+#[test]
+fn super_tags_keep_the_receiver_and_destructuring_into_super_is_catchable() {
+    assert_eq!(value("
+        class Base {
+            tag(parts, value) { return parts[0] + this.name + value; }
+        }
+        class Page extends Base {
+            name = 'page';
+            format() {
+                const key = 'tag';
+                const before = super[key]`[${']'}`;
+                let reads = 0;
+                try { [super[reads++]] = [42]; }
+                catch (e) { return [before, reads, e instanceof SyntaxError]; }
+            }
+        }
+        return new Page().format();
+    "), json!(["[page]", 0, true]));
+}
+
+#[test]
+fn initializer_frames_are_distinct_from_user_methods_and_implicit_constructors() {
+    assert_eq!(value("
+        class Base {
+            static site = new Error().stack;
+            site = new Error().stack;
+        }
+        class Derived extends Base {}
+        const staticTrace = Base.site, instanceTrace = new Derived().site;
+        return [staticTrace.includes('<static_initializer>'),
+            instanceTrace.includes('<instance_members_initializer>'),
+            instanceTrace.includes('Derived')];
+    "), json!([true, true, false]));
+}
+
+#[test]
+fn error_identity_uses_the_internal_slot_and_preserves_different_empty_parts() {
+    assert_eq!(value("
+        class FileError extends TypeError { name = 'FileError'; }
+        class Derived extends RangeError { get name() { return 'Derived'; } }
+        const issue = new FileError('gone', {cause: 'expired'});
+        const format = Error.prototype.toString;
+        return [Error.isError(issue), Error.isError(Object.create(Error.prototype)),
+            Error.isError({name: 'Error'}), Error.isError(null), Error.isError(),
+            issue instanceof TypeError, issue.cause, format.call(issue), String(new Derived('done')),
+            format.call({name: '', message: 'gone'}), format.call({}),
+            format.call({name: {toString() { return undefined; }}, message: 0})];
+    "), json!([true,false,false,false,false,true,"expired","FileError: gone","Derived: done","gone","Error","undefined: 0"]));
+}
+
+#[test]
+fn formatting_an_error_can_pause_in_getters_and_conversions_without_repeating_them() {
+    let runtime = Runtime::new().sync("read");
+    let mut run = runtime
+        .start(
+            "
+        const object = {
+            get name() {
+                read('get name');
+                return {toString() { return read('convert name'); }};
+            },
+            get message() {
+                read('get message');
+                return {toString() { return read('convert message'); }};
+            }
+        };
+        return Error.prototype.toString.call(object);
+    ",
+        )
+        .unwrap();
+    for (label, text) in [
+        ("get name", ""),
+        ("convert name", "Permission"),
+        ("get message", ""),
+        ("convert message", "denied"),
+    ] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(call.args, vec![json!(label)]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, json!(text)).unwrap();
+    }
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!("Permission: denied")));
+}
+
+#[test]
+fn aggregate_error_reads_message_cause_and_iterable_in_order_even_across_restore() {
+    let runtime = Runtime::new().sync("read");
+    let mut run = runtime
+        .start(
+            "
+        class BatchProblem extends AggregateError {}
+        const options = { get cause() { return read('cause'); } };
+        const message = { toString() { return read('message'); } };
+        function* problems() {
+            yield read('first');
+            yield read('second');
+        }
+        const problem = new BatchProblem(problems(), message, options);
+        return [problem instanceof BatchProblem, problem instanceof AggregateError,
+            problem.message, problem.cause, problem.errors, Object.keys(problem)];
+    ",
+        )
+        .unwrap();
+    for (stage, reply) in [
+        ("message", "failure"),
+        ("cause", "expired"),
+        ("first", "alpha"),
+        ("second", "beta"),
+    ] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(call.args, vec![json!(stage)]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, json!(reply)).unwrap();
+    }
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([
+        true, true, "failure", "expired", ["alpha","beta"], []
+    ])));
+}
+
+#[test]
+fn generator_functions_inherit_shared_non_callable_prototypes() {
+    assert_eq!(value("
+        const proto = Object.getPrototypeOf;
+        function* ids() { yield 1; }
+        async function* remote() { yield 2; }
+        async function get() { return 3; }
+        const a = ids(), b = remote(), c = proto(ids);
+        const result = [
+            typeof c, proto(c) === Function.prototype, proto(a) === ids.prototype,
+            proto(ids.prototype) === c.prototype, c === proto(ids.prototype).constructor,
+            a instanceof ids, b instanceof remote, proto(ids) !== proto(remote),
+            proto(get) === proto(async () => 0), proto(get) === proto(Array.fromAsync)
+        ];
+        try { a.next.call(b); } catch (e) { result.push(e.message); }
+        const rejected = b.next.call(a);
+        try { await rejected; } catch (e) { result.push(e.name); }
+        return result;
+    "), json!(["object",true,true,true,true,true,true,true,true,true,
+        "Generator.prototype.next called on incompatible receiver an async generator.","TypeError"]));
+}
+
+#[test]
+fn checkpoints_require_a_real_class_site_and_live_initialization_frame() {
+    use super::{Continuation, Frame, Kind};
+
+    let runtime = Runtime::new().sync("pause");
+    let mut run = runtime
+        .start(
+            "
+        class Record {
+            value = pause();
+            constructor(label) { this.label = label; }
+        }
+        const record = new Record('ready');
+        return [record.value, record.label, Record.toString().startsWith('class Record')];
+    ",
+        )
+        .unwrap();
+    let Step::Sync(call) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    let bytes = run.snapshot().unwrap();
+    let mut resumed = runtime.restore(&bytes).unwrap();
+    resumed.resolve(call.id, json!(7)).unwrap();
+    assert_eq!(resumed.advance(|| false).unwrap(), Step::Done(json!([7,"ready",true])));
+
+    let mut wrong = runtime.restore(&bytes).unwrap();
+    let class = wrong
+        .state
+        .heap
+        .objects
+        .iter_mut()
+        .find_map(|obj| match &mut obj.kind {
+            Kind::Class(info) => Some(info),
+            _ => None,
+        })
+        .unwrap();
+    class.pc = usize::MAX;
+    assert!(runtime.restore(&wrong.snapshot().unwrap()).is_err());
+
+    let mut wrong = runtime.restore(&bytes).unwrap();
+    let fields = wrong
+        .state
+        .tasks
+        .iter_mut()
+        .flatten()
+        .flat_map(|task| task.frames.iter_mut())
+        .find_map(|frame| match frame {
+            Frame::Class(Continuation::Field(fields)) => Some(fields),
+            _ => None,
+        })
+        .unwrap();
+    fields.index = usize::MAX;
+    assert!(runtime.restore(&wrong.snapshot().unwrap()).is_err());
+}

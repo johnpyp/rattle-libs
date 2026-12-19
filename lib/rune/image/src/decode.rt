@@ -1,0 +1,238 @@
+#![dialect(Rust)]
+
+mod color;
+mod icons;
+mod jpeg;
+pub(crate) mod ktx;
+mod probe;
+mod vector;
+
+pub use probe::{RasterInfo, RasterFormat, probe_raster};
+use super::{FrameRgba, Image, ImageError, ImageLimits, Result, SurfaceFit};
+use rattle_media::{AnimationDecoder, Filter, Metadata, Pixels, Resize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Target {
+    #[default]
+    Original,
+    Scaled(u32),
+    Resized(u32, u32, SurfaceFit),
+    Vector(u32),
+}
+
+pub fn scaled_dimensions(width: u32, height: u32, side: u32) -> (u32, u32) {
+    resized_dimensions(width, height, side, side, SurfaceFit::Fit)
+}
+
+fn resized_dimensions(w: u32, h: u32, tw: u32, th: u32, fit: SurfaceFit) -> (u32, u32) {
+    if w == 0 || h == 0 || tw == 0 || th == 0 {
+        return (w, h)
+    }
+    if fit == SurfaceFit::Stretch {
+        return (w.min(tw), h.min(th))
+    }
+    let x = tw as f64 / w as f64;
+    let y = th as f64 / h as f64;
+    let factor = if fit == SurfaceFit::Fit {
+        x.min(y)
+    } else {
+        x.max(y)
+    };
+    if factor >= 1.0 {
+        return (w, h)
+    }
+    (
+        (w as f64 * factor).round().max(1.0) as u32,
+        (h as f64 * factor).round().max(1.0) as u32,
+    )
+}
+
+impl Target {
+    pub fn dimensions(self, w: u32, h: u32) -> (u32, u32) {
+        match self {
+            Self::Original | Self::Vector(_) => (w, h),
+            Self::Scaled(px) => scaled_dimensions(w, h, px),
+            Self::Resized(tw, th, fit) => resized_dimensions(w, h, tw, th, fit),
+        }
+    }
+
+    fn intrinsic(self, w: u32, h: u32) -> [f32; 2] {
+        let (w, h) = if matches!(self,Self::Scaled(_)) {
+            self.dimensions(w, h)
+        } else {
+            (w, h)
+        };
+        [w as f32, h as f32]
+    }
+
+    fn first(self, limits: ImageLimits) -> bool {
+        limits.first_frame_only() || matches!(self,Self::Scaled(_)|Self::Resized(..))
+    }
+}
+
+pub(crate) struct Decoded {
+    pub frames: Vec<Image>,
+    pub ends: Vec<f64>,
+    pub loops: u32,
+    pub intrinsic: [f32; 2],
+}
+
+impl Decoded {
+    pub fn still(image: Image, intrinsic: [f32; 2]) -> Self {
+        Self {
+            frames: vec![image],
+            intrinsic,
+            ends: Vec::new(),
+            loops: 1,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.frames.iter().map(|frame| frame.decoded_bytes()).sum()
+    }
+
+    fn first(self) -> Result<Image> {
+        self.frames
+            .into_iter()
+            .next()
+            .ok_or(ImageError::Invalid("empty image"))
+    }
+}
+
+/// Decode a still or the first displayed frame, including EXIF orientation.
+pub fn decode(bytes: &[u8], limits: ImageLimits) -> Result<Image> {
+    encoded(
+        bytes,
+        limits.with_first_frame_only(true),
+        Target::Original,
+        None,
+    )?
+    .first()
+}
+
+pub fn decode_rgba_scaled(bytes: &[u8], max_px: u32, limits: ImageLimits) -> Result<Image> {
+    encoded(bytes, limits, Target::Scaled(max_px), None)?.first()
+}
+
+pub fn decode_resized(
+    bytes: &[u8],
+    size: [u32; 2],
+    fit: SurfaceFit,
+    limits: ImageLimits,
+) -> Result<Image> {
+    encoded(bytes, limits, Target::Resized(size[0], size[1], fit), None)?.first()
+}
+
+pub(crate) fn build(frame: FrameRgba, limits: ImageLimits) -> Result<Image> {
+    limits.output(frame.width, frame.height, 1)?;
+    if limits.mips() {
+        Ok(Image::from_frame(frame)?)
+    } else {
+        Ok(Image::from_levels(vec![frame])?)
+    }
+}
+
+fn pixels(source: Pixels, target: Target, limits: ImageLimits) -> Result<Image> {
+    let (sw, sh) = (source.width(), source.height());
+    let (w, h) = target.dimensions(sw, sh);
+    limits.output(w, h, 1)?;
+    let frame = if (w, h) == (sw, sh) {
+        FrameRgba::new(w, h, source.into_rgba())?
+    } else if FrameRgba::byte_len(sw, sh).is_ok() {
+        FrameRgba::new(sw, sh, source.into_rgba())?.downsample(w, h)?
+    } else {
+        let resize = Resize {
+            width: w,
+            height: h,
+            linear: true,
+            filter: Filter::Box,
+            ..Resize::default()
+        };
+        FrameRgba::new(w, h, resize.apply(&source, &limits.media())?.into_rgba())?
+    };
+    build(frame, limits)
+}
+
+pub(crate) fn encoded(
+    bytes: &[u8],
+    limits: ImageLimits,
+    target: Target,
+    fonts: Option<std::sync::Arc<crate::FontSet>>,
+) -> Result<Decoded> {
+    limits.check_bytes(bytes.len())?;
+    if matches!(target, Target::Scaled(0) | Target::Resized(0, _, _) | Target::Resized(_, 0, _)) {
+        return Err(ImageError::Invalid("thumbnail dimensions"))
+    }
+    if matches!(target, Target::Vector(_)) || rattle_svg::sniff(bytes) {
+        return vector::raster(bytes, target, limits, fonts)
+    }
+    if bytes.starts_with(ktx::MAGIC) {
+        return ktx::read(std::io::Cursor::new(bytes), limits, target)
+    }
+    if let Some(icon) = icons::find(bytes, limits)? {
+        return icon.decode(target, limits)
+    }
+    let codec = limits.media();
+    let info = rattle_media::probe(bytes, &codec)?;
+    limits.source(info.width, info.height)?;
+    if limits.fast_jpeg()
+        && info.format == rattle_media::Format::Jpeg
+        && matches!(target, Target::Scaled(_) | Target::Resized(..))
+    {
+        return jpeg::preview(bytes, info, target, limits)
+    }
+    if !matches!(target,Target::Resized(..)) {
+        let (ow, oh) = target.dimensions(info.width, info.height);
+        limits.output(ow, oh, 1)?;
+    }
+    if !target.first(limits) {
+        if let Some(mut reader) = AnimationDecoder::detect(bytes, &codec)? {
+            let metadata = Metadata::read(bytes, &codec)?;
+            let orientation = metadata.orientation();
+            let (w, h) = if orientation.swaps_axes() {
+                (info.height, info.width)
+            } else {
+                (info.width, info.height)
+            };
+            let intrinsic = target.intrinsic(w, h);
+            let conversion = color::transform(&metadata)?;
+            let count = reader.frame_count();
+            limits.output(w, h, count)?;
+            let loops = reader.animation().loop_count;
+            let mut frames = Vec::with_capacity(count);
+            let mut ends = Vec::with_capacity(count);
+            let mut elapsed = 0.0;
+            while let Some(frame) = reader.next_frame()? {
+                let mut pixels = orientation.apply(frame.pixels.clone(), &codec)?;
+                conversion.apply(&mut pixels)?;
+                let image = build(FrameRgba::new(w, h, pixels.into_rgba())?, limits)?;
+                frames.push(image);
+                // Browsers and Rune normalize 0 and 10 ms delays to 100 ms.
+                let delay = match frame.delay {
+                    rattle_media::Delay::Milliseconds(ms) => ms as f64 / 1000.0,
+                    rattle_media::Delay::Fraction {
+                        numerator,
+                        denominator,
+                    } => {
+                        let d = if denominator == 0 { 100 } else { denominator };
+                        numerator as f64 / d as f64
+                    }
+                };
+                elapsed += if delay <= 0.01 { 0.1 } else { delay };
+                ends.push(elapsed);
+            }
+            if frames.len() != count {
+                return Err(ImageError::Invalid("animation frame count"))
+            }
+            return Ok(Decoded {
+                frames,
+                ends,
+                loops,
+                intrinsic,
+            })
+        }
+    }
+    let data = color::still(bytes, limits)?;
+    let intrinsic = target.intrinsic(data.width(), data.height());
+    Ok(Decoded::still(pixels(data, target, limits)?, intrinsic))
+}

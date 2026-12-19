@@ -1,0 +1,491 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::bytecode::{Binary, Unary};
+use crate::builtins::validate_regex;
+
+fn operator(text: &str, allow_in: bool) -> Option<(u8, Infix)> {
+    use Binary::*;
+    Some(match text {
+        "??" => (1, Infix::Nullish),
+        "||" => (1, Infix::Or),
+        "&&" => (2, Infix::And),
+        "|" => (3, Infix::Binary(BitOr)),
+        "^" => (4, Infix::Binary(BitXor)),
+        "&" => (5, Infix::Binary(BitAnd)),
+        "==" => (6, Infix::Binary(Eq)),
+        "!=" => (6, Infix::Binary(Ne)),
+        "===" => (6, Infix::Binary(StrictEq)),
+        "!==" => (6, Infix::Binary(StrictNe)),
+        "<" => (7, Infix::Binary(Lt)),
+        ">" => (7, Infix::Binary(Gt)),
+        "<=" => (7, Infix::Binary(Le)),
+        ">=" => (7, Infix::Binary(Ge)),
+        "in" if allow_in => (7, Infix::Binary(In)),
+        "instanceof" => (7, Infix::Binary(InstanceOf)),
+        "<<" => (8, Infix::Binary(Shl)),
+        ">>" => (8, Infix::Binary(Shr)),
+        ">>>" => (8, Infix::Binary(UShr)),
+        "+" => (9, Infix::Binary(Add)),
+        "-" => (9, Infix::Binary(Sub)),
+        "*" => (10, Infix::Binary(Mul)),
+        "/" => (10, Infix::Binary(Div)),
+        "%" => (10, Infix::Binary(Mod)),
+        "**" => (11, Infix::Binary(Pow)),
+        _ => return None,
+    })
+}
+
+fn mixed(op: Infix, expression: &Expression) -> bool {
+    match expression {
+        Expression::Binary(Infix::Nullish, _, _) => matches!(op, Infix::And | Infix::Or),
+        Expression::Binary(Infix::And | Infix::Or, _, _) => op == Infix::Nullish,
+        _ => false,
+    }
+}
+
+impl Parser<'_> {
+    pub(super) fn expression(&mut self, allow_in: bool) -> Parse<Expr> {
+        let start = self.start();
+        let first = self.assignment(allow_in)?;
+        if !self.at(",") {
+            return Ok(first)
+        }
+        let mut values = vec![first];
+        while self.eat(",")? {
+            values.push(self.assignment(allow_in)?);
+        }
+        Ok(self.expression_node(start, Expression::Sequence(values)))
+    }
+
+    pub(super) fn assignment(&mut self, allow_in: bool) -> Parse<Expr> {
+        self.enter()?;
+        let value = self.assignment_inner(allow_in)?;
+        self.depth -= 1;
+        Ok(value)
+    }
+
+    fn assignment_inner(&mut self, allow_in: bool) -> Parse<Expr> {
+        let start = self.start();
+        if self.context.generator && self.eat("yield")? {
+            let delegate = !self.newline() && self.eat("*")?;
+            let value = if !delegate
+                && (self.terminator() || matches!(self.raw(), ")" | "]" | "," | ":"))
+            {
+                None
+            } else {
+                Some(self.assignment(allow_in)?)
+            };
+            return Ok(self.expression_node(start, Expression::Yield { delegate, value }))
+        }
+        let mut left = self.binary(1, allow_in)?;
+        if self.at("=>")
+            && !self.newline()
+            && matches!(self.tree.expr(left).kind, Expression::Name(_))
+        {
+            return self.arrow(start, vec![left], false, allow_in)
+        }
+        if self.at("?") && !(self.typescript && self.optional_marker()?) {
+            self.bump()?;
+            self.conditional += 1;
+            let yes = self.assignment(true)?;
+            self.conditional -= 1;
+            self.expect(":")?;
+            let no = self.assignment(allow_in)?;
+            left = self.expression_node(start, Expression::Conditional(left, yes, no));
+        }
+        let compound = match self.raw() {
+            "=" => None,
+            "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "**="
+            | "&&="
+            | "||="
+            | "??="
+            | "&="
+            | "|="
+            | "^="
+            | "<<="
+            | ">>="
+            | ">>>=" => {
+                let op = self.raw();
+                operator(&op[..op.len() - 1], true).map(|(_, op)| op)
+            }
+            _ => return Ok(left),
+        };
+        self.bump()?;
+        let value = self.assignment(allow_in)?;
+        Ok(self.expression_node(start, Expression::Assign(compound, left, value)))
+    }
+
+    fn binary(&mut self, minimum: u8, allow_in: bool) -> Parse<Expr> {
+        let start = self.start();
+        let mut left = self.unary(allow_in)?;
+        loop {
+            if self.typescript
+                && minimum <= 7
+                && !self.newline()
+                && matches!(self.raw(), "as" | "satisfies")
+            {
+                let assertion = self.at("as");
+                self.bump()?;
+                if !(assertion && self.eat("const")?) {
+                    self.ty()?;
+                }
+                continue
+            }
+            let Some((level, op)) = operator(self.raw(), allow_in) else {
+                break
+            };
+            if level < minimum {
+                break
+            }
+            let power = op == Infix::Binary(Binary::Pow);
+            if power
+                && matches!(self.tree.expr(left).kind, Expression::Unary(_, _) | Expression::Delete(_) | Expression::Await(_))
+            {
+                return Err(self.error(
+                    "Unary operator used immediately before exponentiation expression",
+                ))
+            }
+            let at = self.start();
+            self.bump()?;
+            self.enter()?;
+            let right = self.binary(if power { level } else { level + 1 }, allow_in)?;
+            self.depth -= 1;
+            if mixed(op, &self.tree.expr(left).kind) || mixed(op, &self.tree.expr(right).kind) {
+                return Err(syntax(
+                    self.source,
+                    at,
+                    "Logical expressions and coalesce expressions cannot be mixed. Wrap either by parentheses",
+                ))
+            }
+            left = self.expression_node(start, Expression::Binary(op, left, right));
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self, allow_in: bool) -> Parse<Expr> {
+        let start = self.start();
+        let op = self.raw();
+        let await_op = if op == "await" && self.context.is_async {
+            let next = self.look()?;
+            !self.context.top
+                || !matches!(&self.source[next.start..next.end], "=" | "," | ")" | ";" | "]" | "}" | "=>" | "." | ":")
+        } else {
+            false
+        };
+        if await_op
+            || matches!(op, "+" | "-" | "!" | "~" | "void" | "typeof" | "delete" | "++" | "--")
+        {
+            self.bump()?;
+            self.enter()?;
+            let target = self.unary(allow_in)?;
+            self.depth -= 1;
+            let kind = match op {
+                "await" => Expression::Await(target),
+                "delete" => Expression::Delete(target),
+                "++" | "--" => Expression::Update {
+                    op: if op == "++" { Unary::Inc } else { Unary::Dec },
+                    prefix: true,
+                    target,
+                },
+                _ => Expression::Unary(
+                    match op {
+                        "+" => Unary::Plus,
+                        "-" => Unary::Neg,
+                        "!" => Unary::Not,
+                        "~" => Unary::BitNot,
+                        "void" => Unary::Void,
+                        _ => Unary::Typeof,
+                    },
+                    target,
+                ),
+            };
+            return Ok(self.expression_node(start, kind))
+        }
+        let target = self.postfix(Postfix::Value, allow_in)?;
+        if !self.newline() && matches!(self.raw(), "++" | "--") {
+            let op = if self.at("++") {
+                Unary::Inc
+            } else {
+                Unary::Dec
+            };
+            self.bump()?;
+            return Ok(self.expression_node(
+                start,
+                Expression::Update {
+                    op,
+                    prefix: false,
+                    target,
+                },
+            ))
+        }
+        Ok(target)
+    }
+
+    pub(super) fn postfix(&mut self, mode: Postfix, allow_in: bool) -> Parse<Expr> {
+        let calls = mode != Postfix::Constructor;
+        let start = self.start();
+        let mut value = self.primary(allow_in)?;
+        let mut chain = false;
+        loop {
+            if self.typescript && !self.newline() && self.eat("!")? {
+                continue
+            }
+            if self.typescript && self.at("<") && self.try_instantiation(mode)? {
+                continue
+            }
+            let optional = self.at("?.");
+            if optional {
+                if !calls {
+                    return Err(self.error(
+                        "Optional chaining cannot appear in the callee of new expressions",
+                    ))
+                }
+                self.bump()?;
+                chain = true;
+                if self.typescript && self.at("<") {
+                    self.type_arguments()?;
+                    if !self.at("(") {
+                        return Err(self.unexpected())
+                    }
+                }
+            }
+            if calls && self.at("(") {
+                let args = self.arguments()?;
+                value = self.expression_node(
+                    start,
+                    Expression::Call {
+                        callee: value,
+                        args,
+                        optional,
+                    },
+                );
+            } else if self.eat("[")? {
+                let property = self.expression(true)?;
+                self.expect("]")?;
+                value = self.expression_node(
+                    start,
+                    Expression::Member {
+                        object: value,
+                        key: Key::Computed(property),
+                        optional,
+                    },
+                );
+            } else if optional || self.eat(".")? {
+                let key = Key::Name(if self.at("#") {
+                    self.private_name(false)?
+                } else {
+                    self.name()?
+                });
+                value = self.expression_node(
+                    start,
+                    Expression::Member {
+                        object: value,
+                        key,
+                        optional,
+                    },
+                );
+            } else if self.at("`") {
+                if chain {
+                    return Err(self.error(
+                        "Optional chaining cannot appear in the tag of tagged template expressions",
+                    ))
+                }
+                value = self.template(start, Some(value))?;
+            } else {
+                break
+            }
+        }
+        Ok(value)
+    }
+
+    pub(super) fn element(&mut self) -> Parse<Expr> {
+        let start = self.start();
+        if self.eat("...")? {
+            let value = self.assignment(true)?;
+            Ok(self.expression_node(start, Expression::Spread(value)))
+        } else {
+            self.assignment(true)
+        }
+    }
+
+    fn arguments(&mut self) -> Parse<Vec<Expr>> {
+        self.expect("(")?;
+        let mut args = Vec::new();
+        while !self.at(")") {
+            args.push(self.element()?);
+            if !self.eat(",")? {
+                break
+            }
+        }
+        self.expect(")")?;
+        Ok(args)
+    }
+
+    pub(super) fn array(&mut self) -> Parse<Expr> {
+        let start = self.start();
+        self.expect("[")?;
+        let mut items = Vec::new();
+        while !self.at("]") {
+            if self.eat(",")? {
+                items.push(None);
+            } else {
+                items.push(Some(self.element()?));
+                if !self.eat(",")? {
+                    break
+                }
+            }
+        }
+        self.expect("]")?;
+        Ok(self.expression_node(start, Expression::Array(items)))
+    }
+
+    fn template(&mut self, start: usize, tag: Option<Expr>) -> Parse<Expr> {
+        let mut cooked = Vec::new();
+        let mut raw = Vec::new();
+        let mut values = Vec::new();
+        loop {
+            let (text, value, last, end) = lexer::template(self.source, self.current.end)?;
+            if value.is_none() && tag.is_none() {
+                return Err(self.error("Bad escape sequence in untagged template literal"))
+            }
+            raw.push(text);
+            cooked.push(value);
+            self.jump(end)?;
+            if last {
+                break
+            }
+            values.push(self.expression(true)?);
+            if !self.at("}") {
+                return Err(self.unexpected())
+            }
+        }
+        Ok(self.expression_node(
+            start,
+            Expression::Template {
+                tag,
+                cooked,
+                raw,
+                values,
+            },
+        ))
+    }
+
+    fn primary(&mut self, allow_in: bool) -> Parse<Expr> {
+        let start = self.start();
+        let value = match self.raw() {
+            "[" => return self.array(),
+            "{" => return self.object(),
+            "(" => return self.cover(start, false, false, allow_in),
+            "<" if self.typescript => return self.generic_arrow(start, false, allow_in),
+            "`" => return self.template(start, None),
+            "/" | "/=" => {
+                let (pattern, flags, end) = lexer::regex(self.source, start)?;
+                validate_regex(&pattern, &flags).map_err(|error| syntax(
+                    self.source,
+                    start,
+                    error,
+                ))?;
+                self.jump(end)?;
+                Expression::Regex(pattern, flags)
+            }
+            "null" => {
+                self.bump()?;
+                Expression::Null
+            }
+            "true" | "false" => {
+                let value = self.at("true");
+                self.bump()?;
+                Expression::Bool(value)
+            }
+            "this" => {
+                self.bump()?;
+                Expression::This
+            }
+            "super" if self.context.method => {
+                self.bump()?;
+                if !matches!(self.raw(), "[" | ".") && !(self.context.super_call && self.at("(")) {
+                    return Err(syntax(self.source, start, "Unexpected super"))
+                }
+                Expression::Super
+            }
+            "#" => {
+                self.private_name(false)?;
+                if !self.at("in") {
+                    return Err(self.unexpected())
+                }
+                Expression::Unsupported("PrivateIdentifier")
+            }
+            "function" => {
+                let id = self
+                    .function(start, false, false)?
+                    .ok_or_else(|| self.unexpected())?;
+                Expression::Function(id)
+            }
+            "async" => return self.async_expression(allow_in),
+            "class" => Expression::Class(self.class(start, false)?),
+            "new" => {
+                self.bump()?;
+                if self.eat(".")? {
+                    self.expect("target")?;
+                    if self.context.top {
+                        return Err(syntax(
+                            self.source,
+                            start,
+                            "'new.target' can only be used in functions",
+                        ))
+                    }
+                    Expression::NewTarget
+                } else {
+                    self.enter()?;
+                    let constructor = self.postfix(Postfix::Constructor, allow_in)?;
+                    self.depth -= 1;
+                    let args = if self.at("(") {
+                        self.arguments()?
+                    } else {
+                        Vec::new()
+                    };
+                    Expression::New(constructor, args)
+                }
+            }
+            "import" => {
+                self.bump()?;
+                if self.eat(".")? {
+                    self.expect("meta")?;
+                    Expression::Unsupported("MetaProperty")
+                } else {
+                    self.expect("(")?;
+                    let name = self.assignment(true)?;
+                    self.eat(",")?;
+                    self.expect(")")?;
+                    Expression::Import(name)
+                }
+            }
+            _ => {
+                if self.word() {
+                    Expression::Name(self.identifier()?)
+                } else {
+                    if self.eof() {
+                        return Err(self.unexpected())
+                    }
+                    let token = self.bump()?;
+                    match token.kind {
+                        Kind::String(text) => Expression::String(text),
+                        Kind::Number(number) => Expression::Number(number),
+                        Kind::BigInt(text) => Expression::BigInt(text),
+                        _ => {
+                            self.current = token;
+                            return Err(self.unexpected())
+                        }
+                    }
+                }
+            }
+        };
+        Ok(self.expression_node(start, value))
+    }
+}

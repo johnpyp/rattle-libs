@@ -1,0 +1,383 @@
+#![dialect(Rust)]
+
+//! The ECMAScript byte codecs count complete input groups and preserve
+//! writes preceding an error. Delegate digit and quartet conversion to
+//! rattle_encoding, keeping the surrounding JS whitespace and tail rules here.
+
+use super::{Kind, OptionRead, storage::{self, View, MAX_BYTES}};
+use crate::builtins::validate::{Check, Checked, require};
+use rattle_serde::Serde;
+use crate::builtins::{arg, index_value, unknown};
+use crate::error::{Fault, Result};
+use crate::strings;
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_encoding::{base64, hex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tail {
+    Loose,
+    Strict,
+    Stop,
+    Node,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Input {
+    receiver: Option<Value>,
+    text: String,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum Base64 {
+    Encode(Value),
+    Decode(Input),
+}
+
+impl Base64 {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Encode(_) => "Uint8Array.prototype.toBase64",
+            Self::Decode(Input { receiver: None, .. }) => "Uint8Array.fromBase64",
+            Self::Decode(
+                Input {
+                    receiver: Some(_),
+                    ..
+                },
+            ) => "Uint8Array.prototype.setFromBase64",
+        }
+    }
+
+    pub(super) fn start(self, vm: &mut Vm, options: &Value) -> Result<Value> {
+        match options {
+            Value::Undefined => self.finish(vm, false, Value::Undefined),
+            Value::Object(_) => OptionRead::Alphabet(super::options::Alphabet {
+                method: self,
+                options: options.clone(),
+            })
+            .get(vm, options, "alphabet"),
+            _ => Err(Fault::type_error(
+                format!("{} requires that options be an object.",self.name()),
+            )),
+        }
+    }
+
+    pub(super) fn format(self, vm: &mut Vm, options: &Value, value: Value) -> Result<Value> {
+        let url = alphabet(value, self.name())?;
+        let key = match self {
+            Self::Encode(_) => "omitPadding",
+            Self::Decode(_) => "lastChunkHandling",
+        };
+        OptionRead::Format(super::options::Format { method: self, url }).get(vm, options, key)
+    }
+
+    pub(super) fn finish(self, vm: &mut Vm, url: bool, value: Value) -> Result<Value> {
+        let name = self.name();
+        match self {
+            Self::Encode(receiver) => encode(vm, &byte_view(vm, &receiver)?, url, value.truthy()),
+            Self::Decode(
+                Input {
+                    receiver,
+                    text: input,
+                },
+            ) => {
+                let tail = handling(value, name)?;
+                let view = receiver
+                    .as_ref()
+                    .map(|target| byte_view(vm, target))
+                    .transpose()?;
+                read(vm, name, view.as_ref(), &input, url, tail)
+            }
+        }
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        if let Self::Decode(Input { text: input, .. }) = self {
+            require(
+                input.len() <= check.limits().max_string_bytes && strings::canonical(input),
+                "base64 input",
+            )?;
+        }
+        if let Self::Encode(value)
+        | Self::Decode(
+            Input {
+                receiver: Some(value),
+                ..
+            },
+        ) = self
+        {
+            check.object(value)?;
+        }
+        Ok(())
+    }
+}
+
+fn byte_view(vm: &Vm, value: &Value) -> Result<View> {
+    storage::view(vm, value)
+        .filter(|v| v.kind.bytes())
+        .cloned()
+        .ok_or_else(storage::invalid)
+}
+
+fn alphabet(value: Value, name: &str) -> Result<bool> {
+    match value {
+        Value::Undefined => Ok(false),
+        Value::String(s) if s == "base64" => Ok(false),
+        Value::String(s) if s == "base64url" => Ok(true),
+        _ => Err(Fault::type_error(
+            format!("{name} requires that alphabet be \"base64\" or \"base64url\"."),
+        )),
+    }
+}
+
+fn handling(value: Value, name: &str) -> Result<Tail> {
+    match value {
+        Value::Undefined => Ok(Tail::Loose),
+        Value::String(s) if s == "loose" => Ok(Tail::Loose),
+        Value::String(s) if s == "strict" => Ok(Tail::Strict),
+        Value::String(s) if s == "stop-before-partial" => Ok(Tail::Stop),
+        _ => Err(Fault::type_error(format!(
+            "{name} requires that lastChunkHandling be \"loose\" or \"strict\" or \"stop-before-partial\"."
+        ))),
+    }
+}
+
+pub(super) fn progress(vm: &mut Vm, read: usize, written: usize) -> Result<Value> {
+    vm.object(vec![
+        (String::from("read"), index_value(read)),
+        (String::from("written"), index_value(written)),
+    ])
+}
+
+pub(super) fn decode(
+    vm: &mut Vm,
+    name: &str,
+    target: Option<Value>,
+    args: &[Value],
+) -> Result<Value> {
+    let Value::String(input) = arg(args, 0) else {
+        return Err(Fault::type_error(format!("{name} expects a string.")));
+    };
+    if name.ends_with("Base64") {
+        return Base64::Decode(Input {
+            receiver: target,
+            text: input.clone(),
+        })
+        .start(vm, arg(args, 1));
+    }
+    let view = target
+        .as_ref()
+        .map(|receiver| byte_view(vm, receiver))
+        .transpose()?;
+    read(vm, name, view.as_ref(), input, false, Tail::Loose)
+}
+
+fn read(
+    vm: &mut Vm,
+    name: &str,
+    target: Option<&View>,
+    input: &str,
+    url: bool,
+    tail: Tail,
+) -> Result<Value> {
+    let hex = name.ends_with("Hex");
+    let format = if hex { "hex" } else { "base64" };
+    vm.charge(1 + input.len() / 32)?;
+    let mut owned = Vec::new();
+    let out = match target {
+        Some(dest) => dest.bytes_mut(vm)?,
+        None => {
+            let size = if hex {
+                input.len() / 2
+            } else {
+                input.len().div_ceil(4) * 3
+            };
+            let limit = vm.limits().max_array_length.min(MAX_BYTES);
+            // An extra quartet distinguishes a short target from overflow.
+            owned.resize(size.min(limit + 3), 0);
+            owned.as_mut_slice()
+        }
+    };
+    let (read, written) = if hex {
+        unhex(input, out)
+    } else {
+        decode64(input, out, url, tail)
+    }
+    .ok_or_else(|| Fault::syntax(format!("{name}: the string is not valid {format}.")))?;
+    if target.is_some() {
+        return progress(vm, read, written);
+    }
+    owned.truncate(written);
+    storage::owned(vm, Kind::Uint8Array, owned)
+}
+
+pub(super) fn hex_string(vm: &mut Vm, view: &View) -> Result<Value> {
+    vm.charge(1 + view.size / 32)?;
+    vm.check_string_length(view.size.saturating_mul(2))?;
+    Ok(Value::String(hex::encode(view.bytes(vm)?)))
+}
+
+fn encode(vm: &mut Vm, view: &View, url: bool, omit: bool) -> Result<Value> {
+    vm.charge(1 + view.size / 32)?;
+    let codec = match (url, omit) {
+        (false, false) => base64::STANDARD,
+        (false, true) => base64::STANDARD_NO_PAD,
+        (true, false) => base64::URL_SAFE,
+        (true, true) => base64::URL_SAFE_NO_PAD,
+    };
+    vm.check_string_length(codec.encoded_len(view.size).unwrap_or(usize::MAX))?;
+    Ok(Value::String(codec.encode(view.bytes(vm)?)))
+}
+
+/// UTF-8 is an external representation. A decoded U+10FFFF is literal,
+/// including when the next scalar happens to be in the escape payload range.
+pub(super) fn utf8_text(bytes: &[u8]) -> String {
+    strings::external_text(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Buffer.write and TextEncoder.encodeInto stop before a partial scalar.
+/// Count input in UTF-16 code units and output in bytes, visiting only the
+/// prefix that fits. Each unpaired unit writes one replacement character.
+pub(super) fn write_utf8(text: &str, dest: &mut [u8]) -> (usize, usize) {
+    let count = text.len().min(dest.len());
+    let prefix = &text.as_bytes()[..count];
+    if prefix.is_ascii() {
+        dest[..count].copy_from_slice(prefix);
+        return (count, count);
+    }
+    let (mut read, mut written) = (0, 0);
+    for item in char::decode_utf16(strings::units(text)) {
+        let ch = item.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if ch.len_utf8() > dest.len() - written {
+            break;
+        }
+        written += ch.encode_utf8(&mut dest[written..]).len();
+        read += ch.len_utf16();
+    }
+    (read, written)
+}
+
+fn unhex(input: &str, out: &mut [u8]) -> Option<(usize, usize)> {
+    if strings::unit_len(input) % 2 != 0 {
+        return None;
+    }
+    let mut written = 0;
+    for (pair, dest) in input.as_bytes().chunks_exact(2).zip(out) {
+        hex::decode_into(pair, std::slice::from_mut(dest)).ok()?;
+        written += 1;
+    }
+    Some((written * 2, written))
+}
+
+fn whitespace(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 12)
+}
+
+/// Return the input offset and output length at the last complete group.
+/// The destination may be too short for a final group. Stop before it.
+fn decode64(text: &str, out: &mut [u8], url: bool, tail: Tail) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    let mut written = 0;
+    let mut read = 0;
+    while written < out.len() {
+        let mut group = [b'A'; 4];
+        let mut count = 0;
+        let mut padding = false;
+        while count < 4 && at < bytes.len() {
+            let byte = bytes[at];
+            at += 1;
+            group[count] = match byte {
+                b'=' => {
+                    padding = true;
+                    break;
+                }
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => byte,
+                b'+' | b'/' if !url => byte,
+                b'-' if url || tail == Tail::Node => b'+',
+                b'_' if url || tail == Tail::Node => b'/',
+                b if whitespace(b) || tail == Tail::Node => continue,
+                _ => return None,
+            };
+            count += 1;
+        }
+        if count == 0 && !padding {
+            return Some((at, written));
+        }
+        if count != 4 && tail != Tail::Node {
+            if padding {
+                if count == 2 {
+                    while at < bytes.len() && whitespace(bytes[at]) {
+                        at += 1;
+                    }
+                    if at == bytes.len() && tail == Tail::Stop {
+                        break;
+                    }
+                    if bytes.get(at) != Some(&b'=') {
+                        return None;
+                    }
+                    at += 1;
+                }
+                if !bytes[at..].iter().all(|&b| whitespace(b)) {
+                    return None;
+                }
+                at = bytes.len();
+            } else if tail == Tail::Stop {
+                break;
+            } else if tail == Tail::Strict {
+                return None;
+            }
+        }
+        if count < 2 {
+            if tail == Tail::Node {
+                break;
+            }
+            return None;
+        }
+        let size = count - 1;
+        if written + size > out.len() {
+            break;
+        }
+        let mut decoded = [0u8; 3];
+        if tail == Tail::Strict {
+            group[count..].fill(b'=');
+        }
+        base64::STANDARD.decode_into(group, &mut decoded).ok()?;
+        out[written..written + size].copy_from_slice(&decoded[..size]);
+        written += size;
+        read = at;
+        if count < 4 {
+            break;
+        }
+    }
+    Some((read, written))
+}
+
+/// Buffer.from accepts both alphabets and skips non-alphabet bytes.
+pub(super) fn node64(input: &str) -> Vec<u8> {
+    let mut bytes = vec![0; input.len().div_ceil(4) * 3];
+    let (_, written) = decode64(input, &mut bytes, false, Tail::Node).unwrap_or_default();
+    bytes.truncate(written);
+    bytes
+}
+
+pub(super) fn web(vm: &mut Vm, name: &str, args: &[Value]) -> Result<Value> {
+    let Some(value) = args.first() else {
+        return Err(Fault::type_error(format!("{name} requires 1 argument (a string)")));
+    };
+    let input = vm.string(value)?;
+    vm.charge(1 + input.len() / 32)?;
+    let invalid = || Fault::type_error("The string contains invalid characters.");
+    let output = if name == "atob" {
+        let mut bytes = vec![0; input.len().div_ceil(4) * 3];
+        let (_, count) = decode64(&input, &mut bytes, false, Tail::Loose).ok_or_else(invalid)?;
+        bytes[..count].iter().map(|&b| b as char).collect()
+    } else {
+        let bytes = strings::units(&input)
+            .map(|unit| u8::try_from(unit).map_err(|_| invalid()))
+            .collect::<Result<Vec<_>>>()?;
+        base64::encode(&bytes)
+    };
+    vm.check_string_length(output.len())?;
+    Ok(Value::String(output))
+}

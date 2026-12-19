@@ -1,0 +1,482 @@
+#![dialect(Rust)]
+
+//! Authored line numbers stay zero-based. Only the gutter's printed labels
+//! use first_line. Byte offsets are always relative to the UTF-8 source.
+
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::ops::Range;
+
+pub const FOLD_LANE_WIDTH: f32 = 16.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FoldLabel {
+    Expand(usize),
+    Collapse(usize),
+}
+
+pub fn source_line_starts(source: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
+    starts
+}
+
+pub(super) fn boundary(text: &str, at: usize) -> usize {
+    text.floor_char_boundary(at.min(text.len()))
+}
+
+pub(super) fn starts(source: &str, explicit: Option<&[usize]>) -> Vec<usize> {
+    let Some(raw) = explicit.filter(|r| !r.is_empty()) else {
+        return source_line_starts(source);
+    };
+    // A source window may borrow its offsets from the middle of a file.
+    let mut previous = 0;
+    raw.iter()
+        .map(|&n| {
+            previous = previous.max(boundary(source, n.saturating_sub(raw[0])));
+            previous
+        })
+        .collect()
+}
+
+pub(super) fn line_end(text: &str, offsets: &[usize], line: usize) -> usize {
+    let start = offsets[line];
+    let end = offsets.get(line + 1).copied().unwrap_or(text.len());
+    let value = &text[start..end];
+    end - if value.ends_with("\r\n") {
+        2
+    } else if value.ends_with('\n') {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn byte_to_line_col(text: &str, byte: usize) -> (usize, usize) {
+    let prefix = &text[..boundary(text, byte)];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count();
+    (line, prefix.rsplit('\n').next().unwrap_or("").len())
+}
+
+pub fn line_col_to_byte(text: &str, line: usize, col: usize) -> usize {
+    let start = text
+        .match_indices('\n')
+        .take(line)
+        .last()
+        .map_or(0, |(i, _)| i + 1);
+    let value = text[start..].split('\n').next().unwrap_or("");
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    start + boundary(value, col)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FoldRange {
+    pub start_line: usize,
+    /// Inclusive. The header is the only line of a closed fold still visible.
+    pub end_line: usize,
+    pub collapsed: bool,
+}
+
+impl FoldRange {
+    pub const fn new(start_line: usize, end_line: usize, collapsed: bool) -> Self {
+        Self {
+            start_line,
+            end_line,
+            collapsed,
+        }
+    }
+
+    pub const fn expanded(start: usize, end: usize) -> Self {
+        Self::new(start, end, false)
+    }
+
+    pub const fn collapsed(start: usize, end: usize) -> Self {
+        Self::new(start, end, true)
+    }
+
+    pub fn hidden_line_count(self) -> usize {
+        if self.collapsed {
+            self.end_line.saturating_sub(self.start_line)
+        } else {
+            0
+        }
+    }
+
+    pub fn contains_body_line(self, line: usize) -> bool {
+        self.start_line < line && line <= self.end_line
+    }
+
+    pub fn toggled(self) -> Self {
+        Self {
+            collapsed: !self.collapsed,
+            ..self
+        }
+    }
+}
+
+pub fn toggle_fold(folds: &mut [FoldRange], start: usize) -> bool {
+    let mut found = false;
+    for fold in folds.iter_mut().filter(|f| f.start_line == start) {
+        *fold = fold.toggled();
+        found = true;
+    }
+    found
+}
+
+/// The same prefix-sum index serves both lines and bytes. Each hidden range
+/// projects to a single position, with an explicit choice of boundary bias.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct Projection {
+    ranges: Vec<Range<usize>>,
+    positions: Vec<usize>,
+}
+
+impl Projection {
+    fn rebuild(&mut self, sorted: impl IntoIterator<Item = Range<usize>>) {
+        self.ranges.clear();
+        self.positions.clear();
+        for range in sorted {
+            if range.is_empty() {
+                continue
+            }
+            if let Some(last) = self.ranges.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                self.ranges.push(range);
+            }
+        }
+        let mut omitted = 0;
+        for range in &self.ranges {
+            self.positions.push(range.start - omitted);
+            omitted += range.len();
+        }
+    }
+
+    fn before(&self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            self.ranges[n - 1].end - self.positions[n - 1]
+        }
+    }
+
+    fn hidden(&self) -> usize {
+        self.before(self.ranges.len())
+    }
+
+    fn project(&self, at: usize, header: bool) -> usize {
+        let i = self.ranges.partition_point(|r| r.end <= at);
+        if self.ranges.get(i).is_some_and(|r| r.start <= at) {
+            self.positions[i].saturating_sub(usize::from(header))
+        } else {
+            at - self.before(i)
+        }
+    }
+
+    fn source(&self, at: usize, after: bool) -> usize {
+        let i = self
+            .positions
+            .partition_point(|&p| p < at || after && p == at);
+        at.saturating_add(self.before(i))
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct FoldMap {
+    lines: usize,
+    folds: Vec<FoldRange>,
+    gaps: Projection,
+}
+
+impl FoldMap {
+    pub fn empty(lines: usize) -> Self {
+        Self {
+            lines,
+            ..Self::default()
+        }
+    }
+
+    pub fn new(lines: usize, folds: &[FoldRange]) -> Self {
+        let mut result = Self::empty(lines);
+        result.folds.extend(
+            folds.iter().filter_map(|&fold| {
+                let end = fold.end_line.min(lines.saturating_sub(1));
+                (fold.start_line < end).then_some(FoldRange {
+                    end_line: end,
+                    ..fold
+                })
+            }),
+        );
+        result
+            .folds
+            .sort_unstable_by_key(|f| (f.start_line, Reverse(f.end_line), !f.collapsed));
+        result.folds.dedup_by_key(|f| f.start_line);
+        result.rebuild();
+        result
+    }
+
+    fn rebuild(&mut self) {
+        self.gaps.rebuild(
+            self.folds
+                .iter()
+                .filter(|f| f.collapsed)
+                .map(|f| f.start_line + 1..f.end_line + 1),
+        )
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines
+    }
+
+    pub fn ranges(&self) -> &[FoldRange] {
+        &self.folds
+    }
+
+    pub fn has_folds(&self) -> bool {
+        !self.folds.is_empty()
+    }
+
+    pub fn has_collapsed(&self) -> bool {
+        !self.gaps.ranges.is_empty()
+    }
+
+    pub fn visible_line_count(&self) -> usize {
+        self.lines - self.hidden_line_count()
+    }
+
+    pub fn hidden_line_count(&self) -> usize {
+        self.gaps.hidden()
+    }
+
+    pub fn hidden_intervals(&self) -> &[Range<usize>] {
+        &self.gaps.ranges
+    }
+
+    fn index(&self, at: usize) -> Option<usize> {
+        self.folds.binary_search_by_key(&at, |f| f.start_line).ok()
+    }
+
+    pub fn fold_at(&self, line: usize) -> Option<FoldRange> {
+        self.index(line).map(|i| self.folds[i])
+    }
+
+    pub fn is_collapsed(&self, line: usize) -> bool {
+        self.fold_at(line).is_some_and(|f| f.collapsed)
+    }
+
+    pub fn is_line_hidden(&self, line: usize) -> bool {
+        let i = self.gaps.ranges.partition_point(|r| r.end <= line);
+        self.gaps.ranges.get(i).is_some_and(|r| r.start <= line)
+    }
+
+    pub fn toggle(&mut self, line: usize) -> bool {
+        self.set_collapsed(line, !self.is_collapsed(line))
+    }
+
+    pub fn set_collapsed(&mut self, line: usize, collapsed: bool) -> bool {
+        let Some(i) = self.index(line) else {
+            return false
+        };
+        if self.folds[i].collapsed == collapsed {
+            return false
+        }
+        self.folds[i].collapsed = collapsed;
+        self.rebuild();
+        true
+    }
+
+    fn set_all(&mut self, closed: bool) {
+        for f in &mut self.folds {
+            f.collapsed = closed;
+        }
+        self.rebuild()
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.set_all(true)
+    }
+
+    pub fn expand_all(&mut self) {
+        self.set_all(false)
+    }
+
+    pub fn source_to_visible_line(&self, line: usize) -> usize {
+        self.gaps
+            .project(line.min(self.lines.saturating_sub(1)), true)
+    }
+
+    pub fn visible_to_source_line(&self, line: usize) -> usize {
+        self.gaps.source(line.min(self.visible_line_count().saturating_sub(1)), true)
+    }
+
+    pub fn visible_source_lines(&self) -> Vec<usize> {
+        let mut output = Vec::with_capacity(self.visible_line_count());
+        let mut at = 0;
+        for gap in self.hidden_intervals() {
+            output.extend(at..gap.start);
+            at = gap.end;
+        }
+        output.extend(at..self.lines);
+        output
+    }
+
+    pub(super) fn byte_index(&self, source: &str, offsets: &[usize]) -> FoldByteMap {
+        let mut index = FoldByteMap::empty(source.len());
+        index.gaps.rebuild(
+            self.hidden_intervals()
+                .iter()
+                .filter(|r| r.start < offsets.len())
+                .map(|r| {
+                    let first = line_end(source, offsets, r.start - 1);
+                    let last = line_end(source, offsets, r.end.min(offsets.len()) - 1);
+                    first..last
+                }),
+        );
+        index
+    }
+
+    pub fn byte_map(&self, source: &str, offsets: Option<&[usize]>) -> FoldByteMap {
+        if !self.has_collapsed() {
+            return FoldByteMap::empty(source.len())
+        }
+        self.byte_index(source, &starts(source, offsets))
+    }
+
+    pub fn concealed_byte_ranges(
+        &self,
+        source: &str,
+        offsets: Option<&[usize]>,
+    ) -> Vec<Range<usize>> {
+        self.byte_map(source, offsets).gaps.ranges
+    }
+
+    pub fn display_text<'a>(&self, source: &'a str, offsets: Option<&[usize]>) -> Cow<'a, str> {
+        self.byte_map(source, offsets).display_text(source)
+    }
+
+    pub fn source_to_display_byte(
+        &self,
+        source: &str,
+        offsets: Option<&[usize]>,
+        byte: usize,
+    ) -> usize {
+        self.byte_map(source, offsets)
+            .source_to_display_byte(boundary(source, byte))
+    }
+
+    pub fn display_to_source_byte(
+        &self,
+        source: &str,
+        offsets: Option<&[usize]>,
+        at: usize,
+    ) -> usize {
+        boundary(
+            source,
+            self.byte_map(source, offsets).display_to_source_byte(at),
+        )
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct FoldByteMap {
+    len: usize,
+    gaps: Projection,
+}
+
+impl FoldByteMap {
+    pub fn empty(len: usize) -> Self {
+        Self {
+            len,
+            ..Self::default()
+        }
+    }
+
+    pub fn from_concealed(source: &str, ranges: &[Range<usize>]) -> Self {
+        let mut sorted = ranges
+            .iter()
+            .map(|r| boundary(source, r.start)..boundary(source, r.end))
+            .collect::<Vec<_>>();
+        sorted.sort_unstable_by_key(|r| r.start);
+        let mut map = Self::empty(source.len());
+        map.gaps.rebuild(sorted);
+        map
+    }
+
+    pub fn source_len(&self) -> usize {
+        self.len
+    }
+
+    pub fn hidden_byte_count(&self) -> usize {
+        self.gaps.hidden()
+    }
+
+    pub fn display_len(&self) -> usize {
+        self.len - self.hidden_byte_count()
+    }
+
+    pub fn span_count(&self) -> usize {
+        self.gaps.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.gaps.ranges.is_empty()
+    }
+
+    pub fn concealed_ranges(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Range<usize>> + ExactSizeIterator + '_ {
+        self.gaps.ranges.iter().cloned()
+    }
+
+    pub fn display_text<'a>(&self, source: &'a str) -> Cow<'a, str> {
+        if self.is_empty() {
+            return Cow::Borrowed(source)
+        }
+        let mut out = String::with_capacity(self.display_len().min(source.len()));
+        let mut at = 0;
+        for gap in &self.gaps.ranges {
+            let start = boundary(source, gap.start);
+            if start > at {
+                out.push_str(&source[at..start]);
+            }
+            at = boundary(source, gap.end);
+        }
+        out.push_str(&source[at..]);
+        Cow::Owned(out)
+    }
+
+    pub fn source_to_display_byte(&self, byte: usize) -> usize {
+        self.gaps.project(byte.min(self.len), false)
+    }
+
+    pub fn display_to_source_byte(&self, offset: usize) -> usize {
+        self.gaps.source(offset, false).min(self.len)
+    }
+}
+
+pub fn map_source_to_display_byte(ranges: &[Range<usize>], byte: usize) -> usize {
+    let mut hidden = 0;
+    for r in ranges {
+        if byte < r.end {
+            return byte.min(r.start).saturating_sub(hidden)
+        }
+        hidden += r.len();
+    }
+    byte.saturating_sub(hidden)
+}
+
+pub fn map_display_to_source_byte(ranges: &[Range<usize>], display: usize, len: usize) -> usize {
+    let mut source = display;
+    for r in ranges {
+        if source <= r.start {
+            break
+        }
+        source = source.saturating_add(r.len());
+    }
+    source.min(len)
+}
+
+#[cfg(test)]
+mod tests;

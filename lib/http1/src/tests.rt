@@ -1,0 +1,467 @@
+#![dialect(Rust)]
+
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+use crate::codec::{read_request, read_response, write_request, write_response};
+use crate::{Error, Limits, Request, Response};
+
+// A short read at a chosen byte boundary, with an interrupt before every
+// successful syscall. The buffered reader may look into the next message.
+struct Split<'a> {
+    bytes: &'a [u8],
+    first: usize,
+    interrupt: bool,
+}
+
+impl Read for Split<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.interrupt = !self.interrupt;
+        if self.interrupt {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let count = self.first.min(self.bytes.len()).min(out.len());
+        out[..count].copy_from_slice(&self.bytes[..count]);
+        self.bytes = &self.bytes[count..];
+        self.first = usize::MAX;
+        Ok(count)
+    }
+}
+
+fn split(bytes: &[u8], first: usize) -> BufReader<Split<'_>> {
+    BufReader::new(Split {
+        bytes,
+        first,
+        interrupt: false,
+    })
+}
+
+#[test]
+fn every_request_split_preserves_the_entire_pipeline() {
+    let bytes = b"POST /a%2Fb HTTP/1.1\r\nhOsT: [::1]:80\r\nTransfer-Encoding: Chunked\r\n\
+        Trailer: X-End\r\n\r\n1 ; ok = \"a;\\\"b\"\r\n\0\r\n2;check\r\n\xffZ\r\n0\r\nX-End: yes\r\n\r\n\
+        GET /next HTTP/1.1\r\nHost: example\r\n\r\n";
+    let limits = Limits::default();
+    for cut in 1..=bytes.len() {
+        let mut input = split(bytes, cut);
+        let first = read_request(&mut input, &limits).unwrap().unwrap();
+        assert_eq!(first.target, "/a%2Fb");
+        assert_eq!(first.headers.get("host"), Some("[::1]:80"));
+        assert_eq!(first.headers.get("x-end"), None);
+        assert_eq!(first.trailers.get("X-End"), Some("yes"));
+        assert_eq!(first.body.as_slice(), b"\0\xffZ");
+        let second = read_request(&mut input, &limits).unwrap().unwrap();
+        assert_eq!(second.target, "/next");
+        assert!(read_request(&mut input, &limits).unwrap().is_none());
+    }
+}
+
+#[test]
+fn response_boundaries_depend_on_the_request_method_and_status() {
+    let bytes = b"HTTP/1.1 103 Early Hints\r\n\r\n\
+        HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n\
+        HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\n\
+        HTTP/1.1 204 No Content\r\n\r\n\
+        HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n\
+        HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok\
+        HTTP/1.1 404 Missing\r\n\r\ngone";
+    let limits = Limits {
+        max_body_bytes: 4,
+        ..Limits::default()
+    };
+    for cut in 1..=bytes.len() {
+        let mut input = split(bytes, cut);
+        for (method, status) in [
+            ("HEAD", 103),
+            ("HEAD", 200),
+            ("GET", 304),
+            ("GET", 204),
+            ("GET", 205),
+        ] {
+            let reply = read_response(&mut input, method, &limits).unwrap();
+            assert_eq!(reply.status, status);
+            assert!(reply.body.is_empty());
+        }
+        assert_eq!(read_response(&mut input, "GET", &limits).unwrap().body.as_slice(), b"ok");
+        assert_eq!(read_response(&mut input, "GET", &limits).unwrap().body.as_slice(), b"gone");
+    }
+}
+
+fn malformed(text: &str) -> Error {
+    read_request(&mut text.as_bytes(), &Limits::default()).unwrap_err()
+}
+
+#[test]
+fn ambiguous_lengths_never_reach_a_body_reader() {
+    for (fields, error) in [
+        (
+            "Content-Length: 1\r\ncontent-length: 1",
+            Error::DuplicateHeader,
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+            Error::DuplicateHeader,
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 1",
+            Error::AmbiguousLength,
+        ),
+        (
+            "Content-Length: 1\r\nTransfer-Encoding: identity",
+            Error::AmbiguousLength,
+        ),
+        ("Content-Length: 1, 1", Error::ContentLength),
+        ("Content-Length: +1", Error::ContentLength),
+        ("Content-Length: 1 0", Error::ContentLength),
+        ("Content-Length: 9999999999999999999999", Error::BodyLimit),
+        ("Transfer-Encoding: chunked, gzip", Error::TransferEncoding),
+        ("Transfer-Encoding: chunked; x=y", Error::TransferEncoding),
+        ("Connection: keep-alive, Content-Length", Error::Connection),
+        ("Content-Length : 0", Error::Header),
+        ("\tTransfer-Encoding: chunked", Error::Header),
+        ("Test: value\r\n more", Error::Header),
+        ("Test: a\0b", Error::Header),
+        ("Host: second", Error::DuplicateHeader),
+        (
+            "Authorization: x\r\nAUTHORIZATION: y",
+            Error::DuplicateHeader,
+        ),
+        ("Expect: other", Error::Expectation),
+        ("Trailer: X-End", Error::Trailer),
+    ] {
+        let text = format!("POST / HTTP/1.1\r\nHost: local\r\n{fields}\r\n\r\n");
+        assert_eq!(malformed(&text), error);
+    }
+}
+
+#[test]
+fn rejects_bad_start_lines_and_authorities() {
+    for text in [
+        "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: bad:65536\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: [bad]\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: user@host\r\n\r\n",
+        "GET / HTTP/1.1\nHost: local\n\n",
+        "GET / HTTP/1.0\r\nHost: local\r\n\r\n",
+        "GET  / HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET * HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /bad%3 HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /bad#fragment HTTP/1.1\r\nHost: local\r\n\r\n",
+        "CONNECT host:80 HTTP/1.1\r\nHost: host\r\n\r\n",
+    ] {
+        assert!(read_request(&mut text.as_bytes(), &Limits::default()).is_err());
+    }
+    let mut ping = &b"OPTIONS * HTTP/1.1\r\nHost: local\r\n\r\n"[..];
+    assert_eq!(read_request(&mut ping, &Limits::default()).unwrap().unwrap().target, "*");
+}
+
+#[test]
+fn limits_apply_to_wire_bytes_and_decoded_totals() {
+    let head = "POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let request = format!("{head}1\r\na\r\n1\r\nb\r\n0\r\n\r\n");
+    let limits = Limits {
+        max_header_bytes: head.len(),
+        max_headers: 2,
+        max_chunk_metadata_bytes: 15,
+        max_body_bytes: 2,
+        ..Limits::default()
+    };
+    assert!(read_request(&mut request.as_bytes(), &limits).is_ok());
+    for (bound, error) in [
+        (
+            Limits {
+                max_header_bytes: head.len() - 1,
+                ..limits
+            },
+            Error::HeaderLimit,
+        ),
+        (
+            Limits {
+                max_headers: 1,
+                ..limits
+            },
+            Error::HeaderLimit,
+        ),
+        (
+            Limits {
+                max_chunk_metadata_bytes: 14,
+                ..limits
+            },
+            Error::ChunkLimit,
+        ),
+        (
+            Limits {
+                max_body_bytes: 1,
+                ..limits
+            },
+            Error::BodyLimit,
+        ),
+    ] {
+        assert_eq!(read_request(&mut request.as_bytes(), &bound).unwrap_err(), error);
+    }
+    let mut close = &b"HTTP/1.1 200 OK\r\n\r\n123"[..];
+    assert_eq!(read_response(&mut close, "GET", &limits).unwrap_err(), Error::BodyLimit);
+}
+
+#[test]
+fn no_truncated_prefix_is_a_message() {
+    for raw in [
+        "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\nabc",
+        "POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-End: yes\r\n\r\n",
+    ] {
+        for cut in 1..raw.len() {
+            assert!(read_request(&mut &raw.as_bytes()[..cut], &Limits::default()).is_err());
+        }
+    }
+}
+
+#[test]
+fn chunk_extensions_and_trailers_cannot_change_message_boundaries() {
+    for (body, error) in [
+        ("+0\r\n\r\n", Error::Chunk),
+        ("0x01\r\nZ\r\n", Error::Chunk),
+        ("1\r\naXX0\r\n\r\n", Error::Chunk),
+        ("1;\r\na\r\n0\r\n\r\n", Error::Chunk),
+        ("1;q=\"unterminated\r\na\r\n0\r\n\r\n", Error::Chunk),
+        ("0\r\nContent-Length: 0\r\n\r\n", Error::Trailer),
+        ("0\r\nAuthorization: bad\r\n\r\n", Error::Trailer),
+        ("0\r\nTransfer-Encoding: chunked\r\n\r\n", Error::Trailer),
+        ("ffffffffffffffffffffffffffffffff\r\n", Error::BodyLimit),
+    ] {
+        let text =
+            format!("POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+        assert_eq!(malformed(&text), error);
+    }
+}
+
+struct Short(Vec<u8>);
+
+impl Write for Short {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let len = bytes.len().min(2);
+        self.0.extend_from_slice(&bytes[..len]);
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn short_writes_preserve_repeated_fields_and_binary_bodies() {
+    let limits = Limits::default();
+    let mut req = Request::new("PUT", "/")
+        .with_header("Host", "local")
+        .with_body(vec![0, 255]);
+    req.trailers.append("x-count", "2");
+    let mut writer = Short(Vec::new());
+    write_request(&mut writer, &req, &limits).unwrap();
+    let decoded = read_request(&mut writer.0.as_slice(), &limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.body, req.body);
+    assert_eq!(decoded.trailers, req.trailers);
+
+    let cookie = "a=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT";
+    let reply = Response::text(200, "ok")
+        .with_header("Set-Cookie", cookie)
+        .with_header("set-cookie", "b=2");
+    writer.0.clear();
+    write_response(&mut writer, "GET", &reply, &limits).unwrap();
+    let decoded = read_response(&mut writer.0.as_slice(), "GET", &limits).unwrap();
+    assert_eq!(decoded.body.as_slice(), b"ok");
+    assert_eq!(decoded.headers.get_all("Set-Cookie").collect::<Vec<_>>(), vec![cookie, "b=2"]);
+    assert_eq!(decoded.headers.unique("Set-Cookie"), Err(Error::DuplicateHeader));
+    assert_eq!(decoded.headers.unique("X-Missing"), Ok(None));
+    writer.0.clear();
+    write_response(&mut writer, "HEAD", &reply, &limits).unwrap();
+    let mut bytes = writer.0.as_slice();
+    let metadata = read_response(&mut bytes, "HEAD", &limits).unwrap();
+    assert_eq!(metadata.headers.get("content-length"), Some("2"));
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn invalid_output_fails_before_the_first_byte() {
+    let mut output = Vec::new();
+    for reply in [
+        Response::text(204, "wrong"),
+        Response::text(200, "data").with_header("Content-Length", "3"),
+        Response::new(200).with_header("x", "ok\r\ninjected: bad"),
+        Response::new(200).with_header("x", "value\r\n "),
+        Response::new(200).with_header("bad name", "x"),
+        Response::new(200)
+            .with_header("Content-Length", "0")
+            .with_header("Transfer-Encoding", "chunked"),
+    ] {
+        assert!(write_response(&mut output, "GET", &reply, &Limits::default()).is_err());
+        assert!(output.is_empty());
+    }
+    let req = Request::new("GET", "/\r\nInjected: x").with_header("Host", "local");
+    assert!(write_request(&mut output, &req, &Limits::default()).is_err());
+    assert!(output.is_empty());
+}
+
+#[test]
+fn cannot_confuse_one_response_for_the_next() {
+    for text in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx",
+        "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",
+        "HTTP/1.1 99 Invalid\r\n\r\n",
+        "HTTP/1.1 600 Invalid\r\n\r\n",
+    ] {
+        assert!(read_response(&mut text.as_bytes(), "GET", &Limits::default()).is_err());
+    }
+}
+
+#[test]
+fn field_whitespace_is_optional_but_target_escapes_are_literal() {
+    let target = "/a//%2fb/%2B?q=%20+%2F&x=1&x=2";
+    let request = Request::new("POST", target)
+        .with_header("Host", "\t[::1]:80 ")
+        .with_header("Content-Length", " 2\t")
+        .with_header("X-Note", "\t left\tright \t")
+        .with_body(b"ok".to_vec());
+    let mut bytes = Vec::new();
+    write_request(&mut bytes, &request, &Limits::default()).unwrap();
+    let received = read_request(&mut bytes.as_slice(), &Limits::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.target, target);
+    assert_eq!(received.headers.get("X-Note"), Some("left\tright"));
+    assert_eq!(received.body.as_slice(), b"ok");
+}
+
+#[test]
+fn head_distinguishes_metadata_from_contradictory_framing() {
+    let mut out = Vec::new();
+    let mismatch = Response::text(200, "abc").with_header("Content-Length", "4");
+    assert_eq!(write_response(&mut out, "HEAD", &mismatch, &Limits::default()), Err(Error::ContentLength));
+    assert!(out.is_empty());
+    let metadata = Response::new(200).with_header("Content-Length", "999");
+    write_response(&mut out, "HEAD", &metadata, &Limits::default()).unwrap();
+    let mut input = out.as_slice();
+    let response = read_response(&mut input, "HEAD", &Limits::default()).unwrap();
+    assert_eq!(response.headers.get("content-length"), Some("999"));
+    assert!(input.is_empty());
+    out.clear();
+    write_response(&mut out, "HEAD", &Response::new(200), &Limits::default()).unwrap();
+    assert_eq!(out.as_slice(), b"HTTP/1.1 200 OK\r\n\r\n");
+}
+
+#[test]
+fn conditional_fields_cannot_arrive_as_trailers() {
+    let mut input = &b"PUT /x HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n\
+        1\r\nx\r\n0\r\nIf-Match: \"rev1\"\r\n\r\n"[..];
+    assert_eq!(read_request(&mut input, &Limits::default()).unwrap_err(), Error::Trailer);
+}
+
+struct Duplex<'a> {
+    input: &'a [u8],
+    output: Vec<u8>,
+}
+
+impl Read for Duplex<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.input.read(out)
+    }
+}
+
+impl Write for Duplex<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.output.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn streaming_exchange_can_finish_before_the_body_or_peer_closes() {
+    let mut stream = Duplex {
+        input: b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n",
+        output: Vec::new(),
+    };
+    let request = Request::new("POST", "/")
+        .with_header("Host", "local")
+        .with_header("Expect", "100-continue")
+        .with_body(b"body".to_vec());
+    let mut received = Vec::new();
+    crate::exchange(&mut stream, &request, &Limits::default(), |head, bytes| {
+        assert_eq!(head.status, 200);
+        received.push(bytes.to_vec());
+        Ok(bytes.is_empty())
+    })
+    .unwrap();
+    assert!(stream.output.ends_with(b"\r\n\r\nbody"));
+    assert_eq!(received, vec![Vec::new(), b"ok".to_vec()]);
+}
+
+#[test]
+fn streaming_exchange_can_inspect_a_challenge_before_accepting_the_body() {
+    let stream = Duplex {
+        input: b"HTTP/1.0 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 100\r\n\r\n",
+        output: Vec::new(),
+    };
+    let request = Request::new("GET", "/").with_header("Host", "local");
+    let response = crate::exchange(stream, &request, &Limits::default(), |head, bytes| {
+        assert!(bytes.is_empty());
+        assert_eq!(head.headers.get("www-authenticate"), Some("Bearer"));
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(response.status, 401);
+}
+
+#[test]
+fn routing_keeps_escaped_separators_repeated_parameters_and_empty_queries() {
+    for (target, path, query) in [
+        (
+            "/a//%2Fb?tag=a+b&tag=%2B?z",
+            "/a//%2Fb",
+            Some("tag=a+b&tag=%2B?z"),
+        ),
+        ("/report?", "/report", Some("")),
+        ("/report", "/report", None),
+        ("*", "*", None),
+    ] {
+        let request = Request::new("OPTIONS", target);
+        assert_eq!(request.path(), path);
+        assert_eq!(request.query(), query);
+        assert_eq!(request.target, target);
+    }
+}
+
+#[test]
+fn codec_sinks_consume_one_message_and_keep_trailers_separate() {
+    let limits = Limits::default();
+    let mut requests = &b"POST /upload HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n\
+        2\r\nab\r\n2\r\ncd\r\n0\r\nX-Count: 4\r\n\r\nGET /next HTTP/1.1\r\nHost: local\r\n\r\n"[..];
+    let mut bytes = Vec::new();
+    let request = crate::codec::read_request_into(&mut requests, &mut bytes, &limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.trailers.get("x-count"), Some("4"));
+    assert!(request.body.is_empty());
+    assert_eq!(bytes, b"abcd");
+    assert_eq!(read_request(&mut requests, &limits).unwrap().unwrap().target,"/next");
+    assert!(crate::codec::read_request_into(&mut requests, &mut bytes, &limits).unwrap().is_none());
+
+    let mut messages = Vec::new();
+    let mut report = Response::text(200, "next");
+    report.trailers.set("X-Count", "4");
+    for method in ["HEAD", "GET"] {
+        write_response(&mut messages, method, &report, &limits).unwrap();
+    }
+    let mut input = messages.as_slice();
+    let head = crate::codec::read_response_into(&mut input, "HEAD", &mut bytes, &limits).unwrap();
+    assert!(head.body.is_empty() && head.trailers.is_empty());
+    assert_eq!(bytes, b"abcd");
+    let reply = crate::codec::read_response_into(&mut input, "GET", &mut bytes, &limits).unwrap();
+    assert!(reply.body.is_empty() && input.is_empty());
+    assert_eq!(reply.trailers.get("x-count"),Some("4"));
+    assert_eq!(bytes, b"abcdnext");
+}

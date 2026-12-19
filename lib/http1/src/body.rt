@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+
+use std::io::{BufRead, ErrorKind, Write};
+use crate::head::{self, Length};
+use crate::{Error, Headers, Limits, Result};
+
+/// Copy exactly the framed bytes. EOF is a delimiter only for a response
+/// without either framing field, never for a request or a chunk.
+fn transfer(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    mut remaining: usize,
+    until_close: bool,
+) -> Result<()> {
+    while remaining != 0 || until_close {
+        let bytes = match input.fill_buf() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if bytes.is_empty() {
+            return if until_close {
+                Ok(())
+            } else {
+                Err(Error::Truncated)
+            };
+        }
+        if remaining == 0 {
+            return Err(Error::BodyLimit);
+        }
+        let size = remaining.min(bytes.len());
+        output.write_all(&bytes[..size])?;
+        input.consume(size);
+        remaining -= size;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_length(length: Length, limit: usize) -> Result<()> {
+    if matches!(length, Length::Fixed(count) if count > limit) {
+        return Err(Error::BodyLimit);
+    }
+    Ok(())
+}
+
+pub(crate) fn read(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    length: Length,
+    limits: &Limits,
+) -> Result<Headers> {
+    check_length(length, limits.max_body_bytes)?;
+    match length {
+        Length::Fixed(size) => transfer(input, output, size, false)?,
+        Length::UntilClose => transfer(input, output, limits.max_body_bytes, true)?,
+        Length::Chunked => return read_chunks(input, output, limits),
+    }
+    Ok(Headers::new())
+}
+
+fn read_chunks(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    limits: &Limits,
+) -> Result<Headers> {
+    let mut metadata = limits.max_chunk_metadata_bytes;
+    let mut space = limits.max_body_bytes;
+    loop {
+        let line = match head::line(input, &mut metadata, Error::ChunkLimit) {
+            Err(Error::Header) => return Err(Error::Chunk),
+            result => result?,
+        };
+        let size = chunk_size(&line)?;
+        if size == 0 {
+            return head::fields(input, &mut metadata, limits, true);
+        }
+        if size > space {
+            return Err(Error::BodyLimit);
+        }
+        space -= size;
+        metadata = metadata.checked_sub(2).ok_or(Error::ChunkLimit)?;
+        transfer(input, output, size, false)?;
+        let mut end = [0u8; 2];
+        input.read_exact(&mut end)?;
+        if end != *b"\r\n" {
+            return Err(Error::Chunk);
+        }
+    }
+}
+
+// Extensions are ignored only after checking their syntax. A semicolon
+// inside a quoted value does not introduce another extension.
+pub(crate) fn chunk_size(line: &str) -> Result<usize> {
+    let digits = line.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+    if digits == 0 {
+        return Err(Error::Chunk);
+    }
+    let size = usize::from_str_radix(&line[..digits], 16).map_err(|_| Error::BodyLimit)?;
+    let mut tail = &line[digits..];
+    while !tail.is_empty() {
+        let name = tail.trim_start().strip_prefix(';').ok_or(Error::Chunk)?;
+        tail = after_token(name.trim_start())?;
+        if let Some(value) = tail.trim_start().strip_prefix('=') {
+            let raw = value.trim_start();
+            tail = if let Some(quoted) = raw.strip_prefix('"') {
+                after_quote(quoted)?
+            } else {
+                after_token(raw)?
+            };
+        }
+    }
+    Ok(size)
+}
+
+fn after_token(text: &str) -> Result<&str> {
+    let len = text.bytes().take_while(|b| !b" \t;=".contains(b)).count();
+    if !head::token(&text[..len]) {
+        return Err(Error::Chunk);
+    }
+    Ok(&text[len..])
+}
+
+fn after_quote(text: &str) -> Result<&str> {
+    let mut escaped = false;
+    for (i, b) in text.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Ok(&text[i + 1..]);
+        }
+    }
+    Err(Error::Chunk)
+}
+
+pub(crate) fn chunk(output: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    if !bytes.is_empty() {
+        write!(output, "{:x}\r\n", bytes.len())?;
+        output.write_all(bytes)?;
+        output.write_all(b"\r\n")?;
+    }
+    Ok(())
+}

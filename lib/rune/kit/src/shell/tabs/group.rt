@@ -1,0 +1,237 @@
+#![dialect(Rust)]
+
+//! One immutable layout of draggable groups and ungrouped tabs. Header
+//! handlers and release validation share the same ranges and pitches.
+
+use super::{TabBreak, TabGroup, TabSlot, TearOutSpec, drag, geometry};
+use std::ops::Range;
+use std::rc::Rc;
+
+#[derive(Debug)]
+struct Units {
+    ranges:Vec<Range<usize>>,
+    grouped:Vec<bool>,
+    spans:Vec<f32>,
+}
+
+/// A group's drag geometry and lane bounds (all unpinned units it may reorder across).
+#[derive(Clone, Debug)]
+pub(super) struct GroupLane {
+    pub id: String,
+    pub group_index: usize,
+    pub unit_index: usize,
+    /// Unit range this group may reorder within: `lo_unit..hi_unit`.
+    pub lo_unit: usize,
+    pub hi_unit: usize,
+    pub range: Range<usize>,
+    pub tab_ids: Vec<String>,
+    pub header_pitch: f32,
+    pub drag_span: f32,
+    units:Rc<Units>,
+    pub slot_partition:(usize,usize),
+    pub group_partition:(usize,usize),
+    pub tear: Option<TearOutSpec>,
+    pub slop: f32,
+}
+
+impl GroupLane {
+    /// Whether `along` is still over the group's strip lane (within one header pitch of either
+    /// end), used to decide when a torn-out group reattaches.
+    pub(super) fn over(&self, along: f32) -> bool {
+        let (min_d, max_d) = geometry::lane_delta_bounds(
+            &self.units.spans,
+            self.unit_index,
+            self.lo_unit,
+            self.hi_unit,
+        );
+        geometry::is_over_lane(along, min_d, max_d, self.header_pitch)
+    }
+
+    /// Resolves a pointer travel `along` into `(to_unit, clamped_delta, to_tab, to_group)`.
+    ///
+    /// Crossing a neighbour unit happens when `delta` reaches half that unit's visual span past
+    /// all previously crossed units — monotonic and hysteresis-free across variable-width groups
+    /// and ungrouped tabs, never splitting another group.
+    pub(super) fn resolve(&self, along: f32) -> (usize, f32, usize, usize) {
+        let (to_unit, delta) = geometry::resolve_reorder_slot(
+            &self.units.spans,
+            self.unit_index,
+            self.lo_unit,
+            self.hi_unit,
+            along,
+        );
+        let (to_tab, to_group) = self.destination(to_unit);
+        (to_unit, delta, to_tab, to_group)
+    }
+
+    pub(super) fn destination(&self, to_unit: usize) -> (usize, usize) {
+        geometry::group_reorder_destination(
+            self.unit_index,
+            to_unit,
+            self.group_index,
+            &self.range,
+            &self.units.ranges,
+            &self.units.grouped,
+        )
+    }
+}
+
+/// Latest strip metadata published on each build so in-flight drag handlers observe current tab
+/// IDs, per-tab drop-onto eligibility (including lazy `> BAND_PAST` overrides), and partition
+/// membership even if the strip mutates mid-drag.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Snapshot {
+    pub ids: Vec<String>,
+    pub allow: Vec<bool>,
+    pub partitions: Vec<(usize, usize)>,
+    pub pinned: Vec<bool>,
+    pub hidden: Vec<bool>,
+    pub groups: Vec<Rc<GroupLane>>,
+    pub pinned_count: usize,
+    pub tear_lone: bool,
+}
+
+/// Immutable drag boundaries are derived once for a view. All handlers
+/// resolve IDs against that same view on both move and release.
+pub(super) struct Partitions {
+    pub snap: Snapshot,
+    pub room: Vec<f32>,
+    pub membership: Vec<Option<usize>>,
+    pub unit_for: Vec<Option<usize>>,
+    breaks: Vec<bool>,
+}
+
+impl Partitions {
+    pub fn prepare<S>(
+        slots: &[TabSlot<'_>],
+        breaks: &mut [TabBreak<S>],
+        groups: &mut [TabGroup<S>],
+        gap: f32,
+        tear: Option<TearOutSpec>,
+        allow: bool,
+    ) -> Self {
+        let count = slots.len();
+        let pinned_count = slots.iter().take_while(|t| t.pinned).count();
+        let mut room = vec![0.;count+1];
+        let mut barriers = vec![false;count+1];
+        barriers[pinned_count] = true;
+        for b in breaks.iter_mut() {
+            b.before = b.before.min(count);
+            barriers[b.before] = true;
+            room[b.before] += b.length + gap;
+        }
+        breaks.sort_by_key(|b| b.before);
+        let broken = barriers.clone();
+        for group in groups.iter_mut() {
+            let start = group.range.start.clamp(pinned_count, count);
+            group.range = start..group.range.end.clamp(start, count);
+        }
+        groups.sort_by_key(|g| (g.range.start, g.range.end));
+        let mut membership = vec![None;count];
+        let mut hidden = vec![false;count];
+        let mut cursor = pinned_count;
+        for (i, g) in groups.iter_mut().enumerate() {
+            let start = g.range.start.max(cursor);
+            g.range = start..g.range.end.max(start);
+            cursor = g.range.end;
+            barriers[start] = true;
+            barriers[cursor] = true;
+            room[start] += g.length + gap;
+            membership[g.range.clone()].fill(Some(i));
+            hidden[g.range.clone()].fill(g.collapsed);
+        }
+        let partitions = partitions(count, |i| barriers[i]);
+        let snap = Snapshot {
+            ids: slots.iter().map(|s| s.id.to_string()).collect(),
+            allow: vec![allow;count],
+            partitions,
+            pinned: slots.iter().map(|s| s.pinned).collect(),
+            pinned_count,
+            hidden,
+            groups: Vec::new(),
+            tear_lone: tear.is_some_and(|t| t.lone),
+        };
+        Self {
+            snap,
+            room,
+            membership,
+            unit_for: vec![None;count],
+            breaks: broken,
+        }
+    }
+
+    pub fn lanes<S>(
+        &mut self,
+        groups: &[TabGroup<S>],
+        pitches: &[f32],
+        gap: f32,
+        tear: Option<TearOutSpec>,
+        slop: f32,
+    ) {
+        if groups.is_empty() {
+            return
+        }
+        let group_ranges: Vec<_> = groups.iter().map(|g| g.range.clone()).collect();
+        let (ranges, is_group, unit_indices) = drag::unpinned_units(
+            pitches.len(),
+            self.snap.pinned_count,
+            &group_ranges,
+        );
+        let mut prefix = vec![0usize];
+        let mut spans = Vec::with_capacity(ranges.len());
+        for (i, range) in ranges.iter().enumerate() {
+            let gi = is_group[i].then_some(prefix[i]);
+            let header = gi.map_or(0., |j| groups[j].length + gap);
+            prefix.push(prefix[i] + usize::from(is_group[i]));
+            self.unit_for[range.clone()].fill(Some(i));
+            spans.push(header + pitches[range.clone()].iter().sum::<f32>());
+        }
+        let limits = partitions(ranges.len(), |i| {
+            let b = ranges[i].start;
+            ranges[i - 1].start < b && self.breaks[b]
+        });
+        let tear = tear.filter(|t| self.snap.pinned_count + ranges.len() > 1 || t.lone);
+        let units = Rc::new(Units {
+            ranges,
+            grouped: is_group,
+            spans,
+        });
+        for (i, g) in groups.iter().enumerate() {
+            let unit_index = unit_indices[i];
+            let (lo, hi) = limits[unit_index];
+            let tab_ids = g
+                .ids
+                .clone()
+                .unwrap_or_else(|| self.snap.ids[g.range.clone()].to_vec());
+            self.snap.groups.push(Rc::new(GroupLane {
+                id: g.id.clone(),
+                group_index: i,
+                unit_index,
+                lo_unit: lo,
+                hi_unit: hi,
+                range: g.range.clone(),
+                tab_ids,
+                header_pitch: g.length + gap,
+                drag_span: units.spans[unit_index],
+                units: units.clone(),
+                tear,
+                slop,
+                slot_partition: (units.ranges[lo].start, units.ranges[hi - 1].end),
+                group_partition: (prefix[lo], prefix[hi]),
+            }));
+        }
+    }
+}
+
+// Fill every lane in one pass, including large lazy strips.
+fn partitions(count: usize, boundary: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let mut limits = vec![(0,0);count];
+    let mut start = 0;
+    for end in 1..=count {
+        if end == count || boundary(end) {
+            limits[start..end].fill((start, end));
+            start = end;
+        }
+    }
+    limits
+}

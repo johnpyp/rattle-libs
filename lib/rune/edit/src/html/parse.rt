@@ -1,0 +1,299 @@
+#![dialect(Rust)]
+
+//! Iterative HTML fragment reader. Limit style nesting independently of
+//! input length, ignore active content, and carry text through unknown tags.
+
+mod color;
+mod inline;
+mod named;
+
+use super::HtmlPill;
+use super::syntax::{attr, decode};
+use super::syntax;
+use crate::{Block, Mark, MarkRange, TextEdit};
+use inline::Inline;
+use std::sync::Arc;
+
+const MAX_DEPTH: usize = 128;
+
+#[derive(Clone, Default)]
+struct Frame {
+    name:String,
+    block:Block,
+    list:Option<Block>,
+    inline:Inline,
+}
+
+impl Frame {
+    fn child(&self, name: &str, attrs: &str, pills: bool) -> Self {
+        let mut frame = self.clone();
+        frame.name = name.to_owned();
+        frame.inline.open(name, attrs, pills);
+        match name {
+            "ol" | "ul" => {
+                let level = self
+                    .list
+                    .and_then(Block::list_level)
+                    .map_or(0, |l| l.saturating_add(1));
+                frame.list = Some(if name == "ol" {
+                    Block::Numbered(level)
+                } else {
+                    Block::Bullet(level)
+                });
+            }
+            "li" => frame.block = frame.list.unwrap_or(Block::Bullet(0)),
+            "blockquote" => frame.block = Block::Quote,
+            "pre" => frame.block = Block::Code,
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => frame.block = Block::Heading(
+                name.as_bytes()[1] - b'0',
+            ),
+            _ => {}
+        }
+        frame
+    }
+
+    fn paragraph(&self) -> bool {
+        matches!(self.name.as_str(),"p"|"div"|"li"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"pre"|"blockquote")
+    }
+}
+
+#[derive(Default)]
+struct Builder {
+    text:String,
+    marks:Vec<MarkRange>,
+    blocks:Vec<Block>,
+    soft:Vec<u32>,
+    open:bool,
+    pending_break:bool,
+    active:Vec<(usize,Arc<Mark>)>,
+}
+
+impl Builder {
+    fn sync(&mut self, marks: &[Arc<Mark>]) {
+        let at = self.text.len();
+        self.active.retain(|(start, mark)| {
+            if marks.iter().any(|m| Arc::ptr_eq(m, mark)) {
+                return true;
+            }
+            if *start < at {
+                self.marks
+                    .push(MarkRange::new(*start..at, (**mark).clone()));
+            }
+            false
+        });
+        for m in marks {
+            if !self.active.iter().any(|(_, mark)| Arc::ptr_eq(m, mark)) {
+                self.active.push((at, m.clone()));
+            }
+        }
+    }
+
+    fn start(&mut self, block: Block, soft: bool) {
+        self.sync(&[]);
+        if !self.blocks.is_empty() {
+            self.text.push('\n');
+            if soft {
+                self.soft.push(self.blocks.len() as u32);
+            }
+        }
+        self.blocks.push(block);
+        self.open = true;
+        self.pending_break = false;
+    }
+
+    fn paragraph(&mut self, block: Block) {
+        if self.open && (self.text.is_empty() || self.text.ends_with('\n')) && !self.pending_break {
+            if let Some(active) = self.blocks.last_mut() {
+                *active = block;
+            }
+        } else {
+            self.start(block, false);
+        }
+    }
+
+    fn ensure(&mut self, frame: &Frame) {
+        if !self.open {
+            self.start(frame.block, false);
+        }
+        if self.pending_break {
+            self.start(frame.block, true);
+        }
+        if frame.block != Block::Code {
+            self.sync(frame.inline.marks());
+        }
+    }
+
+    fn text(&mut self, frame: &Frame, raw: &str) {
+        let value = decode(raw);
+        if frame.block == Block::Code {
+            self.ensure(frame);
+            let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+            let mut chars = normalized.chars();
+            if (self.text.is_empty() || self.text.ends_with('\n')) && normalized.starts_with('\n') {
+                chars.next();
+            }
+            for ch in chars {
+                if ch == '\n' {
+                    self.start(Block::Code, false);
+                } else if ch == '\t' || !ch.is_control() {
+                    self.text.push(ch);
+                }
+            }
+            return;
+        }
+        if (!self.open || self.pending_break) && value.chars().all(char::is_whitespace) {
+            return;
+        }
+        self.ensure(frame);
+        let mut space = self.text.is_empty() || self.text.ends_with([' ', '\n']);
+        for ch in value.chars() {
+            if ch.is_whitespace() && ch != '\u{a0}' {
+                if !space {
+                    self.text.push(' ');
+                }
+                space = true;
+            } else if !ch.is_control() {
+                self.text.push(ch);
+                space = false;
+            }
+        }
+    }
+
+    fn image(&mut self, frame: &Frame, pill: HtmlPill) {
+        self.ensure(frame);
+        let at = self.text.len();
+        self.text.push_str(&pill.label);
+        self.marks
+            .push(MarkRange::new(at..self.text.len(), Mark::Pill(pill.id)));
+    }
+
+    fn finish(mut self) -> TextEdit {
+        self.sync(&[]);
+        if self.blocks.last() == Some(&Block::Code) && self.text.ends_with('\n') {
+            self.blocks.pop();
+            self.text.pop();
+        }
+        TextEdit::from_parts(self.text, self.marks, self.blocks).with_soft_breaks(self.soft)
+    }
+}
+
+fn tag_end(input: &str) -> Option<usize> {
+    let mut quoted = None;
+    for (i, ch) in input.char_indices() {
+        if let Some(quote) = quoted {
+            if quote == ch {
+                quoted = None;
+            }
+        } else if matches!(ch,'\''|'"') {
+            quoted = Some(ch);
+        } else if ch == '>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub(super) fn document<I: FnMut(&str, Option<&str>) -> Option<HtmlPill>>(
+    input: &str,
+    pills: bool,
+    mut import: Option<I>,
+) -> TextEdit {
+    let root = Frame::default();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut out = Builder::default();
+    let mut tail = input;
+    while !tail.is_empty() {
+        let parent = stack.last().unwrap_or(&root);
+        let Some((text, body)) = tail.split_once('<') else {
+            out.text(parent, tail);
+            break;
+        };
+        if !text.is_empty() {
+            out.text(parent, text);
+        }
+        if let Some(comment) = body.strip_prefix("!--") {
+            tail = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
+        }
+        let Some(end) = tag_end(body) else {
+            out.text(parent, &tail[text.len()..]);
+            break;
+        };
+        tail = &body[end + 1..];
+        let tag = body[..end].trim();
+        let close = tag.starts_with('/');
+        let void = tag.ends_with('/');
+        let raw = tag.trim_matches('/').trim();
+        let (tag, attrs) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+        let name = tag.to_ascii_lowercase();
+        let name = name.as_str();
+        if close {
+            if let Some(i) = stack.iter().rposition(|frame| frame.name == name) {
+                if stack[i..].iter().any(Frame::paragraph) {
+                    out.open = false;
+                    out.pending_break = false;
+                }
+                stack.truncate(i);
+            }
+            continue;
+        }
+        match name {
+            "script" | "style" | "head" => {
+                if !void {
+                    let stop = format!("</{name}");
+                    let found = tail
+                        .as_bytes()
+                        .windows(stop.len())
+                        .position(|s| s.eq_ignore_ascii_case(stop.as_bytes()));
+                    tail = found
+                        .and_then(|i| tail[i..].split_once('>'))
+                        .map_or("", |(_, rest)| rest);
+                }
+            }
+            "hr" => {
+                out.start(Block::Rule, false);
+                out.open = false;
+            }
+            "br" => {
+                out.ensure(parent);
+                if parent.block == Block::Code {
+                    out.start(Block::Code, false);
+                } else {
+                    out.pending_break = true;
+                }
+            }
+            "img" => {
+                if parent.block != Block::Code
+                    && !parent.inline.marks().iter().any(|m| m.pill_id().is_some())
+                    && let Some(import) = import.as_mut()
+                    && let Some(src) = attr(attrs, "src")
+                    && !src.trim().is_empty()
+                    && let Some(pill) = import(src.trim(), attr(attrs, "alt").as_deref())
+                {
+                    out.image(parent, pill);
+                }
+            }
+            "meta"
+            | "input"
+            | "link"
+            | "base"
+            | "area"
+            | "source"
+            | "wbr"
+            | "embed"
+            | "col"
+            | "track" => {}
+            _ if name.starts_with(['!', '?']) || name.is_empty() || stack.len() >= MAX_DEPTH => {}
+            _ => {
+                let frame = parent.child(name, attrs, pills);
+                if frame.paragraph() {
+                    out.paragraph(frame.block);
+                }
+                if !void {
+                    stack.push(frame);
+                }
+            }
+        }
+    }
+    out.finish()
+}

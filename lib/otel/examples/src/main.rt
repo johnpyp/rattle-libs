@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+
+use std::thread;
+use std::time::{Duration, Instant};
+use rattle_otel::{
+    Console, Context, Kind, Scope, Telemetry, capture, counter, event, fields, info, span, timer,
+};
+
+const PARENT: &str = "00-0123456789abcdef0123456789abcdef-0011223344556677-01";
+
+// Ordinary functions take application arguments only.
+fn read_stock() -> usize {
+    let lookup = span!("read stock", warehouse = "west");
+    lookup.in_scope(|| {
+        event!(lookup, "cache.hit", fresh = true);
+        counter!("inventory.reads", 1, source = "cache");
+        12
+    })
+}
+
+fn handle() -> usize {
+    let incoming = Context::from_headers(&[
+        ("traceparent", PARENT),
+        ("tracestate", "warehouse=west"),
+    ]);
+    let request = Scope::current().start("GET /stock", Kind::Server, incoming.as_ref());
+    request.field("http.request.method", "GET");
+    request.in_scope(|| {
+        let start = Instant::now();
+        let count = thread::spawn(capture().wrap(read_stock)).join().unwrap();
+        timer!("inventory.duration", start.elapsed().as_secs_f64(), store = "local");
+        info!("Stock checked", count = count);
+        request
+            .field("http.response.status_code", 200)
+            .field("stock", count);
+        count
+    })
+}
+
+fn main() -> Result<(), String> {
+    let telemetry = Telemetry::service("warehouse")
+        .version("1.0")
+        .resource(fields! {"deployment.environment.name": "demo"})
+        .export(Console)?;
+    let _default = telemetry.scope("inventory").install();
+    handle();
+    telemetry.shutdown(Duration::from_secs(2))?;
+    Ok(())
+}
+
+#[test]
+fn server_and_cache_spans_share_the_incoming_trace() {
+    let sink = rattle_otel::Memory::default();
+    let telemetry = Telemetry::service("warehouse")
+        .export(sink.clone())
+        .unwrap();
+    // Tests can override the caller's scope without changing the process.
+    let inventory = telemetry.scope("inventory");
+    assert_eq!(inventory.in_scope(handle), 12);
+    let stats = telemetry.shutdown(Duration::from_secs(2)).unwrap();
+    assert_eq!(stats.exported, 5);
+    for batch in sink.take() {
+        assert!(batch.body.contains("0123456789abcdef0123456789abcdef"));
+    }
+}
+
+#[cfg(test)]
+fn forward<T>(
+    scope: &Scope,
+    headers: &[(String, String)],
+    send: impl FnOnce(&[(String, String)]) -> T,
+) -> T {
+    let parent = Context::from_headers(headers);
+    let server = scope.start("GET /stock", Kind::Server, parent.as_ref());
+    server.in_scope(|| {
+        let call = scope.start("lookup", Kind::Client, Context::current().as_ref());
+        let mut outbound = Vec::new();
+        if let Some(context) = call.context() {
+            context.inject_headers(&mut outbound);
+        }
+        call.in_scope(|| send(&outbound))
+    })
+}
+
+#[test]
+fn gateway_preserves_the_parent_without_export_and_injects_a_child_when_recording() {
+    let incoming = vec![
+        ("traceparent".to_owned(), PARENT.to_owned()),
+        ("tracestate".to_owned(), "warehouse=west".to_owned()),
+    ];
+    let disabled = Telemetry::disabled().scope("gateway");
+    let passthrough = forward(
+        &disabled,
+        &incoming,
+        |headers| Context::from_headers(headers),
+    );
+    assert_eq!(passthrough.unwrap(), Context::extract(PARENT, "warehouse=west").unwrap());
+
+    let telemetry = Telemetry::service("proxy")
+        .export(rattle_otel::Memory::default())
+        .unwrap();
+    let gateway = telemetry.scope("gateway");
+    let forwarded = forward(&gateway, &incoming, |headers| {
+        let received = Context::from_headers(headers).unwrap();
+        assert_eq!(received.traceparent(), Context::current().unwrap().traceparent());
+        received
+    });
+    assert_eq!(forwarded.trace_id(), "0123456789abcdef0123456789abcdef");
+    assert_ne!(forwarded.span_id(), "0011223344556677");
+    assert_eq!(forwarded.tracestate(), "warehouse=west");
+    assert_eq!(telemetry.shutdown(Duration::from_secs(2)).unwrap().exported, 2);
+}

@@ -1,0 +1,175 @@
+#![dialect(Rust)]
+
+// Adapted from Ratatui 0.30.2 (MIT). See LICENSE.
+
+use crate::convert::{ATTRIBUTES, IntoCrossterm};
+use crate::link::Link;
+use rattle_crossterm::QueueableCommand;
+use rattle_crossterm::cursor::MoveTo;
+use rattle_crossterm::style::{
+    Attribute, Attributes, Colored, Colors, ResetColor, SetAttributes, SetColors, SetUnderlineColor,
+};
+use rattle_tui::buffer::{Buffer, Cell, CellWidth};
+use rattle_tui::style::{Color, Modifier};
+use rattle_terminal_text::printable;
+use std::io::{self, IsTerminal, Write};
+
+pub(crate) fn draw<'a>(
+    writer: &mut impl Write,
+    cells: impl Iterator<Item = (u16, u16, &'a Cell)>,
+) -> io::Result<()> {
+    paint(writer, cells, true)
+}
+
+/// Format a screen for println without taking over the terminal. Preserve
+/// style in an interactive terminal. Redirected output and NO_COLOR are plain.
+pub fn preview(buffer: &Buffer) -> String {
+    format_buffer(
+        buffer,
+        io::stdout().is_terminal() && !Colored::ansi_color_disabled_memoized(),
+    )
+}
+
+/// Format rows without absolute cursor movement, a trailing newline or
+/// alternate-screen setup. Sanitize cell text even for plain output.
+pub fn format_buffer(buffer: &Buffer, styled: bool) -> String {
+    let mut bytes = Vec::new();
+    for row in buffer.area.rows() {
+        if row.y != buffer.area.y {
+            bytes.push(b'\n');
+        }
+        let mut start = row.x;
+        let visible = row.positions().filter_map(|pos| {
+            if pos.x < start {
+                return None
+            }
+            let cell = &buffer[pos];
+            start = pos.x.saturating_add(cell.cell_width().max(1));
+            Some((pos.x, pos.y, cell))
+        });
+        if styled {
+            paint(&mut bytes, visible, false).expect("writing to a byte vector");
+        } else {
+            for (x, y, cell) in visible {
+                symbol(&mut bytes, cell.symbol(), x, y);
+            }
+        }
+    }
+    String::from_utf8(bytes).expect("cell text and terminal commands are UTF-8")
+}
+
+fn paint<'a>(
+    writer: &mut impl Write,
+    cells: impl Iterator<Item = (u16, u16, &'a Cell)>,
+    position: bool,
+) -> io::Result<()> {
+    let mut batch = Vec::new();
+    let mut next = None;
+    let mut link = Link::default();
+    let mut fg = Color::Reset;
+    let mut bg = Color::Reset;
+    let mut underline = Color::Reset;
+    let mut modifiers = Modifier::empty();
+    let colors = !Colored::ansi_color_disabled_memoized();
+    for (x, y, cell) in cells {
+        if position && next != Some((x, y)) {
+            link.close(&mut batch);
+            batch.queue(MoveTo(x, y))?;
+        }
+        link.update(&mut batch, cell.link.as_ref());
+        if cell.modifier != modifiers {
+            change_modifiers(&mut batch, modifiers, cell.modifier)?;
+            modifiers = cell.modifier;
+        }
+        if colors && (cell.fg != fg || cell.bg != bg) {
+            batch.queue(SetColors(Colors {
+                foreground: (cell.fg != fg).then(|| cell.fg.into_crossterm()),
+                background: (cell.bg != bg).then(|| cell.bg.into_crossterm()),
+            }))?;
+            fg = cell.fg;
+            bg = cell.bg;
+        }
+        if colors && cell.underline_color != underline {
+            batch.queue(SetUnderlineColor(cell.underline_color.into_crossterm()))?;
+            underline = cell.underline_color;
+        }
+        next = symbol(&mut batch, cell.symbol(), x, y);
+        // Bound retained output for very large draws, never flushing the caller's writer.
+        if batch.len() >= 64 * 1024 {
+            link.close(&mut batch);
+            write_batch(writer, &batch)?;
+            batch.clear();
+        }
+    }
+    link.close(&mut batch);
+    if !modifiers.is_empty()
+        || fg != Color::Reset
+        || bg != Color::Reset
+        || underline != Color::Reset
+    {
+        batch.queue(ResetColor)?;
+    }
+    if !batch.is_empty() {
+        write_batch(writer, &batch)?;
+    }
+    Ok(())
+}
+
+fn write_batch(writer: &mut impl Write, batch: &[u8]) -> io::Result<()> {
+    if let Err(error) = writer.write_all(batch) {
+        // A short write can strand the terminal inside an OSC string or leave
+        // following shell output clickable. Preserve the original I/O error.
+        if batch.windows(4).any(|bytes| bytes == b"\x1b]8;") {
+            let _ = writer.write_all(b"\x1b\\\x1b]8;;\x1b\\\x1b[0m");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+// Only the adapter may emit terminal commands. A replacement may have a
+// different width, so address the next cell explicitly if anything changed.
+fn symbol(batch: &mut Vec<u8>, text: &str, x: u16, y: u16) -> Option<(u16, u16)> {
+    let mut clean = true;
+    let mut bytes = [0u8; 4];
+    for c in text.chars() {
+        let safe = printable(c);
+        clean &= c == safe;
+        batch.extend_from_slice(safe.encode_utf8(&mut bytes).as_bytes());
+    }
+    if !clean {
+        return None;
+    }
+    Some((x.checked_add(text.cell_width())?, y))
+}
+
+fn change_modifiers(batch: &mut Vec<u8>, from: Modifier, to: Modifier) -> io::Result<()> {
+    let removed = from - to;
+    let mut added = to - from;
+    let mut disable = Attributes::none();
+    let mut enable = Attributes::none();
+
+    // ANSI 22 clears both intensities and 25 clears both blink rates.
+    // Reapply a retained partner after emitting the shared reset.
+    let intensity = Modifier::BOLD | Modifier::DIM;
+    let blink = Modifier::SLOW_BLINK | Modifier::RAPID_BLINK;
+    if removed.intersects(intensity) {
+        disable.set(Attribute::NormalIntensity);
+        added.insert(to & intensity);
+    }
+    if removed.intersects(blink) {
+        added.insert(to & blink);
+    }
+    for &(flag, on, off) in ATTRIBUTES {
+        if removed.contains(flag) && !flag.intersects(intensity) {
+            disable.set(off);
+        }
+        if added.contains(flag) {
+            enable.set(on);
+        }
+    }
+    batch
+        .queue(SetAttributes(disable))?
+        .queue(SetAttributes(enable))?;
+    Ok(())
+}

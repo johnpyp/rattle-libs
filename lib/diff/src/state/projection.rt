@@ -1,0 +1,223 @@
+#![dialect(Rust)]
+
+//! Project the same hunks as unified lines or aligned pairs. Each gap
+//! reveals its prefix only when both original texts are available.
+
+use super::DiffState;
+use crate::{DiffMode, DiffVisibleRow, FileDiff, LineKind, Side, SplitRow};
+use rattle_diff_bounds::reveal;
+use std::ops::Range;
+
+impl DiffState {
+    /// Reveals up to `step` hidden unchanged lines from `(file, gap_index)`.
+    ///
+    /// Returns `true` when additional lines became visible.
+    pub fn expand_gap(&mut self, file: usize, gap_index: usize, step: usize) -> bool {
+        if step == 0 || !self.files.get(file).is_some_and(FileDiff::expandable) {
+            return false;
+        }
+        let total = self.gap_total_lines(file, gap_index);
+        if total == 0 {
+            return false;
+        }
+        let cur = self
+            .expanded_gaps
+            .get(&(file, gap_index))
+            .copied()
+            .unwrap_or(0);
+        if cur >= total {
+            return false;
+        }
+        let next = reveal(cur, step, total);
+        self.expanded_gaps.insert((file, gap_index), next);
+        self.rebuild_rows();
+        true
+    }
+
+    /// Expands every context gap in `file`.
+    pub fn expand_all_context(&mut self, file: usize) {
+        let Some(f) = self.files.get(file).filter(|f| f.expandable()) else {
+            return;
+        };
+        let gap_count = f.hunks.len() + 1;
+        for g in 0..gap_count {
+            let total = self.gap_total_lines(file, g);
+            if total > 0 {
+                self.expanded_gaps.insert((file, g), total);
+            }
+        }
+        self.rebuild_rows();
+    }
+
+    /// Refolds all previously expanded unchanged context gaps.
+    pub fn reset_folds(&mut self) {
+        if !self.expanded_gaps.is_empty() {
+            self.expanded_gaps.clear();
+            self.rebuild_rows();
+        }
+    }
+
+    /// Flattened visible rows reflecting current mode, file collapse state, and expanded folds.
+    pub fn visible_rows(&self) -> &[DiffVisibleRow] {
+        &self.rows
+    }
+
+    fn gap_bounds(&self, file_idx: usize, gap_index: usize) -> Option<(Range<u32>, Range<u32>)> {
+        let f = self.files.get(file_idx)?;
+        if f.hunks.is_empty() {
+            return None;
+        }
+        let cap = |n: u64| n.min(u64::from(u32::MAX)) as u32;
+        let (old_start, new_start, mut old_end, mut new_end) = if gap_index == 0 {
+            let first = &f.hunks[0];
+            (1u32, 1u32, first.first(Side::Old), first.first(Side::New))
+        } else if gap_index < f.hunks.len() {
+            let (prev, next) = (&f.hunks[gap_index - 1], &f.hunks[gap_index]);
+            (
+                cap(prev.end_u64(Side::Old)),
+                cap(prev.end_u64(Side::New)),
+                next.first(Side::Old),
+                next.first(Side::New),
+            )
+        } else if let (Some(ol), Some(nl)) = (f.old_len(), f.new_len())
+            && gap_index == f.hunks.len()
+            && (ol > 0 || nl > 0)
+        {
+            let last = &f.hunks[f.hunks.len() - 1];
+            (
+                cap(last.end_u64(Side::Old)),
+                cap(last.end_u64(Side::New)),
+                ol.saturating_add(1),
+                nl.saturating_add(1),
+            )
+        } else {
+            return None;
+        };
+        if let Some(ol) = f.old_len() {
+            old_end = old_end.min(ol.saturating_add(1));
+        }
+        if let Some(nl) = f.new_len() {
+            new_end = new_end.min(nl.saturating_add(1));
+        }
+        if old_end <= old_start && new_end <= new_start {
+            return None;
+        }
+        Some((old_start..old_end, new_start..new_end))
+    }
+
+    fn gap_total_lines(&self, file_idx: usize, gap_index: usize) -> usize {
+        let Some((old_r, new_r)) = self.gap_bounds(file_idx, gap_index) else {
+            return 0;
+        };
+        let o = old_r.end.saturating_sub(old_r.start) as usize;
+        let n = new_r.end.saturating_sub(new_r.start) as usize;
+        o.max(n)
+    }
+
+    pub(super) fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        let file_count = self.files.len();
+        for fi in 0..file_count {
+            let collapsed = self.collapsed_files.contains(&fi);
+            self.rows.push(DiffVisibleRow::FileHeader {
+                file: fi,
+                collapsed,
+            });
+            if collapsed {
+                continue;
+            }
+            let hunk_count = self.files[fi].hunks.len();
+            for hi in 0..hunk_count {
+                self.push_gap_rows(fi, hi);
+                self.rows
+                    .push(DiffVisibleRow::HunkHeader { file: fi, hunk: hi });
+                match self.mode {
+                    DiffMode::Unified => {
+                        let line_count = self.files[fi].hunks[hi].lines.len();
+                        for li in 0..line_count {
+                            self.rows.push(DiffVisibleRow::UnifiedLine {
+                                file: fi,
+                                hunk: hi,
+                                line: li,
+                            });
+                        }
+                    }
+                    DiffMode::Split => {
+                        let h = &self.files[fi].hunks[hi];
+                        for pair in h.split_rows() {
+                            let (old, new) = match pair {
+                                SplitRow::Pair { del, add } => (Some(del), Some(add)),
+                                SplitRow::Line(i) => match h.lines[i].kind {
+                                    LineKind::Context => (Some(i), Some(i)),
+                                    LineKind::Removed => (Some(i), None),
+                                    LineKind::Added => (None, Some(i)),
+                                },
+                            };
+                            self.rows.push(DiffVisibleRow::SplitLine {
+                                file: fi,
+                                hunk: hi,
+                                old,
+                                new,
+                            });
+                        }
+                    }
+                }
+            }
+            if hunk_count > 0 {
+                self.push_gap_rows(fi, hunk_count);
+            }
+        }
+        self.navigation.clear();
+        self.navigation.extend(
+            self.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(row, item)| item.is_navigable_line().then_some(row)),
+        );
+        self.relocate();
+    }
+
+    fn push_gap_rows(&mut self, fi: usize, gap_index: usize) {
+        let Some((old_r, new_r)) = self.gap_bounds(fi, gap_index) else {
+            return;
+        };
+        let total = (old_r.end.saturating_sub(old_r.start)).max(
+            new_r.end.saturating_sub(new_r.start),
+        ) as usize;
+        if total == 0 {
+            return;
+        }
+        let expanded = self
+            .expanded_gaps
+            .get(&(fi, gap_index))
+            .copied()
+            .unwrap_or(0)
+            .min(total);
+        for k in 0..expanded {
+            let old_line = old_r.start.saturating_add(k as u32);
+            let new_line = new_r.start.saturating_add(k as u32);
+            let text = self.files[fi]
+                .context_line(old_line, new_line)
+                .unwrap_or_default()
+                .to_owned();
+            self.rows.push(DiffVisibleRow::ExpandedContext {
+                file: fi,
+                old_line,
+                new_line,
+                text,
+            });
+        }
+        let remaining = total - expanded;
+        if remaining > 0 {
+            let rem_old = old_r.start.saturating_add(expanded as u32)..old_r.end;
+            let rem_new = new_r.start.saturating_add(expanded as u32)..new_r.end;
+            self.rows.push(DiffVisibleRow::FoldGap {
+                file: fi,
+                gap_index,
+                old_range: rem_old,
+                new_range: rem_new,
+                hidden_lines: remaining,
+            });
+        }
+    }
+}

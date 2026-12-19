@@ -1,0 +1,182 @@
+#![dialect(Rust)]
+
+//! Convert one minimum coded unit at a time, replicating edge samples
+//! before chroma downsampling. The two transforms retain IJG rounding.
+
+use super::{Block, ZERO};
+use super::super::transform::DCT;
+use crate::{Pixels, Subsampling};
+
+/// For luma, then chroma, row by row (ITU-T T.81, K.1).
+const STANDARD_QUANT: [[u8; 64]; 2] = [
+    [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69,
+        56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81,
+        104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+    ],
+    [
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99,
+        99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    ],
+];
+
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub h: usize,
+    pub v: usize,
+    pub cols: usize,
+    pub rows: usize,
+    pub y_cols: usize,
+    pub y_rows: usize,
+}
+
+impl Layout {
+    pub fn new(frame: &Pixels, sampling: Subsampling) -> Self {
+        let (h, v) = match sampling {
+            Subsampling::S444 => (1, 1),
+            Subsampling::S422 => (2, 1),
+            Subsampling::S420 => (2, 2),
+        };
+        let y_cols = (frame.width() as usize).div_ceil(8);
+        let y_rows = (frame.height() as usize).div_ceil(8);
+        Self {
+            h,
+            v,
+            cols: y_cols.div_ceil(h),
+            rows: y_rows.div_ceil(v),
+            y_cols,
+            y_rows,
+        }
+    }
+
+    pub fn luma(self) -> usize {
+        self.h * self.v
+    }
+
+    /// AC scans traverse a single component in raster order, without the
+    /// dummy blocks at the right and bottom of an interleaved MCU.
+    pub fn plane(self, component: usize) -> (usize, usize) {
+        if component == 0 {
+            (self.y_cols, self.y_rows)
+        } else {
+            (self.cols, self.rows)
+        }
+    }
+
+    pub fn index(self, x: usize, y: usize, component: usize) -> usize {
+        let (i, j, slot) = if component == 0 {
+            (x / self.h, y / self.v, (y % self.v) * self.h + x % self.h)
+        } else {
+            (x, y, self.luma() + component - 1)
+        };
+        (j * self.cols + i) * (self.luma() + 2) + slot
+    }
+}
+
+pub(super) fn quantization(quality: u8) -> [[u8; 64]; 2] {
+    let q = quality as u32;
+    let factor = if q < 50 { 5000 / q } else { 200 - 2 * q };
+    STANDARD_QUANT.map(|table| table.map(|n| ((n as u32 * factor + 50) / 100).clamp(1, 255) as u8))
+}
+
+#[inline]
+fn forward(row: [i32; 8], shift: u32) -> [i32; 8] {
+    let even = [
+        row[0] + row[7],
+        row[1] + row[6],
+        row[2] + row[5],
+        row[3] + row[4],
+    ];
+    let odd = [
+        row[0] - row[7],
+        row[1] - row[6],
+        row[2] - row[5],
+        row[3] - row[4],
+    ];
+    std::array::from_fn(|k| {
+        let v = if k % 2 == 0 { &even } else { &odd };
+        let sum = v[0] * DCT[0][k] + v[1] * DCT[1][k] + v[2] * DCT[2][k] + v[3] * DCT[3][k];
+        (sum + (1 << (shift - 1))) >> shift
+    })
+}
+
+fn transform(samples: &mut Block, table: &[u8; 64]) {
+    let mut rows = [[0; 8]; 8];
+    for (i, output) in rows.iter_mut().enumerate() {
+        let row = std::array::from_fn(|j| i32::from(samples.0[8 * i + j]) - 128);
+        *output = forward(row, 11);
+    }
+    for x in 0..8 {
+        let column = forward(std::array::from_fn(|i| rows[i][x]), 15);
+        for (y, v) in column.into_iter().enumerate() {
+            let k = y * 8 + x;
+            let divisor = i32::from(table[k]) * 8;
+            let n = (v.abs() + divisor / 2) / divisor;
+            samples.0[k] = if v < 0 { -n as i16 } else { n as i16 };
+        }
+    }
+}
+
+#[inline]
+fn ycc(rgb: &[u8]) -> (i16, i32, i32) {
+    let (r, g, b) = (i32::from(rgb[0]), i32::from(rgb[1]), i32::from(rgb[2]));
+    let y = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+    let cb = (-11059 * r - 21709 * g + 32768 * b + 8421375) >> 16;
+    let cr = (32768 * r - 27439 * g - 5329 * b + 8421375) >> 16;
+    (y as i16, cb, cr)
+}
+
+pub(super) fn visit(
+    frame: &Pixels,
+    layout: Layout,
+    quant: &[[u8; 64]; 2],
+    mut consume: impl FnMut(&[Block]) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let (h, v) = (layout.h, layout.v);
+    let (width, height) = (frame.width() as usize, frame.height() as usize);
+    let n = layout.luma();
+    let bytes = frame.rgba();
+    for j in 0..layout.rows {
+        for i in 0..layout.cols {
+            let mut blocks = [ZERO; 6];
+            for y in 0..8 {
+                for x in 0..8 {
+                    let (mut cb, mut cr) = (0, 0);
+                    for dy in 0..v {
+                        let local_y = y * v + dy;
+                        let row = (8 * v * j + local_y).min(height - 1) * width;
+                        for dx in 0..h {
+                            let local_x = x * h + dx;
+                            let col = (8 * h * i + local_x).min(width - 1);
+                            let (l, u, w) = ycc(&bytes[4 * (row + col)..][..3]);
+                            let index = local_y / 8 * h + local_x / 8;
+                            blocks[index].0[(local_y % 8) * 8 + local_x % 8] = l;
+                            cb += u;
+                            cr += w;
+                        }
+                    }
+                    let bias = if n == 1 { 0 } else { (n - 1) / 2 + x % 2 } as i32;
+                    blocks[n].0[y * 8 + x] = ((cb + bias) / n as i32) as i16;
+                    blocks[n + 1].0[y * 8 + x] = ((cr + bias) / n as i32) as i16;
+                }
+            }
+            for k in 0..n {
+                if i * h + k % h >= layout.y_cols || j * v + k / h >= layout.y_rows {
+                    // For a dummy block send only the previous DC, giving
+                    // an empty difference and an empty AC band.
+                    let dc = blocks[k - 1].0[0];
+                    blocks[k] = ZERO;
+                    blocks[k].0[0] = dc;
+                } else {
+                    transform(&mut blocks[k], &quant[0]);
+                }
+            }
+            for block in &mut blocks[n..n + 2] {
+                transform(block, &quant[1]);
+            }
+            consume(&blocks[..n + 2])?;
+        }
+    }
+    Ok(())
+}

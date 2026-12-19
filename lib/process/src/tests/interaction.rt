@@ -1,0 +1,385 @@
+#![dialect(Rust)]
+
+use super::*;
+
+mod pipes;
+mod terminal;
+
+// Give every child its own directory, including in parallel test runs.
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new() -> Self {
+        Self(scratch())
+    }
+
+    fn bash(&self, script: &str) -> Builder<'static> {
+        Command::builder("/bin/bash")
+            .args(["-c", script])
+            .current_dir_os(&self.0)
+            .timeout_ms(3000)
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn plain_mode_has_no_terminal_and_never_requests_input() {
+    let dir = Workspace::new();
+    let mut pid = 0;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let exit = dir
+        .bash(
+            r#"
+        [[ ! -t 0 && ! -t 1 && ! -t 2 ]] || exit 10
+        if read -r line; then exit 11; fi
+        printf '%s' "$$"
+        printf 'separate' >&2
+        exit 17
+    "#,
+        )
+        .interact(
+            Mode::Plain,
+            &Cancel::new(),
+            |id| {
+                pid = id;
+                Ok(())
+            },
+            || Err("unexpected input".into()),
+            |stream, bytes| {
+                match stream {
+                    Stream::Stdout => out.extend_from_slice(bytes),
+                    Stream::Stderr => err.extend_from_slice(bytes),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(exit, Exit::Code(17));
+    assert_eq!(out, pid.to_string().as_bytes());
+    assert_eq!(err, b"separate");
+}
+
+#[test]
+fn pipe_input_survives_backpressure_and_closes_after_the_last_byte() {
+    let dir = Workspace::new();
+    let mut out = Vec::new();
+    let mut err = 0;
+    let mut batches = vec![
+        Input::Pending,
+        Input::Bytes(vec![0xa7; 512 * 1024]),
+        Input::Bytes(b"last\xff".to_vec()),
+        Input::Close,
+    ]
+    .into_iter();
+    let exit = dir
+        .bash(
+            r#"
+        [[ ! -t 0 && ! -t 1 && ! -t 2 ]] || exit 10
+        head -c 524288 /dev/zero >&2 && cat
+    "#,
+        )
+        .stdin(b"first")
+        .interact(
+            Mode::Pipe,
+            &Cancel::new(),
+            |_| Ok(()),
+            || Ok(batches.next().unwrap()),
+            |stream, bytes| {
+                match stream {
+                    Stream::Stdout => out.extend_from_slice(bytes),
+                    Stream::Stderr => err += bytes.len(),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(exit, Exit::Code(0));
+    assert_eq!(err, 512 * 1024);
+    assert_eq!(&out[..5], b"first");
+    assert_eq!(&out[5..5 + 512 * 1024], vec![0xa7; 512 * 1024].as_slice());
+    assert_eq!(&out[5 + 512 * 1024..], b"last\xff");
+}
+
+#[test]
+fn no_start_on_cancellation_deadline_or_failed_setup() {
+    let dir = Workspace::new();
+    let stopped = Cancel::new();
+    stopped.cancel();
+    let failures = [
+        dir.bash("exit 1").current_dir_os(dir.0.join("missing")),
+        dir.bash("exit 1").current_dir("/bin/bash"),
+        dir.bash("exit 1").stdin_file(&dir.0),
+        Command::builder_os(dir.0.join("missing")),
+    ];
+    for command in failures {
+        let invoke = |cmd: &Builder<'_>, token: &Cancel| cmd.interact(
+            Mode::Pty,
+            token,
+            |_| panic!("reported a false start"),
+            || panic!("unexpected input"),
+            |_, _| panic!("unexpected output"),
+        );
+        assert_eq!(invoke(&command, &stopped), Ok(Exit::Cancelled));
+        assert_eq!(invoke(&command.clone().timeout_ms(0), &Cancel::new()), Ok(Exit::TimedOut));
+        let error = invoke(&command, &Cancel::new()).unwrap_err();
+        assert!(!pty_unavailable(&error));
+    }
+}
+
+#[test]
+fn cancellation_and_callback_failure_stop_a_blocked_writer_or_live_flood() {
+    let dir = Workspace::new();
+    let command = dir.bash("exec cat /dev/zero");
+    let stop = Cancel::new();
+    let mut input = Some(Input::Bytes(vec![1u8; 2 * 1024 * 1024]));
+    let mut count = 0;
+    let exit = command
+        .interact(
+            Mode::Pipe,
+            &stop,
+            |_| Ok(()),
+            || Ok(input.take().unwrap()),
+            |_, bytes| {
+                count += bytes.len();
+                if count >= 128 * 1024 {
+                    stop.cancel();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(exit, Exit::Cancelled);
+    assert!(count >= 128 * 1024);
+    let result = command.interact(
+        Mode::Pipe,
+        &Cancel::new(),
+        |_| Ok(()),
+        || Err("queue closed".into()),
+        |_, _| Ok(()),
+    );
+    assert_eq!(result, Err("queue closed".into()));
+    let result = command.interact(
+        Mode::Pty,
+        &Cancel::new(),
+        |_| Err("start rejected".into()),
+        || panic!("unexpected input"),
+        |_, _| panic!("unexpected output"),
+    );
+    assert_eq!(result, Err("start rejected".into()));
+}
+
+#[test]
+fn closing_both_outputs_does_not_end_input_or_consume_the_exit_status() {
+    let dir = Workspace::new();
+    let closed = dir.0.join("closed");
+    let mut input = Some(Input::Bytes(b"still-here\n".to_vec()));
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let exit = dir
+        .bash(
+            r#"
+            printf hello
+            printf goodbye >&2
+            exec >&- 2>&-
+            : >closed
+            read -r text && [[ $text = still-here ]] || exit 15
+            exit 23
+        "#,
+        )
+        .interact(
+            Mode::Pipe,
+            &Cancel::new(),
+            |_| Ok(()),
+            || {
+                if closed.exists() {
+                    return Ok(input.take().unwrap_or(Input::Pending));
+                }
+                Ok(Input::Pending)
+            },
+            |stream, bytes| {
+                match stream {
+                    Stream::Stdout => stdout.extend_from_slice(bytes),
+                    Stream::Stderr => stderr.extend_from_slice(bytes),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(stdout, b"hello");
+    assert_eq!(stderr, b"goodbye");
+    assert_eq!(exit, Exit::Code(23));
+}
+
+#[test]
+fn ordinary_exit_does_not_wait_for_an_inherited_writer() {
+    let dir = Workspace::new();
+    for script in [
+        "sleep 2 & printf done; exit 19",
+        "yes >&2 & printf done; exit 19",
+    ] {
+        let mut out = Vec::new();
+        let exit = dir
+            .bash(script)
+            .timeout_ms(500)
+            .interact(
+                Mode::Pipe,
+                &Cancel::new(),
+                |_| Ok(()),
+                || Ok(Input::Pending),
+                |stream, bytes| {
+                    if stream == Stream::Stdout {
+                        out.extend_from_slice(bytes);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(exit, Exit::Code(19));
+        assert_eq!(out, b"done");
+    }
+}
+
+#[test]
+fn signal_exits_remain_distinct_from_nonzero_codes() {
+    let dir = Workspace::new();
+    for (line, expected) in [
+        ("exit 143", Exit::Code(143)),
+        ("kill -TERM $$", Exit::Signal(15)),
+        ("kill -KILL $$", Exit::Signal(9)),
+    ] {
+        let exit = dir
+            .bash(line)
+            .interact(
+                Mode::Pipe,
+                &Cancel::new(),
+                |_| Ok(()),
+                || Ok(Input::Pending),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(exit, expected);
+    }
+}
+
+fn check_worker_gone(dir: &Workspace) {
+    let pid = fs::read_to_string(dir.0.join("worker")).unwrap();
+    let path = format!("/proc/{}/stat", pid.trim());
+    let start = Instant::now();
+    while let Ok(stat) = fs::read_to_string(&path) {
+        if stat.contains(") Z ") || stat.contains(") X ") {
+            return;
+        }
+        assert!(start.elapsed().as_millis() < 250, "a descendant is still running");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn cancellation_reaches_background_jobs_in_their_own_process_groups() {
+    for (mode, script) in [
+        (
+            Mode::Pty,
+            r#"
+            set -m
+            /bin/bash -c 'trap "" HUP; echo $$ > worker; echo ready; exec sleep 2' &
+            wait
+        "#,
+        ),
+        (
+            Mode::Pipe,
+            r#"
+            setsid /bin/bash -c 'echo $$ > worker; echo ready; exec sleep 2' &
+            wait
+        "#,
+        ),
+    ] {
+        let dir = Workspace::new();
+        let cancel = Cancel::new();
+        let exit = dir
+            .bash(script)
+            .interact(
+                mode,
+                &cancel,
+                |_| Ok(()),
+                || Ok(Input::Pending),
+                |_, _| {
+                    cancel.cancel();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(exit, Exit::Cancelled);
+        check_worker_gone(&dir);
+    }
+}
+
+#[test]
+fn timeout_kills_descendants_while_pipe_writes_are_blocked() {
+    let dir = Workspace::new();
+    let mut request = Some(Input::Bytes(vec![0u8; 512 * 1024]));
+    let exit = dir
+        .bash("sleep 2 & echo $! > worker; wait")
+        .timeout_ms(150)
+        .interact(
+            Mode::Pipe,
+            &Cancel::new(),
+            |_| Ok(()),
+            || Ok(request.take().unwrap()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(exit, Exit::TimedOut);
+    check_worker_gone(&dir);
+}
+
+#[test]
+fn cancelling_one_command_leaves_a_concurrent_command_usable() {
+    use std::sync::mpsc;
+    let dir = Workspace::new();
+    let sibling = dir.bash("read -r line && test \"$line\" = still-here");
+    let root = Cancel::new();
+    let survivor = root.child();
+    let (send, receive) = mpsc::sync_channel(1);
+    let (release, pending) = mpsc::sync_channel(1);
+    let running = std::thread::spawn(move || {
+        sibling.interact(
+            Mode::Pipe,
+            &survivor,
+            |_| {
+                send.send(()).unwrap();
+                Ok(())
+            },
+            || {
+                if pending.try_recv().is_ok() {
+                    return Ok(Input::Bytes(b"still-here\n".to_vec()));
+                }
+                Ok(Input::Pending)
+            },
+            |_, _| Ok(()),
+        )
+    });
+    receive.recv().unwrap();
+    let cancel = root.child();
+    let exit = dir
+        .bash("exec sleep 2")
+        .interact(
+            Mode::Pty,
+            &cancel,
+            |_| {
+                cancel.cancel();
+                Ok(())
+            },
+            || panic!("unexpected input after cancellation"),
+            |_, _| panic!("unexpected output after cancellation"),
+        )
+        .unwrap();
+    assert_eq!(exit, Exit::Cancelled);
+    release.send(()).unwrap();
+    assert_eq!(running.join().unwrap(), Ok(Exit::Code(0)));
+}

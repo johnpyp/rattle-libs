@@ -1,0 +1,194 @@
+#![dialect(Rust)]
+
+//! Linux readiness via Rattle's native syscall bindings. Tokens are server
+//! identities, never fd numbers. A delayed notification cannot hit a reused fd.
+
+use rattle_eventfd::EventFd;
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::linux;
+use std::sync::{Arc, Weak, mpsc::{self, Receiver, Sender}};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Wake, Waker};
+
+pub(super) const READ: u32 = 1;
+pub(super) const WRITE: u32 = 4;
+pub(super) const HANGUP: u32 = 0x2000;
+pub(super) const ENDED: u32 = HANGUP | 0x08 | 0x10;
+pub(super) const ONESHOT: u32 = 1 << 30;
+const CLOEXEC: u32 = 0x80000;
+const ADD: u32 = 1;
+const MODIFY: u32 = 3;
+const BATCH: usize = 256;
+// The native x86-64 Linux epoll_event packs a u32 mask and a u64 token.
+const EVENT_BYTES: usize = 12;
+
+fn check(value: isize) -> io::Result<usize> {
+    if value < 0 {
+        Err(io::Error::from_raw_os_error((-value) as i32))
+    } else {
+        Ok(value as usize)
+    }
+}
+
+pub(super) struct Poller(OwnedFd);
+
+fn event(id: u64, mask: u32) -> [u8; EVENT_BYTES] {
+    let mut bytes = [0u8; EVENT_BYTES];
+    bytes[..4].copy_from_slice(&mask.to_ne_bytes());
+    bytes[4..].copy_from_slice(&id.to_ne_bytes());
+    bytes
+}
+
+impl Poller {
+    pub fn new() -> io::Result<Self> {
+        let fd = check(linux::epoll_create1(CLOEXEC))?;
+        // epoll_create1 returned a new descriptor and check excluded errors.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+    }
+
+    pub fn add(&self, fd: RawFd, id: u64, interest: u32) -> io::Result<()> {
+        let data = event(id, interest);
+        check(linux::epoll_ctl_add(self.0.as_raw_fd() as u32, ADD, fd as u32, Some(&data)))?;
+        Ok(())
+    }
+
+    pub fn arm(&self, fd: RawFd, id: u64, interest: u32) -> io::Result<()> {
+        let data = event(id, interest | ONESHOT);
+        check(linux::epoll_ctl_mod(self.0.as_raw_fd() as u32, MODIFY, fd as u32, Some(&data)))?;
+        Ok(())
+    }
+
+    pub fn wait(&self, timeout: u32, events: &mut Vec<(u64, u32)>) -> io::Result<()> {
+        let mut bytes = [0u8; EVENT_BYTES * BATCH];
+        events.clear();
+        let count = match check(linux::epoll_wait(
+            self.0.as_raw_fd() as u32,
+            &mut bytes,
+            BATCH as u32,
+            timeout,
+        )) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => return Ok(()),
+            other => other?,
+        };
+        for item in bytes[..count * EVENT_BYTES].chunks_exact(EVENT_BYTES) {
+            let id = u64::from_ne_bytes(item[4..].try_into().unwrap());
+            let mask = u32::from_ne_bytes(item[..4].try_into().unwrap());
+            events.push((id, mask));
+        }
+        Ok(())
+    }
+}
+
+/// One eventfd multiplexes callback completions and coalesced stream notices.
+pub(super) struct Bell {
+    fd: EventFd,
+    tokens: Sender<(u64, usize)>,
+}
+
+impl Bell {
+    pub fn new() -> io::Result<(Arc<Self>, Receiver<(u64, usize)>)> {
+        let (tokens, ready) = mpsc::channel();
+        let fd = EventFd::new()?;
+        Ok((Arc::new(Self { fd, tokens }), ready))
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    pub fn ring(&self) {
+        let _ = self.fd.notify();
+    }
+
+    pub fn drain(&self) {
+        let _ = self.fd.take();
+    }
+}
+
+pub(super) struct Signal {
+    token: (u64, usize),
+    bell: Arc<Bell>,
+    ready: AtomicBool,
+}
+
+impl Signal {
+    pub fn new(id: u64, seq: usize, bell: &Arc<Bell>) -> Arc<Self> {
+        Arc::new(Self {
+            token: (id, seq),
+            bell: bell.clone(),
+            ready: AtomicBool::new(false),
+        })
+    }
+
+    pub fn take(&self) -> bool {
+        self.ready.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn handle(signal: &Arc<Self>) -> StreamWake {
+        StreamWake(Arc::downgrade(signal))
+    }
+}
+
+/// Notify a stream after publishing a new event or closing its source. Clones
+/// do not extend the lifetime of the stream. Repeated notifications coalesce.
+#[derive(Clone)]
+pub struct StreamWake(Weak<Signal>);
+
+impl StreamWake {
+    /// Pass a standard waker to a producer with no HTTP dependency. A
+    /// registered waker, like this handle, never keeps the stream alive.
+    pub fn into_waker(self) -> Waker {
+        Waker::from(Arc::new(self))
+    }
+
+    pub fn wake(&self) {
+        if let Some(signal) = self.0.upgrade()
+            && !signal.ready.swap(true, Ordering::AcqRel)
+            && signal.bell.tokens.send(signal.token).is_ok()
+        {
+            signal.bell.ring();
+        }
+    }
+}
+
+impl Wake for StreamWake {
+    fn wake(self: Arc<Self>) {
+        StreamWake::wake(&self);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        StreamWake::wake(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eventfd_notices_coalesce_and_expired_handles_are_inert() {
+        let (bell, ready) = Bell::new().unwrap();
+        let poll = Poller::new().unwrap();
+        let mut events = Vec::new();
+        poll.add(bell.fd(), 77, READ).unwrap();
+        let signal = Signal::new(123, 4, &bell);
+        let wake = Signal::handle(&signal);
+        let waker = wake.clone().into_waker();
+        waker.wake_by_ref();
+        wake.wake();
+        poll.wait(100, &mut events).unwrap();
+        assert_eq!(events, vec![(77, READ)]);
+        bell.drain();
+        assert_eq!(ready.try_recv().unwrap(), (123, 4));
+        assert!(ready.try_recv().is_err());
+        assert!(signal.take());
+        waker.clone().wake();
+        assert_eq!(ready.try_recv().unwrap(), (123, 4));
+        bell.drain();
+        drop(signal);
+        waker.wake();
+        poll.wait(0, &mut events).unwrap();
+        assert!(events.is_empty());
+    }
+}

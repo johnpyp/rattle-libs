@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+
+//! One private connection per dialog. Native setup, the bus handshake and
+//! flushes all run off the UI thread. Only the desktop portal may respond.
+
+use super::{BUS, SERVICE, Message, abi};
+use crate::FileDialogError as Error;
+use std::ffi::{CStr, CString, c_char};
+use std::ptr;
+use std::sync::OnceLock;
+
+pub(super) struct Bus(*mut abi::Connection);
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        unsafe {
+            abi::dbus_connection_close(self.0);
+            abi::dbus_connection_unref(self.0);
+        }
+    }
+}
+
+impl Drop for Message {
+    fn drop(&mut self) {
+        unsafe { abi::dbus_message_unref(self.0) }
+    }
+}
+
+impl abi::Error {
+    fn result(&self) -> Result<(), Error> {
+        if self.name.is_null() {
+            return Ok(())
+        }
+        let name = unsafe { CStr::from_ptr(self.name) }
+            .to_str()
+            .unwrap_or_default();
+        Err(failure(name))
+    }
+}
+
+fn failure(name: &str) -> Error {
+    match name {
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+        | "org.freedesktop.DBus.Error.NameHasNoOwner"
+        | "org.freedesktop.DBus.Error.UnknownMethod"
+        | "org.freedesktop.DBus.Error.UnknownInterface" => Error::Unavailable,
+        "org.freedesktop.DBus.Error.AccessDenied"
+        | "org.freedesktop.portal.Error.NotAllowed"
+        | "org.freedesktop.portal.Error.PermissionDenied" => Error::AccessDenied,
+        "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout" =>
+            Error::TimedOut,
+        "org.freedesktop.DBus.Error.Disconnected" => Error::Disconnected,
+        _ => Error::System,
+    }
+}
+
+impl Message {
+    pub(super) fn method(
+        destination: &str,
+        path: &str,
+        interface: &str,
+        method: &str,
+    ) -> Result<Self, Error> {
+        let destination = CString::new(destination).map_err(|_| Error::InvalidResponse)?;
+        let path = CString::new(path).map_err(|_| Error::InvalidResponse)?;
+        let interface = CString::new(interface).unwrap();
+        let method = CString::new(method).unwrap();
+        let raw = unsafe {
+            abi::dbus_message_new_method_call(
+                destination.as_ptr(),
+                path.as_ptr(),
+                interface.as_ptr(),
+                method.as_ptr(),
+            )
+        };
+        if raw.is_null() {
+            return Err(Error::System)
+        }
+        unsafe {
+            abi::dbus_message_set_auto_start(raw, 0);
+        }
+        Ok(Self(raw))
+    }
+
+    fn text(&self, field: unsafe extern "C" fn(*mut abi::Message) -> *const c_char) -> &str {
+        let ptr = unsafe { field(self.0) };
+        if ptr.is_null() {
+            return ""
+        }
+        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or_default()
+    }
+
+    pub(super) fn path(&self) -> &str {
+        self.text(abi::dbus_message_get_path)
+    }
+
+    pub(super) fn sender(&self) -> &str {
+        self.text(abi::dbus_message_get_sender)
+    }
+
+    pub(super) fn signature(&self) -> &str {
+        self.text(abi::dbus_message_get_signature)
+    }
+
+    pub(super) fn signal(&self, interface: &str, member: &str) -> bool {
+        let interface = CString::new(interface).unwrap();
+        let member = CString::new(member).unwrap();
+        unsafe { abi::dbus_message_is_signal(self.0, interface.as_ptr(), member.as_ptr()) != 0 }
+    }
+
+    pub(super) fn reply_to(&self, serial: u32) -> bool {
+        unsafe { abi::dbus_message_get_reply_serial(self.0) == serial }
+    }
+
+    pub(super) fn check(&self) -> Result<(), Error> {
+        match unsafe { abi::dbus_message_get_type(self.0) } {
+            2 => Ok(()),
+            3 => Err(failure(self.text(abi::dbus_message_get_error_name))),
+            _ => Err(Error::InvalidResponse),
+        }
+    }
+}
+
+impl Bus {
+    pub fn connect() -> Result<Self, Error> {
+        static READY:OnceLock<bool>=OnceLock::new();
+        if !*READY.get_or_init(|| unsafe { abi::dbus_threads_init_default() != 0 }) {
+            return Err(Error::System)
+        }
+        // Never follow a session address that launches another program.
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(|_| Error::Unavailable)?;
+        if address.contains(';')
+            || !(address.starts_with("unix:path=") || address.starts_with("unix:abstract="))
+        {
+            return Err(Error::AccessDenied)
+        }
+        let address = CString::new(address).map_err(|_| Error::Unavailable)?;
+        let mut error = abi::Error::new();
+        let raw = unsafe { abi::dbus_connection_open_private(address.as_ptr(), &mut error) };
+        if raw.is_null() {
+            if error.result() == Err(Error::AccessDenied) {
+                return Err(Error::AccessDenied)
+            }
+            return Err(Error::Unavailable)
+        }
+        let bus = Self(raw);
+        unsafe {
+            abi::dbus_connection_set_exit_on_disconnect(raw, 0);
+        }
+        if unsafe { abi::dbus_bus_register(raw, &mut error) } == 0 {
+            error.result()?;
+            return Err(Error::Disconnected)
+        }
+        Ok(bus)
+    }
+
+    pub fn fd(&self) -> Result<i32, Error> {
+        let mut fd = -1;
+        if unsafe { abi::dbus_connection_get_unix_fd(self.0, &mut fd) } == 0 || fd < 0 {
+            return Err(Error::System)
+        }
+        Ok(fd)
+    }
+
+    pub fn name(&self) -> Result<&str, Error> {
+        let name = unsafe { abi::dbus_bus_get_unique_name(self.0) };
+        if name.is_null() {
+            return Err(Error::Disconnected)
+        }
+        unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(|_| Error::InvalidResponse)
+    }
+
+    pub fn subscribe(&self, rule: &str) -> Result<(), Error> {
+        let rule = CString::new(rule).unwrap();
+        let mut error = abi::Error::new();
+        unsafe {
+            abi::dbus_bus_add_match(self.0, rule.as_ptr(), &mut error);
+        }
+        error.result()
+    }
+
+    /// Resolve and pin the unique portal owner before handing it any names
+    /// or paths. A later service restart cannot complete another chooser.
+    pub fn portal(&self) -> Result<String, Error> {
+        let mut error = abi::Error::new();
+        let name = CString::new(SERVICE).unwrap();
+        if unsafe { abi::dbus_bus_name_has_owner(self.0, name.as_ptr(), &mut error) } == 0 {
+            error.result()?;
+            if unsafe {
+                abi::dbus_bus_start_service_by_name(
+                    self.0,
+                    name.as_ptr(),
+                    0,
+                    ptr::null_mut(),
+                    &mut error,
+                )
+            } == 0
+            {
+                error.result()?;
+                return Err(Error::Unavailable)
+            }
+        }
+        let mut lookup = Message::method(BUS, "/org/freedesktop/DBus", BUS, "GetNameOwner")?;
+        lookup.argument(SERVICE)?;
+        let raw = unsafe {
+            abi::dbus_connection_send_with_reply_and_block(self.0, lookup.0, 5000, &mut error)
+        };
+        if raw.is_null() {
+            error.result()?;
+            return Err(Error::Disconnected)
+        }
+        Message(raw).owner()
+    }
+
+    pub fn send(&self, message: Message) -> Result<u32, Error> {
+        let mut serial = 0u32;
+        if unsafe { abi::dbus_connection_send(self.0, message.0, &mut serial) } == 0 {
+            return Err(Error::System)
+        }
+        unsafe {
+            abi::dbus_connection_flush(self.0);
+        }
+        Ok(serial)
+    }
+
+    pub fn receive(&self) -> Result<Option<Message>, Error> {
+        let connected = unsafe { abi::dbus_connection_read_write(self.0, 0) };
+        let raw = unsafe { abi::dbus_connection_pop_message(self.0) };
+        if !raw.is_null() {
+            return Ok(Some(Message(raw)))
+        }
+        if connected == 0 {
+            return Err(Error::Disconnected)
+        }
+        Ok(None)
+    }
+}

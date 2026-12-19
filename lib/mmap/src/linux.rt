@@ -1,0 +1,349 @@
+#![dialect(Rust)]
+
+//! The x86-64 Linux ABI. Kernel operations use the whole allocation, while
+//! user offsets and lengths refer only to the window starting at base + skip.
+
+use super::{Advice, MmapOptions, RemapOptions, UncheckedAdvice, invalid};
+use super::descriptor::FileLayout;
+use std::os::fd::RawFd;
+use std::{fs, io, ptr, slice};
+
+const READ: i32 = 1;
+const WRITE: i32 = 2;
+const EXEC: i32 = 4;
+const SHARED: i32 = 1;
+const PRIVATE: i32 = 2;
+const ANONYMOUS: i32 = 0x20;
+const NORESERVE: i32 = 0x4000;
+const POPULATE: i32 = 0x8000;
+const STACK: i32 = 0x20000;
+const HUGETLB: i32 = 0x40000;
+const HUGE_SHIFT: u32 = 26;
+const MS_ASYNC: i32 = 1;
+const MS_SYNC: i32 = 4;
+const MREMAP_MAYMOVE: i32 = 1;
+
+unsafe extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: RawFd, offset: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mremap(addr: *mut u8, old_len: usize, new_len: usize, flags: i32) -> *mut u8;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
+    fn mlock(addr: *mut u8, len: usize) -> i32;
+    fn munlock(addr: *mut u8, len: usize) -> i32;
+    fn getpagesize() -> i32;
+    fn __errno_location() -> *const i32;
+}
+
+pub(super) fn last_error() -> io::Error {
+    io::Error::from_raw_os_error(unsafe { *__errno_location() })
+}
+
+fn check(status: i32) -> io::Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(last_error())
+    }
+}
+
+pub(super) fn supports_advice(advice: i32) -> bool {
+    unsafe { madvise(ptr::null_mut(), 0, advice) == 0 }
+}
+
+pub(super) fn page_size() -> usize {
+    unsafe { getpagesize() as usize }
+}
+
+pub(super) enum Access {
+    Read,
+    Execute,
+    Shared,
+    Copy,
+    CopyRead,
+}
+
+pub(super) enum Protection {
+    Read,
+    Write,
+    Execute,
+}
+
+impl Protection {
+    fn bits(self) -> i32 {
+        match self {
+            Self::Read => READ,
+            Self::Write => READ | WRITE,
+            Self::Execute => READ | EXEC,
+        }
+    }
+}
+
+// munmap and mremap of a hugetlb allocation require a length aligned to
+// its actual page size. Resolve the default before requesting the pages.
+fn huge_bits(bits: u8) -> io::Result<u8> {
+    if bits != 0 {
+        if bits >= 63 || (1usize << bits) < page_size() {
+            return Err(invalid("Invalid huge page size."))
+        }
+        return Ok(bits)
+    }
+    let info = fs::read_to_string("/proc/meminfo")?;
+    let size = info
+        .lines()
+        .find_map(|line| line.strip_prefix("Hugepagesize:"))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|kb| kb.checked_mul(1024))
+        .filter(|size| size.is_power_of_two() && *size >= page_size())
+        .ok_or_else(|| invalid("Cannot determine the default huge page size."))?;
+    Ok(size.trailing_zeros() as u8)
+}
+
+fn extent(skip: usize, len: usize, page: usize) -> io::Result<usize> {
+    // Even a zero-length view keeps a page as a remap anchor. That page is
+    // never exposed, locked, advised or flushed through the empty window.
+    skip.checked_add(len)
+        .and_then(|n| n.max(1).checked_add(page - 1))
+        .map(|n| n & !(page - 1))
+        .filter(|n| *n <= isize::MAX as usize)
+        .ok_or_else(|| invalid("The mapping is too large for a slice."))
+}
+
+pub(super) struct Mapping {
+    base: *mut u8,
+    extent: usize,
+    skip: usize,
+    len: usize,
+    limit: usize,
+    page: usize,
+    shared: bool,
+}
+
+// Linux mappings are process-wide. Typed views tie references to the
+// owner. Raw views leave synchronization and pointer use to the caller.
+unsafe impl Send for Mapping {}
+
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    // At EOF even a remap cannot grow. Use an aligned sentinel for empty
+    // slices and raw pointers without reserving any pages.
+    fn empty() -> Self {
+        Self {
+            base: ptr::dangling_mut::<usize>() as *mut u8,
+            extent: 0,
+            skip: 0,
+            len: 0,
+            limit: 0,
+            page: page_size(),
+            shared: false,
+        }
+    }
+
+    pub(super) fn file(
+        fd: RawFd,
+        layout: FileLayout,
+        opts: &MmapOptions,
+        access: Access,
+    ) -> io::Result<Self> {
+        let available = layout
+            .size
+            .checked_sub(opts.offset)
+            .ok_or_else(|| invalid("Mapping begins past the end of the file."))?;
+        let len = opts.len.unwrap_or(available as usize);
+        if len as u64 > available {
+            return Err(invalid("Mapping extends past the end of the file."))
+        }
+        if available == 0 {
+            return Ok(Self::empty())
+        }
+        let (prot, flags) = match access {
+            Access::Read => (Protection::Read, SHARED),
+            Access::Execute => (Protection::Execute, SHARED),
+            Access::Shared => (Protection::Write, SHARED),
+            Access::Copy => (Protection::Write, PRIVATE),
+            Access::CopyRead => (Protection::Read, PRIVATE),
+        };
+        Self::open(fd, opts, len, available as usize, layout.page, prot, flags)
+    }
+
+    pub(super) fn anonymous(len: usize, opts: &MmapOptions) -> io::Result<Self> {
+        let mut flags = PRIVATE | ANONYMOUS;
+        if opts.stack {
+            flags |= STACK;
+        }
+        let mut page = page_size();
+        if let Some(bits) = opts.huge {
+            let bits = huge_bits(bits)?;
+            page = 1usize << bits;
+            flags |= HUGETLB | ((bits as u32) << HUGE_SHIFT) as i32;
+        }
+        Self::open(
+            -1,
+            opts,
+            len,
+            isize::MAX as usize,
+            page,
+            Protection::Write,
+            flags,
+        )
+    }
+
+    fn open(
+        fd: RawFd,
+        opts: &MmapOptions,
+        len: usize,
+        limit: usize,
+        page: usize,
+        prot: Protection,
+        mut flags: i32,
+    ) -> io::Result<Self> {
+        let skip = (opts.offset % page as u64) as usize;
+        let start = i64::try_from(opts.offset - skip as u64).map_err(|_| invalid(
+            "The mapping offset does not fit in off_t.",
+        ))?;
+        let extent = extent(skip, len, page)?;
+        if opts.populate {
+            flags |= POPULATE;
+        }
+        if opts.no_reserve {
+            flags |= NORESERVE;
+        }
+        // No fixed addresses. Creating this mapping cannot displace another.
+        let base = unsafe { mmap(ptr::null_mut(), extent, prot.bits(), flags, fd, start) };
+        if base as usize == usize::MAX {
+            return Err(last_error())
+        }
+        if base.is_null() {
+            unsafe { munmap(base, extent) };
+            return Err(io::Error::other("Cannot borrow a slice at address zero."))
+        }
+        Ok(Self {
+            base,
+            extent,
+            skip,
+            len,
+            limit,
+            page,
+            shared: flags & SHARED != 0,
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn ptr(&self) -> *mut u8 {
+        unsafe { self.base.add(self.skip) }
+    }
+
+    // Only typed handles may call these. They ensure readable, stable bytes
+    // and (for a mutable borrow) exclusive access to a writable mapping.
+    pub(super) unsafe fn bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.ptr(), self.len) }
+    }
+
+    pub(super) unsafe fn bytes_mut(&mut self) -> &mut [u8] {
+        unsafe { slice::from_raw_parts_mut(self.ptr(), self.len) }
+    }
+
+    pub(super) fn protect(self, protection: Protection) -> io::Result<Self> {
+        if self.extent != 0 {
+            check(unsafe { mprotect(self.base, self.extent, protection.bits()) })?;
+        }
+        Ok(self)
+    }
+
+    // Validate the sum before rounding down the start. A zero-length
+    // request must never affect a preceding partial page.
+    fn pages(&self, offset: usize, len: usize) -> io::Result<(*mut u8, usize)> {
+        if offset > self.len || len > self.len - offset {
+            return Err(invalid("The range must fit inside the mapping."))
+        }
+        if len == 0 {
+            return Ok((self.base, 0))
+        }
+        let start = self.skip + offset;
+        let prefix = start % self.page;
+        Ok((unsafe { self.base.add(start - prefix) }, prefix + len))
+    }
+
+    // The caller must exclude conflicting access for content-changing advice.
+    pub(super) unsafe fn advise(&self, advice: i32, offset: usize, len: usize) -> io::Result<()> {
+        let (base, span) = self.pages(offset, len)?;
+        if span == 0 {
+            return Ok(())
+        }
+        if advice == Advice::HwPoison as i32 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Hardware fault injection is disabled.",
+            ))
+        }
+        if advice == UncheckedAdvice::Remove as i32 && (span != len || len % self.page != 0) {
+            return Err(invalid("Remove requires a range of whole, aligned file pages."))
+        }
+        check(unsafe { madvise(base, span, advice) })
+    }
+
+    pub(super) fn flush(&self, offset: usize, len: usize, wait: bool) -> io::Result<()> {
+        let (base, span) = self.pages(offset, len)?;
+        if !self.shared || span == 0 {
+            return Ok(())
+        }
+        let flags = if wait { MS_SYNC } else { MS_ASYNC };
+        check(unsafe { msync(base, span, flags) })
+    }
+
+    pub(super) fn lock(&self) -> io::Result<()> {
+        if self.len == 0 {
+            return Ok(())
+        }
+        check(unsafe { mlock(self.base, self.extent) })
+    }
+
+    pub(super) fn unlock(&self) -> io::Result<()> {
+        if self.extent == 0 {
+            return Ok(())
+        }
+        check(unsafe { munlock(self.base, self.extent) })
+    }
+
+    pub(super) unsafe fn remap(&mut self, len: usize, options: RemapOptions) -> io::Result<()> {
+        if len == self.len {
+            return Ok(())
+        }
+        if len > self.limit {
+            return Err(invalid("The new window exceeds the original backing size."))
+        }
+        let new_extent = extent(self.skip, len, self.page)?;
+        if new_extent != self.extent {
+            let flags = if options.may_move { MREMAP_MAYMOVE } else { 0 };
+            let base = unsafe { mremap(self.base, self.extent, new_extent, flags) };
+            if base as usize == usize::MAX {
+                return Err(last_error())
+            }
+            // mremap consumed the original address. Never drop it separately.
+            self.base = base;
+            self.extent = new_extent;
+            if base.is_null() {
+                // The old allocation is gone. Drop the new allocation and
+                // leave an empty handle rather than exposing a null slice.
+                *self = Self::empty();
+                return Err(io::Error::other("Cannot borrow a slice at address zero."))
+            }
+        }
+        self.len = len;
+        Ok(())
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if self.extent != 0 {
+            unsafe { munmap(self.base, self.extent) };
+        }
+    }
+}

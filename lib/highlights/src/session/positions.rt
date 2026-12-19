@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+
+//! UTF-8 and UTF-16 coordinates for a single line or a batch of edits.
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use super::{EditError, Engine, HighlightSession, LineBytePos, Utf16Pos};
+
+impl HighlightSession {
+    /// Convert a line-relative UTF-8 byte position to UTF-16 units.
+    pub fn utf8_to_utf16(&self, pos: LineBytePos) -> Result<Utf16Pos, EditError> {
+        self.columns(pos.line)?.to_utf16(pos.byte)
+    }
+
+    /// Convert a UTF-16 position to a UTF-8 byte boundary.
+    pub fn utf16_to_utf8(&self, pos: Utf16Pos) -> Result<LineBytePos, EditError> {
+        self.columns(pos.line)?.to_utf8(pos.unit)
+    }
+
+    fn columns(&self, line: usize) -> Result<Columns<'_>, EditError> {
+        let line_count = self.line_count();
+        let units = match &self.engine {
+            Engine::Evicted => return Err(EditError::Evicted),
+            Engine::Faulted => return Err(EditError::Faulted),
+            _ if line >= line_count => return Err(EditError::LineOutOfBounds { line, line_count }),
+            Engine::Auto(doc) => doc.known_ascii_len(line),
+            Engine::Compact(doc) => doc.known_ascii_len(line),
+            Engine::Live { lexer, .. } => {
+                Some(
+                    lexer
+                        .live_line_len(line as i32)
+                        .map_err(|_| EditError::Faulted)? as u32 as usize,
+                )
+            }
+            Engine::Plain(_) => None,
+        };
+        let text = self.line_text(line).ok_or(EditError::Faulted)?;
+        let ascii = units.map_or_else(|| text.is_ascii(), |n| n == text.len());
+        Ok(Columns {
+            line,
+            text,
+            ascii,
+            samples: Vec::new(),
+        })
+    }
+}
+
+struct Columns<'a> {
+    line: usize,
+    text: &'a str,
+    ascii: bool,
+    samples: Vec<(usize, usize)>,
+}
+
+impl Columns<'_> {
+    // On a long non-ASCII line, converting each column independently would
+    // repeatedly count the entire prefix. Index only the affected lines for
+    // the lifetime of a batch. Each lookup scans at most 256 more bytes.
+    fn index(&mut self) {
+        if self.ascii || self.text.len() < 256 {
+            return;
+        }
+        let mut units = 0;
+        let mut next = 256;
+        for (byte, ch) in self.text.char_indices() {
+            if byte >= next {
+                self.samples.push((byte, units));
+                next += 256;
+            }
+            units += ch.len_utf16();
+        }
+    }
+
+    fn sample(&self, before: impl Fn(&(usize, usize)) -> bool) -> (usize, usize) {
+        let count = self.samples.partition_point(before);
+        if count == 0 {
+            (0, 0)
+        } else {
+            self.samples[count - 1]
+        }
+    }
+
+    fn to_utf16(&self, byte: usize) -> Result<Utf16Pos, EditError> {
+        let line = self.line;
+        if byte > self.text.len() {
+            return Err(EditError::ColumnOutOfBounds {
+                line,
+                column: byte,
+                line_len: self.text.len(),
+            });
+        }
+        if !self.text.is_char_boundary(byte) {
+            return Err(EditError::InvalidCharBoundary { offset: byte });
+        }
+        let unit = if self.ascii {
+            byte
+        } else {
+            let (start, prior) = self.sample(|&(b, _)| b <= byte);
+            prior
+                + self.text[start..byte]
+                    .chars()
+                    .map(char::len_utf16)
+                    .sum::<usize>()
+        };
+        Ok(Utf16Pos::new(line, unit))
+    }
+
+    fn to_utf8(&self, unit: usize) -> Result<LineBytePos, EditError> {
+        let line = self.line;
+        if self.ascii {
+            if unit > self.text.len() {
+                return Err(EditError::ColumnOutOfBounds {
+                    line,
+                    column: unit,
+                    line_len: self.text.len(),
+                });
+            }
+            return Ok(LineBytePos::new(line, unit));
+        }
+        let (mut byte, mut current) = self.sample(|&(_, u)| u <= unit);
+        for ch in self.text[byte..].chars() {
+            if current >= unit {
+                break;
+            }
+            current += ch.len_utf16();
+            byte += ch.len_utf8();
+        }
+        if current < unit {
+            return Err(EditError::ColumnOutOfBounds {
+                line,
+                column: unit,
+                line_len: current,
+            });
+        }
+        if current > unit {
+            return Err(EditError::SplitsSurrogatePair { line, unit });
+        }
+        Ok(LineBytePos::new(line, byte))
+    }
+}
+
+pub(super) struct Positions<'a> {
+    session: &'a HighlightSession,
+    lines: BTreeMap<usize, Columns<'a>>,
+    multiple: bool,
+}
+
+impl<'a> Positions<'a> {
+    pub(super) fn new(session: &'a HighlightSession, edits: usize) -> Self {
+        Self {
+            session,
+            lines: BTreeMap::new(),
+            multiple: edits > 1,
+        }
+    }
+
+    fn indexed(&mut self, line: usize) -> Result<&Columns<'a>, EditError> {
+        Ok(match self.lines.entry(line) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let mut columns = self.session.columns(line)?;
+                columns.index();
+                entry.insert(columns)
+            }
+        })
+    }
+
+    pub(super) fn utf16(&mut self, pos: LineBytePos) -> Result<Utf16Pos, EditError> {
+        if self.multiple {
+            self.indexed(pos.line)?.to_utf16(pos.byte)
+        } else {
+            self.session.utf8_to_utf16(pos)
+        }
+    }
+
+    pub(super) fn utf8(&mut self, pos: Utf16Pos) -> Result<LineBytePos, EditError> {
+        if self.multiple {
+            self.indexed(pos.line)?.to_utf8(pos.unit)
+        } else {
+            self.session.utf16_to_utf8(pos)
+        }
+    }
+
+    pub(super) fn text(&self, line: usize) -> Option<&'a str> {
+        match self.lines.get(&line) {
+            Some(columns) => Some(columns.text),
+            None => self.session.line_text(line),
+        }
+    }
+}

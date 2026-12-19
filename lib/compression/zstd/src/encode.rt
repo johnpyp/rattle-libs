@@ -1,0 +1,233 @@
+#![dialect(Rust)]
+
+//! A frame writer. Input chunk boundaries never change compression
+//! decisions unless the caller explicitly flushes a block.
+
+mod bits;
+mod distribution;
+mod matcher;
+mod literals;
+mod huffman;
+mod sequences;
+
+use crate::frame::standard_header;
+use crate::{Dictionary, Error, Result, BLOCK_SIZE};
+use matcher::Matcher;
+use rattle_xxhash::Xxh64;
+use std::io::{self, Write};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Level {
+    /// Raw blocks only.
+    Stored,
+    /// Single-candidate matching and predefined sequence codes.
+    Fast,
+    /// Bounded chains with adaptive Huffman and FSE coding.
+    #[default]
+    Balanced,
+    /// Longer searches and one-position lookahead.
+    Best,
+}
+
+#[derive(Clone, Debug)]
+pub struct EncodeOptions<'a> {
+    level: Level,
+    checksum: bool,
+    dictionary: Option<Dictionary<'a>>,
+}
+
+impl Default for EncodeOptions<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> EncodeOptions<'a> {
+    pub fn new() -> Self {
+        Self {
+            level: Level::default(),
+            checksum: true,
+            dictionary: None,
+        }
+    }
+
+    pub fn level(mut self, level: Level) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn checksum(mut self, enabled: bool) -> Self {
+        self.checksum = enabled;
+        self
+    }
+
+    pub fn dictionary(mut self, dict: Dictionary<'a>) -> Self {
+        self.dictionary = Some(dict);
+        self
+    }
+
+    pub fn compress(self, input: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Encoder::new(Vec::new(), self, Some(input.len()))?;
+        out.push(input)?;
+        out.finish()
+    }
+
+    pub fn encoder<W: Write>(self, out: W) -> Result<Encoder<W>> {
+        Encoder::new(out, self, None)
+    }
+}
+
+pub fn compress(input: &[u8]) -> Result<Vec<u8>> {
+    EncodeOptions::new().compress(input)
+}
+
+pub fn compress_with(input: &[u8], level: Level) -> Result<Vec<u8>> {
+    EncodeOptions::new().level(level).compress(input)
+}
+
+pub fn encoder<W: Write>(writer: W, level: Level) -> Result<Encoder<W>> {
+    EncodeOptions::new().level(level).encoder(writer)
+}
+
+/// Streaming writer. Call finish to emit the final block, checksum and
+/// flush the sink. Dropping an unfinished encoder never performs I/O.
+#[must_use]
+pub struct Encoder<W> {
+    sink: W,
+    level: Level,
+    checksum: Option<Xxh64>,
+    matcher: Matcher,
+    recent: [usize; 3],
+    pending: Vec<u8>,
+    scratch: Vec<u8>,
+    failed: bool,
+}
+
+impl<W: Write> Encoder<W> {
+    fn new(mut sink: W, options: EncodeOptions<'_>, size: Option<usize>) -> Result<Self> {
+        let dictionary = options.dictionary.unwrap_or_else(|| Dictionary::raw(&[]));
+        sink.write_all(&standard_header(size, dictionary.id(), options.checksum))?;
+        Ok(Self {
+            sink,
+            level: options.level,
+            checksum: options.checksum.then(Xxh64::new),
+            matcher: Matcher::new(options.level, dictionary.content()),
+            recent: dictionary.tables.repeats,
+            pending: Vec::new(),
+            scratch: Vec::new(),
+            failed: false,
+        })
+    }
+
+    fn emit(&mut self, last: bool) -> Result<()> {
+        self.failed = true;
+        let source = &self.pending;
+        if let Some(hash) = &mut self.checksum {
+            hash.update(source);
+        }
+        let n = source.len();
+        let mut kind = 0;
+        let mut payload = source.as_slice();
+        if self.level != Level::Stored && n > 1 && source.iter().all(|&v| v == source[0]) {
+            kind = 1;
+            payload = &source[..1];
+            self.matcher.store(source);
+        } else if self.level != Level::Stored && n >= 8 {
+            let mut recent = self.recent;
+            self.matcher.parse(source, &mut recent);
+            self.scratch.clear();
+            let adaptive = self.level != Level::Fast;
+            literals::write(&mut self.scratch, &self.matcher.literals, adaptive);
+            sequences::write(&mut self.scratch, &self.matcher.pairs, adaptive);
+            // Many short matches on a tiny alphabet may cost more than
+            // Huffman coding alone. Compare complete wire sizes.
+            if adaptive
+                && self.matcher.literals.len() < n - n / 32
+                && self.scratch.len() > n / 3
+                && let Some(mut pure) = huffman::encode(source)
+                && pure.len() + 1 < self.scratch.len()
+            {
+                pure.push(0);
+                self.scratch = pure;
+                recent = self.recent;
+            }
+            if self.scratch.len() < n {
+                kind = 2;
+                payload = &self.scratch;
+                self.recent = recent;
+            }
+        } else {
+            self.matcher.store(source);
+        }
+        let size = if kind == 2 { payload.len() } else { n };
+        let head = ((size as u32) << 3) | (kind << 1) | u32::from(last);
+        self.sink.write_all(&head.to_le_bytes()[..3])?;
+        self.sink.write_all(payload)?;
+        self.pending.clear();
+        self.failed = false;
+        Ok(())
+    }
+
+    pub fn push(&mut self, mut input: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err(Error::Failed)
+        }
+        while !input.is_empty() {
+            if self.pending.len() == BLOCK_SIZE {
+                self.emit(false)?;
+            }
+            let n = input.len().min(BLOCK_SIZE - self.pending.len());
+            self.pending.extend_from_slice(&input[..n]);
+            input = &input[n..];
+        }
+        Ok(())
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.sink
+    }
+
+    /// End the pending block and flush the sink, retaining match history.
+    pub fn sync_flush(&mut self) -> Result<()> {
+        if self.failed {
+            return Err(Error::Failed)
+        }
+        if !self.pending.is_empty() {
+            self.emit(false)?;
+        }
+        loop {
+            match self.sink.flush() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(e.into())
+                }
+                Ok(()) => return Ok(()),
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Result<W> {
+        if self.failed {
+            return Err(Error::Failed)
+        }
+        self.emit(true)?;
+        if let Some(hash) = self.checksum.take() {
+            self.sink
+                .write_all(&(hash.digest64() as u32).to_le_bytes())?;
+        }
+        self.sync_flush()?;
+        Ok(self.sink)
+    }
+}
+
+impl<W: Write> Write for Encoder<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.push(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(self.sync_flush()?)
+    }
+}

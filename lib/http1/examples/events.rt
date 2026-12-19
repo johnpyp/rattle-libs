@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+//! A publisher reports progress to a subscriber. Only the HTTP layer knows
+//! about SSE. The publisher uses a bounded queue and a standard task waker.
+
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, SyncSender, TryRecvError}};
+use std::task::Waker;
+use std::thread;
+use std::time::Duration;
+use rattle_http1::{
+    Admission, Connection, Error, Exchange, Headers, Limits, Response, Result, Server, StreamStep, sse,
+};
+
+type Subscription = (SyncSender<&'static str>, Waker);
+
+fn subscribe(exchange: &mut Exchange, listeners: &SyncSender<Subscription>) -> Result<()> {
+    let (publish, updates) = mpsc::sync_channel(8);
+    listeners
+        .try_send((publish, exchange.waker().into_waker()))
+        .map_err(|_| Error::Busy)?;
+    let mut headers = Headers::new();
+    headers.set("Content-Type", "text/event-stream");
+    exchange.stream(200, headers, move |stopping| {
+        if stopping {
+            return Ok(StreamStep::End);
+        }
+        match updates.try_recv() {
+            Ok(text) => {
+                let frame = sse::encode("progress", text, None).map_err(|_| Error::InvalidState)?;
+                Ok(StreamStep::Data(frame.into_bytes()))
+            }
+            Err(TryRecvError::Empty) => Ok(StreamStep::Wait(Duration::from_secs(60))),
+            Err(TryRecvError::Disconnected) => Ok(StreamStep::End),
+        }
+    })
+}
+
+fn progress() -> Result<Response> {
+    let limits = Limits {
+        read_timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let server = Server::bind("127.0.0.1:0", limits)?
+        .workers(1)
+        .stream_workers(1);
+    let address = server.local_addr()?.to_string();
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let (listeners, subscriptions) = mpsc::sync_channel(1);
+    let serving = thread::Builder::new().spawn(move || server.serve_dispatch(
+        || stop.load(Ordering::Acquire),
+        |error| Response::new(error.status()),
+        |head| if head.method == "GET" && head.path() == "/events" {
+            Admission::Read {
+                limit: 0,
+                context: (),
+            }
+        } else {
+            Admission::Reject(Response::new(404))
+        },
+        move |(), exchange, _| subscribe(exchange, &listeners),
+    ))?;
+    let client = thread::Builder::new().spawn(move || Connection::connect(&address, limits)?.get(
+        "/events",
+    ))?;
+
+    if let Ok((publish, wake)) = subscriptions.recv_timeout(limits.read_timeout) {
+        for stage in ["reading", "ready"] {
+            if publish.try_send(stage).is_err() {
+                break;
+            }
+            wake.wake_by_ref();
+        }
+        drop(publish);
+        wake.wake();
+    }
+    let response = client.join();
+    done.store(true, Ordering::Release);
+    serving.join().map_err(|_| Error::InvalidState)??;
+    response.map_err(|_| Error::InvalidState)?
+}
+
+fn main() -> Result<()> {
+    let reply = progress()?;
+    print!("{}", String::from_utf8_lossy(&reply.body));
+    Ok(())
+}
+
+#[test]
+fn publishes_events_then_finishes() -> Result<()> {
+    let reply = progress()?;
+    assert_eq!(reply.status, 200);
+    assert!(reply.media("text/event-stream"));
+    assert_eq!(reply.body, b"event: progress\ndata: reading\n\nevent: progress\ndata: ready\n\n");
+    Ok(())
+}

@@ -1,0 +1,401 @@
+#![dialect(Rust)]
+
+//! Flatten at device resolution, then scan the edges with eight subpixel
+//! rows and integrate horizontal spans. Every covered pixel blends once.
+
+use super::{Canvas, tiles::Rasterizer};
+use super::buffer::{Bounds, Mask, byte, center, fade};
+use super::shape::Shader;
+use crate::{Brush, Cap, Error, FillRule, Join, Path, Point, Rect, Stroke, Transform, Verb};
+
+const LIMIT: usize = 262144;
+const SAMPLES: usize = 8;
+
+fn sub(a: Point, b: Point) -> Point {
+    Point::new(a.x - b.x, a.y - b.y)
+}
+
+fn add(a: Point, b: Point) -> Point {
+    Point::new(a.x + b.x, a.y + b.y)
+}
+
+fn times(a: Point, k: f32) -> Point {
+    Point::new(a.x * k, a.y * k)
+}
+
+fn middle(a: Point, b: Point) -> Point {
+    times(add(a, b), 0.5)
+}
+
+fn dot(a: Point, b: Point) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+fn cross(a: Point, b: Point) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+fn finite(p: Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+fn flatten(
+    out: &mut Vec<Point>,
+    a: Point,
+    b: Point,
+    c: Point,
+    d: Point,
+    tol: f32,
+    depth: u32,
+) -> Result<(), Error> {
+    if out.len() >= LIMIT {
+        return Err(Error::Limit)
+    }
+    if !finite(b) || !finite(c) || !finite(d) {
+        return Err(Error::InvalidGeometry)
+    }
+    let e1 = sub(add(a, c), times(b, 2.));
+    let e2 = sub(add(b, d), times(c, 2.));
+    if depth >= 16 || dot(e1, e1).max(dot(e2, e2)) <= tol {
+        out.push(d);
+    } else {
+        let ab = middle(a, b);
+        let bc = middle(b, c);
+        let cd = middle(c, d);
+        let l = middle(ab, bc);
+        let r = middle(bc, cd);
+        let m = middle(l, r);
+        flatten(out, a, ab, l, m, tol, depth + 1)?;
+        flatten(out, m, r, cd, d, tol, depth + 1)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Edges {
+    lines:Vec<(Point,Point)>,
+    min:Option<Point>,
+    max:Point,
+}
+
+impl Edges {
+    fn vertex(&mut self, p: Point) -> Result<(), Error> {
+        if !finite(p) {
+            return Err(Error::InvalidGeometry)
+        }
+        if let Some(lo) = &mut self.min {
+            lo.x = lo.x.min(p.x);
+            lo.y = lo.y.min(p.y);
+            self.max.x = self.max.x.max(p.x);
+            self.max.y = self.max.y.max(p.y);
+        } else {
+            self.min = Some(p);
+            self.max = p
+        }
+        Ok(())
+    }
+
+    fn polygon(&mut self, points: &[Point], tr: Transform, union: bool) -> Result<(), Error> {
+        if points.len() < 3 {
+            return Ok(())
+        }
+        if points.len() > LIMIT - self.lines.len() {
+            return Err(Error::Limit)
+        }
+        let mut prev = tr.apply(*points.last().unwrap());
+        let start = self.lines.len();
+        let mut winding = 0.;
+        for &local in points {
+            let next = tr.apply(local);
+            self.vertex(next)?;
+            winding += cross(prev, next);
+            if prev.y != next.y {
+                self.lines.push((prev, next))
+            }
+            prev = next;
+        }
+        if union && winding < 0. {
+            for edge in &mut self.lines[start..] {
+                *edge = (edge.1, edge.0)
+            }
+        }
+        Ok(())
+    }
+
+    fn disk(&mut self, p: Point, r: f32, tr: Transform) -> Result<(), Error> {
+        let count = ((r * tr.scale_factor()).sqrt() * 7.)
+            .ceil()
+            .clamp(12., 256.) as usize;
+        let mut vertices = Vec::with_capacity(count);
+        for i in 0..count {
+            let (s, c) = (std::f32::consts::TAU * i as f32 / count as f32).sin_cos();
+            vertices.push(Point::new(p.x + c * r, p.y + s * r));
+        }
+        self.polygon(&vertices, tr, true)
+    }
+
+    fn stroke(
+        &mut self,
+        points: &mut Vec<Point>,
+        closed: bool,
+        style: Stroke,
+        tr: Transform,
+    ) -> Result<(), Error> {
+        let r = style.width * 0.5;
+        if r <= 0. || points.len() < 2 {
+            return Ok(())
+        }
+        points.dedup();
+        if closed && points.len() > 1 && points.first() == points.last() {
+            points.pop();
+        }
+        let n = points.len();
+        if n < 2 {
+            if style.cap == Cap::Round {
+                self.disk(points[0], r, tr)?
+            }
+            return Ok(())
+        }
+        let count = if closed { n } else { n - 1 };
+        let mut normals = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut a = points[i];
+            let mut b = points[(i + 1) % n];
+            let delta = sub(b, a);
+            let tangent = times(delta, r / dot(delta, delta).sqrt());
+            let norm = Point::new(-tangent.y, tangent.x);
+            normals.push(norm);
+            if !closed && style.cap == Cap::Square {
+                if i == 0 {
+                    a = sub(a, tangent)
+                }
+                if i + 1 == count {
+                    b = add(b, tangent)
+                }
+            }
+            self.polygon(
+                &[add(a, norm), add(b, norm), sub(b, norm), sub(a, norm)],
+                tr,
+                true,
+            )?;
+        }
+        for i in 0..n {
+            let p = points[i];
+            if !closed && (i == 0 || i + 1 == n) {
+                if style.cap == Cap::Round {
+                    self.disk(p, r, tr)?
+                }
+                continue
+            }
+            if style.join == Join::Round {
+                self.disk(p, r, tr)?;
+                continue
+            }
+            let u = normals[(i + n - 1) % n];
+            let v = normals[i];
+            let sign = if cross(u, v) > 0. { -1. } else { 1. };
+            let a = add(p, times(u, sign));
+            let b = add(p, times(v, sign));
+            let d = r * r + dot(u, v);
+            if style.join == Join::Miter && d > 0. {
+                let m = times(add(u, v), sign * r * r / d);
+                if dot(m, m) <= (style.miter_limit * r).powi(2) {
+                    self.polygon(&[p, a, add(p, m), b], tr, true)?;
+                    continue
+                }
+            }
+            self.polygon(&[p, a, b], tr, true)?;
+        }
+        Ok(())
+    }
+
+    fn prepare(path: &Path, tr: Transform, style: Option<Stroke>) -> Result<Self, Error> {
+        if path.verbs.len() > LIMIT {
+            return Err(Error::Limit)
+        }
+        let mut edges = Self::default();
+        let mut points = Vec::new();
+        let mut p = Point::ZERO;
+        let tol = (0.20 / tr.scale_factor()).powi(2);
+        let finish = |edges: &mut Self, points: &mut Vec<Point>, close: bool| {
+            if let Some(stroke) = style {
+                edges.stroke(points, close, stroke, tr)?;
+            } else {
+                edges.polygon(points, tr, false)?;
+            }
+            points.clear();
+            Ok::<(), Error>(())
+        };
+        for &verb in &path.verbs {
+            if points.is_empty() {
+                points.push(p)
+            }
+            match verb {
+                Verb::Move(to) => {
+                    finish(&mut edges, &mut points, false)?;
+                    points.push(to);
+                    p = to;
+                }
+                Verb::Line(to) => {
+                    points.push(to);
+                    p = to;
+                }
+                Verb::Quad(c, to) => {
+                    let a = add(p, times(sub(c, p), 2. / 3.));
+                    let b = add(to, times(sub(c, to), 2. / 3.));
+                    flatten(&mut points, p, a, b, to, tol, 0)?;
+                    p = to;
+                }
+                Verb::Cubic(a, b, to) => {
+                    flatten(&mut points, p, a, b, to, tol, 0)?;
+                    p = to;
+                }
+                Verb::Close => {
+                    p = points[0];
+                    finish(&mut edges, &mut points, true)?;
+                }
+            }
+            if !finite(p) {
+                return Err(Error::InvalidGeometry)
+            }
+        }
+        finish(&mut edges, &mut points, false)?;
+        Ok(edges)
+    }
+
+    fn bounds(&self) -> Bounds {
+        let Some(min) = self.min else {
+            return Bounds::default()
+        };
+        Bounds::from(Rect::new(min.x, min.y, self.max.x - min.x, self.max.y - min.y))
+    }
+
+    fn mask(self, limit: Bounds, rule: FillRule) -> Result<Mask, Error> {
+        let bounds = self.bounds().intersect(limit);
+        if bounds.empty() {
+            return Ok(Mask::solid(bounds))
+        }
+        let mut mask = Mask {
+            bounds,
+            alpha: vec![0;bounds.len()],
+        };
+        let mut lines = self.lines;
+        lines.sort_by(|a, b| a.0.y.min(a.1.y).total_cmp(&b.0.y.min(b.1.y)));
+        let mut cursor = 0;
+        let mut active = Vec::<(Point, Point)>::new();
+        let mut crossings = Vec::<(f32, i32)>::new();
+        let mut row = vec![0.;bounds.width()];
+        let mut work = 0usize;
+        for y in bounds.y0..bounds.y1 {
+            row.fill(0.);
+            for sample in 0..SAMPLES {
+                let scan = y as f32 + (sample as f32 + 0.5) / SAMPLES as f32;
+                while let Some(&(a, b)) = lines.get(cursor) {
+                    if a.y.min(b.y) > scan {
+                        break
+                    }
+                    active.push((a, b));
+                    cursor += 1;
+                }
+                active.retain(|(a, b)| a.y.max(b.y) > scan);
+                work += active.len();
+                if work > 32 * 1024 * 1024 {
+                    return Err(Error::Limit)
+                }
+                crossings.clear();
+                for &(a, b) in &active {
+                    let x = a.x + (scan - a.y) / (b.y - a.y) * (b.x - a.x);
+                    crossings.push((x, if a.y < b.y { 1 } else { -1 }));
+                }
+                crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut winding = 0i32;
+                let mut prior = 0f32;
+                for &(x, delta) in &crossings {
+                    let inside = match rule {
+                        FillRule::NonZero => winding != 0,
+                        FillRule::EvenOdd => winding & 1 != 0
+                    };
+                    if inside && x > prior {
+                        let l = prior.max(bounds.x0 as f32);
+                        let r = x.min(bounds.x1 as f32);
+                        for px in l.floor() as i32..r.ceil() as i32 {
+                            row[(px - bounds.x0) as usize] += (r.min(px as f32 + 1.)
+                                - l.max(px as f32)).max(0.);
+                        }
+                    }
+                    winding += delta;
+                    prior = x;
+                }
+            }
+            let out = bounds.index(bounds.x0, y);
+            for (i, &sum) in row.iter().enumerate() {
+                mask.alpha[out + i] = byte(sum / SAMPLES as f32);
+            }
+        }
+        Ok(mask)
+    }
+}
+
+/// Use the same flattened edges and miter geometry as the coverage renderer.
+/// Decline partial work when full rasterization could exceed its scan limit.
+pub(super) fn footprint(
+    path: &Path,
+    transform: Transform,
+    stroke: Option<Stroke>,
+    frame: Bounds,
+) -> Option<Bounds> {
+    let edges = Edges::prepare(path, transform, stroke).ok()?;
+    let bounds = edges.bounds().intersect(frame);
+    let work = edges
+        .lines
+        .len()
+        .saturating_mul(bounds.height())
+        .saturating_mul(SAMPLES);
+    (work <= 32 * 1024 * 1024).then_some(bounds)
+}
+
+impl Canvas {
+    pub fn path_mask(&self, path: &Path, rule: FillRule) -> Result<Mask, Error> {
+        Edges::prepare(path, self.transform, None)?.mask(self.clip.bounds, rule)
+    }
+
+    pub fn path(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        brush: &Brush,
+        stroke: Option<Stroke>,
+    ) -> Result<(), Error> {
+        let Some((mask, rect)) = self.rasterizer().coverage(path, rule, stroke)? else {
+            return Ok(())
+        };
+        let shader = Shader::new(brush, rect);
+        let inv = self.inverse;
+        self.surface.paint(
+            mask.bounds,
+            &self.clip,
+            |x, y| fade(shader.at(inv.apply(center(x, y))), mask.at(x, y)),
+        );
+        Ok(())
+    }
+}
+
+impl Rasterizer {
+    pub(super) fn coverage(
+        &self,
+        path: &Path,
+        rule: FillRule,
+        stroke: Option<Stroke>,
+    ) -> Result<Option<(Mask, Rect)>, Error> {
+        let edges = Edges::prepare(path, self.transform, stroke)?;
+        let Some(lo) = edges.min else { return Ok(None) };
+        let rect = self.inverse.bounds(Rect::new(
+            lo.x,
+            lo.y,
+            edges.max.x - lo.x,
+            edges.max.y - lo.y,
+        ));
+        let mask = edges.mask(self.limit, rule)?;
+        Ok(Some((mask, rect)))
+    }
+}

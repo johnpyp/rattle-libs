@@ -1,0 +1,202 @@
+#![dialect(Rust)]
+
+//! Basic values have fixed ABI widths. D-Bus booleans use an int32 and
+//! strings, unlike numbers, pass a pointer to their bytes when appended.
+
+use super::{abi, check, cstring};
+use std::ffi::{CStr, c_char, c_void};
+use std::io::{Error, ErrorKind, Result};
+use std::ptr;
+
+pub(crate) struct Message(pub(super) *mut abi::Message);
+
+impl Drop for Message {
+    fn drop(&mut self) {
+        unsafe {
+            abi::sd_bus_message_unref(self.0);
+        }
+    }
+}
+
+fn present(code: i32) -> Result<()> {
+    if check(code)? == 0 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+// Every invocation pairs one protocol type code with its C storage
+// type. sd-bus copies scalar bytes synchronously in both directions.
+macro_rules! number {
+    ($write:ident, $ty:ty, $kind:expr $(, $read:ident)?) => {
+        pub fn $write(&mut self, value: $ty) -> Result<()> {
+            let ptr = &value as *const $ty;
+            check(unsafe {
+                abi::sd_bus_message_append_basic(self.0, $kind as c_char, ptr.cast::<c_void>())
+            })?;
+            Ok(())
+        }
+
+        $(pub fn $read(&mut self) -> Result<$ty> {
+            let mut value = <$ty>::default();
+            let ptr = &mut value as *mut $ty;
+            present(unsafe {
+                abi::sd_bus_message_read_basic(self.0, $kind as c_char, ptr.cast::<c_void>())
+            })?;
+            Ok(value)
+        })?
+    };
+}
+
+impl Message {
+    pub(super) fn make(f: impl FnOnce(*mut *mut abi::Message) -> i32) -> Result<Self> {
+        let mut raw = ptr::null_mut();
+        check(f(&mut raw))?;
+        if raw.is_null() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn reply(&self) -> Result<Self> {
+        Self::make(|out| unsafe { abi::sd_bus_message_new_method_return(self.0, out) })
+    }
+
+    pub fn error(&self, name: &str, reason: &str) -> Result<Self> {
+        let name = cstring(name)?;
+        let reason = cstring(reason)?;
+        let error = abi::Error {
+            name: name.as_ptr(),
+            message: reason.as_ptr(),
+            need_free: 0,
+        };
+        Self::make(|out| unsafe { abi::sd_bus_message_new_method_error(self.0, out, &error) })
+    }
+
+    pub fn no_reply(&mut self) -> Result<()> {
+        check(unsafe { abi::sd_bus_message_set_expect_reply(self.0, 0) })?;
+        Ok(())
+    }
+
+    pub fn kind(&self) -> Result<u8> {
+        let mut kind = 0;
+        check(unsafe { abi::sd_bus_message_get_type(self.0, &mut kind) })?;
+        Ok(kind)
+    }
+
+    // sd-bus owns header and basic string buffers for the message lifetime.
+    fn borrowed(&self, ptr: *const c_char) -> &str {
+        if ptr.is_null() {
+            return "";
+        }
+        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+    }
+
+    pub fn path(&self) -> &str {
+        self.borrowed(unsafe { abi::sd_bus_message_get_path(self.0) })
+    }
+
+    pub fn sender(&self) -> &str {
+        self.borrowed(unsafe { abi::sd_bus_message_get_sender(self.0) })
+    }
+
+    pub fn interface(&self) -> &str {
+        self.borrowed(unsafe { abi::sd_bus_message_get_interface(self.0) })
+    }
+
+    pub fn member(&self) -> &str {
+        self.borrowed(unsafe { abi::sd_bus_message_get_member(self.0) })
+    }
+
+    pub fn signature(&self) -> &str {
+        self.borrowed(unsafe { abi::sd_bus_message_get_signature(self.0, 1) })
+    }
+
+    number!(int, i32, b'i', read_int);
+    number!(short, i16, b'n');
+    number!(uint, u32, b'u', read_uint);
+    number!(double, f64, b'd', read_double);
+    number!(flag, i32, b'b', read_flag);
+
+    pub fn boolean(&mut self, value: bool) -> Result<()> {
+        self.flag(i32::from(value))
+    }
+
+    fn string_value(&mut self, kind: u8, text: &str) -> Result<()> {
+        let text = cstring(text)?;
+        check(unsafe {
+            abi::sd_bus_message_append_basic(self.0, kind as c_char, text.as_ptr().cast::<c_void>())
+        })?;
+        Ok(())
+    }
+
+    pub fn string(&mut self, text: &str) -> Result<()> {
+        self.string_value(b's', text)
+    }
+
+    pub fn path_value(&mut self, path: &str) -> Result<()> {
+        self.string_value(b'o', path)
+    }
+
+    fn read_value(&mut self, kind: u8) -> Result<&str> {
+        let mut ptr: *const c_char = ptr::null();
+        let out = &mut ptr as *mut *const c_char;
+        present(unsafe {
+            abi::sd_bus_message_read_basic(self.0, kind as c_char, out.cast::<c_void>())
+        })?;
+        Ok(self.borrowed(ptr))
+    }
+
+    pub fn read_bounded(&mut self, max_bytes: usize) -> Result<Option<String>> {
+        let text = self.read_value(b's')?;
+        Ok((text.len() <= max_bytes).then(|| text.to_owned()))
+    }
+
+    pub fn read_string(&mut self) -> Result<String> {
+        // Remaining strings are interface names, property names and
+        // the desktop bus address. Reject oversized inputs before copying.
+        self.read_bounded(4096)?
+            .ok_or_else(|| ErrorKind::InvalidData.into())
+    }
+
+    pub fn read_path(&mut self) -> Result<String> {
+        Ok(self.read_value(b'o')?.to_owned())
+    }
+
+    pub fn group(
+        &mut self,
+        kind: u8,
+        signature: &str,
+        write: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let signature = cstring(signature)?;
+        check(unsafe {
+            abi::sd_bus_message_open_container(self.0, kind as c_char, signature.as_ptr())
+        })?;
+        write(self)?;
+        check(unsafe { abi::sd_bus_message_close_container(self.0) })?;
+        Ok(())
+    }
+
+    pub fn read_group<T>(
+        &mut self,
+        kind: u8,
+        signature: &str,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let signature = cstring(signature)?;
+        present(unsafe {
+            abi::sd_bus_message_enter_container(self.0, kind as c_char, signature.as_ptr())
+        })?;
+        let value = read(self)?;
+        check(unsafe { abi::sd_bus_message_exit_container(self.0) })?;
+        Ok(value)
+    }
+
+    pub fn reference(&mut self, name: &str, path: &str) -> Result<()> {
+        self.group(b'r', "so", |message| {
+            message.string(name)?;
+            message.path_value(path)
+        })
+    }
+}

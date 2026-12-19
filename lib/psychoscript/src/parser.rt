@@ -1,0 +1,367 @@
+#![dialect(Rust)]
+
+//! JavaScript program bodies with an optional erasable TypeScript grammar.
+//! Read tokens on demand: a slash starts a regular expression only where a
+//! primary expression can start, and a closing brace can resume a template.
+
+mod ast;
+mod expression;
+mod function;
+mod lexer;
+mod object;
+mod statement;
+mod typescript;
+
+pub(crate) use ast::*;
+use crate::compiler::{CompileOptions, Goal};
+use crate::{Diagnostic, DiagnosticKind, Limits};
+use lexer::{Kind, Token};
+use std::collections::BTreeSet;
+
+type Parse<T> = Result<T, Diagnostic>;
+
+pub(crate) fn parse(
+    source: &str,
+    options: &CompileOptions,
+    limits: &Limits,
+    goal: Goal,
+) -> Parse<Tree> {
+    if source.len() > limits.max_source_bytes {
+        return Err(Diagnostic::parse(source, 0, "Program exceeds the source byte limit."))
+    }
+    if goal == Goal::Cell && source.trim().is_empty() {
+        return Err(Diagnostic::parse(source, 0, "Code cannot be empty."))
+    }
+    let inherited = match goal {
+        Goal::Eval(context) => context,
+        _ => Default::default(),
+    };
+    let parser = Parser {
+        goal,
+        source,
+        current: lexer::token(source, 0)?,
+        end: 0,
+        tree: Tree::default(),
+        typescript: goal == Goal::Cell && options.typescript,
+        failed_types: BTreeSet::new(),
+        context: Context {
+            top: true,
+            is_async: goal == Goal::Cell && !options.module,
+            strict: inherited.strict,
+            method: inherited.method,
+            super_call: inherited.super_call,
+            ..Context::default()
+        },
+        depth: 0,
+        conditional: 0,
+        private: Vec::new(),
+        limits,
+    };
+    parser.program().map_err(|error| {
+        let offset = error.offset;
+        if error.line == 0 {
+            error.at(source, offset)
+        } else {
+            error
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Postfix {
+    Value,
+    Constructor,
+    Heritage,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Context {
+    top: bool,
+    is_async: bool,
+    generator: bool,
+    strict: bool,
+    method: bool,
+    super_call: bool,
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    goal: Goal,
+    current: Token,
+    end: usize,
+    tree: Tree,
+    typescript: bool,
+    failed_types: BTreeSet<usize>,
+    context: Context,
+    depth: usize,
+    conditional: usize,
+    private: Vec<object::PrivateNames>,
+    limits: &'a Limits,
+}
+
+/// Type-only lookahead never creates runtime syntax nodes.
+struct Mark {
+    current: Token,
+    end: usize,
+    depth: usize,
+}
+
+pub(crate) fn syntax(source: &str, offset: usize, reason: impl AsRef<str>) -> Diagnostic {
+    syntax_error(offset, reason).at(source, offset)
+}
+
+// TypeScript lookahead can interpret every comparison as a potential
+// type argument. Keep its tentative errors local to the token. Walking
+// the source prefix for each failure would make a long chain quadratic.
+fn syntax_error(offset: usize, reason: impl AsRef<str>) -> Diagnostic {
+    let reason = reason.as_ref();
+    let dot = if reason.ends_with('.') { "" } else { "." };
+    let mut error = Diagnostic::new(
+        DiagnosticKind::ParseError,
+        format!("SyntaxError: {reason}{dot} Code must be plain JavaScript written as a program body."),
+    );
+    error.offset = offset;
+    error
+}
+
+fn keyword(word: &str) -> bool {
+    matches!(word,
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger"
+        | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends"
+        | "false" | "finally" | "for" | "function" | "if" | "import" | "in"
+        | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this"
+        | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with")
+}
+
+impl<'a> Parser<'a> {
+    fn program(mut self) -> Parse<Tree> {
+        self.tree.body = self.list(true, true)?;
+        self.tree.strict = self.context.strict;
+        if !self.eof() {
+            return Err(self.unexpected());
+        }
+        // Never admit a second declaration or executable statement spliced
+        // into the source synthesized for a Function constructor.
+        if matches!(self.goal, Goal::Function(_)) {
+            let [id] = self.tree.body.as_slice() else {
+                return Err(self.error("Invalid dynamic function body"))
+            };
+            let node = self.tree.stmt(*id);
+            if node.start != 0 || node.end != self.source.len()
+                || !matches!(&node.kind, Statement::Function(name, _) if name == "anonymous")
+            {
+                return Err(self.error("Invalid dynamic function body"))
+            }
+        }
+        Ok(self.tree)
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            current: self.current.clone(),
+            end: self.end,
+            depth: self.depth,
+        }
+    }
+
+    fn reset(&mut self, mark: Mark) {
+        self.current = mark.current;
+        self.end = mark.end;
+        self.depth = mark.depth;
+    }
+
+    fn enter(&mut self) -> Parse<()> {
+        if self.depth >= self.limits.max_compile_depth {
+            return Err(self.goal.limit(self.source, self.start(), "Program is nested too deeply"))
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn start(&self) -> usize {
+        self.current.start
+    }
+
+    fn raw(&self) -> &'a str {
+        &self.source[self.current.start..self.current.end]
+    }
+
+    fn at(&self, text: &str) -> bool {
+        self.raw() == text
+    }
+
+    fn eof(&self) -> bool {
+        matches!(self.current.kind, Kind::Eof)
+    }
+
+    fn word(&self) -> bool {
+        matches!(self.current.kind, Kind::Word(_))
+    }
+
+    fn newline(&self) -> bool {
+        self.current.newline
+    }
+
+    fn look(&self) -> Parse<Token> {
+        lexer::token(self.source, self.current.end)
+    }
+
+    fn next_is(&self, text: &str) -> Parse<bool> {
+        let next = self.look()?;
+        Ok(&self.source[next.start..next.end] == text)
+    }
+
+    fn jump(&mut self, end: usize) -> Parse<()> {
+        self.current = lexer::token(self.source, end)?;
+        self.end = end;
+        Ok(())
+    }
+
+    fn bump(&mut self) -> Parse<Token> {
+        if self.context.strict && self.current.legacy {
+            return Err(self.error("Octal literals and escapes are not allowed in strict mode"))
+        }
+        let next = self.look()?;
+        self.end = self.current.end;
+        Ok(std::mem::replace(&mut self.current, next))
+    }
+
+    fn eat(&mut self, text: &str) -> Parse<bool> {
+        if self.at(text) {
+            self.bump()?;
+            return Ok(true)
+        }
+        Ok(false)
+    }
+
+    fn expect(&mut self, text: &str) -> Parse<()> {
+        if self.eat(text)? {
+            Ok(())
+        } else {
+            Err(self.unexpected())
+        }
+    }
+
+    fn terminator(&self) -> bool {
+        self.newline() || self.eof() || self.at(";") || self.at("}")
+    }
+
+    fn semicolon(&mut self) -> Parse<()> {
+        if self.eat(";")? || self.terminator() {
+            Ok(())
+        } else {
+            Err(self.unexpected())
+        }
+    }
+
+    fn name(&mut self) -> Parse<String> {
+        if !self.word() {
+            return Err(self.unexpected())
+        }
+        let Kind::Word(name) = self.bump()?.kind else {
+            unreachable!()
+        };
+        Ok(name)
+    }
+
+    fn identifier(&mut self) -> Parse<String> {
+        let at = self.start();
+        let word = self.name()?;
+        if keyword(&word)
+            || (self.context.strict
+                && matches!(word.as_str(),
+                "implements" | "interface" | "package" | "private" | "protected"
+                | "public" | "static" | "yield" | "let"))
+            || self.context.generator && word == "yield"
+            || !self.context.top && self.context.is_async && word == "await"
+        {
+            return Err(syntax(self.source, at, format!("The keyword '{word}' is reserved")))
+        }
+        Ok(word)
+    }
+
+    fn string(&mut self) -> Parse<String> {
+        if !matches!(self.current.kind, Kind::String(_)) {
+            return Err(self.unexpected())
+        }
+        let Kind::String(text) = self.bump()?.kind else {
+            unreachable!()
+        };
+        Ok(text)
+    }
+
+    fn error(&self, reason: impl AsRef<str>) -> Diagnostic {
+        syntax_error(self.start(), reason)
+    }
+
+    fn unexpected(&self) -> Diagnostic {
+        let reason = match &self.current.kind {
+            Kind::Eof => "Unexpected end of input".into(),
+            Kind::String(_) => "Unexpected string".into(),
+            Kind::Number(_) | Kind::BigInt(_) => "Unexpected number".into(),
+            Kind::Word(name) if !keyword(name) => format!("Unexpected identifier '{name}'"),
+            _ if self.at("`") => "Unexpected template string".into(),
+            _ if self.at("@") => return self.decorator(),
+            _ if self.at("#") => return self.private_member(),
+            _ => format!("Unexpected token '{}'", self.raw()),
+        };
+        self.error(reason)
+    }
+
+    fn unsupported(&self, at: usize, what: &str) -> Diagnostic {
+        Diagnostic::unsupported(
+            self.source,
+            at,
+            format!(
+            "{what} is not supported. This is a restricted JavaScript-like language: use plain functions and data objects instead."
+        ),
+        )
+    }
+
+    fn decorator(&self) -> Diagnostic {
+        if self.typescript {
+            Diagnostic::unsupported(
+                self.source,
+                self.start(),
+                "SyntaxError: Decorators are not supported.",
+            )
+        } else {
+            Diagnostic::parse(
+                self.source,
+                self.start(),
+                "SyntaxError: Decorators are not supported.",
+            )
+        }
+    }
+
+    fn private_member(&self) -> Diagnostic {
+        Diagnostic::parse(
+            self.source,
+            self.start(),
+            "SyntaxError: Private class members (#name) are not supported. Use a regular property instead.",
+        )
+    }
+
+    fn expression_node(&mut self, start: usize, kind: Expression) -> Expr {
+        let id = Expr(self.tree.expressions.len());
+        self.tree.expressions.push(Node {
+            start,
+            end: self.end,
+            kind,
+        });
+        id
+    }
+
+    fn statement_node(&mut self, start: usize, kind: Statement) -> Stmt {
+        let id = Stmt(self.tree.statements.len());
+        self.tree.statements.push(Node {
+            start,
+            end: self.end,
+            kind,
+        });
+        id
+    }
+}
+
+#[cfg(test)]
+mod tests;

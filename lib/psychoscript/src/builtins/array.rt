@@ -1,0 +1,456 @@
+#![dialect(Rust)]
+
+//! Array operations use property access for holes, lengths and write checks.
+//! A walk reads the original length once and each element at the time of use.
+
+use super::{
+    arg, consume, incompatible, index_value, iterators, length, methods, position, relative, sort,
+    statics, unknown,
+};
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::{MAX_MATERIALIZED, Vm};
+
+mod each;
+mod join;
+
+pub(crate) use join::Join;
+pub(crate) use each::Each;
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    vm.register("Array", 1)?;
+    statics(vm, "Array", &[("isArray", 1), ("of", 0), ("from", 1)])?;
+    methods(
+        vm,
+        "Array",
+        &[
+            ("join", 1),
+            ("toString", 0),
+            ("includes", 1),
+            ("indexOf", 1),
+            ("lastIndexOf", 1),
+            ("at", 1),
+            ("slice", 2),
+            ("concat", 1),
+            ("flat", 0),
+            ("reverse", 0),
+            ("sort", 1),
+            ("toSorted", 1),
+            ("toReversed", 0),
+            ("with", 2),
+            ("push", 1),
+            ("unshift", 1),
+            ("pop", 0),
+            ("shift", 0),
+            ("splice", 2),
+            ("toSpliced", 2),
+            ("fill", 1),
+            ("copyWithin", 2),
+            ("keys", 0),
+            ("values", 0),
+            ("entries", 0),
+            ("map", 1),
+            ("filter", 1),
+            ("forEach", 1),
+            ("some", 1),
+            ("every", 1),
+            ("find", 1),
+            ("findIndex", 1),
+            ("findLast", 1),
+            ("findLastIndex", 1),
+            ("reduce", 1),
+            ("reduceRight", 1),
+            ("flatMap", 1),
+            ("toLocaleString", 0),
+        ],
+    )?;
+    vm.alias("Array", "@@iterator", "values")
+}
+
+pub(super) fn call(vm: &mut Vm, name: &str, this: Value, args: Vec<Value>) -> Result<Value> {
+    let first = arg(&args, 0);
+    let second = arg(&args, 1);
+    match name {
+        "Array" => {
+            if let [Value::Number(n)] = args.as_slice() {
+                if !n.is_finite() || *n < 0.0 || n.fract() != 0.0 || *n > u32::MAX as f64 {
+                    return Err(Fault::range("Invalid array length"));
+                }
+                return sparse(vm, *n as usize);
+            }
+            return vm.array(args);
+        }
+        "Array.of" => return vm.array(args),
+        "Array.isArray" => return Ok(Value::Bool(vm.is_array(first))),
+        "Array.from" => return consume::array(vm, &args),
+        "Array.prototype.toString" => return super::object::Method::Join(this).start(vm),
+        "Array.prototype.values" if vm.class_name(&this) == "Arguments" => {
+            return iterators::arguments(vm, this);
+        }
+        _ => {}
+    }
+
+    if !vm.is_array(&this) {
+        return Err(incompatible(vm, name, &this));
+    }
+    let op = name.trim_start_matches("Array.prototype.");
+    let len = vm.array_size(&this).ok_or_else(|| incompatible(vm, name, &this))?;
+    if len > MAX_MATERIALIZED {
+        match op {
+            "sort" | "toSorted" => return Err(Fault::range("Out of memory")),
+            "map" => return Err(Fault::range("Invalid array length.")),
+            "at" | "slice" | "includes" | "indexOf" | "lastIndexOf" | "push" | "pop"
+            | "find" | "findLast" | "findIndex" | "findLastIndex" | "fill" => (),
+            _ => vm.check_array_length(len)?,
+        }
+    }
+    match op {
+        "at" => match position(vm, first, len)? {
+            Some(i) => vm.get(&this, &i.to_string()),
+            None => Ok(Value::Undefined),
+        },
+        "includes" | "indexOf" | "lastIndexOf" => search(vm, &this, len, op, &args),
+        "join" => Join::start(vm, this, false, &args),
+        "slice" => {
+            let start = relative(vm, first, len, 0)?;
+            let end = relative(vm, second, len, len)?;
+            let result = sparse(vm, end.saturating_sub(start))?;
+            copy(vm, &this, start, &result, 0, end.saturating_sub(start))?;
+            Ok(result)
+        }
+        "concat" => {
+            let result = vm.array(vec![])?;
+            let mut count = 0;
+            for item in std::iter::once(this).chain(args.into_iter()) {
+                if vm.is_array(&item) {
+                    let n = length(vm, &item)?;
+                    vm.check_array_length(count + n)?;
+                    copy(vm, &item, 0, &result, count, n)?;
+                    count += n;
+                } else {
+                    push(vm, &result, &mut count, item)?;
+                }
+            }
+            vm.set(&result, "length", index_value(count))?;
+            Ok(result)
+        }
+        "flat" => {
+            let depth = if matches!(first, Value::Undefined) {
+                1
+            } else {
+                vm.number(first)? as usize
+            };
+            let result = vm.array(vec![])?;
+            let mut count = 0;
+            flatten(vm, this, depth, &result, &mut count)?;
+            Ok(result)
+        }
+        "sort" | "toSorted" => sort::sort(vm, this, first.clone(), op == "toSorted"),
+        "reverse" => {
+            for i in 0..len / 2 {
+                vm.charge(1)?;
+                let j = len - i - 1;
+                let a = read(vm, &this, i)?;
+                let b = read(vm, &this, j)?;
+                write(vm, &this, i, b)?;
+                write(vm, &this, j, a)?;
+            }
+            Ok(this)
+        }
+        "toReversed" | "with" => {
+            let replace = if op == "with" {
+                Some(position(vm, first, len)?.ok_or_else(|| Fault::range(
+                    "Array.with index is out of range.",
+                ))?)
+            } else {
+                None
+            };
+            let result = vm.array(vec![])?;
+            for i in 0..len {
+                vm.charge(1)?;
+                let value = if replace == Some(i) {
+                    second.clone()
+                } else {
+                    let at = if replace.is_none() { len - i - 1 } else { i };
+                    vm.get(&this, &at.to_string())?
+                };
+                vm.set(&result, &i.to_string(), value)?;
+            }
+            Ok(result)
+        }
+        "push" | "unshift" => {
+            let total = len.saturating_add(args.len());
+            check_writes(vm, &this, len, Some(total))?;
+            if total == u32::MAX as usize + 1 {
+                return Err(Fault::range("Length exceeded the maximum array length"));
+            }
+            vm.check_logical_length(total)?;
+            let operation = if op == "push" { "Array.push" } else { "Array.unshift" };
+            for item in &args { vm.reject_cycle(&this, item, operation)?; }
+            let start = if op == "push" { len } else { 0 };
+            if start == 0 && !args.is_empty() {
+                copy(vm, &this, 0, &this, args.len(), len)?;
+            }
+            for (i, value) in args.into_iter().enumerate() {
+                vm.set(&this, &(start + i).to_string(), value)?;
+            }
+            vm.resize_array(&this, total)?;
+            Ok(index_value(total))
+        }
+        "pop" | "shift" => {
+            let remaining = len.saturating_sub(1);
+            check_writes(vm, &this, len, Some(remaining))?;
+            let mut removed = Value::Undefined;
+            if len != 0 {
+                let i = if op == "pop" { remaining } else { 0 };
+                removed = vm.get(&this, &i.to_string())?;
+                if op == "shift" {
+                    copy(vm, &this, 1, &this, 0, remaining)?;
+                }
+                write(vm, &this, remaining, Value::Hole)?;
+            }
+            vm.resize_array(&this, remaining)?;
+            Ok(removed)
+        }
+        "splice" | "toSpliced" => splice(vm, this, len, args, op == "toSpliced"),
+        "fill" => {
+            vm.reject_cycle(&this, first, "Array.fill")?;
+            let start = relative(vm, second, len, 0)?;
+            let end = relative(vm, arg(&args, 2), len, len)?;
+            for i in start..end {
+                vm.charge(1)?;
+                vm.set(&this, &i.to_string(), first.clone())?;
+            }
+            Ok(this)
+        }
+        "copyWithin" => {
+            check_writes(vm, &this, len, None)?;
+            copy_within(vm, this, len, &args)
+        }
+        "entries" | "keys" | "values" => iterators::position(vm, this, op),
+        "map"
+        | "filter"
+        | "forEach"
+        | "some"
+        | "every"
+        | "find"
+        | "findIndex"
+        | "findLast"
+        | "findLastIndex"
+        | "reduce"
+        | "reduceRight"
+        | "flatMap"
+        | "toLocaleString" => Each::start(vm, this, op, args),
+        _ => Err(unknown(name)),
+    }
+}
+
+/// Refuse structural changes before moving any items. In particular a
+/// sealed shift cannot overwrite index zero and then fail on the last slot.
+fn check_writes(vm: &Vm, target: &Value, len: usize, after: Option<usize>) -> Result<()> {
+    if vm.extensible(target) { return Ok(()); }
+    if let Some(total) = after {
+        if total > len {
+            return Err(Fault::type_error(format!("Cannot add property {len}, object is not extensible.")));
+        }
+        if total < len && vm.descriptor(target, &(len - 1).to_string())?.is_some_and(|d| !d.configurable) {
+            return Err(Fault::type_error(format!("Cannot delete property '{}'.", len - 1)));
+        }
+    }
+    if (len != 0 || after.is_some()) && vm.descriptor(target, "length")?.is_some_and(|d| !d.writable) {
+        let key = if len > 0 { "0" } else { "length" };
+        return Err(Fault::type_error(format!("Cannot assign to read only property '{key}'.")));
+    }
+    Ok(())
+}
+
+pub(super) fn copy_within(vm: &mut Vm, this: Value, len: usize, args: &[Value]) -> Result<Value> {
+    let to = relative(vm, arg(args, 0), len, 0)?;
+    let from = relative(vm, arg(args, 1), len, 0)?;
+    let end = relative(vm, arg(args, 2), len, len)?;
+    copy(
+        vm,
+        &this,
+        from,
+        &this,
+        to,
+        end.saturating_sub(from).min(len - to),
+    )?;
+    Ok(this)
+}
+
+fn sparse(vm: &mut Vm, len: usize) -> Result<Value> {
+    vm.check_array_length(len)?;
+    vm.holes(len)
+}
+
+pub(super) fn push(vm: &mut Vm, array: &Value, at: &mut usize, value: Value) -> Result<()> {
+    vm.check_array_length(at.saturating_add(1))?;
+    vm.set(array, &at.to_string(), value)?;
+    *at += 1;
+    Ok(())
+}
+
+fn read(vm: &mut Vm, array: &Value, index: usize) -> Result<Value> {
+    let key = index.to_string();
+    if vm.has_own(array, &key)? {
+        vm.get(array, &key)
+    } else {
+        Ok(Value::Hole)
+    }
+}
+
+pub(super) fn write(vm: &mut Vm, array: &Value, index: usize, value: Value) -> Result<()> {
+    let key = index.to_string();
+    if !matches!(value, Value::Hole) {
+        return vm.set(array, &key, value);
+    }
+    if vm.delete(array, &key)? {
+        Ok(())
+    } else {
+        Err(Fault::type_error(format!("Cannot delete property '{key}'.")))
+    }
+}
+
+/// Move in the direction that keeps unread values intact, preserving holes.
+fn copy(vm: &mut Vm, src: &Value, from: usize, dst: &Value, to: usize, count: usize) -> Result<()> {
+    let backward = src.strict_eq(dst) && from < to && to < from + count;
+    for n in 0..count {
+        vm.charge(1)?;
+        let offset = if backward { count - 1 - n } else { n };
+        let value = read(vm, src, from + offset)?;
+        write(vm, dst, to + offset, value)?;
+    }
+    Ok(())
+}
+
+fn splice(vm: &mut Vm, target: Value, len: usize, args: Vec<Value>, copied: bool) -> Result<Value> {
+    let start = relative(vm, arg(&args, 0), len, 0)?;
+    let deleted = match args.len() {
+        0 => 0,
+        1 => len - start,
+        _ => (vm.number(&args[1])? as usize).min(len - start),
+    };
+    let inserted = args.len().saturating_sub(2);
+    let total = (len - deleted).saturating_add(inserted);
+    vm.check_array_length(total)?;
+    if copied {
+        let result = vm.array(vec![])?;
+        for i in 0..total {
+            vm.charge(1)?;
+            let value = if i < start {
+                vm.get(&target, &i.to_string())?
+            } else if i < start + inserted {
+                args[i - start + 2].clone()
+            } else {
+                vm.get(&target, &(i - inserted + deleted).to_string())?
+            };
+            vm.set(&result, &i.to_string(), value)?;
+        }
+        return Ok(result);
+    }
+    check_writes(vm, &target, len, Some(total))?;
+    for item in args.iter().skip(2) { vm.reject_cycle(&target, item, "Array.splice")?; }
+    let removed = sparse(vm, deleted)?;
+    copy(vm, &target, start, &removed, 0, deleted)?;
+    if inserted != deleted {
+        copy(
+            vm,
+            &target,
+            start + deleted,
+            &target,
+            start + inserted,
+            len - start - deleted,
+        )?;
+        for i in (total..len).rev() {
+            write(vm, &target, i, Value::Hole)?;
+        }
+    }
+    for (i, value) in args.into_iter().skip(2).enumerate() {
+        vm.set(&target, &(start + i).to_string(), value)?;
+    }
+    vm.set(&target, "length", index_value(total))?;
+    Ok(removed)
+}
+
+fn search(vm: &mut Vm, array: &Value, len: usize, op: &str, args: &[Value]) -> Result<Value> {
+    let last = op == "lastIndexOf";
+    let includes = op == "includes";
+    let miss = if includes {
+        Value::Bool(false)
+    } else {
+        Value::Number(-1.0)
+    };
+    if len == 0 {
+        return Ok(miss);
+    }
+    let from = if last {
+        if args.len() < 2 {
+            len
+        } else {
+            let offset = vm.number(&args[1])? as i64;
+            if offset < 0 {
+                (len + 1).saturating_sub(offset.unsigned_abs() as usize)
+            } else {
+                len.min(offset as usize + 1)
+            }
+        }
+    } else {
+        relative(vm, arg(args, 1), len, 0)?
+    };
+    let target = arg(args, 0);
+    let count = if last { from } else { len - from };
+    for n in 0..count {
+        vm.charge(1)?;
+        let i = if last { from - n - 1 } else { from + n };
+        if includes {
+            let item = read(vm, array, i)?;
+            if item.same_value_zero(target)
+                || (item == Value::Hole && *target == Value::Undefined)
+            {
+                return Ok(Value::Bool(true));
+            }
+        } else if read(vm, array, i)?.strict_eq(target) {
+            return Ok(index_value(i));
+        }
+    }
+    Ok(miss)
+}
+
+/// Flatten without recursing on the host stack. Each frame owns one array
+/// reference and one cursor, even for flat(Infinity).
+fn flatten(vm: &mut Vm, source: Value, depth: usize, dst: &Value, count: &mut usize) -> Result<()> {
+    let len = length(vm, &source)?;
+    let mut stack = vec![(source, 0usize, len, depth)];
+    while let Some((array, i, end, remaining)) = stack.pop() {
+        if i == end {
+            continue;
+        }
+        vm.charge(1)?;
+        let value = read(vm, &array, i)?;
+        stack.push((array, i + 1, end, remaining));
+        if matches!(value, Value::Hole) {
+            continue;
+        }
+        if remaining != 0 && vm.is_array(&value) {
+            if stack.len() >= vm.limits().max_value_depth {
+                return Err(Fault::range("Maximum array flattening depth exceeded."));
+            }
+            let len = length(vm, &value)?;
+            stack.push((value, 0, len, remaining - 1));
+        } else {
+            push(vm, dst, count, value)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn label(vm: &Vm, source: &Value) -> &'static str {
+    if vm.indexed_length(source).is_none() {
+        "Array"
+    } else if matches!(vm.class_name(source), "Uint8Array" | "Buffer") {
+        "Uint8Array"
+    } else {
+        "TypedArray"
+    }
+}

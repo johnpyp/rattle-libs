@@ -1,0 +1,158 @@
+#![dialect(Rust)]
+
+use super::Module;
+use crate::descriptor::{Kind, Method, Service};
+use crate::names::{camel, check, qualified, snake};
+use crate::symbols::Symbols;
+use crate::{Error, Result};
+use std::collections::BTreeSet;
+use std::fmt::Write;
+
+/// Emit both the reusable method bundle and the typed server contract. Client
+/// calls take an explicit connection so generated code never owns transport.
+pub fn emit(
+    root: &mut Module,
+    symbols: &Symbols<'_>,
+    module: &[String],
+    package: &str,
+    service: &Service,
+    grpc: &str,
+) -> Result<()> {
+    check(&service.name)?;
+    let name = format!("{}Methods", camel(&service.name));
+    let server = format!("{}Server", camel(&service.name));
+    let full = qualified(package, &service.name);
+    let mut fields = String::new();
+    let mut init = String::new();
+    let mut calls = String::new();
+    let mut handlers = String::new();
+    let mut routes = String::new();
+    let mut methods = BTreeSet::new();
+    let mut streams = BTreeSet::new();
+    for method in &service.methods {
+        check(&method.name)?;
+        let mut member = snake(&method.name);
+        if matches!(member.as_str(), "new" | "with_limits" | "router" | "clone") {
+            member.push('_');
+        }
+        if !methods.insert(member.clone()) {
+            return Err(Error(format!("{full}: RPCs collide on {member}.")));
+        }
+        if (method.client_streaming || method.server_streaming)
+            && !streams.insert(camel(&method.name))
+        {
+            return Err(Error(format!("{full}: duplicate stream type for {}.", method.name)));
+        }
+        let path = format!("/{full}/{}", method.name);
+        let input = symbols.find(&method.input, Kind::Message)?;
+        let output = symbols.find(&method.output, Kind::Message)?;
+        if input.map().is_some() || output.map().is_some() {
+            return Err(Error(format!("{path}: an RPC cannot use a synthetic map entry.")));
+        }
+        let input = input.path(module);
+        let output = output.path(module);
+        let kind = match (method.client_streaming, method.server_streaming) {
+            (false, false) => "Unary",
+            (false, true) => "ServerStreaming",
+            (true, false) => "ClientStreaming",
+            (true, true) => "Bidi",
+        };
+        writeln!(fields, "    pub {member}: {grpc}::Method<{input}, {output}>,").unwrap();
+        writeln!(init, "            {member}: {grpc}::Method::with_limits(\"{path}\", {grpc}::Kind::{kind}, limits)?,").unwrap();
+        let (param, call) = if method.client_streaming {
+            (String::new(), format!("client.stream(&self.{member})"))
+        } else {
+            (
+                format!(", request: &{input}"),
+                format!("client.request(&self.{member}, request)"),
+            )
+        };
+        writeln!(calls, "
+    pub fn {member}(&self, client: &mut {grpc}::Client{param}) -> {grpc}::Result<{grpc}::Call<{input}, {output}>> {{
+        {call}
+    }}")
+        .unwrap();
+        let rpc = Rpc {
+            grpc,
+            method,
+            member: &member,
+            input: &input,
+            output: &output,
+        };
+        rpc.handler(&mut handlers, &mut routes);
+    }
+
+    root.add(
+        &server,
+        &format!("pub trait {server}: std::marker::Send + std::marker::Sync + 'static {{
+{handlers}}}
+"),
+    )?;
+    root.add(
+        &name,
+        &format!("#[derive(Clone, Debug)]
+pub struct {name} {{
+{fields}}}
+
+impl {name} {{
+    pub fn new() -> {grpc}::Result<Self> {{
+        Self::with_limits({grpc}::Limits::default())
+    }}
+
+    pub fn with_limits(limits: {grpc}::Limits) -> {grpc}::Result<Self> {{
+        Ok(Self {{
+{init}        }})
+    }}
+
+    pub fn router(&self, service: impl {server}) -> {grpc}::Result<{grpc}::Router> {{
+        let mut router = {grpc}::Router::new();
+        let service = std::sync::Arc::new(service);
+{routes}        Ok(router)
+    }}
+{calls}}}
+"),
+    )
+}
+
+struct Rpc<'a> {
+    grpc: &'a str,
+    method: &'a Method,
+    member: &'a str,
+    input: &'a str,
+    output: &'a str,
+}
+
+impl Rpc<'_> {
+    fn handler(&self, handlers: &mut String, routes: &mut String) {
+        let grpc = self.grpc;
+        let member = self.member;
+        let input = self.input;
+        let output = self.output;
+        let stream = format!("{}Stream", camel(&self.method.name));
+        let (register, param, args, response) = if self.method.client_streaming {
+            writeln!(handlers, "    type {stream}: {grpc}::Stream<{input}, {output}> + 'static;").unwrap();
+            ("stream", String::new(), "ctx", format!("Self::{stream}"))
+        } else if self.method.server_streaming {
+            writeln!(handlers, "    type {stream}: std::iter::Iterator<Item = {grpc}::RpcResult<{output}>> + std::marker::Send + 'static;").unwrap();
+            (
+                "server_streaming",
+                format!(", request: {input}"),
+                "ctx, request",
+                format!("Self::{stream}"),
+            )
+        } else {
+            (
+                "unary",
+                format!(", request: {input}"),
+                "ctx, request",
+                output.to_owned(),
+            )
+        };
+        writeln!(handlers, "    fn {member}(&self, ctx: &mut {grpc}::Context{param}) -> {grpc}::RpcResult<{response}>;").unwrap();
+        writeln!(routes, "        {{
+            let service = service.clone();
+            router.{register}(&self.{member}, move |{args}| service.{member}({args}))?;
+        }}")
+        .unwrap();
+    }
+}

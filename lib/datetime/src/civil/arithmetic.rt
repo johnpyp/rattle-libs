@@ -1,0 +1,279 @@
+#![dialect(Rust)]
+
+//! Calendar offsets apply months first, then weeks and days.
+
+use super::{Date, DateTime, Time, Error, DAY};
+use crate::{SignedDuration, Span, delta::Delta};
+use std::ops::{Add, AddAssign, Sub, SubAssign};
+use std::time::Duration;
+
+// The arithmetic wrappers can hold every unsigned duration. Checked
+// operations narrow it only after applying the requested sign.
+fn signed(nanos: i128) -> Result<SignedDuration, Error> {
+    SignedDuration::try_from_nanos_i128(nanos).ok_or_else(|| {
+        Error::bounds("signed duration seconds", i64::MIN, i64::MAX).context(
+            "unsigned duration exceeds Jiff's limits",
+        )
+    })
+}
+
+fn checked_days(days: i128) -> Result<i64, Error> {
+    const LIMIT: i128 = (Date::MAX.epoch_day() - Date::MIN.epoch_day() + 1) as i128;
+    if !(-LIMIT..=LIMIT).contains(&days) {
+        return Err(Error::bounds("days", -LIMIT, LIMIT))
+    }
+    Ok(days as i64)
+}
+
+impl Date {
+    /// Constrain the day only once after combining years with months, so a
+    /// leap day survives a shift to March in a non-leap year.
+    pub(super) fn shift_months(self, months: i32) -> Result<Self, Error> {
+        if months == 0 {
+            return Ok(self)
+        }
+        let index = self.month() as i32 - 1 + months;
+        let year = self.year() as i32 + index.div_euclid(12);
+        if !(-9999..=9999).contains(&year) {
+            return Err(Error::bounds("year", -9999, 9999))
+        }
+        let first = Self::new(year as i16, (index.rem_euclid(12) + 1) as i8, 1)?;
+        Self::new(
+            first.year(),
+            first.month(),
+            self.day().min(first.days_in_month()),
+        )
+    }
+
+    fn apply_calendar(self, span: Span) -> Result<Self, Error> {
+        let months = 12 * span.get_years() as i32 + span.get_months();
+        let days = 7 * span.get_weeks() as i64 + span.get_days() as i64;
+        self.shift_months(months)?.plus_days(days)
+    }
+
+    fn apply(self, delta: Delta) -> Result<Self, Error> {
+        // A date discards fractions of days, including negative fractions.
+        match delta {
+            Delta::Calendar(span) => self
+                .apply_calendar(span)?
+                .plus_days(checked_days(span.time_nanos() / DAY)?),
+            Delta::Elapsed(nanos) => {
+                let days = checked_days(signed(nanos)?.as_nanos() / DAY).map_err(|e| e.context(
+                    "number of days derived from duration exceed's Jiff's datetime limits",
+                ))?;
+                self.plus_days(days)
+            }
+        }
+    }
+
+    fn operator_add(self, delta: Delta) -> Self {
+        self.apply(delta).expect("date arithmetic overflowed")
+    }
+
+    pub fn duration_until(self, other: Self) -> SignedDuration {
+        SignedDuration::from_nanos_i128((other.epoch_day() - self.epoch_day()) as i128 * DAY)
+    }
+}
+
+impl DateTime {
+    fn apply(self, delta: Delta) -> Result<Self, Error> {
+        let (date, time) = match delta {
+            Delta::Calendar(span) => {
+                let (time, carry) = self
+                    .time()
+                    .carrying_add(span.time_nanos())
+                    .map_err(|e| e.context("failed to add span to time"))?;
+                let date = self
+                    .date()
+                    .apply_calendar(span)
+                    .map_err(|e| e.context("failed to add span to date"))?;
+                (
+                    date.plus_days(carry)
+                        .map_err(|e| e.context("failed to add overflowing span"))?,
+                    time,
+                )
+            }
+            Delta::Elapsed(nanos) => {
+                let (time, carry) = self.time().carrying_add(signed(nanos)?.as_nanos())?;
+                let date = self
+                    .date()
+                    .plus_days(carry)
+                    .map_err(|e| e.context("failed to add overflowing duration"))?;
+                (date, time)
+            }
+        };
+        Ok(date.to_datetime(time))
+    }
+
+    fn operator_add(self, delta: Delta) -> Self {
+        self.apply(delta).expect("datetime arithmetic overflowed")
+    }
+
+    pub fn duration_until(self, other: Self) -> SignedDuration {
+        SignedDuration::from_nanos_i128(other.epoch_nanos() - self.epoch_nanos())
+    }
+}
+
+impl Time {
+    // Midnight borrowing is Euclidean: one nanosecond before midnight
+    // belongs to the preceding day, at that day's last nanosecond.
+    fn carrying_add(self, elapsed: i128) -> Result<(Self, i64), Error> {
+        let sum = self.day_nanos() as i128 + elapsed;
+        let carry = checked_days(sum.div_euclid(DAY))?;
+        Ok((Self::from_day_nanos(sum.rem_euclid(DAY) as i64)?, carry))
+    }
+
+    fn apply(self, delta: Delta) -> Result<Self, Error> {
+        let overflow = || Error::new("adding duration to time overflowed");
+        match delta {
+            Delta::Calendar(_) => {
+                let (time, carry) = self.carrying_add(delta.elapsed_nanos()?)?;
+                if carry != 0 {
+                    return Err(overflow())
+                }
+                Ok(time)
+            }
+            Delta::Elapsed(nanos) => {
+                let n = i64::try_from(signed(nanos)?.as_nanos()).map_err(|_| overflow())?;
+                Self::from_day_nanos(self.day_nanos().checked_add(n).ok_or_else(overflow)?)
+            }
+        }
+    }
+
+    fn operator_add(self, delta: Delta) -> Self {
+        // Time arithmetic wraps by default. Jiff sums span time fields as
+        // wrapping i64 nanoseconds, ignoring all calendar fields.
+        let sum = match delta {
+            Delta::Calendar(span) => self
+                .day_nanos()
+                .wrapping_add(span.time_nanos() as i64) as i128,
+            Delta::Elapsed(nanos) => self.day_nanos() as i128 + nanos,
+        };
+        Self::from_day_nanos(sum.rem_euclid(DAY) as i64).unwrap()
+    }
+
+    pub fn wrapping_add<A: Into<TimeArithmetic>>(self, duration: A) -> Self {
+        self.operator_add(duration.into().0)
+    }
+
+    pub fn wrapping_sub<A: Into<TimeArithmetic>>(self, duration: A) -> Self {
+        self.operator_add(duration.into().0.negate())
+    }
+
+    pub fn duration_until(self, other: Self) -> SignedDuration {
+        SignedDuration::from_nanos(other.day_nanos() - self.day_nanos())
+    }
+}
+
+macro_rules! operand {
+    ($target:ident, $wrapper:ident, $ty:ty) => {
+        impl From<$ty> for $wrapper {
+            fn from(value: $ty) -> Self { Self(value.into()) }
+        }
+        impl From<&$ty> for $wrapper {
+            fn from(value: &$ty) -> Self { Self::from(*value) }
+        }
+        impl Add<$ty> for $target {
+            type Output = Self;
+            fn add(self, rhs: $ty) -> Self {
+                self.operator_add($wrapper::from(rhs).0)
+            }
+        }
+        impl Sub<$ty> for $target {
+            type Output = Self;
+            fn sub(self, rhs: $ty) -> Self {
+                self.operator_add($wrapper::from(rhs).0.negate())
+            }
+        }
+        impl AddAssign<$ty> for $target {
+            fn add_assign(&mut self, rhs: $ty) { *self = *self + rhs; }
+        }
+        impl SubAssign<$ty> for $target {
+            fn sub_assign(&mut self, rhs: $ty) { *self = *self - rhs; }
+        }
+    };
+}
+
+macro_rules! arithmetic {
+    ($target:ident, $wrapper:ident, $series:ident) => {
+        /// Calendar span or elapsed duration accepted by checked and
+        /// saturating arithmetic. Both owned and borrowed operands convert.
+        #[derive(Clone, Copy, Debug)]
+        pub struct $wrapper(Delta);
+
+        operand!($target, $wrapper, Span);
+        operand!($target, $wrapper, SignedDuration);
+        operand!($target, $wrapper, Duration);
+
+        impl $target {
+            pub fn checked_add<A: Into<$wrapper>>(self, duration: A) -> Result<Self, Error> {
+                self.apply(duration.into().0)
+            }
+            pub fn checked_sub<A: Into<$wrapper>>(self, duration: A) -> Result<Self, Error> {
+                self.apply(duration.into().0.negate())
+            }
+
+            fn saturated(self, delta: Delta) -> Self {
+                self.apply(delta).unwrap_or_else(|_| {
+                    if delta.negative() {
+                        Self::MIN
+                    } else {
+                        Self::MAX
+                    }
+                })
+            }
+
+            pub fn saturating_add<A: Into<$wrapper>>(self, duration: A) -> Self {
+                self.saturated(duration.into().0)
+            }
+            pub fn saturating_sub<A: Into<$wrapper>>(self, duration: A) -> Self {
+                self.saturated(duration.into().0.negate())
+            }
+
+            pub fn duration_since(self, other: Self) -> SignedDuration { other.duration_until(self) }
+
+            /// Iterate from this value in steps of period. The first item is
+            /// the start itself. Iteration stops at the first out-of-range
+            /// value. Bound zero-length periods with take().
+            pub fn series(self, period: Span) -> $series {
+                $series {
+                    start: self,
+                    period,
+                    step: Some(0),
+                }
+            }
+        }
+        impl Sub for $target {
+            type Output = Span;
+            fn sub(self, other: Self) -> Span {
+                self.since(other)
+                    .expect("civil difference fits the default units")
+            }
+        }
+
+        /// Each element is calculated from the original start, preventing a
+        /// short month from permanently shifting later dates in a series.
+        #[derive(Clone, Debug)]
+        pub struct $series {
+            start: $target,
+            period: Span,
+            step: Option<i64>,
+        }
+
+        impl Iterator for $series {
+            type Item = $target;
+            fn next(&mut self) -> Option<$target> {
+                let step = self.step.take()?;
+                let span = self.period.checked_mul(step).ok()?;
+                let value = self.start.checked_add(span).ok()?;
+                self.step = step.checked_add(1);
+                Some(value)
+            }
+        }
+        impl std::iter::FusedIterator for $series {}
+    }
+}
+
+arithmetic!(Date, DateArithmetic, DateSeries);
+arithmetic!(DateTime, DateTimeArithmetic, DateTimeSeries);
+arithmetic!(Time, TimeArithmetic, TimeSeries);

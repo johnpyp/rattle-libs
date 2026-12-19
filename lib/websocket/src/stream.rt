@@ -1,0 +1,184 @@
+#![dialect(Rust)]
+
+use std::io::{ErrorKind, Read, Write};
+use rattle_http::Headers;
+use crate::{Close, Compression, Connection, Deflate, Error, Message, Result, State};
+
+/// A blocking adapter. The caller owns deadlines for custom transports.
+/// A read timeout is resumable. Any failed write retires the connection.
+pub struct WebSocket<S> {
+    stream: S,
+    connection: Connection,
+    headers: Headers,
+    buffer: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl<S> WebSocket<S> {
+    /// Resume an established connection with bytes read ahead by the transport.
+    pub fn from_parts(stream: S, connection: Connection, mut buffered: Vec<u8>) -> Self {
+        let end = buffered.len();
+        if end < 8192 {
+            buffered.resize(8192, 0);
+        }
+        Self {
+            stream,
+            connection,
+            headers: Headers::new(),
+            buffer: buffered,
+            start: 0,
+            end,
+        }
+    }
+
+    pub(crate) fn with_headers(mut self, headers: Headers) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Return the transport, all protocol state, and unprocessed bytes in order.
+    pub fn into_parts(self) -> (S, Connection, Vec<u8>) {
+        let pending = self.buffer[self.start..self.end].to_vec();
+        (self.stream, self.connection, pending)
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
+    pub fn protocol(&self) -> Option<&str> {
+        self.connection.protocol()
+    }
+
+    pub fn deflate(&self) -> Option<Deflate> {
+        self.connection.deflate()
+    }
+
+    pub fn state(&self) -> State {
+        self.connection.state()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.connection.is_closed()
+    }
+    /// HTTP/1.1 response fields. Request credentials are never retained here.
+    pub fn headers(&self) -> &Headers {
+        &self.headers
+    }
+}
+
+impl<S: Write> WebSocket<S> {
+    pub fn flush(&mut self) -> Result<()> {
+        let count = self.connection.pending_output();
+        if count == 0 {
+            return Ok(());
+        }
+        let sent = self
+            .stream
+            .write_all(self.connection.output())
+            .and_then(|_| self.stream.flush());
+        // Even on a partial write, these bytes must never be replayed.
+        self.connection.consume_output(count)?;
+        if let Err(error) = sent {
+            self.connection.abort();
+            return Err(Error::Write(error));
+        }
+        Ok(())
+    }
+
+    pub fn send(&mut self, message: Message) -> Result<()> {
+        self.connection.send(message)?;
+        self.flush()
+    }
+
+    pub fn send_with(&mut self, message: Message, mode: Compression) -> Result<()> {
+        self.connection.send_with(message, mode)?;
+        self.flush()
+    }
+
+    pub fn send_text(&mut self, text: &str) -> Result<()> {
+        self.connection.send_text(text)?;
+        self.flush()
+    }
+
+    pub fn send_binary(&mut self, bytes: &[u8]) -> Result<()> {
+        self.connection.send_binary(bytes)?;
+        self.flush()
+    }
+
+    pub fn send_text_fragment(&mut self, text: &str, last: bool) -> Result<()> {
+        self.connection.send_text_fragment(text, last)?;
+        self.flush()
+    }
+
+    pub fn send_binary_fragment(&mut self, bytes: &[u8], last: bool) -> Result<()> {
+        self.connection.send_binary_fragment(bytes, last)?;
+        self.flush()
+    }
+
+    pub fn ping(&mut self, bytes: &[u8]) -> Result<()> {
+        self.connection.ping(bytes)?;
+        self.flush()
+    }
+
+    pub fn pong(&mut self, bytes: &[u8]) -> Result<()> {
+        self.connection.pong(bytes)?;
+        self.flush()
+    }
+
+    pub fn close(&mut self, info: Option<Close>) -> Result<()> {
+        self.connection.close(info)?;
+        self.flush()
+    }
+}
+
+impl<S: Read + Write> WebSocket<S> {
+    /// Receive an assembled message or a control frame. Pong and Close
+    /// responses are written before their corresponding messages return.
+    pub fn read(&mut self) -> Result<Message> {
+        self.flush()?;
+        if self.connection.is_closed() {
+            return Err(Error::Closed);
+        }
+        loop {
+            if self.start == self.end {
+                match self.stream.read(&mut self.buffer) {
+                    Ok(0) => {
+                        self.connection.finish()?;
+                        return Err(Error::Closed);
+                    }
+                    Ok(n) => {
+                        self.start = 0;
+                        self.end = n;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                            self.connection.abort();
+                        }
+                        return Err(Error::Io(e));
+                    }
+                }
+            }
+            let mut input = &self.buffer[self.start..self.end];
+            let result = self.connection.next_message(&mut input);
+            self.start = self.end - input.len();
+            match result {
+                Ok(Some(message)) => {
+                    self.flush()?;
+                    return Ok(message);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = self.flush();
+                    return Err(error);
+                }
+            }
+        }
+    }
+}

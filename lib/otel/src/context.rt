@@ -1,0 +1,292 @@
+#![dialect(Rust)]
+
+//! Immutable W3C trace context. Scope is lexical on one thread. Across a
+//! mailbox pass a Context explicitly, never the span or the current stack.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const STATE_BYTES: usize = 512;
+
+std::thread_local! {
+    static CURRENT: RefCell<Option<Context>> = RefCell::new(None);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Context {
+    trace: u128,
+    span: u64,
+    flags: u8,
+    state: Option<Arc<str>>,
+    remote: bool,
+}
+
+struct Restore(Option<Context>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        CURRENT.with(|slot| {
+            slot.replace(self.0.take());
+        });
+    }
+}
+
+/// An explicit root can temporarily clear another request's ambient context.
+pub(crate) fn with_current<T>(context: Option<&Context>, body: impl FnOnce() -> T) -> T {
+    let _restore = Restore(CURRENT.with(|slot| slot.replace(context.cloned())));
+    body()
+}
+
+fn hex(value: &str) -> bool {
+    value.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn valid_key(key: &str) -> bool {
+    let part = |text: &str, digits: bool, max: usize| {
+        !text.is_empty()
+            && text.len() <= max
+            && (text.as_bytes()[0].is_ascii_lowercase()
+                || (digits && text.as_bytes()[0].is_ascii_digit()))
+            && text.bytes().all(|c| c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || b"_-*/".contains(&c))
+    };
+    match key.split_once('@') {
+        Some((tenant, system)) => part(tenant, true, 241) && part(system, false, 14),
+        None => part(key, false, 256),
+    }
+}
+
+fn tracestate(value: &str) -> Option<String> {
+    if value.len() > STATE_BYTES || !value.is_ascii() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    for member in value.split(',') {
+        let entry = member.trim_matches([' ', '\t']);
+        if entry.is_empty() {
+            continue;
+        }
+        let (key, data) = entry.split_once('=')?;
+        if !valid_key(key)
+            || !seen.insert(key)
+            || seen.len() > 32
+            || data.is_empty()
+            || data.len() > 256
+            || !data.bytes().all(|v| (32..=126).contains(&v) && v != b'=')
+        {
+            return None;
+        }
+        entries.push(entry);
+    }
+    Some(entries.join(","))
+}
+
+impl Context {
+    /// Read a W3C parent from ordered HTTP fields. A second traceparent is
+    /// ambiguous. Repeated tracestate fields form one list in wire order.
+    pub fn from_headers<K: AsRef<str>, V: AsRef<str>>(headers: &[(K, V)]) -> Option<Self> {
+        let mut parent = None;
+        let mut state = String::new();
+        let mut overflow = false;
+        for (key, raw) in headers {
+            let key = key.as_ref();
+            if key.eq_ignore_ascii_case("traceparent") {
+                let value = raw.as_ref().trim_matches([' ', '\t']);
+                if parent.replace(value).is_some() {
+                    return None;
+                }
+            } else if key.eq_ignore_ascii_case("tracestate") && !overflow {
+                let value = raw.as_ref().trim_matches([' ', '\t']);
+                if value.is_empty() {
+                    continue;
+                }
+                if !state.is_empty() {
+                    state.push(',');
+                }
+                if state.len().saturating_add(value.len()) > STATE_BYTES {
+                    overflow = true;
+                    state.clear();
+                } else {
+                    state.push_str(value);
+                }
+            }
+        }
+        Self::extract(parent?, &state)
+    }
+
+    /// Invalid traceparents start no relationship. A malformed tracestate
+    /// drops just the vendor list, leaving a valid parent usable.
+    pub fn extract(parent: &str, state: &str) -> Option<Self> {
+        if !parent.is_ascii() || parent.len() < 55 || parent.len() > 512 {
+            return None;
+        }
+        let version = &parent[..2];
+        if !hex(version)
+            || version == "ff"
+            || (parent.len() > 55 && (version == "00" || !parent[55..].starts_with('-')))
+            || !parent.bytes().all(|c| c.is_ascii_graphic())
+        {
+            return None;
+        }
+        let bytes = parent.as_bytes();
+        let trace = &parent[3..35];
+        let span = &parent[36..52];
+        let flags = &parent[53..55];
+        if bytes[2] != b'-'
+            || bytes[35] != b'-'
+            || bytes[52] != b'-'
+            || !hex(trace)
+            || !hex(span)
+            || !hex(flags)
+        {
+            return None;
+        }
+        let trace = u128::from_str_radix(trace, 16).ok()?;
+        let span = u64::from_str_radix(span, 16).ok()?;
+        if trace == 0 || span == 0 {
+            return None;
+        }
+        Some(Self {
+            trace,
+            span,
+            flags: u8::from_str_radix(flags, 16).ok()?,
+            state: tracestate(state)
+                .filter(|entry| !entry.is_empty())
+                .map(Arc::from),
+            remote: true,
+        })
+    }
+
+    pub fn trace_id(&self) -> String {
+        format!("{:032x}", self.trace)
+    }
+
+    pub fn span_id(&self) -> String {
+        format!("{:016x}", self.span)
+    }
+
+    pub fn traceparent(&self) -> String {
+        format!("00-{:032x}-{:016x}-{:02x}", self.trace, self.span, self.flags)
+    }
+
+    pub fn tracestate(&self) -> &str {
+        self.state.as_deref().unwrap_or("")
+    }
+
+    pub fn sampled(&self) -> bool {
+        self.flags & 1 == 1
+    }
+
+    pub fn remote(&self) -> bool {
+        self.remote
+    }
+
+    pub fn flags(&self) -> u8 {
+        self.flags
+    }
+
+    pub fn inject(&self, mut put: impl FnMut(&str, &str)) {
+        put("traceparent", &self.traceparent());
+        if let Some(state) = &self.state {
+            put("tracestate", state);
+        }
+    }
+
+    /// Replace both propagation fields, including stale tracestate left in
+    /// a reused header list. Preserve the order of unrelated fields.
+    pub fn inject_headers(&self, headers: &mut Vec<(String, String)>) {
+        headers.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("traceparent") && !key.eq_ignore_ascii_case("tracestate")
+        });
+        self.inject(|key, value| headers.push((key.to_owned(), value.to_owned())));
+    }
+
+    pub fn current() -> Option<Context> {
+        CURRENT
+            .try_with(|slot| slot.borrow().clone())
+            .ok()
+            .flatten()
+    }
+
+    pub fn in_scope<T>(&self, body: impl FnOnce() -> T) -> T {
+        with_current(Some(self), body)
+    }
+}
+
+/// Seed once at setup. A permutation of an atomic sequence prevents local ID
+/// collisions and keeps entropy acquisition off instrumented worker threads.
+/// These IDs are for correlation and must never be used as credentials.
+pub(crate) struct Ids {
+    next: AtomicU64,
+    salt: u64,
+}
+
+fn mix(mut n: u64) -> u64 {
+    n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb);
+    n ^ (n >> 31)
+}
+
+impl Ids {
+    pub fn new() -> Result<Self, String> {
+        let mut bytes = [0u8; 16];
+        File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .map_err(|_| String::from(
+                "Cannot initialize trace IDs. Restore /dev/urandom or disable telemetry.",
+            ))?;
+        let mut part = [0u8; 8];
+        part.copy_from_slice(&bytes[..8]);
+        let next = AtomicU64::new(u64::from_le_bytes(part));
+        part.copy_from_slice(&bytes[8..]);
+        Ok(Self {
+            next,
+            salt: u64::from_le_bytes(part),
+        })
+    }
+
+    fn id(&self) -> u64 {
+        loop {
+            let value = mix(self.next.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed));
+            if value != 0 {
+                return value;
+            }
+        }
+    }
+
+    pub fn child(&self, parent: Option<&Context>, sampler: crate::Sampler) -> Context {
+        let span = self.id();
+        let mut context = match parent {
+            Some(context) => Context {
+                span,
+                remote: false,
+                ..context.clone()
+            },
+            None => {
+                let low = self.id();
+                let trace = ((mix(low ^ self.salt) as u128) << 64) | low as u128;
+                Context {
+                    trace,
+                    span,
+                    flags: 2,
+                    state: None,
+                    remote: false,
+                }
+            }
+        };
+        let ratio = match sampler {
+            crate::Sampler::ParentBased(_) if parent.is_some() => return context,
+            crate::Sampler::ParentBased(r) | crate::Sampler::TraceIdRatio(r) => r,
+        };
+        let low = context.trace as u64;
+        let sampled = ratio >= 1.0 || ((low >> 11) as f64) < ratio * 9007199254740992.0;
+        context.flags = (context.flags & !1) | u8::from(sampled);
+        context
+    }
+}

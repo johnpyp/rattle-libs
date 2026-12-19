@@ -1,0 +1,304 @@
+#![dialect(Rust)]
+
+use super::{Equation, Row, Span, Style, Theme, Terminal, math};
+use super::row::{allowed_link, unsafe_char};
+use super::wrap::{Piece, Wrap};
+use crate::{Event, Tag};
+use rattle_grapheme::grapheme_indices;
+use std::sync::Arc;
+
+struct Run {
+    start: usize,
+    style: Style,
+    link: Option<Arc<str>>,
+    equation: Option<Arc<Equation>>,
+}
+
+/// Flatten a logical line once, preserving the style at each byte boundary.
+/// This lets a word wrap as a unit even when its middle is emphasized.
+#[derive(Default)]
+pub(super) struct Inline {
+    pub text: String,
+    runs: Vec<Run>,
+}
+
+impl Inline {
+    pub fn from_events(events: &[Event], theme: &Theme, base: Style, soft_lines: bool) -> Self {
+        let mut line = Self::default();
+        line.extend_events(events, theme, base, soft_lines, |_| {});
+        line.align_runs(0);
+        line
+    }
+
+    fn extend_events(
+        &mut self,
+        events: &[Event],
+        theme: &Theme,
+        base: Style,
+        soft_lines: bool,
+        mut checkpoint: impl FnMut(usize),
+    ) {
+        let mut style = base;
+        let mut link = None;
+        let mut stack = Vec::new();
+        for event in events {
+            match event {
+                Event::Start(tag) => {
+                    let mut fallback = None;
+                    let old = link.clone();
+                    match tag {
+                        Tag::Link { destination, .. } | Tag::Image { destination, .. } => {
+                            if link.is_none() && allowed_link(destination) {
+                                link = Some(destination.clone());
+                            }
+                            fallback = Some(&**destination);
+                        }
+                        _ => {}
+                    }
+                    stack.push((style, old, fallback, self.text.len()));
+                    style = match tag {
+                        Tag::Emphasis => style.italic(),
+                        Tag::Strong => style.bold(),
+                        Tag::Strikethrough => style.strike(),
+                        Tag::Link { .. } | Tag::Image { .. } => style.overlay(theme.link),
+                        _ => style,
+                    };
+                }
+                Event::End(_) => {
+                    if let Some((before, prior, fallback, start)) = stack.pop() {
+                        if let Some(text) = fallback
+                            && start == self.text.len()
+                        {
+                            self.append(text, style, &link);
+                        }
+                        style = before;
+                        link = prior;
+                    }
+                }
+                Event::Text(s) | Event::Html(s) => self.append(s, style, &link),
+                Event::Code(s) => self.append(s, style.overlay(theme.inline_code), &link),
+                Event::InlineMath(s)
+                | Event::DisplayMath(s)
+                | Event::MathPreview { source: s, .. } => {
+                    let ink = style.overlay(theme.math);
+                    let live = matches!(event, Event::MathPreview { .. });
+                    if let Some((text, equation)) = math::inline(s, live) {
+                        self.equation(&text, ink, &link, equation);
+                    } else {
+                        self.append(s, ink, &link);
+                    }
+                }
+                Event::SoftBreak if !soft_lines => self.append(" ", style, &link),
+                Event::HardBreak | Event::SoftBreak => self.append("\n", style, &link),
+                Event::TaskListMarker(done) => {
+                    self.append(if *done { "☑ " } else { "☐ " }, theme.marker, &link);
+                }
+                Event::Rule => {}
+            }
+            checkpoint(if stack.is_empty() {
+                self.text.len()
+            } else {
+                usize::MAX
+            });
+        }
+    }
+
+    fn equation(
+        &mut self,
+        text: &str,
+        style: Style,
+        link: &Option<Arc<str>>,
+        equation: Arc<Equation>,
+    ) {
+        self.runs.push(Run {
+            start: self.text.len(),
+            style,
+            link: link.clone(),
+            equation: Some(equation),
+        });
+        self.text.push_str(text);
+    }
+
+    fn append(&mut self, text: &str, style: Style, link: &Option<Arc<str>>) {
+        if text.is_empty() {
+            return
+        }
+        if self.runs.last().is_none_or(|r| r.equation.is_some()
+            || r.style != style
+            || &r.link != link)
+        {
+            self.runs.push(Run {
+                start: self.text.len(),
+                style,
+                link: link.clone(),
+                equation: None,
+            });
+        }
+        let mut rest = text;
+        while let Some(at) = rest.find(|c| c != '\n' && unsafe_char(c)) {
+            self.text.push_str(&rest[..at]);
+            let c = rest[at..].chars().next().unwrap();
+            self.text.push(if c == '\t' { ' ' } else { '�' });
+            rest = &rest[at + c.len_utf8()..];
+        }
+        self.text.push_str(rest);
+    }
+
+    fn align_runs(&mut self, start: usize) {
+        if self.runs.len() < 2 || self.text[start..].is_ascii() {
+            return
+        }
+        let mut next = self.runs.partition_point(|r| r.start <= start);
+        for (offset, glyph) in grapheme_indices(&self.text[start..]) {
+            let at = start + offset;
+            let end = at + glyph.len();
+            while next < self.runs.len() && self.runs[next].start < end {
+                if self.runs[next].start != at {
+                    self.runs[next].start = end;
+                }
+                next += 1;
+            }
+            if next == self.runs.len() {
+                break
+            }
+        }
+    }
+
+    pub fn rows(&self, columns: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        self.paint(columns, None, |_, row| rows.push(row));
+        rows
+    }
+
+    fn paint(&self, columns: usize, from: Option<Piece>, mut emit: impl FnMut(Piece, Row)) {
+        let (wrap, mut index) = match from {
+            Some(piece) => (
+                Wrap::resume(&self.text, columns, piece),
+                self.runs
+                    .partition_point(|r| r.start <= piece.start)
+                    .saturating_sub(1),
+            ),
+            None => (Wrap::new(&self.text, columns), 0),
+        };
+        for piece in wrap {
+            let mut row = Row {
+                wrapped: piece.wrapped,
+                wrap_spaces: piece.spaces,
+                ..Row::new()
+            };
+            let mut at = piece.start;
+            while at < piece.end {
+                while index + 1 < self.runs.len() && self.runs[index + 1].start <= at {
+                    index += 1;
+                }
+                let run = &self.runs[index];
+                let end = self
+                    .runs
+                    .get(index + 1)
+                    .map_or(piece.end, |r| r.start.min(piece.end));
+                let text = if piece.replacement {
+                    "�"
+                } else {
+                    &self.text[at..end]
+                };
+                if run.equation.is_some() && !piece.replacement {
+                    let mut span = Span::new(text, run.style);
+                    span.link = run.link.clone();
+                    span.equation = run.equation.clone();
+                    row.spans.push(span);
+                } else {
+                    row.add(text, run.style, &run.link, false);
+                }
+                at = end;
+            }
+            emit(piece, row);
+        }
+    }
+
+    pub fn pair(&self, value: &Self, style: Style) -> Self {
+        let mut line = Self::default();
+        for field in [self, value] {
+            if !line.text.is_empty() {
+                line.append(": ", style, &None);
+            }
+            for (i, run) in field.runs.iter().enumerate() {
+                let end = field.runs.get(i + 1).map_or(field.text.len(), |r| r.start);
+                let text = &field.text[run.start..end];
+                if let Some(equation) = &run.equation {
+                    line.equation(text, run.style, &run.link, equation.clone());
+                } else {
+                    line.append(text, run.style, &run.link);
+                }
+            }
+        }
+        line
+    }
+}
+
+/// Retained only for the active, multi-event paragraph. Each balanced
+/// inline boundary indexes the flattened UTF-8 text, and each row has
+/// its own byte range in that buffer.
+pub(super) struct Paragraph {
+    line: Inline,
+    offsets: Vec<usize>,
+    pieces: Vec<Piece>,
+    leading: usize,
+}
+
+impl Paragraph {
+    pub fn new(leading: usize) -> Self {
+        Self {
+            line: Inline::default(),
+            offsets: vec![0],
+            pieces: Vec::new(),
+            leading,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        term: &Terminal,
+        rows: &mut Vec<Row>,
+        events: &[Event],
+        mut retained: usize,
+    ) -> usize {
+        retained = retained.min(self.offsets.len() - 1).min(events.len());
+        while self.offsets[retained] == usize::MAX {
+            retained -= 1;
+        }
+        let bytes = self.offsets[retained];
+        self.line.text.truncate(bytes);
+        self.line
+            .runs
+            .truncate(self.line.runs.partition_point(|r| r.start < bytes));
+        self.offsets.truncate(retained + 1);
+        let offsets = &mut self.offsets;
+        self.line.extend_events(
+            &events[retained..],
+            &term.theme,
+            term.theme.text,
+            term.soft_lines,
+            |n| offsets.push(n),
+        );
+
+        // The last two rows can move as words or graphemes are completed.
+        let first = self
+            .pieces
+            .partition_point(|p| p.end <= bytes)
+            .saturating_sub(2);
+        let resume = self.pieces.get(first).copied();
+        self.pieces.truncate(first);
+        let kept = self.leading + first;
+        rows.truncate(kept);
+        self.line.align_runs(resume.map_or(0, |piece| piece.start));
+        let pieces = &mut self.pieces;
+        self.line.paint(term.columns(), resume, |piece, row| {
+            pieces.push(piece);
+            rows.push(row);
+        });
+        if self.line.text.is_empty() {
+            rows.push(Row::new());
+        }
+        kept
+    }
+}

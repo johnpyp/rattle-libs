@@ -1,0 +1,304 @@
+#![dialect(Rust)]
+
+//! A virtual review surface backed by rattle_diff. File ownership, source
+//! attachment, comments and the decision to accept edits stay with the app.
+//! Rune's original implementation and interaction contracts are MIT licensed.
+//! See lib/rune/LICENSE.
+
+mod types;
+mod gaps;
+mod layout;
+mod files;
+mod navigation;
+mod selection;
+mod labels;
+mod look;
+mod view;
+mod edit;
+mod highlights;
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use rune_runtime::TextEdit;
+use std::ops::Range;
+use std::rc::Rc;
+use crate::selection::LineSelection;
+use crate::syntax::Highlighter;
+use layout::{FileUi, Layout};
+use highlights::Colors;
+use gaps::{GapEvent, GapFold, GapReveal};
+pub use types::*;
+pub use files::PreparedDiff;
+pub use labels::DiffLabel;
+pub use look::DiffLook;
+pub use view::DiffView;
+pub use edit::DiffEdit;
+pub use rattle_diff::{
+    DiffBacking, DiffMode, DiffOptions, FileDiff, FileStatus, Hunk, Line, LineKind, LineRef, Side,
+    SplitRow, pair_lines, parse, parse_folded, strip_ansi, word_diff, word_diff_ranges,
+};
+
+pub type SharedFileDiffs = Rc<Vec<FileDiff>>;
+
+/// Source-line references include expanded context, even for patch-only
+/// reviews where the host supplies the complete new side later.
+pub struct DiffState {
+    files: SharedFileDiffs,
+    ui: Vec<FileUi>,
+    layout: Layout,
+    mode: DiffMode,
+    wrap: bool,
+    only: Option<usize>,
+    rev: u64,
+    keys_rev: u64,
+    list: RefCell<String>,
+    visible: Range<usize>,
+    horizontal: f32,
+    annotations: Vec<Annotation>,
+    selection: LineSelection<DiffLine>,
+    cursor: Option<DiffLine>,
+    before_drag: Option<DiffLine>,
+    hover: Option<DiffLine>,
+    text: selection::Text,
+    highlighter: Highlighter,
+    provider: Option<Rc<dyn DiffHighlightProvider>>,
+    colors: RefCell<Colors>,
+    // A focus-loss event can finish the native field after the host
+    // commits or cancels the document. Its lifetime follows the viewer.
+    field: TextEdit,
+    edit: Option<edit::Editing>,
+}
+
+impl Default for DiffState {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl DiffState {
+    pub fn new(files: Vec<FileDiff>) -> Self {
+        Self::from_prepared(PreparedDiff::new(files))
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub fn keys_rev(&self) -> u64 {
+        self.keys_rev
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.layout.rows.len()
+    }
+
+    pub fn visible_rows(&self) -> Range<usize> {
+        self.visible.clone()
+    }
+
+    /// Shared horizontal offset of the unwrapped code cells. Gutters,
+    /// comments and file headers stay anchored to the viewport.
+    pub fn scroll_x(&self) -> f32 {
+        self.horizontal
+    }
+
+    pub fn visible_file(&self) -> usize {
+        self.row_meta(self.visible.start)
+            .map_or(self.only.unwrap_or(0), |row| row.file)
+    }
+
+    pub fn sticky_file(&self) -> Option<usize> {
+        let row = self.row_meta(self.visible.start)?;
+        (row.kind != DiffRowKind::FileHeader).then_some(row.file)
+    }
+
+    pub fn row_meta(&self, index: usize) -> Option<DiffRowMeta> {
+        Some(self.layout.rows.get(index)?.meta(index))
+    }
+
+    pub fn row_of_line(&self, file: usize, side: Side, line: u32) -> Option<usize> {
+        self.layout.locate(file, side, line)
+    }
+
+    pub fn line_text(&self, file: usize, at: LineRef) -> Option<&str> {
+        let diff = self.files.get(file)?;
+        if let Some(row) = self.row_of_line(file, at.side, at.line) {
+            return self.layout.rows[row].text(diff, &self.ui[file], at.side);
+        }
+        if let Some(text) = diff.line_text(at) {
+            return Some(text);
+        }
+        let ui = &self.ui[file];
+        let attached = ui.attached.as_ref()?;
+        if at.side == Side::New {
+            return attached.line(at.line);
+        }
+        ui.gaps.iter().find_map(|gap| {
+            let offset = at.line.checked_sub(gap.old)?;
+            if offset < gap.len? {
+                attached.line(gap.new.checked_add(offset)?)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn annotations(&self) -> &[Annotation] {
+        &self.annotations
+    }
+
+    pub fn set_annotations(&mut self, annotations: Vec<Annotation>) {
+        if annotations != self.annotations {
+            self.annotations = annotations;
+            self.rev += 1;
+        }
+    }
+
+    pub fn mode(&self) -> DiffMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: DiffMode) {
+        if mode != self.mode {
+            self.mode = mode;
+            self.horizontal = 0.0;
+            self.rebuild();
+        }
+    }
+
+    pub fn sole_side(&self, file: usize) -> Option<Side> {
+        self.ui.get(file)?.sole
+    }
+
+    pub fn single_column(&self, file: usize) -> Option<Side> {
+        if self.mode == DiffMode::Split {
+            self.sole_side(file)
+        } else {
+            None
+        }
+    }
+
+    pub fn only(&self) -> Option<usize> {
+        self.only
+    }
+
+    pub fn show_only(&mut self, file: Option<usize>) {
+        let file = file.filter(|&f| f < self.files.len());
+        if self.only != file {
+            self.only = file;
+            self.horizontal = 0.0;
+            self.visible = 0..0;
+            self.cursor = None;
+            self.set_selection(None);
+            self.rebuild();
+        }
+    }
+
+    pub fn wrap(&self) -> bool {
+        self.wrap
+    }
+
+    pub fn set_wrap(&mut self, wrap: bool) {
+        if self.wrap != wrap {
+            self.wrap = wrap;
+            self.horizontal = 0.0;
+            self.rev += 1;
+        }
+    }
+
+    pub fn collapsed(&self, file: usize) -> bool {
+        self.ui.get(file).is_some_and(|u| u.collapsed)
+    }
+
+    pub fn set_collapsed(&mut self, file: usize, collapsed: bool) {
+        if let Some(ui) = self.ui.get_mut(file)
+            && ui.collapsed != collapsed
+        {
+            ui.collapsed = collapsed;
+            self.rebuild();
+        }
+    }
+
+    pub fn can_expand(&self, file: usize) -> bool {
+        self.files.get(file).is_some_and(|f| f.expandable()) || self.attached_text(file).is_some()
+    }
+
+    pub fn hidden(&self, file: usize, gap: usize) -> Option<u32> {
+        let ui = self.ui.get(file)?;
+        ui.folds.get(gap)?.hidden(ui.gaps[gap].len)
+    }
+
+    pub fn gap_pending(&self, file: usize, gap: usize) -> bool {
+        self.ui
+            .get(file)
+            .and_then(|u| u.folds.get(gap))
+            .is_some_and(|fold| matches!(fold, GapFold::Pending { .. }))
+    }
+
+    pub fn expand(&mut self, file: usize, gap: usize, how: Expand) {
+        if self.can_expand(file) {
+            self.request_expand(file, gap, how);
+        }
+    }
+
+    pub fn request_expand(&mut self, file: usize, gap: usize, how: Expand) -> bool {
+        self.reveal(file, gap, GapReveal::Step(how))
+    }
+
+    pub fn request_expand_around(&mut self, file: usize, gap: usize) -> bool {
+        self.reveal(file, gap, GapReveal::Around)
+    }
+
+    fn reveal(&mut self, file: usize, gap: usize, how: GapReveal) -> bool {
+        if self.hidden(file, gap) == Some(0) || self.gap_pending(file, gap) {
+            return false;
+        }
+        let available = self.can_expand(file);
+        let Some(ui) = self.ui.get_mut(file) else {
+            return false
+        };
+        if gap >= ui.folds.len() {
+            return false;
+        }
+        let waiting = ui
+            .folds
+            .iter()
+            .any(|fold| matches!(fold, GapFold::Pending { .. }));
+        let fetch = ui.step(gap, GapEvent::Reveal(how), available);
+        if fetch {
+            self.rev += 1;
+        } else {
+            self.rebuild();
+        }
+        fetch && !waiting
+    }
+
+    pub fn set_gaps_expanded(&mut self, expanded: bool) {
+        let event = if expanded {
+            GapEvent::ExpandAll
+        } else {
+            GapEvent::CollapseAll
+        };
+        for (file, ui) in self.files.iter().zip(&mut self.ui) {
+            ui.step_all(event, file.expandable() || ui.attached.is_some());
+        }
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        self.hover = None;
+        self.text.clear();
+        self.layout = Layout::new(&self.files, &self.ui, self.mode, self.only);
+        self.keys_rev += 1;
+        self.rev += 1;
+        let end = self.visible.end.min(self.row_count());
+        self.visible = self.visible.start.min(end)..end;
+        if self.cursor.is_some() && self.cursor_row().is_none() {
+            self.cursor = None;
+        }
+        if self.selection().is_some() && self.selected_rows().is_none() {
+            self.set_selection(None);
+        }
+    }
+}

@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+//! Encode the FileChooser (parent, title, a{sv}) message with libdbus's
+//! non-variadic iterator API. Every opened container is closed or abandoned.
+
+use super::{Message, abi};
+use crate::{FileDialogKind, FileDialogRequest, FileDialogError as Error};
+use crate::request::{pattern, Pattern};
+use std::ffi::{CString, c_void};
+use std::ptr;
+
+type Written = Result<(), Error>;
+
+struct Writer(abi::Iter);
+
+fn check(status: u32) -> Written {
+    if status == 0 {
+        Err(Error::System)
+    } else {
+        Ok(())
+    }
+}
+
+impl Writer {
+    fn append(&mut self, tag: u8, ptr: *const c_void) -> Written {
+        check(unsafe { abi::dbus_message_iter_append_basic(&mut self.0, tag as i32, ptr) })
+    }
+
+    fn string(&mut self, value: &str) -> Written {
+        let text = CString::new(value).map_err(|_| Error::InvalidRequest(
+            "Embedded NUL in file chooser text.",
+        ))?;
+        let value = text.as_ptr();
+        self.append(b's', ptr::from_ref(&value).cast())
+    }
+
+    fn number(&mut self, value: u32) -> Written {
+        self.append(b'u', ptr::from_ref(&value).cast())
+    }
+
+    fn container(
+        &mut self,
+        tag: u8,
+        signature: &str,
+        emit: impl FnOnce(&mut Writer) -> Written,
+    ) -> Written {
+        let sig = CString::new(signature).unwrap();
+        let name = if signature.is_empty() {
+            ptr::null()
+        } else {
+            sig.as_ptr()
+        };
+        let mut child = Writer(abi::Iter::default());
+        check(unsafe {
+            abi::dbus_message_iter_open_container(&mut self.0, tag as i32, name, &mut child.0)
+        })?;
+        match emit(&mut child) {
+            Ok(()) => check(unsafe {
+                abi::dbus_message_iter_close_container(&mut self.0, &mut child.0)
+            }),
+            Err(e) => {
+                unsafe {
+                    abi::dbus_message_iter_abandon_container(&mut self.0, &mut child.0);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn entry(
+        &mut self,
+        key: &str,
+        sig: &str,
+        emit: impl FnOnce(&mut Writer) -> Written,
+    ) -> Written {
+        self.container(b'e', "", |pair| {
+            pair.string(key)?;
+            pair.container(b'v', sig, emit)
+        })
+    }
+
+    fn value(&mut self, key: &str, value: &str) -> Written {
+        self.entry(key, "s", |item| item.string(value))
+    }
+
+    fn flag(&mut self, key: &str) -> Written {
+        self.entry(
+            key,
+            "b",
+            |item| item.append(b'b', ptr::from_ref(&1u32).cast()),
+        )
+    }
+
+    fn pattern(&mut self, raw: &str) -> Written {
+        self.container(b'r', "", |pair| {
+            let format = pattern(raw).ok_or(Error::InvalidRequest("Invalid filter."))?;
+            pair.number(u32::from(matches!(format,Pattern::Mime(_))))?;
+            match format {
+                Pattern::All => pair.string("*"),
+                Pattern::Mime(mime) => pair.string(mime),
+                Pattern::Extension(ext) => pair.string(&glob(ext)),
+            }
+        })
+    }
+
+    fn options(&mut self, request: &FileDialogRequest, token: &str) -> Written {
+        let options = &request.options;
+        self.value("handle_token", token)?;
+        self.flag("modal")?;
+        if request.multiple {
+            self.flag("multiple")?;
+        }
+        if request.kind == FileDialogKind::Folder {
+            self.flag("directory")?;
+        }
+        if let Some(label) = &options.confirm_label {
+            self.value("accept_label", label)?;
+        }
+        if let Some(name) = &options.file_name {
+            self.value("current_name", name)?;
+        }
+        if let Some(directory) = &options.directory {
+            self.entry(
+                "current_folder",
+                "ay",
+                |e| e.container(b'a', "y", |bytes| {
+                    for b in directory.as_os_str().as_encoded_bytes() {
+                        bytes.append(b'y', ptr::from_ref(b).cast())?;
+                    }
+                    bytes.append(b'y', ptr::from_ref(&0u8).cast())
+                }),
+            )?;
+        }
+        if !options.filters.is_empty() {
+            self.entry(
+                "filters",
+                "a(sa(us))",
+                |e| e.container(b'a', "(sa(us))", |array| {
+                    for filter in &options.filters {
+                        array.container(b'r', "", |item| {
+                            item.string(&filter.label)?;
+                            item.container(b'a', "(us)", |patterns| {
+                                for pattern in &filter.patterns {
+                                    patterns.pattern(pattern)?;
+                                }
+                                Ok(())
+                            })
+                        })?;
+                    }
+                    Ok(())
+                }),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// FileChooser glob matching is case-sensitive. The extension alphabet is
+/// validated before this conversion, so no input can introduce another glob.
+pub(super) fn glob(ext: &str) -> String {
+    let mut output = "*.".to_owned();
+    for c in ext.chars() {
+        if c.is_ascii_alphabetic() {
+            output.push('[');
+            output.push(c.to_ascii_lowercase());
+            output.push(c.to_ascii_uppercase());
+            output.push(']');
+        } else {
+            output.push(c);
+        }
+    }
+    output
+}
+
+impl Message {
+    pub(super) fn encode(
+        &mut self,
+        parent: &str,
+        request: &FileDialogRequest,
+        token: &str,
+    ) -> Written {
+        let mut args = Writer(abi::Iter::default());
+        unsafe {
+            abi::dbus_message_iter_init_append(self.0, &mut args.0);
+        }
+        args.string(parent)?;
+        args.string(&request.options.title)?;
+        args.container(b'a', "{sv}", |e| e.options(request, token))
+    }
+}
+
+impl Message {
+    pub(super) fn argument(&mut self, value: &str) -> Written {
+        let mut args = Writer(abi::Iter::default());
+        unsafe {
+            abi::dbus_message_iter_init_append(self.0, &mut args.0);
+        }
+        args.string(value)
+    }
+}

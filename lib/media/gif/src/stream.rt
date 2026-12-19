@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+//! Descriptor and extension parsing. Keep the compressed sub-blocks
+//! borrowed and copy this small cursor for speculative frame reads.
+
+use super::{Animation, Disposal, Rect, INVALID, PALETTE, color, palette, skip_blocks};
+use crate::{Error, Format, Info, Limits, Result};
+use rattle_media_codec::binary::{Reader, allocate};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Control {
+    pub transparent: Option<u8>,
+    pub disposal: Disposal,
+    pub duration_ms: u32,
+    pub user_input: bool,
+}
+
+pub(super) struct Image<'a> {
+    pub region: Rect,
+    pub control: Control,
+    pub interlace: bool,
+    pub palette: &'a [u8],
+    pub background: [u8; 4],
+    pub min_code: u8,
+    pub bytes: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Stream<'a> {
+    pub info: Info,
+    input: Reader<'a>,
+    global: &'a [u8],
+    background: u8,
+    repeats: Option<u16>,
+    metadata: usize,
+    icc: Option<&'a [u8]>,
+}
+
+impl<'a> Stream<'a> {
+    pub fn new(data: &'a [u8], limits: &Limits) -> Result<Self> {
+        limits.check_input(data.len())?;
+        let mut input = Reader::new(data);
+        if !matches!(input.take(6)?, b"GIF89a" | b"GIF87a") {
+            return Err(INVALID);
+        }
+        let info = Info::new(
+            Format::Gif,
+            input.word()? as u32,
+            input.word()? as u32,
+            limits,
+        )?;
+        let flags = input.byte()?;
+        let background = input.byte()?;
+        input.byte()?;
+        let global = palette(&mut input, flags)?;
+        Ok(Self {
+            info,
+            input,
+            global,
+            background,
+            metadata: 0,
+            icc: None,
+            repeats: None,
+        })
+    }
+
+    pub fn animation(self) -> Animation {
+        Animation {
+            width: self.info.width,
+            height: self.info.height,
+            // The Netscape field counts repeats after the initial play.
+            loop_count: match self.repeats {
+                None => 1,
+                Some(0) => 0,
+                Some(n) => u32::from(n) + 1,
+            },
+        }
+    }
+
+    fn extension(&mut self, label: u8, limits: &Limits) -> Result<()> {
+        let start = self.input.rest().len();
+        let mut application = false;
+        let mut icc = false;
+        if label == 0xff {
+            let size = self.input.byte()? as usize;
+            let name = self.input.take(size)?;
+            icc = name == super::PROFILE;
+            application = matches!(name, b"NETSCAPE2.0" | b"ANIMEXTS1.0");
+            if size == 0 {
+                return Err(INVALID);
+            }
+        }
+        if application {
+            loop {
+                let n = self.input.byte()? as usize;
+                if n == 0 {
+                    break;
+                }
+                let block = self.input.take(n)?;
+                if let &[1, low, high] = block {
+                    let count = u16::from_le_bytes([low, high]);
+                    if self.repeats.is_some_and(|old| old != count) {
+                        return Err(Error::Invalid("conflicting GIF loop counts"));
+                    }
+                    self.repeats = Some(count);
+                }
+            }
+        } else {
+            let bytes = self.input.rest();
+            skip_blocks(&mut self.input)?;
+            if icc {
+                if self.icc.is_some() {
+                    return Err(Error::Invalid("duplicate GIF color profile"))
+                }
+                self.icc = Some(&bytes[..bytes.len() - self.input.rest().len()]);
+            }
+        }
+        self.metadata += start - self.input.rest().len();
+        limits.check_metadata(self.metadata)
+    }
+
+    /// Only the metadata caller needs to materialize an ICC profile.
+    /// Frame readers keep borrowing its validated sub-blocks.
+    pub fn profile(mut self, limits: &Limits) -> Result<Option<Vec<u8>>> {
+        self.descriptor(limits)?;
+        let Some(bytes) = self.icc else {
+            return Ok(None)
+        };
+        let mut parts = Reader::new(bytes);
+        let mut profile = allocate(bytes.len())?;
+        loop {
+            let n = parts.byte()? as usize;
+            if n == 0 {
+                break
+            }
+            profile.extend_from_slice(parts.take(n)?);
+        }
+        if profile.is_empty() {
+            return Err(Error::Invalid("empty GIF color profile"))
+        }
+        Ok(Some(profile))
+    }
+
+    fn control(&mut self) -> Result<Control> {
+        if self.input.byte()? != 4 {
+            return Err(INVALID);
+        }
+        let flags = self.input.byte()?;
+        let duration_ms = u32::from(self.input.word()?) * 10;
+        let index = self.input.byte()?;
+        if self.input.byte()? != 0 {
+            return Err(INVALID);
+        }
+        let disposal = match (flags >> 2) & 7 {
+            0 | 1 => Disposal::Keep,
+            2 => Disposal::Background,
+            3 => Disposal::Previous,
+            _ => return Err(Error::Invalid("reserved GIF disposal method")),
+        };
+        Ok(Control {
+            disposal,
+            duration_ms,
+            transparent: (flags & 1 != 0).then_some(index),
+            user_input: flags & 2 != 0,
+        })
+    }
+
+    /// A still reader may stop at the first image descriptor. Its LZW
+    /// decoder validates sub-blocks as they are consumed.
+    pub fn first(mut self, limits: &Limits) -> Result<Image<'a>> {
+        self.descriptor(limits)?.ok_or(INVALID)
+    }
+
+    pub fn next(&mut self, limits: &Limits) -> Result<Option<Image<'a>>> {
+        let Some(mut frame) = self.descriptor(limits)? else {
+            return Ok(None)
+        };
+        skip_blocks(&mut self.input)?;
+        let length = frame.bytes.len() - self.input.rest().len();
+        if length <= 1 {
+            return Err(Error::Truncated);
+        }
+        frame.bytes = &frame.bytes[..length];
+        Ok(Some(frame))
+    }
+
+    fn descriptor(&mut self, limits: &Limits) -> Result<Option<Image<'a>>> {
+        let mut pending = None;
+        loop {
+            match self.input.byte()? {
+                0x21 => match self.input.byte()? {
+                    0xf9 if pending.is_none() => pending = Some(self.control()?),
+                    0xf9 => return Err(Error::Invalid("duplicate GIF graphic control")),
+                    label => {
+                        self.extension(label, limits)?;
+                        if label == 1 {
+                            // A plain-text graphic consumes the preceding GCE.
+                            pending = None;
+                        }
+                    }
+                },
+                0x2c => break,
+                0x3b if pending.is_none() => return Ok(None),
+                _ => return Err(INVALID),
+            }
+        }
+        let region = Rect {
+            x: u32::from(self.input.word()?),
+            y: u32::from(self.input.word()?),
+            width: u32::from(self.input.word()?),
+            height: u32::from(self.input.word()?),
+        };
+        if !region.fits(self.info.width, self.info.height) {
+            return Err(INVALID);
+        }
+        let flags = self.input.byte()?;
+        let local = palette(&mut self.input, flags)?;
+        let table = if local.is_empty() { self.global } else { local };
+        if table.is_empty() {
+            return Err(PALETTE);
+        }
+        let control = pending.unwrap_or_default();
+        let background = if control.transparent.is_none() && !self.global.is_empty() {
+            color(self.global, self.background)?
+        } else {
+            [0; 4]
+        };
+        let min_code = self.input.byte()?;
+        if !(2..=8).contains(&min_code) {
+            return Err(Error::Invalid("GIF minimum code width"));
+        }
+        Ok(Some(Image {
+            region,
+            control,
+            interlace: flags & 0x40 != 0,
+            palette: table,
+            background,
+            min_code,
+            bytes: self.input.rest(),
+        }))
+    }
+}

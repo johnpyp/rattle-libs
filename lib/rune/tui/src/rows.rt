@@ -1,0 +1,311 @@
+#![dialect(Rust)]
+
+//! Retain the current visible rows by value. A row which is unchanged costs
+//! one cell-slice comparison and cheap clones of its display commands.
+
+use rattle_tui::buffer::{Buffer, Cell, CellDiffOption, CellWidth};
+use rattle_tui::style::{Color as Ink, Modifier};
+use rune_core::{Color, Point, Rect, TextStyle};
+use rune_paint::{DisplayList, Transform};
+use rune_text::{Options, Span, TextSystem};
+use crate::surface::Placement;
+use crate::{Grid, Theme};
+
+mod tiles;
+
+#[derive(Default)]
+pub struct Rows {
+    lines: Vec<Row>,
+    fonts: TextSystem,
+    style: Option<(Theme, f32, f32, f32)>,
+}
+
+#[derive(Default)]
+struct Row {
+    cells: Vec<Cell>,
+    covered: Vec<(u16,u16)>,
+    scene: DisplayList,
+    dirty: bool,
+}
+
+impl Rows {
+    pub fn read(&mut self, buffer: &Buffer) {
+        let width = buffer.area.width as usize;
+        self.lines
+            .resize_with(buffer.area.height as usize, Row::default);
+        for (row, source) in self
+            .lines
+            .iter_mut()
+            .zip(buffer.content().chunks_exact(width))
+        {
+            if source != row.cells.as_slice() {
+                row.cells.clear();
+                row.cells.extend_from_slice(source);
+                row.dirty = true;
+            }
+        }
+    }
+
+    pub fn paint(
+        &mut self,
+        list: &mut DisplayList,
+        grid: Grid,
+        theme: &Theme,
+        images: &[Placement],
+    ) {
+        let style = (*theme, grid.cell_width, grid.line_height, grid.scale);
+        let changed = self.style.replace(style) != Some(style);
+        let mut masks = Vec::new();
+        for (y, row) in self.lines.iter_mut().enumerate() {
+            masks.clear();
+            for image in images {
+                if (image.area.top()..image.area.bottom()).contains(&(y as u16)) {
+                    masks.push((image.area.left(), image.area.right()));
+                }
+            }
+            if changed || row.dirty || masks != row.covered {
+                std::mem::swap(&mut row.covered, &mut masks);
+                row.scene.clear();
+                compile(
+                    &mut self.fonts,
+                    &mut row.scene,
+                    &row.cells,
+                    &row.covered,
+                    grid,
+                    theme,
+                );
+                row.dirty = false;
+            }
+            if !row.scene.is_empty() {
+                let top = grid.bounds.y + y as f32 * grid.line_height;
+                list.push_transform(Transform::translation(grid.bounds.x, top));
+                list.commands.extend(row.scene.commands.iter().cloned());
+                list.pop_transform();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Style {
+    color: Color,
+    bold: bool,
+    italic: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Face {
+    Mono,
+    Script,
+    Wide,
+}
+
+struct Run {
+    text: String,
+    spans: Vec<Span>,
+    start: usize,
+    end: usize,
+    face: Face,
+    style: Style,
+    bytes: usize,
+    base: Color,
+}
+
+impl Run {
+    fn new(x: usize, face: Face, style: Style) -> Self {
+        Self {
+            text: String::new(),
+            spans: Vec::new(),
+            start: x,
+            end: x,
+            face,
+            style,
+            bytes: 0,
+            base: style.color,
+        }
+    }
+
+    fn finish_span(&mut self) {
+        if self.style.color != self.base || self.style.bold || self.style.italic {
+            let mut span = Span::new(self.bytes, self.text.len());
+            if self.style.color != self.base {
+                span = span.color(self.style.color);
+            }
+            if self.style.bold {
+                span = span.bold();
+            }
+            if self.style.italic {
+                span = span.italic();
+            }
+            self.spans.push(span);
+        }
+        self.bytes = self.text.len();
+    }
+
+    fn add(&mut self, symbol: &str, end: usize, style: Style) {
+        if self.style != style {
+            self.finish_span();
+            self.style = style;
+        }
+        self.text.push_str(symbol);
+        self.end = end;
+    }
+
+    fn paint(mut self, fonts: &mut TextSystem, list: &mut DisplayList, grid: Grid, theme: &Theme) {
+        self.finish_span();
+        let mut style = TextStyle::new(theme.font_size, 400.)
+            .mono()
+            .lh(grid.line_height);
+        if self.face == Face::Mono {
+            style.tracking = grid.cell_width - theme.font_size * 0.6;
+            style.features = "liga=0,clig=0";
+        }
+        let layout = fonts.rich(&self.text, style, &self.spans, Options::default());
+        let width = layout.width();
+        if width <= 0. {
+            return;
+        }
+        let room = (self.end - self.start) as f32 * grid.cell_width;
+        let sx = if width > room + 0.75 / grid.scale {
+            room / width
+        } else {
+            1.
+        };
+        let x = self.start as f32 * grid.cell_width + (room - width * sx) * 0.5;
+        let y = (grid.line_height - layout.height()) * 0.5;
+        if sx == 1. {
+            list.text(Point::new(x, y), layout, self.base);
+        } else {
+            list.push_transform(Transform::new(sx, 0., 0., 1., x, y));
+            list.text(Point::new(0., 0.), layout, self.base);
+            list.pop_transform();
+        }
+    }
+}
+
+fn compile(
+    fonts: &mut TextSystem,
+    list: &mut DisplayList,
+    cells: &[Cell],
+    masks: &[(u16, u16)],
+    grid: Grid,
+    theme: &Theme,
+) {
+    let mut paper = theme.background;
+    let mut start = 0;
+    let mut x = 0;
+    let mut run: Option<Run> = None;
+    let mut ink = DisplayList::new();
+    let mut marks = DisplayList::new();
+    let pitch = grid.cell_width;
+    let pixel = 1. / grid.scale;
+    while x < cells.len() {
+        let cell = &cells[x];
+        let end = (x + cell.cell_width().max(1) as usize).min(cells.len());
+        let flags = cell.modifier;
+        let covered = masks
+            .iter()
+            .any(|&(a, b)| x >= a as usize && x < b as usize);
+        let mut fg = theme.fg(cell.fg);
+        let mut bg = theme.bg(cell.bg);
+        if flags.contains(Modifier::REVERSED) && !covered {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if bg != paper {
+            if paper != theme.background {
+                list.rect(
+                    Rect::new(
+                        start as f32 * pitch,
+                        0.,
+                        (x - start) as f32 * pitch,
+                        grid.line_height,
+                    ),
+                    0.,
+                    paper,
+                );
+            }
+            start = x;
+            paper = bg;
+        }
+        let hidden = covered
+            || cell.skip
+            || cell.diff_option == CellDiffOption::Skip
+            || flags.contains(Modifier::HIDDEN)
+            || (!theme.blink_on && flags.intersects(Modifier::SLOW_BLINK | Modifier::RAPID_BLINK));
+        if !hidden {
+            if flags.contains(Modifier::DIM) {
+                fg = fg.mix(bg, 0.45);
+            }
+            let origin = x as f32 * pitch;
+            let extent = (end - x) as f32 * pitch;
+            if flags.contains(Modifier::UNDERLINED) {
+                let color = if cell.underline_color == Ink::Reset {
+                    fg
+                } else {
+                    theme.fg(cell.underline_color)
+                };
+                let offset = (grid.line_height * 0.87 * grid.scale).floor() / grid.scale;
+                tiles::fill(&mut marks, Rect::new(origin, offset, extent, pixel), color);
+            }
+            if flags.contains(Modifier::CROSSED_OUT) {
+                let offset = (grid.line_height * 0.52 * grid.scale).floor() / grid.scale;
+                tiles::fill(&mut marks, Rect::new(origin, offset, extent, pixel), fg);
+            }
+            let symbol = cell.symbol();
+            let blank = symbol == " " || symbol.is_empty() || symbol.chars().any(char::is_control);
+            let tile = Rect::new(origin, 0., extent, grid.line_height);
+            if !blank && tiles::paint(&mut ink, symbol, tile, grid.scale, fg) {
+                if let Some(part) = run.take() {
+                    part.paint(fonts, &mut ink, grid, theme);
+                }
+            } else if !blank {
+                let style = Style {
+                    color: fg,
+                    bold: flags.contains(Modifier::BOLD),
+                    italic: flags.contains(Modifier::ITALIC),
+                };
+                let face = if end - x > 1 {
+                    Face::Wide
+                } else if symbol.is_ascii() {
+                    Face::Mono
+                } else {
+                    Face::Script
+                };
+                if run.as_ref().is_some_and(|prev| face == Face::Wide
+                    || prev.face != face
+                    || x > prev.end + 1)
+                {
+                    run.take().unwrap().paint(fonts, &mut ink, grid, theme);
+                }
+                let current = run.get_or_insert_with(|| Run::new(x, face, style));
+                if current.end < x {
+                    current.text.push(' ');
+                }
+                current.add(symbol, end, style);
+            }
+        }
+        if hidden {
+            if let Some(part) = run.take() {
+                part.paint(fonts, &mut ink, grid, theme);
+            }
+        }
+        x = end;
+    }
+    if let Some(part) = run {
+        part.paint(fonts, &mut ink, grid, theme);
+    }
+    if paper != theme.background {
+        list.rect(
+            Rect::new(
+                start as f32 * pitch,
+                0.,
+                (x - start) as f32 * pitch,
+                grid.line_height,
+            ),
+            0.,
+            paper,
+        );
+    }
+    list.commands.extend(ink.commands);
+    list.commands.extend(marks.commands);
+}

@@ -1,0 +1,401 @@
+#![dialect(Rust)]
+
+//! A controlled split. The ratio always refers to the first pane's share
+//! of the space remaining after the divider, in reading order.
+
+use super::{nonblank, nonnegative};
+use crate::Kit;
+use rune_runtime::{
+    Color, Cursor, Cx, Direction, Drag, El, Event, Key, KeyEvent, Phase, Rect, Tx, col, el, row,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitAxis {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MinApplies {
+    #[default]
+    LayoutAndChanges,
+    Changes,
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    axis: SplitAxis,
+    direction: Direction,
+    divider: f32,
+    first: f32,
+    second: f32,
+    overlay_below: f32,
+    applies: MinApplies,
+}
+
+impl Geometry {
+    fn span(self, r: Rect) -> f32 {
+        if self.axis == SplitAxis::Horizontal {
+            r.w
+        } else {
+            r.h
+        }
+    }
+
+    fn overlay(self, span: f32) -> bool {
+        span > 0. && span < self.overlay_below
+    }
+
+    fn available(self, span: f32) -> f32 {
+        (span - self.divider).max(0.)
+    }
+
+    fn bounds(self, span: f32) -> (f32, f32) {
+        let available = self.available(span);
+        if available <= 0. {
+            return (0., 1.)
+        }
+        let first = if self.overlay(span) { 0. } else { self.first };
+        if first + self.second >= available {
+            // Preserve proportions when even the two minima cannot fit.
+            let joint = (f64::from(first) / (f64::from(first) + f64::from(self.second))) as f32;
+            return (joint, joint)
+        }
+        let min = first / available;
+        (min, (1. - self.second / available).max(min))
+    }
+
+    fn drawn(self, span: f32, value: f32) -> f32 {
+        let (lo, hi) = self.bounds(span);
+        match self.applies {
+            MinApplies::LayoutAndChanges => value.clamp(lo, hi),
+            MinApplies::Changes => value,
+        }
+    }
+
+    fn sign(self) -> f32 {
+        if self.axis == SplitAxis::Horizontal && self.direction.is_rtl() {
+            -1.
+        } else {
+            1.
+        }
+    }
+}
+
+type Change<S> = Box<dyn Fn(&mut S, f32, &mut Tx)>;
+type Press<S> = Box<dyn Fn(&mut S, &mut Tx)>;
+
+struct Handle<S> {
+    geometry: Geometry,
+    span: Cell<f32>,
+    current: Cell<f32>,
+    steps: [f32; 2],
+    change: Change<S>,
+}
+
+impl<S> Handle<S> {
+    fn set(&self, s: &mut S, tx: &mut Tx, value: f32) {
+        if (self.current.get() - value).abs() > f32::EPSILON {
+            self.current.set(value);
+            (self.change)(s, value, tx);
+        } else {
+            tx.live_only()
+        }
+    }
+
+    fn adjust(&self, s: &mut S, tx: &mut Tx, value: f32) {
+        if value.is_finite() {
+            let (lo, hi) = self.geometry.bounds(self.span.get());
+            self.set(s, tx, value.clamp(lo, hi));
+        }
+    }
+
+    fn key(&self, s: &mut S, tx: &mut Tx, key: &KeyEvent) -> bool {
+        let m = key.mods;
+        if m.ctrl || m.cmd || m.alt || m.logo {
+            return false
+        }
+        let step = self.steps[usize::from(m.shift)] * self.geometry.sign();
+        let next = match (self.geometry.axis, key.logical()) {
+            (SplitAxis::Horizontal, Key::Right) | (SplitAxis::Vertical, Key::Down) => self
+                .current
+                .get()
+                + step,
+            (SplitAxis::Horizontal, Key::Left) | (SplitAxis::Vertical, Key::Up) => self
+                .current
+                .get()
+                - step,
+            (_, Key::Home) if !m.shift => 0.,
+            (_, Key::End) if !m.shift => 1.,
+            _ => return false,
+        };
+        self.adjust(s, tx, next);
+        true
+    }
+
+    fn drag(&self, s: &mut S, d: &mut Drag, tx: &mut Tx) {
+        let span = self.span.get();
+        let space = self.geometry.available(span);
+        match d.phase {
+            Phase::Down => {
+                d.data = self.geometry.drawn(span, self.current.get());
+                d.data_xy = [0., d.data];
+                d.data_rect[0] = space;
+            }
+            Phase::Move if space > 0. => {
+                let pos = if self.geometry.axis == SplitAxis::Horizontal {
+                    d.dx
+                } else {
+                    d.dy
+                };
+                // Re-anchor at the clamp on each move. Reversing after
+                // overshoot responds immediately, even after a resize.
+                let delta = (pos - d.data_xy[0]) * self.geometry.sign();
+                if d.data_rect[0] != space {
+                    d.data_rect[0] = space;
+                    d.data_xy = [pos, self.geometry.drawn(span, self.current.get())];
+                    return
+                }
+                self.adjust(s, tx, d.data_xy[1] + delta / space);
+                d.data_xy = [pos, self.current.get()];
+            }
+            Phase::Up if d.cancelled() => self.set(s, tx, d.data),
+            _ => {}
+        }
+    }
+}
+
+pub struct SplitPane<S> {
+    geometry: Geometry,
+    span: f32,
+    ratio: f32,
+    first: El<S>,
+    second: El<S>,
+    key: Option<String>,
+    handle_key: Option<String>,
+    scrim: Option<Color>,
+    handle_size: f32,
+    divider: Option<Color>,
+    hover: Option<Color>,
+    active: Option<Color>,
+    disabled: bool,
+    overlay: Option<Box<dyn FnOnce(SplitAxis, bool) -> El<S>>>,
+    label: Option<String>,
+    help: Option<String>,
+    tab_stop: bool,
+    steps: [f32; 2],
+    change: Option<Change<S>>,
+    double: Option<Press<S>>,
+    dismiss: Option<Rc<dyn Fn(&mut S, &mut Tx)>>,
+}
+
+impl<S: 'static> SplitPane<S> {
+    pub fn new(axis: SplitAxis, ratio: f32, first: El<S>, second: El<S>) -> Self {
+        Self {
+            geometry: Geometry {
+                axis,
+                direction: Direction::Ltr,
+                divider: 1.,
+                first: 0.,
+                second: 0.,
+                overlay_below: 0.,
+                applies: MinApplies::LayoutAndChanges,
+            },
+            ratio: if ratio.is_finite() {
+                ratio.clamp(0., 1.)
+            } else {
+                0.5
+            },
+            first,
+            second,
+            key: None,
+            handle_key: None,
+            span: 0.,
+            scrim: None,
+            handle_size: 6.,
+            divider: None,
+            hover: None,
+            active: None,
+            disabled: false,
+            overlay: None,
+            label: None,
+            help: None,
+            tab_stop: false,
+            steps: [0.02, 0.10],
+            change: None,
+            double: None,
+            dismiss: None,
+        }
+    }
+
+    pub fn horizontal(ratio: f32, first: El<S>, second: El<S>) -> Self {
+        Self::new(SplitAxis::Horizontal, ratio, first, second)
+    }
+
+    pub fn vertical(ratio: f32, first: El<S>, second: El<S>) -> Self {
+        Self::new(SplitAxis::Vertical, ratio, first, second)
+    }
+    /// Supply the span when layout depends on absolute point thresholds.
+    /// For a nested pane pass its own available width or height.
+    pub fn span(mut self, span: f32) -> Self {
+        self.span = nonnegative(span);
+        self
+    }
+    /// A window-filling split can read its current span directly from the view.
+    pub fn with_cx(self, cx: &Cx<S>) -> Self {
+        let span = match self.geometry.axis {
+            SplitAxis::Horizontal => cx.size.w,
+            SplitAxis::Vertical => cx.size.h
+        };
+        self.span(span)
+    }
+
+    pub fn direction(mut self, direction: Direction) -> Self {
+        self.geometry.direction = direction;
+        self
+    }
+
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    pub fn handle_key(mut self, key: impl Into<String>) -> Self {
+        self.handle_key = Some(key.into());
+        self
+    }
+
+    pub fn min_first(mut self, points: f32) -> Self {
+        self.geometry.first = nonnegative(points);
+        self
+    }
+
+    pub fn min_second(mut self, points: f32) -> Self {
+        self.geometry.second = nonnegative(points);
+        self
+    }
+
+    pub fn min_sizes(self, first: f32, second: f32) -> Self {
+        self.min_first(first).min_second(second)
+    }
+
+    pub fn min_applies(mut self, applies: MinApplies) -> Self {
+        self.geometry.applies = applies;
+        self
+    }
+
+    pub fn overlay_below(mut self, points: f32) -> Self {
+        self.geometry.overlay_below = nonnegative(points);
+        self
+    }
+
+    pub fn overlay_scrim(mut self, color: Color) -> Self {
+        self.scrim = Some(color);
+        self
+    }
+
+    pub fn on_overlay_dismiss(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_overlay_dismiss_tx(move |s, _| f(s))
+    }
+
+    pub fn on_overlay_dismiss_tx(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.dismiss = Some(Rc::new(f));
+        self
+    }
+
+    pub fn divider_width(mut self, points: f32) -> Self {
+        if points.is_finite() {
+            self.geometry.divider = points.max(0.);
+        }
+        self
+    }
+
+    pub fn handle_size(mut self, points: f32) -> Self {
+        if points.is_finite() && points > 0. {
+            self.handle_size = points;
+        }
+        self
+    }
+
+    pub fn divider_color(mut self, color: Color) -> Self {
+        self.divider = Some(color);
+        self
+    }
+
+    pub fn hover_color(mut self, color: Color) -> Self {
+        self.hover = Some(color);
+        self
+    }
+
+    pub fn active_color(mut self, color: Color) -> Self {
+        self.active = Some(color);
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn handle_overlay(self, element: El<S>) -> Self {
+        self.handle_overlay_with(move |_, _| element)
+    }
+
+    pub fn handle_overlay_with(
+        mut self,
+        f: impl FnOnce(SplitAxis, bool) -> El<S> + 'static,
+    ) -> Self {
+        self.overlay = Some(Box::new(f));
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = nonblank(label);
+        self
+    }
+
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = nonblank(help);
+        self
+    }
+
+    pub fn tab_stop(mut self, enabled: bool) -> Self {
+        self.tab_stop = enabled;
+        self
+    }
+
+    pub fn step(mut self, fine: f32, coarse: f32) -> Self {
+        if fine.is_finite() && fine > 0. {
+            self.steps[0] = fine;
+        }
+        if coarse.is_finite() && coarse > 0. {
+            self.steps[1] = coarse;
+        }
+        self
+    }
+
+    pub fn on_change(self, f: impl Fn(&mut S, f32) + 'static) -> Self {
+        self.on_change_tx(move |s, value, _| f(s, value))
+    }
+
+    pub fn on_change_tx(mut self, f: impl Fn(&mut S, f32, &mut Tx) + 'static) -> Self {
+        self.change = Some(Box::new(f));
+        self
+    }
+
+    pub fn on_double_press(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_double_press_tx(move |s, _| f(s))
+    }
+
+    pub fn on_double_press_tx(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.double = Some(Box::new(f));
+        self
+    }
+}
+
+mod view;
+#[cfg(test)]
+mod tests;

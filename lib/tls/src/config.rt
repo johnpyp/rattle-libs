@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+
+//! Reusable settings. Each connection gets a fresh TLS context.
+
+use std::collections::BTreeSet;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default)]
+pub(super) enum Trust {
+    #[default]
+    System,
+    Bundle(PathBuf),
+    Additional(PathBuf),
+}
+
+/// Verified TLS without a default application protocol. Use `http1()`
+/// to offer HTTP/1.1 explicitly.
+#[derive(Clone, Debug, Default)]
+pub struct ClientConfig {
+    pub(super) trust: Trust,
+    pub(super) alpn: Alpn,
+}
+
+impl ClientConfig {
+    /// Use the system trust store and send no ALPN extension.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Offer only HTTP/1.1 and permit servers that omit ALPN.
+    pub fn http1() -> Self {
+        Self {
+            alpn: Alpn {
+                wire: b"\x08http/1.1".to_vec(),
+                required: false,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Trust only the PEM CA certificates in this file. The file is read
+    /// when connecting. An unreadable bundle fails the connection.
+    pub fn ca_bundle(mut self, path: impl AsRef<Path>) -> Self {
+        self.trust = Trust::Bundle(path.as_ref().to_owned());
+        self
+    }
+
+    /// Trust the system roots plus one PEM CA bundle. The last trust setting wins.
+    pub fn additional_ca_bundle(mut self, path: impl AsRef<Path>) -> Self {
+        self.trust = Trust::Additional(path.as_ref().to_owned());
+        self
+    }
+
+    /// Offer these protocol IDs in preference order. The server may omit
+    /// ALPN. An empty list disables ALPN altogether.
+    pub fn offer_alpn(mut self, protocols: &[&[u8]]) -> io::Result<Self> {
+        self.alpn = Alpn::new(protocols, false)?;
+        Ok(self)
+    }
+
+    /// Require the server to negotiate one of these protocol IDs before
+    /// making a stream available for application data.
+    pub fn require_alpn(mut self, protocols: &[&[u8]]) -> io::Result<Self> {
+        self.alpn = Alpn::new(protocols, true)?;
+        Ok(self)
+    }
+}
+
+/// The server authenticates itself with the leaf-first PEM certificate
+/// chain and its matching unencrypted PEM private key. The files are loaded
+/// on accept. The application remains responsible for client authentication.
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub(super) chain: PathBuf,
+    pub(super) key: PathBuf,
+    pub(super) alpn: Arc<Alpn>,
+}
+
+impl ServerConfig {
+    pub fn new(chain: impl AsRef<Path>, key: impl AsRef<Path>) -> Self {
+        Self {
+            chain: chain.as_ref().to_owned(),
+            key: key.as_ref().to_owned(),
+            alpn: Arc::new(Alpn::default()),
+        }
+    }
+
+    /// Prefer the first shared protocol in server order. A client may
+    /// omit ALPN entirely. Incompatible offers fail the handshake.
+    pub fn offer_alpn(mut self, protocols: &[&[u8]]) -> io::Result<Self> {
+        self.alpn = Arc::new(Alpn::new(protocols, false)?);
+        Ok(self)
+    }
+
+    /// Require a shared protocol before exposing application bytes.
+    pub fn require_alpn(mut self, protocols: &[&[u8]]) -> io::Result<Self> {
+        self.alpn = Arc::new(Alpn::new(protocols, true)?);
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Alpn {
+    pub wire: Vec<u8>,
+    required: bool,
+}
+
+impl Alpn {
+    fn new(protocols: &[&[u8]], required: bool) -> io::Result<Self> {
+        // RFC 7301 uses one length byte per protocol. The enclosing TLS
+        // extension has a 16-bit size, including the two-byte list length.
+        let mut bytes = 2;
+        let mut seen = BTreeSet::new();
+        if required && protocols.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Required ALPN needs at least one application protocol.",
+            ));
+        }
+        for &protocol in protocols {
+            if protocol.is_empty() || protocol.len() > 255 || !seen.insert(protocol) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "Use distinct ALPN identifiers of 1 to 255 bytes.",
+                ));
+            }
+            bytes += 1 + protocol.len();
+            if bytes > u16::MAX as usize {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "ALPN list exceeds the TLS extension size.",
+                ));
+            }
+        }
+
+        let mut wire = Vec::new();
+        for protocol in protocols {
+            wire.push(protocol.len() as u8);
+            wire.extend_from_slice(protocol);
+        }
+        Ok(Self { wire, required })
+    }
+
+    pub fn contains(&self, id: &[u8]) -> bool {
+        let mut list = self.wire.as_slice();
+        while !list.is_empty() {
+            let end = 1 + list[0] as usize;
+            if &list[1..end] == id {
+                return true;
+            }
+            list = &list[end..];
+        }
+        false
+    }
+
+    pub(super) fn check(&self, negotiated: Option<&[u8]>) -> io::Result<()> {
+        match negotiated {
+            Some(id) if self.contains(id) => Ok(()),
+            None if !self.required => Ok(()),
+            _ => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "TLS did not negotiate an allowed ALPN protocol. Check server support.",
+            )),
+        }
+    }
+}
+
+#[test]
+fn protocols_are_ordered_opaque_and_length_prefixed() {
+    let config = ClientConfig::new()
+        .require_alpn(&[b"mqtt", b"\xff\x00", b"one"])
+        .unwrap();
+    assert_eq!(config.alpn.wire, b"\x04mqtt\x02\xff\x00\x03one");
+    assert!(config.alpn.check(Some(b"\xff\x00")).is_ok());
+    assert!(config.alpn.check(Some(b"MQTT")).is_err());
+    assert!(config.alpn.check(None).is_err());
+    let empty = config.offer_alpn(&[]).unwrap();
+    assert!(empty.alpn.wire.is_empty());
+    assert!(empty.alpn.check(None).is_ok());
+    assert!(empty.alpn.check(Some(b"mqtt")).is_err());
+}
+
+#[test]
+fn invalid_alpn_configuration_never_reaches_the_handshake() {
+    let config = ClientConfig::new();
+    assert!(config.clone().require_alpn(&[]).is_err());
+    assert!(config.clone().offer_alpn(&[b""]).is_err());
+    assert!(config.clone().offer_alpn(&[b"x", b"x"]).is_err());
+    assert!(config.clone().offer_alpn(&[&[0; 256]]).is_err());
+    assert!(config.clone().offer_alpn(&[&[0; 255]]).is_ok());
+    let max_names = (0..=255u8).map(|byte| [byte; 255]).collect::<Vec<_>>();
+    let names = max_names
+        .iter()
+        .map(|name| name.as_slice())
+        .collect::<Vec<_>>();
+    assert!(config.offer_alpn(&names).is_err());
+}

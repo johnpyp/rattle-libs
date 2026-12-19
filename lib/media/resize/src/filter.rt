@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+
+//! Half-pixel sample centers and normalized edge kernels. Weights are
+//! computed once per destination coordinate, shared across rows or columns.
+
+use crate::{Error, Limits, Result};
+use std::f64::consts::PI;
+use std::mem::size_of;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Filter {
+    Nearest,
+    Box,
+    Bilinear,
+    Mitchell,
+    Cubic,
+    Lanczos2,
+    #[default]
+    Lanczos3,
+    Mks2013,
+    Mks2021,
+}
+
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-8 {
+        1.0
+    } else {
+        (x * PI).sin() / (x * PI)
+    }
+}
+
+fn cubic(x: f64, b: f64, c: f64) -> f64 {
+    if x < 1.0 {
+        let a = 12.0 - 9.0 * b - 6.0 * c;
+        let d = -18.0 + 12.0 * b + 6.0 * c;
+        ((a * x + d) * x * x + 6.0 - 2.0 * b) / 6.0
+    } else if x < 2.0 {
+        let a = -b - 6.0 * c;
+        let d = 6.0 * b + 30.0 * c;
+        let e = -12.0 * b - 48.0 * c;
+        (((a * x + d) * x + e) * x + 8.0 * b + 24.0 * c) / 6.0
+    } else {
+        0.0
+    }
+}
+
+impl Filter {
+    fn radius(self) -> f64 {
+        match self {
+            Self::Nearest | Self::Box => 0.5,
+            Self::Bilinear => 1.0,
+            Self::Mitchell | Self::Cubic | Self::Lanczos2 => 2.0,
+            Self::Lanczos3 => 3.0,
+            Self::Mks2013 => 2.5,
+            Self::Mks2021 => 4.5,
+        }
+    }
+
+    fn weight(self, delta: f64, stretch: f64) -> f64 {
+        let x = delta.abs() / stretch;
+        if x >= self.radius() && self != Self::Box {
+            return 0.0;
+        }
+        match self {
+            Self::Nearest => 1.0,
+            // Exact area overlap includes the two partial edge pixels at
+            // non-integral reductions, preserving an isolated fine line.
+            Self::Box if stretch == 1.0 => if delta > -0.5 && delta <= 0.5 {
+                1.0
+            } else {
+                0.0
+            },
+            Self::Box => (stretch * 0.5 + 0.5 - delta.abs()).clamp(0.0, 1.0),
+            Self::Bilinear => 1.0 - x,
+            Self::Mitchell => cubic(x, 1.0 / 3.0, 1.0 / 3.0),
+            Self::Cubic => cubic(x, 0.0, 0.5),
+            Self::Lanczos2 => sinc(x) * sinc(x / 2.0),
+            Self::Lanczos3 => sinc(x) * sinc(x / 3.0),
+            Self::Mks2013 if x < 0.5 => 17.0 / 16.0 - 7.0 * x * x / 4.0,
+            Self::Mks2013 if x < 1.5 => (x * (4.0 * x - 11.0) + 7.0) / 4.0,
+            Self::Mks2013 => -(x - 2.5) * (x - 2.5) / 8.0,
+            Self::Mks2021 if x < 0.5 => 577.0 / 576.0 - 239.0 * x * x / 144.0,
+            Self::Mks2021 if x < 1.5 => (x * (140.0 * x - 379.0) + 239.0) / 144.0,
+            Self::Mks2021 if x < 2.5 => -(x * (24.0 * x - 113.0) + 130.0) / 144.0,
+            Self::Mks2021 if x < 3.5 => (x * (4.0 * x - 27.0) + 45.0) / 144.0,
+            Self::Mks2021 => -(x * 2.0 - 9.0) * (x * 2.0 - 9.0) / 1152.0,
+        }
+    }
+}
+
+/// A fractional source window lets a cover resize crop before sampling.
+/// The center and extent are expressed in source pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Window {
+    pub source: usize,
+    pub count: usize,
+    pub extent: f64,
+}
+
+impl Window {
+    fn center(self, index: usize) -> f64 {
+        (self.source as f64 - self.extent) * 0.5
+            + (index as f64 + 0.5) * self.extent / self.count as f64
+            - 0.5
+    }
+
+    pub fn nearest(self, index: usize) -> usize {
+        ((self.center(index) + 0.5) as usize).min(self.source - 1)
+    }
+
+    fn support(self, filter: Filter) -> f64 {
+        let radius = filter.radius() * (self.extent / self.count as f64).max(1.0);
+        if filter == Filter::Box {
+            radius + 0.5
+        } else {
+            radius
+        }
+    }
+
+    fn taps(self, filter: Filter) -> usize {
+        ((2.0 * self.support(filter)).ceil() as usize + 1).min(self.source)
+    }
+
+    pub fn memory(self, filter: Filter) -> usize {
+        let row = size_of::<Span>().saturating_add(
+            self.taps(filter).saturating_mul(size_of::<f32>()),
+        );
+        self.count.saturating_mul(row)
+    }
+}
+
+struct Span {
+    source: usize,
+    offset: usize,
+    size: usize,
+}
+
+pub(super) struct Axis {
+    spans: Vec<Span>,
+    weights: Vec<f32>,
+}
+
+impl Axis {
+    pub fn build(win: Window, filter: Filter, limits: &Limits) -> Result<Self> {
+        limits.check_scratch(win.memory(filter))?;
+        let mut weights = Vec::new();
+        let mut spans = Vec::new();
+        spans
+            .try_reserve_exact(win.count)
+            .map_err(|_| Error::Allocation)?;
+        weights
+            .try_reserve_exact(win.count * win.taps(filter))
+            .map_err(|_| Error::Allocation)?;
+        let support = win.support(filter);
+        let scale = (win.extent / win.count as f64).max(1.0);
+        for i in 0..win.count {
+            let center = win.center(i);
+            let start = (center - support).ceil().max(0.0) as usize;
+            let end = ((center + support).floor() as usize + 1).min(win.source);
+            let offset = weights.len();
+            let mut sum = 0.0;
+            for j in start..end {
+                let weight = filter.weight(j as f64 - center, scale);
+                sum += weight;
+                weights.push(weight as f32);
+            }
+            if sum.abs() < 1e-12 {
+                return Err(Error::Invalid("empty resize kernel"));
+            }
+            let inv = (1.0 / sum) as f32;
+            for weight in &mut weights[offset..] {
+                *weight *= inv;
+            }
+            spans.push(Span {
+                source: start,
+                offset,
+                size: end - start,
+            });
+        }
+        Ok(Self { weights, spans })
+    }
+
+    #[inline]
+    pub fn span(&self, i: usize) -> (usize, &[f32]) {
+        let span = &self.spans[i];
+        (
+            span.source,
+            &self.weights[span.offset..span.offset + span.size],
+        )
+    }
+}

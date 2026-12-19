@@ -1,0 +1,309 @@
+#![dialect(Rust)]
+
+use super::{Allowed, Styles, TextEdit};
+use crate::{Caret, Edit};
+use std::ops::Range;
+
+pub const MAX_LIST_LEVEL: u8 = 3;
+pub const MAX_HEADING_LEVEL: u8 = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Block {
+    #[default]
+    Paragraph,
+    Bullet(u8),
+    Numbered(u8),
+    Quote,
+    Code,
+    Heading(u8),
+    Rule,
+}
+
+impl Block {
+    pub fn is_list(self) -> bool {
+        self.list_level().is_some()
+    }
+
+    pub fn list_level(self) -> Option<u8> {
+        match self {
+            Self::Bullet(level) | Self::Numbered(level) => Some(level),
+            _ => None
+        }
+    }
+
+    pub fn is_heading(self) -> bool {
+        self.heading_level().is_some()
+    }
+
+    pub fn heading_level(self) -> Option<u8> {
+        match self {
+            Self::Heading(level) => Some(level.clamp(1, MAX_HEADING_LEVEL)),
+            _ => None
+        }
+    }
+
+    pub fn is_rule(self) -> bool {
+        self == Self::Rule
+    }
+
+    pub fn with_level(self, level: u8) -> Self {
+        let level = level.min(MAX_LIST_LEVEL);
+        match self {
+            Self::Bullet(_) => Self::Bullet(level),
+            Self::Numbered(_) => Self::Numbered(level),
+            other => other
+        }
+    }
+
+    pub fn normalize(self) -> Self {
+        if let Some(level) = self.heading_level() {
+            Self::Heading(level)
+        } else {
+            self.with_level(self.list_level().unwrap_or(0))
+        }
+    }
+
+    pub fn same_kind(self, other: Self) -> bool {
+        self.bit() == other.bit()
+    }
+
+    pub(super) fn bit(self) -> u16 {
+        1 << match self {
+            Self::Paragraph => 0,
+            Self::Bullet(_) => 1,
+            Self::Numbered(_) => 2,
+            Self::Quote => 3,
+            Self::Code => 4,
+            Self::Heading(level) => 4 + level.clamp(1, MAX_HEADING_LEVEL),
+            Self::Rule => 11,
+        }
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ParagraphInfo {
+    pub index:usize,
+    pub range:Range<usize>,
+    pub block:Block,
+    pub soft_break:bool,
+}
+
+impl Styles {
+    pub(super) fn normalize_blocks(&mut self, text: &str, allowed: Allowed) {
+        let count = 1 + text.matches('\n').count();
+        if count == 1 && self.blocks.is_empty() {
+            self.soft.clear();
+            return;
+        }
+        self.blocks.resize(count, Block::Paragraph);
+        for (block, line) in self.blocks.iter_mut().zip(text.split('\n')) {
+            *block = if allowed.blocks & block.bit() == 0 || block.is_rule() && !line.is_empty() {
+                Block::Paragraph
+            } else {
+                block.normalize()
+            };
+        }
+        self.soft.sort_unstable();
+        self.soft.dedup();
+        self.soft.retain(|&i| {
+            let index = i as usize;
+            index > 0
+                && index < count
+                && !self.blocks[index].is_rule()
+                && !self.blocks[index - 1].is_rule()
+        });
+    }
+
+    pub(super) fn splice_lines(
+        &mut self,
+        at: usize,
+        removed: usize,
+        added: usize,
+        take_following: bool,
+        kind: Edit,
+    ) {
+        if self.blocks.is_empty() {
+            self.blocks.push(Block::Paragraph);
+        }
+        let first = self.blocks[if take_following { at + removed } else { at }];
+        let next = match (kind, first) {
+            (_, Block::Rule) => Block::Paragraph,
+            (Edit::SoftBreak, block) => block,
+            (Edit::Newline, Block::Heading(_)) => Block::Paragraph,
+            (Edit::Newline, block) => block,
+            (_, Block::Code) => Block::Code,
+            _ => Block::Paragraph
+        };
+        self.blocks[at] = first;
+        self.blocks
+            .splice(at + 1..at + 1 + removed, std::iter::repeat_n(next, added));
+        self.soft.retain_mut(|line| {
+            let i = *line as usize;
+            if i <= at {
+                return true;
+            }
+            if i <= at + removed {
+                return false;
+            }
+            *line = (i - removed + added) as u32;
+            true
+        });
+    }
+}
+
+impl TextEdit {
+    pub fn paragraphs(&self) -> Vec<ParagraphInfo> {
+        if self.password {
+            return Vec::new();
+        }
+        let mut offset = 0;
+        self.text
+            .split('\n')
+            .enumerate()
+            .map(|(index, line)| {
+                let range = offset..offset + line.len();
+                offset = range.end + 1;
+                ParagraphInfo {
+                    index,
+                    range,
+                    block: self.block(index),
+                    soft_break: self.soft_breaks().binary_search(&(index as u32)).is_ok(),
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn block(&self, index: usize) -> Block {
+        self.blocks().get(index).copied().unwrap_or_default()
+    }
+
+    fn selected_lines(&self) -> Range<usize> {
+        let (a, b) = self.range();
+        self.line_of_byte(a)..self.line_of_byte(if b > a { b - 1 } else { b }) + 1
+    }
+
+    pub fn active_block(&self) -> Block {
+        self.block(self.line_of_byte(self.selection().start))
+    }
+
+    pub fn selection_in_list(&self) -> bool {
+        self.selected_lines().any(|i| self.block(i).is_list())
+    }
+
+    pub fn can_outdent_list(&self) -> bool {
+        self.selected_lines()
+            .any(|i| self.block(i).list_level().is_some_and(|l| l > 0))
+    }
+
+    fn edit_blocks(&mut self, f: impl Fn(Block) -> Block) -> bool {
+        if self.password || !self.multiline {
+            return false;
+        }
+        let lines = self.selected_lines();
+        if !lines.clone().any(|i| f(self.block(i)) != self.block(i)) {
+            return false;
+        }
+        let pending = self.typing.take();
+        self.format(|this| {
+            let blocks = &mut this.styles().blocks;
+            if blocks.is_empty() {
+                blocks.push(Block::Paragraph);
+            }
+            for block in &mut blocks[lines] {
+                *block = f(*block);
+            }
+        });
+        let active = self.active_block();
+        if !matches!(active,Block::Code|Block::Rule) {
+            self.typing = pending.map(|mut marks| {
+                if active.is_heading() {
+                    marks.retain(|m| *m != crate::Mark::Bold);
+                }
+                marks
+            });
+        }
+        true
+    }
+
+    pub fn set_block(&mut self, block: Block) {
+        if !self.allows_block(block) {
+            return;
+        }
+        if block == Block::Rule
+            && (!self.line_range(self.line_of_byte(self.caret())).is_empty()
+                || !self.selection().is_empty())
+        {
+            self.insert_rule();
+        } else {
+            self.edit_blocks(|_| block.normalize());
+        }
+    }
+
+    pub fn toggle_block(&mut self, block: Block) {
+        if !self.allows_block(block) {
+            return;
+        }
+        if self
+            .selected_lines()
+            .all(|i| self.block(i).same_kind(block))
+        {
+            self.set_block(Block::Paragraph);
+        } else if block.is_rule() {
+            self.insert_rule();
+        } else {
+            self.edit_blocks(|b| if block.list_level() == Some(0) {
+                block.with_level(b.list_level().unwrap_or(0))
+            } else {
+                block.normalize()
+            });
+        }
+    }
+
+    pub fn indent_list(&mut self) -> bool {
+        self.edit_blocks(|b| b.with_level(b.list_level().unwrap_or(0) + 1))
+    }
+
+    pub fn outdent_list(&mut self) -> bool {
+        self.edit_blocks(|b| b.with_level(b.list_level().unwrap_or(0).saturating_sub(1)))
+    }
+
+    pub(crate) fn soft_break(&mut self, line: usize) {
+        let soft = &mut self.styles().soft;
+        if let Err(i) = soft.binary_search(&(line as u32)) {
+            soft.insert(i, line as u32);
+        }
+    }
+
+    pub fn insert_rule(&mut self) {
+        if self.password || !self.multiline || !self.allows_block(Block::Rule) {
+            return;
+        }
+        let range = self.selection();
+        let line = self.line_of_byte(range.start);
+        let previous = self.block(line);
+        let left = range.start > 0 && self.text.as_bytes()[range.start - 1] != b'\n';
+        let right = self.text.as_bytes().get(range.end) != Some(&b'\n');
+        let insertion = if left {
+            "\n\n"
+        } else if right {
+            "\n"
+        } else {
+            ""
+        };
+        if !self.fits(range.clone(), insertion, false) {
+            return;
+        }
+        self.clear_extra_carets();
+        self.undo_group(|edit| {
+            edit.splice(range, insertion, Edit::Other);
+            edit.format(|e| {
+                let index = line + usize::from(left);
+                e.styles().blocks[index] = Block::Rule;
+                if !left && right {
+                    e.styles().blocks[index + 1] = previous;
+                }
+                e.state.primary = Caret::caret(e.line_range(index + 1).start);
+            });
+        });
+    }
+}

@@ -1,0 +1,215 @@
+#![dialect(Rust)]
+
+//! Cross-field rules shared by typed producers and decoded documents.
+
+use crate::{Content, Effort, Error, PartKind, Result, Source, Step, Trajectory, VERSION};
+use rattle_datetime::fmt::temporal::Pieces;
+use std::collections::BTreeSet;
+
+fn require(ok: bool, message: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::invalid(message))
+    }
+}
+
+fn name(value: &str) -> Result<()> {
+    require(
+        !value.trim().is_empty() && !value.chars().any(char::is_control),
+        "Expected a nonempty, single-line name, path or identifier.",
+    )
+}
+
+fn counts(prompt: Option<u64>, cached: Option<u64>, cost: Option<f64>) -> Result<()> {
+    if let (Some(all), Some(cache)) = (prompt, cached) {
+        require(
+            cache <= all,
+            "Cached tokens must be included in the prompt count.",
+        )?;
+    }
+    require(
+        cost.is_none_or(|v| v.is_finite()),
+        "Expected a finite cost.",
+    )
+}
+
+fn content(value: &Content) -> Result<()> {
+    let Content::Parts(parts) = value else {
+        return Ok(())
+    };
+    for part in parts {
+        if part.kind == PartKind::Text {
+            require(
+                part.text.is_some() && part.source.is_none(),
+                "Text parts require text only.",
+            )?;
+            continue;
+        }
+        let source = part
+            .source
+            .as_ref()
+            .ok_or_else(|| Error::invalid("Missing media source."))?;
+        name(&source.path)?;
+        require(part.text.is_none(), "Media parts cannot also contain text.")?;
+        let mime = source.media_type.as_str();
+        if part.kind == PartKind::Image {
+            require(
+                matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                    && source.duration_sec.is_none(),
+                "Expected an image source without duration.",
+            )?;
+        } else {
+            require(
+                matches!(mime,
+                "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/aac" | "audio/ogg" |
+                "audio/flac" | "audio/webm" | "audio/aiff" | "audio/mp3" | "audio/mpga" |
+                "audio/x-mpeg" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" |
+                "audio/x-m4a" | "audio/m4a" | "audio/x-aac" | "audio/x-flac" | "audio/x-aiff"
+            ),
+                "Unsupported audio media type.",
+            )?;
+            require(
+                source
+                    .duration_sec
+                    .is_none_or(|s| s.is_finite() && s >= 0.0),
+                "Audio duration must be finite and nonnegative.",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn step<'a>(row: &'a Step, calls: &mut BTreeSet<&'a str>, children: &BTreeSet<&str>) -> Result<()> {
+    if let Some(value) = row.timestamp.as_deref() {
+        let parsed = Pieces::parse(value).map_err(|_| Error::invalid(
+            "Expected an ISO 8601 timestamp.",
+        ))?;
+        require(
+            parsed.time().is_some() && parsed.time_zone_annotation().is_none(),
+            "Use an ISO 8601 date and time, with an optional offset.",
+        )?;
+    }
+    if row.source != Source::Agent {
+        require(
+            row.model_name.is_none()
+                && row.reasoning_effort.is_none()
+                && row.reasoning_content.is_none()
+                && row.tool_calls.is_none()
+                && row.metrics.is_none(),
+            "Model fields and tool calls require an agent step.",
+        )?;
+    } else if row.llm_call_count == Some(0) {
+        require(
+            row.reasoning_content.is_none() && row.metrics.is_none(),
+            "A deterministic agent step cannot include reasoning or metrics.",
+        )?;
+    }
+    if let Some(Effort::Numeric(value)) = &row.reasoning_effort {
+        require(value.is_finite(), "Expected a finite reasoning effort.")?;
+    }
+    if let Some(metrics) = &row.metrics {
+        counts(
+            metrics.prompt_tokens,
+            metrics.cached_tokens,
+            metrics.cost_usd,
+        )?;
+        if let Some(values) = &metrics.logprobs {
+            require(
+                values.iter().all(|v| v.is_finite()),
+                "Expected finite log probabilities.",
+            )?;
+        }
+    }
+    content(&row.message)?;
+    let mut own = BTreeSet::new();
+    for call in row.tool_calls.as_deref().unwrap_or(&[]) {
+        name(&call.tool_call_id)?;
+        name(&call.function_name)?;
+        let id = call.tool_call_id.as_str();
+        require(calls.insert(id), "Duplicate tool call ID.")?;
+        own.insert(id);
+    }
+    let Some(observation) = &row.observation else {
+        return Ok(())
+    };
+    for result in &observation.results {
+        if let Some(id) = result.source_call_id.as_deref() {
+            require(
+                own.contains(id),
+                "Observation does not name a call on this step.",
+            )?;
+        }
+        let refs = result.subagent_trajectory_ref.as_deref().unwrap_or(&[]);
+        if let Some(parts) = &result.content {
+            content(parts)?;
+        } else {
+            require(
+                !refs.is_empty(),
+                "An observation needs content or a delegated trajectory.",
+            )?;
+        }
+        for link in refs {
+            if let Some(path) = &link.trajectory_path {
+                name(path)?;
+            } else {
+                require(
+                    link.trajectory_id
+                        .as_deref()
+                        .is_some_and(|id| children.contains(id)),
+                    "Missing embedded trajectory. External references need a path.",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn trajectory(run: &Trajectory, depth: usize) -> Result<()> {
+    require(depth < 64, "Too many nested trajectories.")?;
+    require(run.schema_version == VERSION, "Expected ATIF-v1.8.")?;
+    name(&run.agent.name)?;
+    name(&run.agent.version)?;
+    if let Some(id) = &run.trajectory_id {
+        name(id)?;
+    }
+    if let Some(id) = &run.session_id {
+        name(id)?;
+    }
+    if let Some(path) = &run.continued_trajectory_ref {
+        name(path)?;
+    }
+    let mut names = BTreeSet::new();
+    for tool in run.agent.tool_definitions.as_deref().unwrap_or(&[]) {
+        name(&tool.function.name)?;
+        require(
+            tool.kind == "function" && names.insert(tool.function.name.as_str()),
+            "Expected function definitions with distinct names.",
+        )?;
+    }
+    let mut children = BTreeSet::new();
+    for nested in run.subagent_trajectories.as_deref().unwrap_or(&[]) {
+        let id = nested.trajectory_id.as_deref().ok_or_else(|| Error::invalid(
+            "An embedded trajectory needs its own trajectory_id.",
+        ))?;
+        require(children.insert(id), "Duplicate embedded trajectory_id.")?;
+        trajectory(nested, depth + 1)?;
+    }
+    if let Some(total) = &run.final_metrics {
+        counts(
+            total.total_prompt_tokens,
+            total.total_cached_tokens,
+            total.total_cost_usd,
+        )?;
+    }
+    require(!run.steps.is_empty(), "Expected at least one ATIF step.")?;
+    let mut calls = BTreeSet::new();
+    for (index, row) in run.steps.iter().enumerate() {
+        require(
+            row.step_id == index + 1,
+            "ATIF step IDs must be consecutive from 1.",
+        )?;
+        step(row, &mut calls, &children).map_err(|e| Error(format!("Step {}. {e}", row.step_id)))?;
+    }
+    Ok(())
+}

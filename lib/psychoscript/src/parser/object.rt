@@ -1,0 +1,348 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::number_text::number_string;
+
+#[derive(Default)]
+pub(super) struct PrivateNames {
+    declared: BTreeSet<String>,
+    used: Vec<(String, usize)>,
+}
+
+#[derive(Default)]
+struct Modifiers {
+    is_static: bool,
+    erase: bool,
+}
+
+impl Parser<'_> {
+    pub(super) fn private_name(&mut self, declaration: bool) -> Parse<String> {
+        if self.private.is_empty() {
+            return Err(self.private_member())
+        }
+        let start = self.start();
+        self.expect("#")?;
+        if self.start() != start + 1 {
+            return Err(self.unexpected())
+        }
+        let name = self.name()?;
+        let scope = self.private.last_mut().unwrap();
+        if declaration {
+            scope.declared.insert(name.clone());
+        } else {
+            scope.used.push((name.clone(), start));
+        }
+        Ok(format!("#{name}"))
+    }
+
+    fn check_private_names(&mut self) -> Parse<()> {
+        let scope = self.private.pop().unwrap();
+        for (name, at) in scope.used {
+            if scope.declared.contains(&name) {
+                continue
+            }
+            if let Some(outer) = self.private.last_mut() {
+                outer.used.push((name, at));
+            } else {
+                return Err(Diagnostic::parse(
+                    self.source,
+                    at,
+                    "SyntaxError: Private class members (#name) are not supported. Use a regular property instead.",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn property_key(&mut self) -> Parse<Key> {
+        if self.eat("[")? {
+            let value = self.assignment(true)?;
+            self.expect("]")?;
+            return Ok(Key::Computed(value))
+        }
+        if self.word() {
+            return Ok(Key::Name(self.name()?))
+        }
+        let text = match &self.current.kind {
+            Kind::Number(number) => number_string(*number),
+            Kind::BigInt(text) | Kind::String(text) => text.clone(),
+            _ => return Err(self.unexpected()),
+        };
+        self.bump()?;
+        Ok(Key::Name(text))
+    }
+
+    fn followed_by_key(&self, same_line: bool) -> Parse<bool> {
+        let next = self.look()?;
+        if same_line && next.newline {
+            return Ok(false)
+        }
+        Ok(
+            matches!(next.kind, Kind::Word(_) | Kind::String(_) | Kind::BigInt(_) | Kind::Number(_))
+                || matches!(&self.source[next.start..next.end], "[" | "*" | "#"),
+        )
+    }
+
+    fn method_prefix(&mut self) -> Parse<(MethodKind, Context)> {
+        let mut context = Context {
+            method: true,
+            strict: self.context.strict,
+            ..Context::default()
+        };
+        if self.at("async") && self.followed_by_key(true)? {
+            context.is_async = true;
+            self.bump()?;
+        }
+        context.generator = self.eat("*")?;
+        let mut kind = MethodKind::Method;
+        if !context.generator
+            && !context.is_async
+            && matches!(self.raw(), "get" | "set")
+            && self.followed_by_key(false)?
+        {
+            kind = if self.at("get") {
+                MethodKind::Get
+            } else {
+                MethodKind::Set
+            };
+            self.bump()?;
+        }
+        Ok((kind, context))
+    }
+
+    pub(super) fn object(&mut self) -> Parse<Expr> {
+        let start = self.start();
+        self.expect("{")?;
+        let mut fields = Vec::new();
+        while !self.at("}") {
+            if self.eat("...")? {
+                fields.push(Property::Spread(self.assignment(true)?));
+            } else {
+                let at = self.start();
+                let (kind, context) = self.method_prefix()?;
+                let short = self.word() && !keyword(self.raw());
+                let key = self.property_key()?;
+                let field = if self.at("(")
+                    || self.typescript && self.at("<")
+                    || context.generator
+                    || context.is_async
+                    || kind != MethodKind::Method
+                {
+                    let id = self
+                        .function_tail(at, None, context, false, false, kind)?
+                        .ok_or_else(|| self.unexpected())?;
+                    Property::Method(key, kind, id)
+                } else if self.eat(":")? {
+                    Property::Data(key, self.assignment(true)?)
+                } else {
+                    let Key::Name(name) = key else {
+                        return Err(self.unexpected())
+                    };
+                    if !short {
+                        return Err(self.unexpected())
+                    }
+                    let target = self.expression_node(at, Expression::Name(name.clone()));
+                    if self.eat("=")? {
+                        let value = self.assignment(true)?;
+                        let assignment = self.expression_node(
+                            at,
+                            Expression::Assign(None, target, value),
+                        );
+                        Property::Default(name, assignment)
+                    } else {
+                        Property::Data(Key::Name(name), target)
+                    }
+                };
+                fields.push(field);
+            }
+            if !self.eat(",")? {
+                break
+            }
+        }
+        self.expect("}")?;
+        Ok(self.expression_node(start, Expression::Object(fields)))
+    }
+
+    fn class_modifiers(&mut self) -> Parse<Modifiers> {
+        let mut modifiers = Modifiers::default();
+        loop {
+            if self.at("static") && !modifiers.is_static && self.followed_by_key(false)? {
+                modifiers.is_static = true;
+            } else if self.typescript
+                && matches!(self.raw(),
+                "public" | "private" | "protected" | "abstract" | "readonly" | "declare" | "override"
+            ) && self.followed_by_key(true)?
+            {
+                modifiers.erase |= matches!(self.raw(), "declare" | "abstract");
+            } else {
+                return Ok(modifiers)
+            }
+            self.bump()?;
+        }
+    }
+
+    pub(super) fn class(&mut self, start: usize, declaration: bool) -> Parse<usize> {
+        self.expect("class")?;
+        let outer = self.context;
+        self.context.strict = true;
+        let name = if declaration || self.word() && !self.at("extends") {
+            Some(self.identifier()?)
+        } else {
+            None
+        };
+        if self.typescript && self.at("<") {
+            self.type_parameters()?
+        }
+        let base = if self.eat("extends")? {
+            self.enter()?;
+            let base = self.postfix(Postfix::Heritage, true)?;
+            self.depth -= 1;
+            Some(base)
+        } else {
+            None
+        };
+        if self.typescript && self.eat("implements")? {
+            loop {
+                self.ty()?;
+                if !self.eat(",")? {
+                    break
+                }
+            }
+        }
+        self.expect("{")?;
+        self.private.push(PrivateNames::default());
+        let mut members = Vec::new();
+        let mut unsupported = None;
+        let mut has_constructor = false;
+        while !self.at("}") {
+            if self.eat(";")? {
+                continue
+            }
+            if self.at("static") && self.next_is("{")? {
+                unsupported.get_or_insert((self.start(), "StaticBlock"));
+                self.bump()?;
+                self.bump()?;
+                let context = self.context;
+                self.context = Context {
+                    strict: true,
+                    method: true,
+                    ..Context::default()
+                };
+                self.list(false, false)?;
+                self.expect("}")?;
+                self.context = context;
+                continue
+            }
+            let modifiers = self.class_modifiers()?;
+            if self.typescript && self.index_signature()? {
+                continue
+            }
+            let at = self.start();
+            let (kind, mut context) = self.method_prefix()?;
+            let key = if self.at("#") {
+                unsupported.get_or_insert((self.start(), "PrivateIdentifier"));
+                Key::Name(self.private_name(true)?)
+            } else {
+                self.property_key()?
+            };
+            let constructor = !modifiers.is_static
+                && matches!(&key, Key::Name(name) if name == "constructor");
+            if modifiers.is_static && matches!(&key, Key::Name(name) if name == "prototype") {
+                return Err(syntax(
+                    self.source,
+                    at,
+                    "Classes may not have a static property named prototype",
+                ))
+            }
+            if self.typescript {
+                self.eat("?")?;
+                self.eat("!")?;
+            }
+            let value = if self.at("(")
+                || self.typescript && self.at("<")
+                || context.generator
+                || context.is_async
+                || kind != MethodKind::Method
+            {
+                if constructor
+                    && (context.generator || context.is_async || kind != MethodKind::Method)
+                {
+                    return Err(syntax(
+                        self.source,
+                        at,
+                        "Constructor cannot be an async, generator or accessor method",
+                    ))
+                }
+                context.super_call = constructor && base.is_some();
+                let Some(id) = self.function_tail(at, None, context, true, constructor, kind)?
+                else {
+                    continue
+                };
+                if modifiers.erase {
+                    return Err(syntax(
+                        self.source,
+                        at,
+                        "An ambient or abstract method cannot have a body",
+                    ));
+                }
+                if constructor && has_constructor {
+                    return Err(syntax(self.source, at, "Duplicate constructor in the same class"))
+                }
+                has_constructor |= constructor;
+                ClassValue::Method(kind, id)
+            } else {
+                if constructor {
+                    return Err(syntax(
+                        self.source,
+                        at,
+                        "Classes may not have a field named constructor",
+                    ))
+                }
+                if self.typescript && self.eat(":")? {
+                    self.ty()?
+                }
+                if modifiers.erase && self.at("=") {
+                    return Err(self.error(
+                        "An ambient or abstract field cannot have an initializer",
+                    ));
+                }
+                let initializer = if self.eat("=")? {
+                    let previous = self.context;
+                    self.context = Context {
+                        strict: true,
+                        method: true,
+                        ..Context::default()
+                    };
+                    let value = self.assignment(true)?;
+                    self.context = previous;
+                    Some(value)
+                } else {
+                    None
+                };
+                self.semicolon()?;
+                ClassValue::Field(initializer)
+            };
+            if !modifiers.erase {
+                members.push(ClassMember {
+                    start: at,
+                    is_static: modifiers.is_static,
+                    key,
+                    value,
+                });
+            }
+        }
+        self.expect("}")?;
+        self.check_private_names()?;
+        self.context = outer;
+        let id = self.tree.classes.len();
+        self.tree.classes.push(Class {
+            start,
+            end: self.end,
+            name,
+            base,
+            members,
+            unsupported,
+        });
+        Ok(id)
+    }
+}

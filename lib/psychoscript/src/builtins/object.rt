@@ -1,0 +1,385 @@
+#![dialect(Rust)]
+
+//! Object reflection. Descriptors never expose the private storage of
+//! functions, promises, maps, iterators or any other native value.
+
+use crate::builtins::validate::{Check, Checked, require};
+use super::{
+    Continuation, arg, consume, describe, incompatible, methods, statics, symbol_key, unknown,
+};
+use crate::error::{Fault, Result};
+use crate::object::Descriptor;
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+mod descriptor;
+mod text;
+
+pub(super) use descriptor::Definitions;
+pub(super) use text::Method;
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    vm.register("Object", 1)?;
+    statics(
+        vm,
+        "Object",
+        &[
+            ("keys", 1),
+            ("values", 1),
+            ("entries", 1),
+            ("hasOwn", 2),
+            ("is", 2),
+            ("assign", 2),
+            ("freeze", 1),
+            ("seal", 1),
+            ("preventExtensions", 1),
+            ("isFrozen", 1),
+            ("isSealed", 1),
+            ("isExtensible", 1),
+            ("getPrototypeOf", 1),
+            ("create", 2),
+            ("defineProperty", 3),
+            ("defineProperties", 2),
+            ("getOwnPropertyDescriptor", 2),
+            ("getOwnPropertyDescriptors", 1),
+            ("getOwnPropertySymbols", 1),
+            ("getOwnPropertyNames", 1),
+            ("groupBy", 2),
+            ("fromEntries", 1),
+        ],
+    )?;
+    methods(
+        vm,
+        "Object",
+        &[
+            ("hasOwnProperty", 1),
+            ("isPrototypeOf", 1),
+            ("propertyIsEnumerable", 1),
+            ("toString", 0),
+            ("toLocaleString", 0),
+            ("valueOf", 0),
+        ],
+    )
+}
+
+pub(super) fn property(vm: &mut Vm, target: &Value, key: &str, value: Value) -> Result<()> {
+    vm.define(target, key, Descriptor::data(value))
+}
+
+fn coercible(vm: &Vm, value: &Value, name: &str) -> Result<()> {
+    if let Some(path) = vm.namespace_path(value)
+        && name != "Object.getPrototypeOf"
+    {
+        return Err(Fault::type_error(
+            format!("{name} cannot read {path}: it is a namespace of host functions, not an object."),
+        ));
+    }
+    if value.is_nullish() || vm.namespace_path(value).is_some() {
+        return Err(Fault::type_error(
+            format!("{name} cannot convert {} to an object.", describe(vm, value)),
+        ));
+    }
+    Ok(())
+}
+
+// A namespace can expose names, but its functions cannot become ordinary
+// guest properties through enumeration. Inspect a source only when reached.
+fn enumerable(vm: &Vm, value: &Value, name: &str) -> Result<()> {
+    if name == "Object.keys" && vm.namespace_path(value).is_some() {
+        return Ok(());
+    }
+    let operation = format!("{name}(...)");
+    vm.enumerable(value, &operation)?;
+    coercible(vm, value, &operation)
+}
+
+fn target(value: &Value, name: &str) -> Result<()> {
+    if matches!(value, Value::Object(_)) {
+        return Ok(());
+    }
+    Err(Fault::type_error(format!("{name} called on non-object")))
+}
+
+/// SameValue differs from SameValueZero only for the two signs of zero.
+pub(super) fn same(a: &Value, b: &Value) -> bool {
+    if let (Value::Number(x), Value::Number(y)) = (a, b) {
+        if *x == 0.0 && *y == 0.0 {
+            return x.to_bits() == y.to_bits();
+        }
+    }
+    a.same_value_zero(b)
+}
+
+fn is_prototype(vm: &mut Vm, this: &Value, other: &Value) -> Result<bool> {
+    if !matches!(this, Value::Object(_)) || vm.namespace_path(this).is_some() {
+        return Err(incompatible(vm, "Object.prototype.isPrototypeOf", this));
+    }
+    let mut current = other.clone();
+    while matches!(current, Value::Object(_)) {
+        vm.charge(1)?;
+        current = vm.prototype(&current)?;
+        if current.strict_eq(this) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn call(vm: &mut Vm, name: &str, this: Value, args: Vec<Value>) -> Result<Value> {
+    let first = arg(&args, 0);
+    let second = arg(&args, 1);
+    match name {
+        "Object" if first.is_nullish() => vm.object(vec![]),
+        "Object" if matches!(first, Value::Object(_)) && vm.namespace_path(first).is_none() => Ok(
+            first.clone(),
+        ),
+        "Object" if vm.namespace_path(first).is_some() => Err(Fault::type_error(
+            "Object(object) wrapper objects are not supported; use the primitive value directly.",
+        )),
+        "Object" => Err(Fault::type_error(format!(
+            "Object({}) wrapper objects are not supported; use the primitive value directly.", vm.typeof_value(first)
+        ))),
+        "Object.is" => Ok(Value::Bool(same(first, second))),
+        "Object.hasOwn"
+        | "Object.prototype.hasOwnProperty"
+        | "Object.prototype.propertyIsEnumerable" => {
+            let (source, raw) = if name == "Object.hasOwn" {
+                (first, second)
+            } else {
+                (&this, first)
+            };
+            if name == "Object.hasOwn" {
+                enumerable(vm, source, name)?;
+            } else {
+                coercible(vm, source, name)?;
+            }
+            let key = vm.key(raw)?;
+            if name == "Object.prototype.propertyIsEnumerable" {
+                return Ok(Value::Bool(vm.descriptor(source, &key)?.is_some_and(|d| d.enumerable)));
+            }
+            Ok(Value::Bool(vm.has_own(source, &key)?))
+        }
+        "Object.prototype.isPrototypeOf" => Ok(Value::Bool(is_prototype(vm, &this, first)?)),
+        "Object.prototype.toString" => Method::Tag(this).start(vm),
+        "Object.prototype.toLocaleString" => Method::Locale(this).start(vm),
+        "Object.prototype.valueOf" if this.is_nullish() => {
+            Err(Fault::type_error("Object.prototype.valueOf called on null or undefined."))
+        }
+        "Object.prototype.valueOf" => Ok(this),
+        "Object.keys" => {
+            enumerable(vm, first, name)?;
+            let keys = vm.keys(first)?;
+            vm.array(keys.iter().map(|key| vm.key_value(key)).collect())
+        }
+        "Object.entries" | "Object.values" => {
+            enumerable(vm, first, name)?;
+            let mode = if name == "Object.entries" {
+                Mode::Entries
+            } else {
+                Mode::Values
+            };
+            let array = vm.array(vec![])?;
+            Properties::start(vm, mode, array, vec![first.clone()])
+        }
+        "Object.assign" => {
+            if !matches!(first,Value::Object(_)) || vm.namespace_path(first).is_some() {
+                return Err(Fault::type_error(
+                    format!("Object.assign expects a data object or array target, received {}.",describe(vm,first)),
+                ));
+            }
+            let target = first.clone();
+            Properties::start(vm, Mode::Assign, target, args.into_iter().skip(1).collect())
+        }
+        "Object.groupBy" => consume::group_by(vm, &args, false),
+        "Object.fromEntries" => consume::entries(vm, first.clone()),
+        "Object.freeze" | "Object.seal" | "Object.preventExtensions" => {
+            descriptor::restrict(vm, first, name)?;
+            Ok(first.clone())
+        }
+        "Object.isFrozen" | "Object.isSealed" => Ok(Value::Bool(descriptor::integrity(
+            vm,
+            first,
+            name == "Object.isFrozen",
+        )?)),
+        "Object.isExtensible" => Ok(Value::Bool(
+            matches!(first, Value::Object(_)) && vm.extensible(first),
+        )),
+        "Object.getPrototypeOf" => {
+            coercible(vm, first, name)?;
+            vm.prototype(first)
+        }
+        "Object.create" => {
+            if !matches!(first, Value::Object(_) | Value::Null)
+                || vm.namespace_path(first).is_some()
+            {
+                return Err(Fault::type_error("Object prototype may only be an Object or null."));
+            }
+            let object = vm.create(first.clone())?;
+            if matches!(second, Value::Undefined) {
+                Ok(object)
+            } else {
+                Definitions::all(vm, object, second.clone())
+            }
+        }
+        "Object.defineProperty" | "Object.defineProperties" => {
+            target(first, name)?;
+            if name == "Object.defineProperty" {
+                let key = vm.key(second)?;
+                Definitions::one(vm, first.clone(), key, arg(&args, 2).clone())
+            } else {
+                Definitions::all(vm, first.clone(), second.clone())
+            }
+        }
+        "Object.getOwnPropertyDescriptor" => {
+            coercible(vm, first, name)?;
+            let key = vm.key(second)?;
+            let descriptor = vm.descriptor(first, &key)?;
+            descriptor::value(vm, descriptor)
+        }
+        "Object.getOwnPropertyDescriptors" => {
+            coercible(vm, first, name)?;
+            let result = vm.object(vec![])?;
+            for key in vm.own_keys(first)? {
+                vm.charge(1)?;
+                let descriptor = vm.descriptor(first, &key)?;
+                let value = descriptor::value(vm, descriptor)?;
+                property(vm, &result, &key, value)?;
+            }
+            Ok(result)
+        }
+        "Object.getOwnPropertySymbols" | "Object.getOwnPropertyNames" => {
+            coercible(vm, first, name)?;
+            let symbols = name == "Object.getOwnPropertySymbols";
+            let mut result = Vec::new();
+            for key in vm.own_keys(first)? {
+                let value = vm.key_value(&key);
+                if matches!(value, Value::Symbol(_)) == symbols {
+                    result.push(value);
+                }
+            }
+            vm.array(result)
+        }
+        _ => Err(unknown(name)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serde)]
+enum Mode {
+    Entries,
+    Values,
+    Assign,
+}
+
+/// Object enumeration captures keys, then checks each property immediately
+/// before reading. A getter may delete a later key or suspend the operation.
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Properties {
+    mode: Mode,
+    target: Value,
+    sources: Vec<Value>,
+    source: Value,
+    keys: Vec<String>,
+    key: String,
+    index: usize,
+    writing: bool,
+}
+
+impl Properties {
+    fn start(vm: &mut Vm, mode: Mode, target: Value, mut sources: Vec<Value>) -> Result<Value> {
+        sources.reverse();
+        Self {
+            mode,
+            target,
+            sources,
+            source: Value::Undefined,
+            keys: vec![],
+            key: String::new(),
+            index: 0,
+            writing: false,
+        }
+        .advance(vm)
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        loop {
+            vm.charge(1)?;
+            if let Some(key) = self.keys.pop() {
+                let Some(descriptor) = vm.descriptor(&self.source, &key)? else {
+                    continue;
+                };
+                if !descriptor.enumerable {
+                    continue;
+                }
+                self.key = key;
+                if descriptor.accessor() {
+                    let source = self.source.clone();
+                    let key = self.key.clone();
+                    return vm.get_async(&source, &key, Continuation::Properties(self));
+                }
+                if matches!(self.mode, Mode::Assign) {
+                    return self.assign(vm, descriptor.value);
+                }
+                self.add(vm, descriptor.value)?;
+                continue;
+            }
+            let Some(source) = self.sources.pop() else {
+                return Ok(self.target);
+            };
+            if source.is_nullish() {
+                continue;
+            }
+            self.keys = if matches!(self.mode, Mode::Assign) {
+                vm.enumerable(&source, "Object.assign(...)")?;
+                vm.own_keys(&source)?
+            } else {
+                vm.keys(&source)?
+            };
+            self.keys.reverse();
+            self.source = source;
+        }
+    }
+
+    fn assign(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        self.writing = true;
+        let target = self.target.clone();
+        let key = self.key.clone();
+        vm.set_async(&target, &key, value, Continuation::Properties(self))
+    }
+
+    fn add(&mut self, vm: &mut Vm, value: Value) -> Result<()> {
+        let item = if matches!(self.mode, Mode::Entries) {
+            vm.array(vec![vm.key_value(&self.key), value])?
+        } else {
+            value
+        };
+        property(vm, &self.target, &self.index.to_string(), item)?;
+        self.index += 1;
+        Ok(())
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        if self.writing {
+            self.writing = false;
+        } else if matches!(self.mode, Mode::Assign) {
+            return self.assign(vm, value);
+        } else {
+            self.add(vm, value)?;
+        }
+        self.advance(vm)
+    }
+}
+
+impl Properties {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.target)?;
+        check.values(&self.sources)?;
+        check.value(&self.source)?;
+        require(
+            self.index <= check.limits().max_array_length
+                && self.key.len() <= check.limits().max_string_bytes
+                && (!self.writing || matches!(self.mode, Mode::Assign)),
+            "property cursor",
+        )
+    }
+}

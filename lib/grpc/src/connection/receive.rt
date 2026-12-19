@@ -1,0 +1,362 @@
+#![dialect(Rust)]
+
+use super::{Connection, LocalEnd, RemoteEnd};
+use crate::{CallId, Code, Error, Event, Http2Code, Metadata, Request, Result, Role, Status};
+use crate::headers::{self, Reject};
+use crate::metadata::unique_str;
+use rattle_http2::{Event as Frame, Headers};
+use std::time::Instant;
+
+impl Connection {
+    /// Stop delivery and stream WINDOW_UPDATEs for this call only. Other
+    /// calls, peer resets, and deadline processing continue independently.
+    pub fn pause(&mut self, id: CallId) -> Result<()> {
+        let call = self.calls.get_mut(&id).ok_or(Error::Closed)?;
+        call.inbound.paused = true;
+        self.readers.remove(&id);
+        Ok(())
+    }
+
+    /// Continue delivery, including any messages already received under
+    /// previously advertised credit. Poll with empty input after resuming.
+    pub fn resume(&mut self, id: CallId) -> Result<()> {
+        let call = self.calls.get_mut(&id).ok_or(Error::Closed)?;
+        call.inbound.paused = false;
+        self.schedule(id);
+        Ok(())
+    }
+
+    pub fn is_paused(&self, id: CallId) -> bool {
+        self.calls.get(&id).is_some_and(|call| call.inbound.paused)
+    }
+
+    fn schedule(&mut self, id: CallId) {
+        let input = &self.calls[&id].inbound;
+        if !input.paused && (input.offset != input.bytes.len() || input.end.is_some()) {
+            self.readers.insert(id);
+        }
+    }
+
+    /// Read through the next RPC event. None indicates that all supplied
+    /// input has been consumed and no additional delivery is ready.
+    pub fn next_event(&mut self, input: &mut &[u8]) -> Result<Option<Event>> {
+        self.next_event_at(input, Instant::now())
+    }
+
+    pub fn next_event_at(&mut self, input: &mut &[u8], now: Instant) -> Result<Option<Event>> {
+        if !input.is_empty() {
+            self.lifecycle.activity(now);
+        }
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            if !self.closed {
+                if let Some(event) = self.timers(now)? {
+                    return Ok(Some(event));
+                }
+            }
+            if !self.closed {
+                self.flush()?;
+            }
+            if !self.events.is_empty() {
+                continue;
+            }
+            if let Some(&id) = self.readers.iter().next() {
+                self.readers.remove(&id);
+                if let Some(event) = self.deliver(id)? {
+                    return Ok(Some(event));
+                }
+                continue;
+            }
+            if self.closed {
+                *input = &[];
+                return Ok(None);
+            }
+            let pings = self.h2.received_pings();
+            let next = self.h2.next_event(input);
+            if next.is_ok() {
+                self.observe_pings(self.h2.received_pings().saturating_sub(pings), now)?;
+                if self.closed {
+                    continue;
+                }
+            }
+            let frame = match next {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    self.terminate("HTTP/2 connection failed");
+                    return Err(error.into());
+                }
+            };
+            match frame {
+                Frame::Headers {
+                    stream_id: id,
+                    headers,
+                    end_stream,
+                } => {
+                    if self.role() == Role::Server {
+                        self.request(id, headers, end_stream, now)?;
+                    } else {
+                        self.response(id, headers, end_stream)?;
+                    }
+                }
+                Frame::Data {
+                    stream_id,
+                    data,
+                    end_stream,
+                } => self.data(stream_id, data, end_stream)?,
+                Frame::Trailers {
+                    stream_id: id,
+                    headers,
+                } => {
+                    if self.role() == Role::Server {
+                        self.fail(id, Status::internal("Unexpected request trailers"))?;
+                    } else if let Some(call) = self.calls.get(&id) {
+                        let http = call.inbound.fallback.unwrap_or(200);
+                        self.response_end(
+                            id,
+                            Status::read(&headers, http, self.config.http2.max_header_list_size),
+                        )?;
+                    }
+                }
+                Frame::Reset { stream_id, code } => self.complete(stream_id, Status::reset(code)),
+                Frame::Goaway {
+                    last_stream_id,
+                    code,
+                } => {
+                    if self.role() == Role::Client {
+                        let refused: Vec<_> = self
+                            .calls
+                            .keys()
+                            .copied()
+                            .filter(|id| *id > last_stream_id)
+                            .collect();
+                        for id in refused {
+                            self.complete(
+                                id,
+                                Status::new(Code::Unavailable, "Peer refused RPC during shutdown"),
+                            );
+                        }
+                    }
+                    return Ok(Some(Event::Goaway {
+                        last_id: last_stream_id,
+                        code,
+                    }));
+                }
+                Frame::Pong(bytes) => return Ok(Some(Event::Pong(bytes))),
+                Frame::Settings | Frame::WindowUpdate { .. } => {}
+                Frame::PushPromise { promised_id, .. } => self
+                    .h2
+                    .reset(promised_id, Http2Code::CANCEL)?,
+            }
+        }
+    }
+
+    /// Collect a small input batch when all of its messages can be accepted.
+    /// Use next_event to apply backpressure between messages.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<Event>> {
+        let mut input = bytes;
+        let mut events = Vec::new();
+        while let Some(event) = self.next_event(&mut input)? {
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    fn request(&mut self, id: CallId, headers: Headers, end: bool, now: Instant) -> Result<()> {
+        let request = match Request::read(&headers, self.config) {
+            Ok(request) => request,
+            Err(reject) => {
+                let response = match reject {
+                    Reject::Http(status) => Headers::response(status),
+                    Reject::Grpc(status) => {
+                        let mut fields = headers::response(
+                            self.config,
+                            "application/grpc",
+                            crate::Encoding::Identity,
+                        );
+                        status.write(&mut fields)?;
+                        fields
+                    }
+                };
+                if response.size() <= self.h2.max_header_list_size() {
+                    self.h2.send_headers(id, &response, true)?;
+                    self.lifecycle.replied();
+                    self.stop_upload(id)?;
+                } else {
+                    self.h2.reset(id, Http2Code::CANCEL)?;
+                }
+                return Ok(());
+            }
+        };
+        let deadline = request.timeout.and_then(|t| now.checked_add(t));
+        self.register(id, &request, deadline);
+        if end {
+            self.calls.get_mut(&id).unwrap().inbound.end = Some(RemoteEnd::HalfClose);
+            self.schedule(id);
+        }
+        self.events.push_back(Event::Request { id, request });
+        Ok(())
+    }
+
+    fn response(&mut self, id: CallId, fields: Headers, end: bool) -> Result<()> {
+        let http = fields.status().unwrap_or(0);
+        if (100..200).contains(&http) {
+            return Ok(());
+        }
+        let Some(call) = self.calls.get_mut(&id) else {
+            return Ok(())
+        };
+        let content_type = unique_str(&fields, "content-type").ok().flatten();
+        let compatible = content_type.and_then(headers::format_name)
+            == headers::format_name(&call.content_type);
+        if end {
+            if !compatible || http != 200 {
+                call.inbound.fallback = Some(http);
+            }
+            return self.response_end(
+                id,
+                Status::read(&fields, http, self.config.http2.max_header_list_size),
+            );
+        }
+        if fields.get_bytes("grpc-status").is_some() {
+            return self.fail(id, Status::internal("Nonterminal grpc-status"));
+        }
+        if http != 200 || !compatible {
+            // Wait for an explicit status in trailers before applying the
+            // HTTP fallback. Never interpret a proxy's body as RPC bytes.
+            call.inbound.fallback = Some(http);
+            return Ok(());
+        }
+        call.inbound.decoder.encoding = match headers::read_coding(&fields, &call.accepted) {
+            Ok(encoding) => encoding,
+            Err(status) => return self.fail(id, Status::new(Code::Internal, status.message)),
+        };
+        let metadata = match Metadata::read(&fields, self.config.http2.max_header_list_size) {
+            Ok(metadata) => metadata,
+            Err(Error::Http2(crate::Http2Error::HeaderListTooLarge)) => return self.fail(
+                id,
+                Status::new(
+                    Code::ResourceExhausted,
+                    "Initial metadata exceeds the header limit",
+                ),
+            ),
+            Err(_) => return self.fail(id, Status::internal("Invalid response metadata")),
+        };
+        self.events.push_back(Event::Metadata { id, metadata });
+        Ok(())
+    }
+
+    fn response_end(&mut self, id: CallId, status: Status) -> Result<()> {
+        let Some(call) = self.calls.get_mut(&id) else {
+            return Ok(())
+        };
+        // A peer may finish before the client has closed its request.
+        if self.h2.is_open(id) {
+            self.h2.send_data(id, &[], true)?;
+        }
+        if let Some(time) = call.deadline.take() {
+            self.deadlines.remove(&(time, id));
+        }
+        let status = if call.inbound.fallback.is_some() && status.is_ok() {
+            Status::internal("Invalid HTTP status or content type for a successful RPC")
+        } else {
+            status
+        };
+        call.outbound.bytes = Vec::new();
+        call.outbound.offset = 0;
+        call.outbound.end = LocalEnd::Closed;
+        call.inbound.end = Some(RemoteEnd::Status(status));
+        self.schedule(id);
+        Ok(())
+    }
+
+    fn data(&mut self, id: CallId, data: Vec<u8>, end: bool) -> Result<()> {
+        let Some(call) = self.calls.get_mut(&id) else {
+            return Ok(())
+        };
+        if matches!(call.outbound.end, LocalEnd::Trailers(_)) {
+            // Final response pending. Drop further requests without granting
+            // fresh stream credit while the reply waits for the peer.
+            self.h2.release_connection_capacity(id, data.len())?;
+            return Ok(());
+        }
+        if let Some(http) = call.inbound.fallback {
+            self.h2.release_capacity(id, data.len())?;
+            if end {
+                self.response_end(id, Status::missing(http))?;
+            }
+            return Ok(());
+        }
+        self.h2.release_connection_capacity(id, data.len())?;
+        let input = &mut call.inbound;
+        if input.bytes.is_empty() {
+            input.bytes = data;
+        } else {
+            input.bytes.extend_from_slice(&data);
+        }
+        if end {
+            if self.h2.role() == Role::Client {
+                return self.response_end(id, Status::missing(200));
+            }
+            input.end = Some(RemoteEnd::HalfClose);
+        }
+        self.schedule(id);
+        Ok(())
+    }
+
+    fn deliver(&mut self, id: CallId) -> Result<Option<Event>> {
+        let Some(call) = self.calls.get_mut(&id) else {
+            return Ok(None)
+        };
+        let input = &mut call.inbound;
+        if input.offset != input.bytes.len() {
+            let mut bytes = &input.bytes[input.offset..];
+            let before = bytes.len();
+            let message = input.decoder.next(&mut bytes, self.config.max_message_size);
+            let consumed = before - bytes.len();
+            if !self.closed {
+                self.h2.release_capacity(id, consumed)?;
+            }
+            input.offset += consumed;
+            if input.offset == input.bytes.len() {
+                input.bytes = Vec::new();
+                input.offset = 0;
+            }
+            match message {
+                Ok(Some(data)) => {
+                    self.schedule(id);
+                    return Ok(Some(Event::Message { id, data }));
+                }
+                Ok(None) => {}
+                Err(status) => {
+                    self.fail(id, status)?;
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(end) = input.end.take() else {
+            return Ok(None)
+        };
+        if input.decoder.incomplete() {
+            self.fail(id, Status::internal("Truncated gRPC message"))?;
+            return Ok(None);
+        }
+        match end {
+            RemoteEnd::HalfClose => Ok(Some(Event::HalfClosed { id })),
+            RemoteEnd::Status(status) => {
+                self.remove(id);
+                Ok(Some(Event::Finished { id, status }))
+            }
+        }
+    }
+
+    fn fail(&mut self, id: CallId, status: Status) -> Result<()> {
+        if self.is_open(id) {
+            self.abort(id, &status)?;
+            self.events.push_back(Event::Finished { id, status });
+        }
+        Ok(())
+    }
+}

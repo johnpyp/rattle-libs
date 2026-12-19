@@ -1,0 +1,491 @@
+#![dialect(Rust)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+use crate::{
+    Connection, Error, Exchange, Headers, Limits, Request, RequestHead, Response, Result, Server, codec,
+};
+
+pub(super) fn limits() -> Limits {
+    Limits {
+        read_timeout: Duration::from_secs(3),
+        ..Limits::default()
+    }
+}
+
+fn wire(address: &str) -> BufReader<TcpStream> {
+    let socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(limits().read_timeout))
+        .unwrap();
+    BufReader::new(socket)
+}
+
+fn handler(exchange: &mut Exchange, head: RequestHead) -> Result<()> {
+    if head.target == "/early" {
+        return exchange.send(Response::new(401));
+    }
+    if head.target == "/upload" {
+        let framing = head
+            .headers
+            .get("content-length")
+            .or(head.headers.get("transfer-encoding"))
+            .unwrap_or("none");
+        let mut reply = Response::new(200).with_header("x-framing", framing);
+        reply.trailers = exchange.receive_into(65536, &mut reply.body)?;
+        return exchange.send(reply);
+    }
+    if head.target == "/put" {
+        let mut sink = Vec::new();
+        let trailers = exchange.receive_into(3, &mut sink)?;
+        let count = trailers.get("x-count").unwrap_or("unknown");
+        return exchange.send(
+            Response::new(200)
+                .with_header("x-count", count)
+                .with_body(sink),
+        );
+    }
+    let request = exchange.receive(head, 3)?;
+    if request.target == "/stream" {
+        let mut headers = Headers::new();
+        headers.append("trailer", "x-count");
+        let mut chunks = exchange.chunked(200, headers)?;
+        chunks.send(b"ab")?;
+        chunks.send(b"")?;
+        chunks.send(b"c")?;
+        let mut end = Headers::new();
+        end.append("x-count", "3");
+        return chunks.finish(&end);
+    }
+    exchange.send(Response::text(200, &request.target))
+}
+
+pub(super) fn loopback(limits: Limits, exercise: impl Fn(&str)) {
+    serve(limits, handler, exercise)
+}
+
+fn serve(
+    limits: Limits,
+    route: impl Fn(&mut Exchange, RequestHead) -> Result<()> + Send + Sync + 'static,
+    exercise: impl Fn(&str),
+) {
+    let server = Server::bind("127.0.0.1:0", limits).unwrap();
+    let address = server.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let serving = thread::spawn(move || {
+        server.serve_with(
+            || cancel.load(Ordering::Acquire),
+            |error| Response::text(error.status(), error.message()),
+            route,
+        )
+    });
+    exercise(&address);
+    stop.store(true, Ordering::Release);
+    serving.join().unwrap().unwrap();
+}
+
+#[test]
+fn client_reuses_after_chunked_and_head_then_honors_close() {
+    loopback(
+        Limits {
+            max_requests_per_connection: 3,
+            ..limits()
+        },
+        |address| {
+            let mut client = Connection::connect(address, limits()).unwrap();
+            let request = Request::new("POST", "/stream")
+                .with_header("Expect", "100-continue")
+                .with_body(vec![0, 1, 2]);
+            let reply = client.request(request).unwrap();
+            assert_eq!(reply.body.as_slice(), b"abc");
+            assert_eq!(reply.trailers.get("X-Count"), Some("3"));
+            assert!(client.reusable());
+            let head = client.request(Request::new("HEAD", "/test")).unwrap();
+            assert!(head.body.is_empty());
+            assert_eq!(head.headers.get("Content-Length"), Some("5"));
+            let last = client.get("/last").unwrap();
+            assert_eq!(last.body.as_slice(), b"/last");
+            assert_eq!(last.headers.get("Connection"), Some("close"));
+            assert!(!client.reusable());
+            assert_eq!(client.get("/again").unwrap_err(), Error::Closed);
+        },
+    );
+}
+
+#[test]
+fn pipelined_requests_receive_complete_ordered_responses() {
+    loopback(limits(), |address| {
+        let mut input = wire(address);
+        input
+            .get_mut()
+            .write_all(
+                b"POST /first HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\nabc\
+            GET /second HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n\
+            GET /ignored HTTP/1.1\r\nHost: local\r\n\r\n",
+            )
+            .unwrap();
+        let first = codec::read_response(&mut input, "POST", &limits()).unwrap();
+        let second = codec::read_response(&mut input, "GET", &limits()).unwrap();
+        assert_eq!(first.body.as_slice(), b"/first");
+        assert_eq!(second.body.as_slice(), b"/second");
+        assert!(input.fill_buf().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn authorization_and_size_checks_precede_continue() {
+    loopback(limits(), |address| {
+        for (target, expected) in [("/early", 401), ("/too-large", 413)] {
+            let mut input = wire(address);
+            write!(input.get_mut(),
+                "POST {target} HTTP/1.1\r\nHost: local\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n"
+            )
+            .unwrap();
+            let first = codec::read_response(&mut input, "POST", &limits()).unwrap();
+            assert_eq!(first.status, expected);
+            assert_eq!(first.headers.get("Connection"), Some("close"));
+        }
+    });
+}
+
+#[test]
+fn a_pending_body_occupies_a_connection_slot() {
+    loopback(
+        Limits {
+            max_connections: 1,
+            ..limits()
+        },
+        |address| {
+            let mut pending = wire(address);
+            pending
+                .get_mut()
+                .write_all(
+                    b"POST / HTTP/1.1\r\nHost: local\r\n\
+            Content-Length: 3\r\nExpect: 100-continue\r\n\r\n",
+                )
+                .unwrap();
+            let interim = codec::read_response(&mut pending, "POST", &limits()).unwrap();
+            assert_eq!(interim.status, 100);
+            let mut busy = wire(address);
+            let response = codec::read_response(&mut busy, "GET", &limits()).unwrap();
+            assert_eq!(response.status, 429);
+            pending.get_mut().write_all(b"end").unwrap();
+            let response = codec::read_response(&mut pending, "POST", &limits()).unwrap();
+            assert_eq!(response.status, 200);
+        },
+    );
+}
+
+#[test]
+fn partial_body_has_a_deadline() {
+    loopback(
+        Limits {
+            read_timeout: Duration::from_millis(100),
+            ..limits()
+        },
+        |address| {
+            let mut pending = wire(address);
+            pending
+                .get_mut()
+                .write_all(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\nx")
+                .unwrap();
+            let timeout = codec::read_response(&mut pending, "POST", &limits()).unwrap();
+            assert_eq!(timeout.status, 408);
+        },
+    );
+}
+
+#[test]
+fn request_sinks_see_decoded_bytes_and_separate_trailers() {
+    loopback(limits(), |address| {
+        let mut client = Connection::connect(address, limits()).unwrap();
+        let mut upload = Request::new("PUT", "/put").with_body(vec![0, 255]);
+        upload.trailers.append("X-Count", "2");
+        let reply = client.request(upload).unwrap();
+        assert_eq!(reply.headers.get("X-Count"), Some("2"));
+        assert_eq!(reply.body, vec![0, 255]);
+        assert!(client.reusable());
+    });
+}
+
+#[test]
+fn final_status_instead_of_continue_closes_without_sending_a_body() {
+    loopback(
+        Limits {
+            max_body_bytes: 0,
+            ..limits()
+        },
+        |address| {
+            let mut client = Connection::connect(address, limits()).unwrap();
+            let upload = Request::new("POST", "/")
+                .with_header("Expect", "100-continue")
+                .with_body(vec![1]);
+            let reply = client.request(upload).unwrap();
+            assert_eq!(reply.status, 413);
+            assert!(reply.body.is_empty());
+            assert!(!client.reusable());
+        },
+    );
+}
+
+#[test]
+fn too_many_interim_responses_retire_the_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(limits().read_timeout))
+            .unwrap();
+        let mut input = BufReader::new(socket);
+        codec::read_request(&mut input, &limits()).unwrap().unwrap();
+        input
+            .get_mut()
+            .write_all(b"HTTP/1.1 103 Hints\r\n\r\nHTTP/1.1 103 Hints\r\n\r\n")
+            .unwrap();
+    });
+    let options = Limits {
+        max_informational: 1,
+        ..limits()
+    };
+    let mut client = Connection::connect(&address, options).unwrap();
+    assert_eq!(client.get("/").unwrap_err(), Error::InformationalLimit);
+    assert!(!client.reusable());
+    peer.join().unwrap();
+}
+
+#[test]
+fn client_handles_early_hints_and_a_close_delimited_sink() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(limits().read_timeout))
+            .unwrap();
+        let mut input = BufReader::new(socket);
+        loop {
+            let mut line = String::new();
+            assert!(input.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(input.buffer().is_empty());
+        input
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 103 Early Hints\r\n\r\n\
+            HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n",
+            )
+            .unwrap();
+        let mut body = [0u8; 3];
+        input.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"abc");
+        input
+            .get_mut()
+            .write_all(b"HTTP/1.1 201 Created\r\n\r\nstored")
+            .unwrap();
+    });
+    let mut client = Connection::connect(&address, limits()).unwrap();
+    let request = Request::new("POST", "/").with_header("Expect", "100-continue");
+    let mut source = &b"abcnext"[..];
+    let mut sink = Vec::new();
+    let reply = client
+        .upload_into(request, &mut source, Some(3), &mut sink)
+        .unwrap();
+    assert_eq!(source, b"next");
+    assert_eq!(reply.status, 201);
+    assert_eq!(sink.as_slice(), b"stored");
+    assert!(reply.body.is_empty());
+    assert!(!client.reusable());
+    peer.join().unwrap();
+}
+
+#[test]
+fn bad_framing_after_a_head_request_line_still_suppresses_the_body() {
+    loopback(limits(), |address| {
+        let mut input = wire(address);
+        input
+            .get_mut()
+            .write_all(b"HEAD / HTTP/1.1\r\nHost: local\r\nContent-Length: -1\r\n\r\n")
+            .unwrap();
+        let response = codec::read_response(&mut input, "HEAD", &limits()).unwrap();
+        assert_eq!(response.status, 400);
+        assert!(input.fill_buf().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn a_stalled_body_does_not_hold_up_another_connection() {
+    loopback(
+        Limits {
+            max_connections: 2,
+            ..limits()
+        },
+        |address| {
+            let mut slow = wire(address);
+            slow.get_mut()
+                .write_all(
+                    b"POST /slow HTTP/1.1\r\nHost: local\r\n\
+            Content-Length: 1\r\nExpect: 100-continue\r\n\r\n",
+                )
+                .unwrap();
+            assert_eq!(codec::read_response(&mut slow, "POST", &limits()).unwrap().status, 100);
+            let mut other = Connection::connect(address, limits()).unwrap();
+            assert_eq!(other.get("/fast").unwrap().body.as_slice(), b"/fast");
+            slow.get_mut().write_all(b"x").unwrap();
+            let response = codec::read_response(&mut slow, "POST", &limits()).unwrap();
+            assert_eq!(response.body.as_slice(), b"/slow");
+        },
+    );
+}
+
+#[test]
+fn a_partial_second_request_is_not_an_idle_connection() {
+    loopback(
+        Limits {
+            read_timeout: Duration::from_millis(100),
+            ..limits()
+        },
+        |address| {
+            let mut input = wire(address);
+            input
+                .get_mut()
+                .write_all(b"GET /first HTTP/1.1\r\nHost: local\r\n\r\nGET /next HTTP/1.1\r\nHo")
+                .unwrap();
+            assert_eq!(codec::read_response(&mut input, "GET", &limits()).unwrap().status, 200);
+            let timeout = codec::read_response(&mut input, "GET", &limits()).unwrap();
+            assert_eq!(timeout.status, 408);
+            assert_eq!(timeout.headers.get("Connection"), Some("close"));
+        },
+    );
+}
+
+#[test]
+fn generated_csv_can_share_a_streamed_get_and_head_handler() {
+    // A standard writer can split an operation into several HTTP chunks.
+    // HEAD must omit every chunk, including the final zero and trailers.
+    serve(
+        Limits {
+            max_body_bytes: 4,
+            ..limits()
+        },
+        |exchange, head| {
+            if head.path() != "/visitors.csv" {
+                return exchange.send(Response::new(404));
+            }
+            assert_eq!(head.query(), Some("scale=day"));
+            let mut headers = Headers::new();
+            headers.set("Content-Type", "text/csv");
+            headers.set("Trailer", "X-Rows");
+            let mut stream = exchange.chunked(200, headers)?;
+            stream.write_all(b"date,count\n")?;
+            stream.flush()?;
+            let mut rows = &b"2026-09-13,131\n"[..];
+            std::io::copy(&mut rows, &mut stream)?;
+            let mut end = Headers::new();
+            end.set("X-Rows", "1");
+            stream.finish(&end)
+        },
+        |address| {
+            let mut client = Connection::connect(address, limits()).unwrap();
+            let path = "/visitors.csv?scale=day";
+            let head = client.request(Request::new("HEAD", path)).unwrap();
+            assert_eq!(head.status, 200);
+            assert_eq!(head.headers.get("content-type"), Some("text/csv"));
+            assert!(head.body.is_empty() && head.trailers.is_empty());
+            let report = client.get(path).unwrap();
+            assert_eq!(report.body, b"date,count\n2026-09-13,131\n");
+            assert_eq!(report.trailers.get("x-rows"), Some("1"));
+            let empty = Request::new("POST", "/other").with_header("Content-Length", "0");
+            assert_eq!(client.request(empty).unwrap().status, 404);
+            assert!(client.reusable());
+            // Even zero decoded bytes require consuming the chunk terminator.
+            let unread = Request::new("POST", "/other").with_header("Transfer-Encoding", "chunked");
+            assert_eq!(client.request(unread).unwrap().status, 404);
+            assert!(!client.reusable());
+        },
+    );
+}
+
+#[test]
+fn streamed_responses_respect_lengths_and_leave_head_sources_alone() {
+    serve(
+        limits(),
+        |exchange, head| {
+            let mut source = &b"firstsecond"[..];
+            let length = match head.path() {
+                "/fixed" => Some(5),
+                "/empty" => Some(0),
+                _ => None,
+            };
+            exchange.send_reader(200, Headers::new(), &mut source, length)?;
+            let expected = if head.method == "HEAD" {
+                0
+            } else {
+                length.unwrap_or(11)
+            };
+            assert_eq!(source, &b"firstsecond"[expected..]);
+            Ok(())
+        },
+        |address| {
+            let mut client = Connection::connect(address, limits()).unwrap();
+            for (path, body, length) in [
+                ("/fixed", "first", Some("5")),
+                ("/empty", "", Some("0")),
+                ("/chunked", "firstsecond", None),
+            ] {
+                for method in ["HEAD", "GET"] {
+                    let response = client.request(Request::new(method, path)).unwrap();
+                    assert_eq!(response.headers.get("Content-Length"),length);
+                    assert_eq!(response.headers.get("Transfer-Encoding"),length.is_none().then_some("chunked"));
+                    assert_eq!(response.body, if method=="HEAD" {b"".as_slice()} else {body.as_bytes()});
+                    assert!(client.reusable());
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn reader_errors_before_headers_preserve_the_source_and_after_headers_force_close() {
+    serve(
+        Limits {
+            max_body_bytes: 6,
+            ..limits()
+        },
+        |exchange, head| {
+            let mut source = &b"missing"[..];
+            match head.path() {
+                "/short" => return exchange.send_reader(
+                    200,
+                    Headers::new(),
+                    &mut &b"ab"[..],
+                    Some(3),
+                ),
+                "/overflow" => return exchange.send_reader(200, Headers::new(), &mut source, None),
+                _ => {}
+            }
+            let mut inconsistent = Headers::new();
+            inconsistent.set("content-length", "2");
+            assert_eq!(exchange.send_reader(200, inconsistent, &mut source, Some(0)), Err(Error::ContentLength));
+            assert_eq!(exchange.send_reader(200, Headers::new(), &mut source, Some(7)), Err(Error::BodyLimit));
+            assert_eq!(source, b"missing");
+            exchange.send(Response::new(409))
+        },
+        |address| {
+            for path in ["/short", "/overflow"] {
+                let mut client = Connection::connect(address, limits()).unwrap();
+                assert_eq!(client.get("/invalid").unwrap().status, 409);
+                assert_eq!(client.get(path).unwrap_err(), Error::Truncated);
+                assert!(!client.reusable());
+            }
+        },
+    );
+}

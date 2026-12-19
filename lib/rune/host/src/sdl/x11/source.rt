@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+
+//! XDND v3–5 copy source. Keep one outstanding position, wait for the
+//! matching status before dropping and stop serving data on any terminal
+//! outcome. The source selection is separate from the user clipboard.
+
+use super::{Atoms, wire::{self, Pointer, Wire}, offer::Offer};
+use rune_core::{DragItem, DragOutcome};
+use std::time::{Instant, Duration};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    window: u32,
+    proxy: u32,
+    version: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Dragging,
+    Released,
+    Transferring,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Unknown,
+    Waiting,
+    Accepted,
+    Refused,
+}
+
+pub struct Source {
+    x: Wire,
+    atoms: Atoms,
+    offer: Offer,
+    within: bool,
+    target: Option<Target>,
+    sent: Option<(i16, i16)>,
+    pointer: Option<(i16, i16)>,
+    status: Status,
+    phase: Phase,
+    deadline: Instant,
+}
+
+fn after(ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(ms)
+}
+
+impl Source {
+    pub fn start(x: Wire, item: DragItem) -> Option<Self> {
+        if !x.pointer(x.root)?.held {
+            return None
+        }
+        let atoms = Atoms::new(&x)?;
+        let offer = Offer::new(&x, &item, atoms.uri)?;
+        if !x.claim(atoms.selection) {
+            return None
+        }
+        Some(Self {
+            x,
+            atoms,
+            offer,
+            within: item.drops_within_app(),
+            target: None,
+            sent: None,
+            pointer: None,
+            status: Status::Unknown,
+            phase: Phase::Dragging,
+            deadline: after(120_000),
+        })
+    }
+
+    fn message(&self, to: Target, kind: u32, data: [u32; 5]) {
+        // XSendEvent's destination can be an XDND proxy, but the message
+        // itself always names the real target window.
+        let tag = u32::from_ne_bytes([33, 32, 0, 0]);
+        self.x.send(
+            to.proxy,
+            [
+                tag, to.window, kind, data[0], data[1], data[2], data[3], data[4],
+            ],
+        );
+    }
+
+    fn leave(&mut self) {
+        if let Some(to) = self.target.take() {
+            self.message(to, self.atoms.leave, [self.x.window, 0, 0, 0, 0]);
+        }
+    }
+
+    fn destination(&self, pointer: &Pointer, own: &impl Fn(u32) -> bool) -> Option<Target> {
+        let mut child = pointer.child;
+        // X11 can reparent an application's client under its frame.
+        for _ in 0..32 {
+            if child == 0 || (!self.within && own(child)) {
+                break
+            }
+            let proxy = self
+                .x
+                .single(child, self.atoms.proxy, wire::WINDOW)
+                .filter(|&id| self.x.single(id, self.atoms.proxy, wire::WINDOW) == Some(id))
+                .unwrap_or(child);
+            if let Some(version) = self.x.single(proxy, self.atoms.aware, wire::ATOM)
+                && version >= 3
+            {
+                return Some(Target {
+                    window: child,
+                    proxy,
+                    version: version.min(5),
+                })
+            }
+            child = self.x.pointer(child)?.child;
+        }
+        None
+    }
+
+    fn track(&mut self, own: &impl Fn(u32) -> bool) -> Option<DragOutcome> {
+        let Some(pointer) = self.x.pointer(self.x.root) else {
+            return Some(DragOutcome::Cancelled)
+        };
+        let position = (pointer.x, pointer.y);
+        if self.pointer != Some(position) || !pointer.held {
+            self.deadline = after(120_000);
+            self.pointer = Some(position);
+            let target = self.destination(&pointer, own);
+            if target != self.target {
+                self.leave();
+                self.status = Status::Unknown;
+                self.sent = None;
+                if let Some(to) = target {
+                    let Some(data) = self.offer.enter(&self.x, to.version, self.atoms.types) else {
+                        return Some(DragOutcome::Cancelled)
+                    };
+                    self.message(to, self.atoms.enter, data);
+                }
+                self.target = target;
+            }
+        }
+        if !pointer.held {
+            self.phase = Phase::Released;
+            self.deadline = after(750);
+        }
+        None
+    }
+
+    fn selection(&mut self, event: [u32; 8]) {
+        let [_, time, owner, receiver, selection, typ, property, _] = event;
+        if owner != self.x.window || selection != self.atoms.selection {
+            return
+        }
+        let property = if property == 0 { typ } else { property };
+        let allowed = (self.phase == Phase::Transferring || typ == self.atoms.uri)
+            && self.target.is_some_and(|to| receiver == to.window
+                || receiver == to.proxy
+                || self.x.parent(receiver) == Some(to.window));
+        let ok = allowed && self.offer.send(&self.x, receiver, property, typ);
+        self.x.send(
+            receiver,
+            [
+                u32::from_ne_bytes([31, 0, 0, 0]),
+                time,
+                receiver,
+                selection,
+                typ,
+                if ok { property } else { 0 },
+                0,
+                0,
+            ],
+        );
+    }
+
+    fn input(&mut self, event: [u32; 8]) -> Option<DragOutcome> {
+        let header = event[0].to_ne_bytes();
+        match header[0] & 127 {
+            0 | 29 => return Some(DragOutcome::Cancelled),
+            28 if event[4].to_ne_bytes()[0] == 1 => {
+                self.offer.next(&self.x, event[1], event[2]);
+            }
+            30 => self.selection(event),
+            33 if header[1] == 32 && event[1] == self.x.window => {
+                let to = self.target?;
+                if event[3] != to.window {
+                    return None
+                }
+                if event[2] == self.atoms.status && self.status == Status::Waiting {
+                    self.status = if event[4] & 1 != 0 && event[7] == self.atoms.copy {
+                        Status::Accepted
+                    } else {
+                        Status::Refused
+                    };
+                }
+                if event[2] == self.atoms.finished && self.phase == Phase::Transferring {
+                    return Some(if to.version < 5
+                        || (event[4] & 1 != 0 && event[5] == self.atoms.copy)
+                    {
+                        DragOutcome::Copied
+                    } else {
+                        DragOutcome::NotAccepted
+                    })
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub fn pump(&mut self, own: impl Fn(u32) -> bool) -> Option<DragOutcome> {
+        for _ in 0..128 {
+            let Some(event) = self.x.receive() else { break };
+            if let Some(outcome) = self.input(event) {
+                return Some(outcome)
+            }
+        }
+        if !self.x.live() || Instant::now() >= self.deadline {
+            return Some(DragOutcome::Cancelled)
+        }
+        if self.phase == Phase::Transferring {
+            return None
+        }
+        if self.phase == Phase::Dragging
+            && let Some(outcome) = self.track(&own)
+        {
+            return Some(outcome)
+        }
+        let Some(to) = self.target else {
+            return (self.phase == Phase::Released).then_some(DragOutcome::NotAccepted)
+        };
+        if self.status == Status::Waiting {
+            return None
+        }
+        if self.sent != self.pointer {
+            let (x, y) = self.pointer?;
+            let xy = ((x as u16 as u32) << 16) | (y as u16 as u32);
+            self.message(
+                to,
+                self.atoms.position,
+                [self.x.window, 0, xy, 0, self.atoms.copy],
+            );
+            self.sent = self.pointer;
+            self.status = Status::Waiting;
+        } else if self.phase == Phase::Released {
+            if self.status != Status::Accepted {
+                return Some(DragOutcome::NotAccepted)
+            }
+            self.message(to, self.atoms.drop, [self.x.window, 0, 0, 0, 0]);
+            self.phase = Phase::Transferring;
+            self.deadline = after(30_000);
+        }
+        None
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if self.phase != Phase::Transferring {
+            self.leave();
+        }
+    }
+}

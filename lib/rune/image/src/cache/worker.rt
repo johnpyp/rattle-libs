@@ -1,0 +1,236 @@
+#![dialect(Rust)]
+
+//! Workers own their queued source and the completion slot. They never own
+//! a sender. Dropping the final cache lets admitted jobs finish and shuts
+//! down the receiving threads without blocking the view that dropped it.
+
+use super::{CacheConfig, ImageHandle, ImageId, Slot};
+use super::input::Request;
+use crate::{ImageError, Result};
+use crate::decode::Decoded;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheStats {
+    pub entries: usize,
+    pub decoded_bytes: usize,
+    pub pending: usize,
+    pub source_bytes: usize,
+    pub hits: u64,
+    pub submitted: u64,
+    pub evictions: u64,
+    pub rejected: u64,
+}
+
+struct Entry {
+    slot: Arc<Slot>,
+    recent: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Index {
+    entries: HashMap<ImageId,Entry>,
+    stats: CacheStats,
+    clock: u64,
+}
+
+impl Index {
+    fn remove(&mut self, id: ImageId) -> bool {
+        if let Some(old) = self.entries.remove(&id) {
+            self.stats.decoded_bytes -= old.bytes;
+            self.stats.evictions += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Skip pending entries when trimming. They hold the single-flight
+    /// identity for all clients awaiting the same source.
+    fn trim(&mut self, config: &CacheConfig, extra: usize) {
+        while self.entries.len() + extra > config.max_entries
+            || self.stats.decoded_bytes > config.max_decoded_bytes
+        {
+            let Some((&id, _)) = self
+                .entries
+                .iter()
+                .filter(|(_, v)| v.slot.value.get().is_some())
+                .min_by_key(|(_, v)| v.recent)
+            else {
+                break
+            };
+            self.remove(id);
+        }
+    }
+}
+
+struct Job {
+    config: CacheConfig,
+    index: Arc<Mutex<Index>>,
+    slot: Arc<Slot>,
+    bytes: usize,
+    request: Request,
+}
+
+impl Job {
+    fn run(self) {
+        let result = self.request.run();
+        finish(&self.index, self.config, self.slot, self.bytes, result);
+    }
+}
+
+fn finish(
+    index: &Mutex<Index>,
+    config: CacheConfig,
+    slot: Arc<Slot>,
+    bytes: usize,
+    result: Result<Decoded>,
+) {
+    let size = result.as_ref().map_or(0, |d| d.bytes());
+    {
+        let mut index = index.lock().unwrap();
+        index.stats.pending -= 1;
+        index.stats.source_bytes -= bytes;
+        // An eviction can be followed immediately by another request for
+        // this id. Never let the first worker account for the new entry.
+        if let Some(entry) = index.entries.get_mut(&slot.id) {
+            if Arc::ptr_eq(&entry.slot, &slot) {
+                // A single large result is usable by its caller. It cannot
+                // fit in residency, so preserve the smaller cached images.
+                if size > config.max_decoded_bytes {
+                    index.remove(slot.id);
+                } else {
+                    entry.bytes = size;
+                    index.stats.decoded_bytes += size;
+                }
+            }
+        }
+        let _ = slot.value.set(result);
+        index.trim(&config, 0);
+    }
+    slot.changed.bump();
+}
+
+fn start(config: CacheConfig) -> Result<SyncSender<Job>> {
+    let (tx, rx) = mpsc::sync_channel::<Job>(config.max_pending);
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..config.workers {
+        let queue = rx.clone();
+        thread::Builder::new()
+            .name(format!("rune-image-{i}"))
+            .spawn(move || loop {
+                let job = queue.lock().unwrap().recv();
+                let Ok(job) = job else { break };
+                job.run();
+            })
+            .map_err(|_| ImageError::Worker)?;
+    }
+    Ok(tx)
+}
+
+pub(super) struct Pool {
+    config: CacheConfig,
+    index: Arc<Mutex<Index>>,
+    workers: OnceLock<Result<SyncSender<Job>>>,
+}
+
+impl Pool {
+    pub fn new(config: CacheConfig) -> Self {
+        Self {
+            config,
+            index: Arc::new(Mutex::new(Index::default())),
+            workers: OnceLock::new(),
+        }
+    }
+
+    pub fn request(&self, request: Request) -> ImageHandle {
+        if let Err(e) = request.validate() {
+            return ImageHandle::failed([0; 32], e)
+        }
+        let id = request.id();
+        let bytes = request.cost();
+        let config = self.config;
+        let slot = {
+            let mut index = self.index.lock().unwrap();
+            index.clock = index.clock.wrapping_add(1);
+            let now = index.clock;
+            if let Some(hit) = index.entries.get_mut(&id) {
+                hit.recent = now;
+                let slot = hit.slot.clone();
+                index.stats.hits += 1;
+                return ImageHandle(slot)
+            }
+            if index.stats.pending >= config.max_pending
+                || bytes
+                    > config
+                        .max_source_bytes
+                        .saturating_sub(index.stats.source_bytes)
+            {
+                index.stats.rejected += 1;
+                return ImageHandle::failed(id, ImageError::QueueFull)
+            }
+            index.trim(&config, 1);
+            if index.entries.len() >= config.max_entries {
+                index.stats.rejected += 1;
+                return ImageHandle::failed(id, ImageError::QueueFull)
+            }
+            let slot = Arc::new(Slot::new(id));
+            index.entries.insert(
+                id,
+                Entry {
+                    slot: slot.clone(),
+                    recent: now,
+                    bytes: 0,
+                },
+            );
+            index.stats.pending += 1;
+            index.stats.source_bytes += bytes;
+            index.stats.submitted += 1;
+            slot
+        };
+        let job = Job {
+            config,
+            index: self.index.clone(),
+            slot: slot.clone(),
+            bytes,
+            request,
+        };
+        let queued = match self.workers.get_or_init(|| start(config)) {
+            Ok(sender) => sender.try_send(job).is_ok(),
+            Err(_) => false,
+        };
+        if !queued {
+            finish(
+                &self.index,
+                config,
+                slot.clone(),
+                bytes,
+                Err(ImageError::Worker),
+            );
+        }
+        ImageHandle(slot)
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let index = self.index.lock().unwrap();
+        CacheStats {
+            entries: index.entries.len(),
+            ..index.stats
+        }
+    }
+
+    pub fn evict(&self, id: ImageId) -> bool {
+        self.index.lock().unwrap().remove(id)
+    }
+
+    pub fn clear(&self) {
+        let mut index = self.index.lock().unwrap();
+        index.stats.evictions += index.entries.len() as u64;
+        index.entries.clear();
+        index.stats.decoded_bytes = 0;
+    }
+}

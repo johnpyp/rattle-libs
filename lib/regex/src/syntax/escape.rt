@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+//! A fixed-width \xNN is the only escape that can denote a raw byte.
+//! A braced escape, octal escape, or unescaped scalar retains its identity
+//! until the parser knows if it belongs to a class or a sequence.
+
+use super::{Atom, Look, Parse, Parser, INVALID_UTF8};
+use crate::{ast::Ranges, unicode};
+
+const INCOMPLETE: &str = "incomplete escape sequence, reached end of pattern prematurely";
+
+impl Parser<'_> {
+    pub(super) fn escape(&mut self, start: usize) -> Parse<Atom> {
+        let Some(c) = self.bump() else {
+            return Err(self.error(start, INCOMPLETE))
+        };
+        let unicode = self.flags.unicode;
+        let literal = match c {
+            '0'..='9' if !self.cfg.octal => return Err(self.error(
+                start,
+                "backreferences are not supported",
+            )),
+            '0'..='7' => self.octal(c),
+            'x' | 'u' | 'U' => return self.hex(c),
+            'p' | 'P' => return self.property(start, c == 'P'),
+            's' | 'S' | 'w' | 'W' | 'd' | 'D' => return self.perl(start, c),
+            'a' => '\x07',
+            'f' => '\x0c',
+            't' => '\t',
+            'n' => '\n',
+            'r' => '\r',
+            'v' => '\x0b',
+            'A' => return Ok(Atom::Assertion(Look::Start)),
+            'z' => return Ok(Atom::Assertion(Look::End)),
+            'B' => return Ok(Atom::Assertion(Look::NotWord(unicode))),
+            'b' => return self.boundary(start),
+            '<' => return Ok(Atom::Assertion(Look::WordStart(unicode))),
+            '>' => return Ok(Atom::Assertion(Look::WordEnd(unicode))),
+            ch if ch.is_ascii() && !ch.is_ascii_alphanumeric() => ch,
+            _ => return Err(self.error(start, "unrecognized escape sequence")),
+        };
+        Ok(Atom::Literal(literal))
+    }
+
+    fn octal(&mut self, first: char) -> char {
+        let mut value = first.to_digit(8).unwrap();
+        for _ in 0..2 {
+            let Some(n) = self.peek().and_then(|c| c.to_digit(8)) else {
+                break
+            };
+            self.bump();
+            value = value * 8 + n;
+        }
+        char::from_u32(value).unwrap()
+    }
+
+    fn hex(&mut self, kind: char) -> Parse<Atom> {
+        self.space();
+        let brace = self.pos;
+        let variable = self.take("{");
+        if variable {
+            self.space();
+        }
+        let begin = self.pos;
+        let width = match kind {
+            'x' => 2,
+            'u' => 4,
+            _ => 8
+        };
+        let mut count = 0;
+        let mut value = 0u32;
+        while variable || count < width {
+            let Some(ch) = self.peek() else {
+                return Err(self.error(if variable { brace } else { self.pos }, INCOMPLETE));
+            };
+            if variable && ch == '}' {
+                break
+            }
+            let digit = ch
+                .to_digit(16)
+                .ok_or_else(|| self.point(self.pos, "invalid hexadecimal digit"))?;
+            value = value.saturating_mul(16).saturating_add(digit);
+            self.bump();
+            self.space();
+            count += 1;
+        }
+        let end = self.pos;
+        if variable {
+            self.bump();
+            self.space();
+        }
+        if count == 0 {
+            return Err(self.error(brace, "hexadecimal literal empty"))
+        }
+        let Some(c) = char::from_u32(value) else {
+            return Err(self.diagnostic(
+                &[(begin, end)],
+                "hexadecimal literal is not a Unicode scalar value",
+            ));
+        };
+        if !self.flags.unicode && !variable && kind == 'x' && !c.is_ascii() {
+            return Ok(Atom::Byte(value as u8));
+        }
+        Ok(Atom::Literal(c))
+    }
+
+    fn property(&mut self, start: usize, mut negated: bool) -> Parse<Atom> {
+        self.space();
+        let mut name = String::new();
+        if self.take("{") {
+            loop {
+                self.space();
+                let Some(c) = self.bump() else {
+                    return Err(self.point(self.pos, INCOMPLETE))
+                };
+                if c == '}' {
+                    break
+                }
+                name.push(c);
+            }
+            // \P{property!=value} has two negations.
+            if let Some(index) = name.find("!=") {
+                name.remove(index);
+                negated = !negated;
+            }
+        } else {
+            let Some(c) = self.bump() else {
+                return Err(self.point(self.pos, INCOMPLETE))
+            };
+            if c == '\\' {
+                return Err(self.point(self.pos - 1, "invalid Unicode character class"))
+            }
+            name.push(c);
+            self.space();
+        }
+        if !self.flags.unicode {
+            self.invalid(start, self.pos, "Unicode not allowed here");
+        }
+        let Some(ranges) = unicode::named_property(&name) else {
+            let message = if unicode::property_value_error(&name) {
+                "Unicode property value not found"
+            } else {
+                "Unicode property not found"
+            };
+            self.invalid(start, self.pos, message);
+            return Ok(Atom::Set(Ranges(Vec::new())));
+        };
+        Ok(Atom::Set(self.complete_set(start, ranges, negated)))
+    }
+
+    fn perl(&mut self, start: usize, c: char) -> Parse<Atom> {
+        let name = match c {
+            's' | 'S' => "space",
+            'd' | 'D' => "digit",
+            _ => "word",
+        };
+        let unicode = self.flags.unicode;
+        let ranges = if unicode {
+            unicode::property(name).ok_or_else(|| self.error(
+                start,
+                "Unicode-aware Perl class not found",
+            ))?
+        } else {
+            super::class::ascii(name).unwrap()
+        };
+        // The Perl sets are already closed under simple case folding.
+        let ranges = if c.is_ascii_uppercase() {
+            ranges.negate(unicode)
+        } else {
+            ranges
+        };
+        if self.cfg.utf8 && !unicode && !ranges.ascii() {
+            self.invalid(start, self.pos, INVALID_UTF8);
+        }
+        Ok(Atom::Set(ranges))
+    }
+
+    fn boundary(&mut self, start: usize) -> Parse<Atom> {
+        let u = self.flags.unicode;
+        let brace = self.pos;
+        if !self.take("{") {
+            return Ok(Atom::Assertion(Look::Word(u)))
+        }
+        self.space();
+        if self.peek().is_none() {
+            return Err(self.error(
+                start,
+                "found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening brace, but no closing brace",
+            ));
+        }
+        let at = self.pos;
+        let mut name = String::new();
+        while let Some(c) = self.peek().filter(|&c| c == '-' || c.is_ascii_alphabetic()) {
+            self.bump();
+            name.push(c);
+            self.space();
+        }
+        if name.is_empty() {
+            // This is a counted repetition, not a boundary name.
+            self.pos = brace;
+            return Ok(Atom::Assertion(Look::Word(u)));
+        }
+        let end = self.pos;
+        if !self.take("}") {
+            return Err(self.error(
+                brace,
+                "special word boundary assertion is either unclosed or contains an invalid character",
+            ));
+        }
+        Ok(Atom::Assertion(match name.as_str() {
+            "start" => Look::WordStart(u),
+            "end" => Look::WordEnd(u),
+            "start-half" => Look::WordStartHalf(u),
+            "end-half" => Look::WordEndHalf(u),
+            _ => return Err(self.diagnostic(
+                &[(at, end)],
+                "unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half",
+            )),
+        }))
+    }
+}

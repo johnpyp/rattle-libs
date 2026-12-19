@@ -1,0 +1,438 @@
+#![dialect(Rust)]
+
+//! Keep nested lists and quotations as real groups. The input stream is
+//! already balanced, so no delimiter scanning is needed here.
+
+use super::{Equation, MarkdownTask, Mermaid, View, inline::{Inline, safe}, table::Table};
+use crate::{Callout, Checkbox, CodeBlock, Diff, Kit, Tone, notes};
+use rattle_markdown::{Event, Tag, TagEnd};
+use rune_runtime::{Alignment, Cursor, El, TextStyle, col, el, image, row, text};
+use std::mem;
+
+enum Group {
+    Root,
+    Quote(Option<(String, Tone)>),
+    List { start: Option<u64>, tight: bool },
+    Item(Option<MarkdownTask>),
+}
+
+struct Frame<S> {
+    group: Group,
+    children: Vec<El<S>>,
+    items: Vec<(Option<MarkdownTask>, El<S>)>,
+    width: f32,
+}
+
+impl<S> Frame<S> {
+    fn new(group: Group, width: f32) -> Self {
+        Self {
+            group,
+            children: Vec::new(),
+            items: Vec::new(),
+            width: width.max(1.0),
+        }
+    }
+}
+
+/// Ordinary Markdown recognizes standalone GitHub-style markers. Structured
+/// notes also accept a custom label and text on the marker's own line.
+fn note(events: &[Event], structured: bool) -> Option<(String, Tone, &str, usize)> {
+    let [Event::Start(Tag::Paragraph), Event::Text(first), tail @ ..] = events else {
+        return None
+    };
+    let marker = first.trim_start();
+    let (label, rest) = marker.strip_prefix("[!")?.split_once(']')?;
+    let end =
+        matches!(tail.first(), Some(Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph)));
+    if !structured
+        && (!end
+            || !rest.trim().is_empty()
+            || !matches!(label,"NOTE"|"TIP"|"IMPORTANT"|"WARNING"|"CAUTION"))
+    {
+        return None
+    }
+    let label = label.trim();
+    if label.len() > 128 {
+        return None
+    }
+    let (title, tone) = match label.to_ascii_lowercase().as_str() {
+        "note" | "" => ("Note".to_owned(), Tone::Info),
+        "tip" => ("Tip".to_owned(), Tone::Success),
+        "important" => ("Important".to_owned(), Tone::Info),
+        "warning" => ("Warning".to_owned(), Tone::Warning),
+        "caution" => ("Caution".to_owned(), Tone::Danger),
+        _ => (safe(label), Tone::Info),
+    };
+    let body = rest.trim_start();
+    let skip = if body.is_empty() && end { 3 } else { 2 };
+    Some((title, tone, body, skip))
+}
+
+struct Flow<'a, S> {
+    view: &'a View<S>,
+    k: &'a Kit,
+    block: usize,
+    live: bool,
+    frame: Frame<S>,
+    stack: Vec<Frame<S>>,
+    marker: usize,
+    inline: Inline,
+    heading: Option<u8>,
+    table: Table,
+}
+
+impl<S: 'static> Flow<'_, S> {
+    fn emit(&mut self, block: El<S>) {
+        self.frame.children.push(block);
+    }
+
+    fn enter(&mut self, group: Group, inset: f32) {
+        self.flush();
+        let next = Frame::new(group, self.frame.width - inset);
+        self.stack.push(mem::replace(&mut self.frame, next));
+    }
+
+    fn leave(&mut self) {
+        self.flush();
+        let Some(parent) = self.stack.pop() else {
+            return
+        };
+        let frame = mem::replace(&mut self.frame, parent);
+        let k = self.k;
+        let content = col().min_w(0.0).gap(6.0).children(frame.children);
+        match frame.group {
+            Group::Item(task) => self.frame.items.push((task, content)),
+            Group::List { start, tight } => {
+                let count = frame.items.len();
+                let gutter = start.map_or(18.0, |n| {
+                    let end = n.saturating_add(count.saturating_sub(1) as u64);
+                    rune_text::measure(&format!("{end}."), k.ty.body, None)
+                        .w
+                        .ceil()
+                        + 7.0
+                });
+                let mut list = col()
+                    .role("list")
+                    .gap(if tight { 2.0 } else { 8.0 })
+                    .min_w(0.0);
+                for (index, (task, body)) in frame.items.into_iter().enumerate() {
+                    let mark = if let Some(task) = task {
+                        let mut control = Checkbox::new(task.checked)
+                            .key(format!("task-{}",task.marker))
+                            .disabled(self.view.task.is_none());
+                        if let Some(handler) = self.view.task.clone() {
+                            control = control.on_toggle_tx(move |s: &mut S, tx| {
+                                handler(
+                                    s,
+                                    tx,
+                                    MarkdownTask {
+                                        checked: !task.checked,
+                                        ..task
+                                    },
+                                );
+                            });
+                        }
+                        let label = body
+                            .children
+                            .first()
+                            .and_then(El::text_content)
+                            .unwrap_or("Task");
+                        control.build(k).label(label).pad(2.0).w(22.0).when(
+                            self.view.task.is_none(),
+                            |mark| mark.opacity(1.0).cursor(Cursor::Default),
+                        )
+                    } else {
+                        let marker = start.map_or_else(
+                            || "•".to_owned(),
+                            |n| format!("{}.",n.saturating_add(index as u64)),
+                        );
+                        text(marker)
+                            .text_align(Alignment::Right)
+                            .color(k.c.text_muted)
+                            .w(gutter)
+                            .pad_right(6.0)
+                    };
+                    list = list.child(
+                        row()
+                            .role("listitem")
+                            .child(mark)
+                            .child(body.grow(1.0).min_w(0.0).shrink()),
+                    );
+                }
+                self.emit(list);
+            }
+            Group::Quote(Some((title, tone))) => {
+                self.emit(Callout::new(title).tone(tone).child(content).build(k));
+            }
+            Group::Quote(None) => {
+                self.emit(
+                    row()
+                        .role("blockquote")
+                        .gap(11.0)
+                        .child(el().w(3.0).radius(1.5).fill(k.c.track))
+                        .child(content.color(k.c.text_muted).grow(1.0).shrink()),
+                );
+            }
+            Group::Root => {},
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.inline.text.is_empty() {
+            return
+        }
+        let mut body = mem::take(&mut self.inline).build(
+            self.k,
+            self.view.link.as_ref(),
+            &self.view.find,
+        );
+        if let Some(level) = self.heading {
+            let size = match level {
+                1 => 25.0,
+                2 => 21.0,
+                3 => 18.0,
+                4 => 16.0,
+                5 => 14.0,
+                _ => 13.0
+            };
+            body = body
+                .role("heading")
+                .font(TextStyle::new(size, 600.0).lh((size * 1.32).ceil()));
+            if level >= 6 {
+                body = body.color(self.k.c.text_muted);
+            }
+        }
+        self.emit(body);
+    }
+
+    fn code(&mut self, info: &str, closed: bool, source: &str, index: usize) {
+        self.flush();
+        let language = info
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let key = format!("fence-{index}");
+        let live = self.live && !closed;
+        let k = self.k;
+        let width = self.frame.width;
+        if language == "mermaid"
+            && let Some(view) = Mermaid::block(self.view, width, source, live)
+                .framed(true)
+                .try_build(k)
+        {
+            self.emit(view.key(key));
+            return
+        }
+        if matches!(language.as_str(),"latex"|"tex"|"math")
+            && let Some(view) = Equation::block(self.view, width, source, live).try_build(k)
+        {
+            self.emit(view.key(key));
+            return
+        }
+        let shown = safe(source);
+        let raw = source.to_owned();
+        let highlighter = if live {
+            self.view.cache.syntax.clone()
+        } else {
+            self.view.cache.finished.clone()
+        };
+        let block = if matches!(language.as_str(),"diff"|"patch") {
+            Diff::new(shown)
+                .key(key)
+                .wrap(self.view.wrap_code)
+                .highlighter(highlighter)
+                .on_copy_tx(move |_, _, tx| tx.copy(&raw))
+                .streaming(live)
+                .build(k)
+        } else {
+            CodeBlock::new(shown)
+                .key(key)
+                .language(safe(&language))
+                .wrap(self.view.wrap_code)
+                .highlighter(highlighter)
+                .on_copy_tx(move |_, _, tx| tx.copy(&raw))
+                .streaming(live)
+                .build(k)
+        };
+        self.emit(block);
+    }
+
+    fn start(&mut self, tag: &Tag, tail: &[Event]) -> usize {
+        match tag {
+            Tag::List { start, tight } => self.enter(
+                Group::List {
+                    start: *start,
+                    tight: *tight,
+                },
+                0.0,
+            ),
+            Tag::Item => self.enter(Group::Item(None), 22.0),
+            Tag::BlockQuote => {
+                let structured = self.view.structured && self.stack.is_empty();
+                if let Some((title, tone, body, skip)) = note(tail, structured) {
+                    self.enter(Group::Quote(Some((title, tone))), 24.0);
+                    self.inline.text.push_str(&safe(body));
+                    return skip
+                }
+                self.enter(Group::Quote(None), 14.0);
+            }
+            Tag::Heading(level) => {
+                self.flush();
+                self.heading = Some(*level);
+            }
+            Tag::Table(columns) => {
+                self.flush();
+                self.table = Table::new(columns);
+            }
+            Tag::Paragraph => {
+                if let Some(lookup) = &self.view.images
+                    && let [
+                        Event::Start(Tag::Image { destination, .. }),
+                        Event::Text(alt),
+                        Event::End(TagEnd::Image),
+                        Event::End(TagEnd::Paragraph),
+                        ..
+                    ] = tail
+                    && let Some(surface) = lookup(destination)
+                {
+                    let w = surface.width() as f32;
+                    let h = surface.height() as f32;
+                    let factor = (self.frame.width / w).min(1.0).min(512.0 / h);
+                    self.emit(
+                        image(surface)
+                            .role("img")
+                            .label(safe(alt))
+                            .size(w * factor, h * factor)
+                            .radius(self.k.radius.md),
+                    );
+                    return 4
+                }
+            }
+            _ => self.inline.start(tag)
+        }
+        0
+    }
+
+    fn end(&mut self, end: TagEnd) {
+        match end {
+            TagEnd::Heading => {
+                self.flush();
+                self.heading = None;
+            }
+            TagEnd::Paragraph | TagEnd::HtmlBlock => self.flush(),
+            TagEnd::Item | TagEnd::List | TagEnd::BlockQuote => self.leave(),
+            TagEnd::TableCell => self.table.cell(mem::take(&mut self.inline)),
+            TagEnd::TableHead | TagEnd::TableRow => self.table.finish_row(),
+            TagEnd::Table => {
+                let table = mem::take(&mut self.table).build(self.k, self.view);
+                self.emit(table);
+            }
+            TagEnd::Strong
+            | TagEnd::Emphasis
+            | TagEnd::Link
+            | TagEnd::Strikethrough
+            | TagEnd::Image => self.inline.end(self.k),
+            TagEnd::CodeBlock => {},
+        }
+    }
+
+    fn math(&mut self, source: &str, display: bool, live: bool) {
+        if !display || self.table.active() || self.inline.nested() {
+            self.inline.math(self.k, source, live);
+            return
+        }
+        self.flush();
+        let equation = Equation::block(self.view, self.frame.width, source, live);
+        if let Some(block) = equation.try_build(self.k) {
+            self.emit(block);
+        } else {
+            self.inline.literal(self.k, source);
+            self.flush();
+        }
+    }
+
+    fn visit(&mut self, events: &[Event]) {
+        let mut position = 0;
+        while let Some(event) = events.get(position) {
+            position += 1;
+            let tail = &events[position..];
+            match event {
+                Event::Start(
+                    Tag::CodeBlock {
+                        info,
+                        closed,
+                        fenced,
+                    },
+                ) => {
+                    if let [Event::Text(source), Event::End(TagEnd::CodeBlock), ..] = tail {
+                        if self.view.structured
+                            && self.stack.is_empty()
+                            && *closed
+                            && *fenced
+                            && let Some(block) = notes::fence(
+                                info,
+                                source,
+                                self.frame.width,
+                                self.k,
+                            )
+                        {
+                            self.flush();
+                            self.emit(block);
+                        } else {
+                            self.code(info, *closed, source, position - 1);
+                        }
+                        position += 2;
+                    }
+                }
+                Event::Start(tag) => position += self.start(tag, tail),
+                Event::End(end) => self.end(*end),
+                Event::Text(text) | Event::Html(text) => self.inline.text.push_str(&safe(text)),
+                Event::SoftBreak => self.inline.text.push(' '),
+                Event::HardBreak => self.inline.text.push('\n'),
+                Event::Rule => {
+                    self.flush();
+                    self.emit(el().role("separator").h(1.0).fill(self.k.c.border_muted));
+                }
+                Event::TaskListMarker(done) => {
+                    if let Group::Item(item) = &mut self.frame.group {
+                        *item = Some(MarkdownTask {
+                            block: self.block,
+                            marker: self.marker,
+                            checked: *done,
+                        });
+                        self.marker += 1;
+                    }
+                }
+                Event::Code(source) => self.inline.literal(self.k, source),
+                Event::InlineMath(source) => self.math(source, false, false),
+                Event::DisplayMath(source) => self.math(source, true, false),
+                Event::MathPreview { source, display } => self.math(source, *display, true),
+            }
+        }
+        self.flush();
+    }
+}
+
+pub(super) fn render<S: 'static>(
+    view: &View<S>,
+    k: &Kit,
+    block: usize,
+    events: &[Event],
+    live: bool,
+) -> El<S> {
+    let mut flow = Flow {
+        view,
+        k,
+        block,
+        live,
+        frame: Frame::new(Group::Root, view.width),
+        stack: Vec::new(),
+        marker: 0,
+        inline: Inline::default(),
+        heading: None,
+        table: Table::default(),
+    };
+    flow.visit(events);
+    col().min_w(0.0).gap(7.0).children(flow.frame.children)
+}

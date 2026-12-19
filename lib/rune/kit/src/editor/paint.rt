@@ -1,0 +1,413 @@
+#![dialect(Rust)]
+
+//! Paint only intersecting rows. Code syntax, fills, selections and diagnostics
+//! are projected independently, leaving the source and edit history unchanged.
+
+mod decoration;
+
+use super::{
+    FOLD_LANE_WIDTH,
+    VisibleLineMetrics,
+    find_matching_bracket,
+    gutter::{INSET, PAD, MARKER_LANE_WIDTH},
+    state::Viewport,
+    surface::{Document, Kind},
+    view::{Frame, View},
+};
+use crate::selection::{SelectionStyle, TextDecoration, TextHighlight};
+use rune_runtime::{Caret, Color, DisplayList, Point, Rect, Span, TextLayout, TextStyle};
+use std::ops::Range;
+
+fn intersection(range: &Range<usize>, line: &Range<usize>) -> Option<Range<usize>> {
+    let start = range.start.max(line.start);
+    let end = range.end.min(line.end);
+    (start < end).then(|| start - line.start..end - line.start)
+}
+
+fn selections(doc: &Document, primary: Caret) -> impl Iterator<Item = Caret> + '_ {
+    std::iter::once(primary).chain(doc.extra.iter().copied())
+}
+
+fn selected(caret: Caret) -> Range<usize> {
+    let (a, b) = caret.range();
+    a..b
+}
+
+struct Line<'a> {
+    range: Range<usize>,
+    origin: Point,
+    layout: TextLayout,
+    row: &'a VisibleLineMetrics,
+}
+
+impl Line<'_> {
+    fn rectangles(&self, range: Range<usize>) -> Vec<Rect> {
+        let Some(local) = intersection(&range, &self.range) else {
+            return Vec::new();
+        };
+        self.layout
+            .selection(local)
+            .into_iter()
+            .map(|r| r.translated(self.origin.x, self.origin.y))
+            .collect()
+    }
+
+    fn caret(&self, at: usize) -> Rect {
+        self.layout
+            .caret(at - self.range.start)
+            .translated(self.origin.x, self.origin.y)
+    }
+
+    fn has(&self, at: usize) -> bool {
+        self.range.start <= at && at <= self.range.end
+    }
+
+    fn highlight(&self, list: &mut DisplayList, h: &TextHighlight) {
+        if h.is_caret() {
+            let at = h.range().start;
+            if !self.has(at) {
+                return;
+            }
+            let mut r = self.caret(at);
+            if h.caret_upstream && at > self.range.start {
+                let prior = self.layout.previous_grapheme(at - self.range.start) + self.range.start;
+                if let Some(prev) = self.rectangles(prior..at).last()
+                    && prev.y < r.y
+                {
+                    r.x = prev.right();
+                    r.y = prev.y;
+                }
+            }
+            let inset = h.caret_inset.min((r.h - 1.).max(0.) * 0.5);
+            list.rect(
+                Rect::new(r.x, r.y + inset, h.caret_width, r.h - 2. * inset),
+                h.radius,
+                h.bg,
+            );
+        } else {
+            for r in self.rectangles(h.range()) {
+                let patch = Rect::new(
+                    r.x - h.pad,
+                    r.y - h.vpad,
+                    r.w + 2. * h.pad,
+                    r.h + 2. * h.vpad,
+                );
+                list.rect(patch, h.radius, h.bg);
+                if let Some((color, width)) = h.ring {
+                    list.border(patch, h.radius, width, color);
+                }
+            }
+        }
+    }
+
+    fn selection(&self, list: &mut DisplayList, caret: Caret, color: Color) {
+        let range = selected(caret);
+        for rect in self.rectangles(range.clone()) {
+            list.rect(rect, 0., color);
+        }
+        // Give an explicitly selected newline a visible cell, even on a blank line.
+        if range.start <= self.range.end && self.range.end < range.end {
+            let r = self.caret(self.range.end);
+            list.rect(Rect::new(r.x, r.y, (r.h * 0.42).max(1.), r.h), 0., color);
+        }
+    }
+}
+
+impl View {
+    pub fn paint(&self, frame: &Frame, list: &mut DisplayList, bounds: Rect) {
+        let surface = &self.surface;
+        let style = &surface.style;
+        let doc = &surface.doc;
+        let mut view = surface.handle.0.borrow_mut();
+        let rows = frame.rows();
+        let active = if style.highlight_active && !surface.behavior.disabled {
+            let mut probe = doc.primary.focus;
+            if probe > doc.primary.anchor
+                && doc.preedit.is_none()
+                && doc.source.as_bytes()[probe - 1] == b'\n'
+            {
+                probe -= 1;
+            }
+            let line = frame.snapshot.byte_to_line_col(probe).0;
+            frame
+                .snapshot
+                .visible_line_for_source(line)
+                .map(|n| n.source_line)
+        } else {
+            style.active
+        };
+        let c = &self.kit.c;
+        let text_clip = Rect::new(
+            bounds.x + frame.gutter,
+            bounds.y,
+            (bounds.w - frame.gutter).max(0.),
+            bounds.h,
+        );
+        if frame.gutter > 0. && !style.plain {
+            list.rect(
+                Rect::new(bounds.x, bounds.y, frame.gutter, bounds.h),
+                0.,
+                c.bg_base.mix(c.text_base, 0.025),
+            );
+        }
+        for row in rows {
+            let y = bounds.y + frame.text.y + row.y - frame.offset[1];
+            if active == Some(row.source_line) {
+                let tint = c
+                    .text_accent
+                    .alpha(if self.kit.dark { 0.10 } else { 0.066 });
+                list.rect(Rect::new(bounds.x, y, bounds.w, row.height), 0., tint);
+            }
+            self.line_fills(list, bounds, frame, row);
+        }
+        if frame.gutter > 0. {
+            self.paint_gutter(frame, list, bounds, &view, active);
+        }
+        if doc.kind == Kind::Gutter {
+            return;
+        }
+        let bracket = if style.match_brackets && doc.primary.is_empty() && doc.preedit.is_none() {
+            find_matching_bracket(&doc.source, doc.primary.focus)
+        } else {
+            None
+        };
+        if let Some(last) = rows.last() {
+            self.colors.through(last.source_line + 1);
+        }
+        list.push_clip(text_clip, 0.);
+        if doc.source.is_empty() && !style.placeholder.is_empty() {
+            let hint = view
+                .text
+                .borrow_mut()
+                .layout(&style.placeholder, self.font, Some(frame.text.w));
+            list.text(
+                Point::new(bounds.x + frame.text.x, bounds.y + frame.text.y),
+                hint,
+                c.text_faint,
+            );
+        }
+        let inks = style
+            .selection
+            .unwrap_or_else(|| SelectionStyle::new(
+                c.text_accent.alpha(if self.kit.dark { 0.30 } else { 0.21 }),
+            ).inactive(c.text_muted.alpha(0.17), None))
+            .pick(view.focused);
+        for row in rows {
+            let origin = Point::new(
+                bounds.x + frame.text.x - frame.offset[0],
+                bounds.y + frame.text.y + row.y - frame.offset[1],
+            );
+            let line = self.shaped(&view, frame, row, origin, inks.1);
+            if frame.snapshot.wrap_width().is_none() {
+                view.max_scroll[0] = view.max_scroll[0].max(
+                    line.layout.width() + 4. - frame.text.w,
+                );
+            }
+            for mark in &surface.marks.highlights {
+                line.highlight(list, mark);
+            }
+            if let Some((open, close)) = bracket {
+                for at in [open, close] {
+                    for r in line.rectangles(at..at + 1) {
+                        list.rect(r, 2., c.text_accent.alpha(0.17));
+                        list.border(r, 2., 1., c.text_accent.alpha(0.46));
+                    }
+                }
+            }
+            for caret in selections(doc, view.selection) {
+                line.selection(list, caret, inks.0);
+            }
+            let ink = if style.invalid {
+                c.danger.fg
+            } else {
+                c.text_base
+            };
+            list.text(origin, line.layout.clone(), ink);
+            for decoration in &surface.marks.decorations {
+                for r in line.rectangles(decoration.range()) {
+                    decoration::decorate(list, r, text_clip, decoration, ink);
+                }
+            }
+            if let Some(preedit) = &doc.preedit {
+                let underline = TextDecoration::underline(preedit.clone());
+                for r in line.rectangles(preedit.clone()) {
+                    decoration::decorate(list, r, text_clip, &underline, c.text_accent);
+                }
+            }
+            if let Some(fold) = line.row.fold
+                && fold.collapsed
+            {
+                let end = line.caret(line.range.end);
+                let token = view.text.borrow_mut().layout("⋯", self.font, None);
+                let w = token.width() + 8.;
+                list.rect(
+                    Rect::new(end.x + 5., end.y + 2., w, (end.h - 4.).max(1.)),
+                    4.,
+                    c.text_muted.alpha(0.14),
+                );
+                list.text(Point::new(end.x + 9., end.y), token, c.text_muted);
+            }
+            if view.focused && !surface.behavior.read_only && self.caret_alpha > 0. {
+                let caret_style = style.caret_style;
+                let color = style.caret_color.unwrap_or(c.text_accent);
+                for caret in selections(doc, view.selection) {
+                    if !line.has(caret.focus) {
+                        continue;
+                    }
+                    let r = line.caret(caret.focus);
+                    let inset = (r.h * 0.10 + caret_style.inset).min(0.5 * (r.h - 1.).max(0.));
+                    list.rect(
+                        Rect::new(r.x, r.y + inset, caret_style.width, r.h - inset * 2.),
+                        caret_style.radius,
+                        color.alpha(color.a * self.caret_alpha),
+                    );
+                }
+            }
+        }
+        list.pop_clip();
+    }
+
+    fn shaped<'a>(
+        &self,
+        view: &Viewport,
+        frame: &Frame,
+        row: &'a VisibleLineMetrics,
+        origin: Point,
+        selected_ink: Option<Color>,
+    ) -> Line<'a> {
+        let range = frame.snapshot.line_range(row.source_line);
+        let mut spans = self.colors.line(row.source_line, range.clone());
+        let mut paint = |r: Range<usize>, ink: Color| {
+            if let Some(local) = intersection(&r, &range) {
+                spans.push(Span::new(local.start, local.end).color(ink));
+            }
+        };
+        for mark in &self.surface.marks.highlights {
+            if let Some(ink) = mark.fg {
+                paint(mark.range(), ink);
+            }
+        }
+        if let Some(ink) = selected_ink {
+            for caret in selections(&self.surface.doc, view.selection) {
+                paint(selected(caret), ink);
+            }
+        }
+        let layout = frame.snapshot.layout(row.source_line, &spans);
+        Line {
+            range,
+            origin,
+            layout,
+            row,
+        }
+    }
+
+    fn paint_gutter(
+        &self,
+        frame: &Frame,
+        list: &mut DisplayList,
+        bounds: Rect,
+        view: &Viewport,
+        active: Option<usize>,
+    ) {
+        let c = &self.kit.c;
+        let g = &self.surface.gutter;
+        let gutter = Rect::new(bounds.x, bounds.y, frame.gutter, bounds.h);
+        list.push_clip(gutter, 0.);
+        let right = if frame.snapshot.folds().has_folds() {
+            FOLD_LANE_WIDTH + INSET
+        } else {
+            PAD
+        };
+        let height = frame.snapshot.line_height();
+        let style = TextStyle {
+            size: self.font.size * 0.92,
+            line_height: height,
+            ..self.font
+        };
+        let mut cache = view.text.borrow_mut();
+        for row in frame.rows() {
+            let y = bounds.y + frame.text.y + row.y - frame.offset[1];
+            let mut ink = if active == Some(row.source_line) {
+                c.text_base
+            } else {
+                c.text_faint
+            };
+            for fill in &g.fills {
+                if !fill.covers(row.source_line) {
+                    continue;
+                }
+                if let Some(color) = fill.bg_color() {
+                    list.rect(Rect::new(gutter.x, y, gutter.w, row.height), 0., color);
+                }
+                if let Some((width, color)) = fill.left_bar_spec() {
+                    list.rect(
+                        Rect::new(gutter.x, y, width.min(gutter.w), row.height),
+                        0.,
+                        color,
+                    );
+                }
+                if let Some(dot) = fill.dot_color() {
+                    let x = PAD * 0.5 + MARKER_LANE_WIDTH * g.lanes as f32;
+                    list.circle(Point::new(gutter.x + x, y + height * 0.5), 2.5, dot);
+                }
+                if let Some(color) = fill.line_number_color() {
+                    ink = color;
+                }
+            }
+            let number = cache.layout(&row.line_number.to_string(), style, None);
+            let left = gutter.right() - right - number.width();
+            list.text(Point::new(left, y), number, ink);
+        }
+        list.pop_clip();
+    }
+
+    fn line_fills(
+        &self,
+        list: &mut DisplayList,
+        bounds: Rect,
+        frame: &Frame,
+        row: &VisibleLineMetrics,
+    ) {
+        if self.surface.marks.fills.is_empty() {
+            return;
+        }
+        let x = bounds.x
+            + if self.surface.marks.extend_gutter {
+                0.
+            } else {
+                frame.gutter
+            };
+        let start = row.first_visual_row;
+        let end = start + row.visual_row_count;
+        for fill in &self.surface.marks.fills {
+            if !fill.is_visible() {
+                continue;
+            }
+            let range = fill.range();
+            let (dx, dy) = fill.outsets();
+            for visual in &frame.snapshot.visual_rows()[start..end] {
+                let last = if visual.visual_row + 1 < end {
+                    visual.byte_end
+                } else {
+                    frame.snapshot.full_line(row.source_line).end
+                };
+                if range.end <= visual.byte_start || range.start >= last {
+                    continue;
+                }
+                let y = bounds.y + frame.text.y + visual.y - frame.offset[1];
+                let r = Rect::new(
+                    x - dx,
+                    y - dy,
+                    bounds.right() - x + 2. * dx,
+                    visual.height + 2. * dy,
+                );
+                if let Some(bg) = fill.bg_color() {
+                    list.rect(r, fill.corner_radius(), bg);
+                }
+                if let Some((width, color)) = fill.left_bar_spec() {
+                    list.rect(Rect::new(r.x, r.y, width.min(r.w), r.h), 0., color);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,331 @@
+#![dialect(Rust)]
+
+use super::{Handlers, Kind, View, handled};
+use crate::editor::{
+    CodeLayoutSnapshot,
+    InputPress,
+    brackets,
+    edit::{self, indent_selection, outdent_selection},
+    view::Frame,
+};
+use rune_edit::{
+    Caret, CaretMove, EditResult, KeyPlatform, TextEdit, classify_caret_key_on, next_char,
+    prev_char, next_word_in, prev_word_in,
+};
+use rune_runtime::{Event, KeyEvent, TextLayout, Tx};
+
+fn command(key: &KeyEvent) -> Option<u8> {
+    let m = key.mods;
+    if (m.cmd || m.ctrl) && !m.alt && !m.shift && key.key.len() == 1 {
+        Some(key.key.as_bytes()[0].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn step(snap: &CodeLayoutSnapshot, at: usize, right: bool) -> usize {
+    let (line, _) = snap.byte_to_line_col(at);
+    let range = snap.line_range(line);
+    let info = snap.visible_line_for_source(line).unwrap();
+    let index = snap.folds().source_to_visible_line(line);
+    if line != info.source_line {
+        return if right {
+            snap.visible_line(index + 1)
+                .map_or(snap.source_len(), |n| n.byte_start)
+        } else {
+            snap.line_range(info.source_line).end
+        };
+    }
+    if right && at >= range.end {
+        return snap
+            .visible_line(index + 1)
+            .map_or(range.end, |n| n.byte_start);
+    }
+    if !right && at <= range.start {
+        if index == 0 {
+            return 0;
+        }
+        return snap
+            .line_range(snap.folds().visible_to_source_line(index - 1))
+            .end;
+    }
+    let layout = snap.layout(line, &[]);
+    let next = range.start + layout.visual_move(at.min(range.end) - range.start, right);
+    if next != at {
+        return next;
+    }
+    if right {
+        next_char(snap.source(), at)
+    } else {
+        prev_char(snap.source(), at)
+    }
+}
+
+fn destination(
+    frame: &Frame,
+    caret: Caret,
+    motion: CaretMove,
+    extend: bool,
+    column: Option<f32>,
+) -> (Caret, Option<f32>) {
+    use CaretMove::*;
+    let snap = &frame.snapshot;
+    let text = snap.source();
+    let at = caret.focus;
+    let mut goal = None;
+    let Some(row) = snap.visual_row_for_byte(at) else {
+        return (caret, None);
+    };
+    let line = row.source_line;
+    let next = match motion {
+        DocStart => 0,
+        DocEnd => {
+            let last = snap.visible_lines().last().unwrap().source_line;
+            snap.line_range(last).end
+        }
+        LineStart => row.byte_start,
+        LineEnd => row.byte_end,
+        Up | Down | PageUp | PageDown => {
+            let x = column.unwrap_or_else(|| snap.x_for_byte(at));
+            goal = Some(x);
+            let distance = if matches!(motion,PageUp|PageDown) {
+                (frame.text.h / row.height).floor().max(1.) as usize
+            } else {
+                1
+            };
+            let i = if matches!(motion,Up|PageUp) {
+                row.visual_row.checked_sub(distance)
+            } else {
+                row.visual_row.checked_add(distance)
+            };
+            if let Some(r) = i.and_then(|n| snap.visual_rows().get(n)) {
+                snap.byte_at(x, r.y + r.height * 0.5)
+            } else if matches!(motion,Up|PageUp) {
+                0
+            } else {
+                snap.line_range(snap.visible_lines().last().unwrap().source_line)
+                    .end
+            }
+        }
+        ParagraphUp | ParagraphDown => {
+            let info = snap.line_range(line);
+            let index = snap.folds().source_to_visible_line(line);
+            if motion == ParagraphUp {
+                if at > info.start {
+                    info.start
+                } else {
+                    snap.visible_line(index.saturating_sub(1))
+                        .map_or(0, |r| r.byte_start)
+                }
+            } else {
+                snap.visible_line(index + 1)
+                    .map_or(info.end, |r| r.byte_start)
+            }
+        }
+        _ if !extend && !caret.is_empty() => {
+            let (a, b) = caret.range();
+            if matches!(motion,Right|WordRight) {
+                b
+            } else {
+                a
+            }
+        }
+        WordLeft | WordRight => {
+            let right = motion == WordRight;
+            let target = if right {
+                next_word_in(text, at, &[])
+            } else {
+                prev_word_in(text, at, &[])
+            };
+            if snap.folds().is_line_hidden(snap.byte_to_line_col(target).0) {
+                step(snap, at, right)
+            } else {
+                target
+            }
+        }
+        Left | Right => step(snap, at, motion == Right),
+    };
+    (
+        Caret::selection(if extend { caret.anchor } else { next }, next),
+        goal,
+    )
+}
+
+fn code_key(view: &View, edit: &mut TextEdit, event: &Event) -> bool {
+    if edit.is_composing() || edit.is_read_only() || !edit.is_direct_display() {
+        return false;
+    }
+    let b = &view.surface.behavior;
+    match event {
+        Event::KeyDown(key) if !key.mods.cmd && !key.mods.ctrl && !key.mods.logo && !key.mods.alt =>
+            {
+                match key.key.as_str() {
+                    "Tab" if b.indent_tab => {
+                        if key.mods.shift {
+                            outdent_selection(edit, b.indent);
+                        } else {
+                            indent_selection(edit, b.indent);
+                        }
+                        true
+                    }
+                    "Enter" if b.enter && !key.mods.shift && edit.is_multiline() => {
+                        edit::enter(edit, b.auto_indent.then_some(b.indent));
+                        true
+                    }
+                    "Backspace" if b.auto_close && !key.mods.shift => brackets::backspace(edit),
+                    _ => false,
+                }
+            }
+        Event::Text(text) if b.auto_close && text.len() == 1 => brackets::type_pair(
+            edit,
+            text.as_bytes()[0] as char,
+        ),
+        _ => false,
+    }
+}
+
+fn ordinary(view: &View, edit: &mut TextEdit, event: &Event) -> EditResult {
+    let read_only = view.surface.behavior.read_only || edit.is_read_only();
+    if !read_only && code_key(view, edit, event) {
+        return handled();
+    }
+    // TextEdit owns clipboard, composition, undo, word deletion and editing
+    // commands. Only navigation needs a shaped layout of the whole document.
+    let text = view.surface.handle.0.borrow().text.clone();
+    let navigate = matches!(event,Event::KeyDown(k)
+        if classify_caret_key_on(k,KeyPlatform::Linux,true).is_some());
+    let layout = if navigate {
+        let width = view.surface.handle.snapshot().and_then(|s| s.wrap_width());
+        TextLayout::new(&edit.display_text(), view.font, width)
+    } else {
+        text.borrow_mut().layout("", view.font, None)
+    };
+    if read_only {
+        if let Event::KeyDown(key) = event {
+            return edit.key_in_read_only_on(key, &layout, KeyPlatform::Linux);
+        }
+        return EditResult::default();
+    }
+    if let Event::KeyDown(key) = event
+        && key.key == "Enter"
+        && key.repeat
+        && (key.mods.cmd
+            || key.mods.ctrl
+            || !view.surface.behavior.enter && !edit.return_inserts_newline())
+    {
+        return handled();
+    }
+    if !edit.is_composing() && matches!(event,Event::Text(_)|Event::Paste(_)) {
+        edit::snap_selection(edit);
+    }
+    edit.handle(event, &layout)
+}
+
+impl<S: 'static> Handlers<S> {
+    pub(super) fn keyboard(&self, view: &View, s: &mut S, tx: &mut Tx, event: &Event) -> bool {
+        let surface = &view.surface;
+        let b = &surface.behavior;
+        if !b.selectable {
+            return false;
+        }
+        let mut copy = None;
+        if let Event::KeyDown(key) = event {
+            if self.key.as_ref().is_some_and(|f| f(s, key, tx)) {
+                return true;
+            }
+            // Linux menu keys invoke the same application action as a
+            // secondary press, anchored to the focused insertion point.
+            if (key.key == "ContextMenu" || key.key == "F10" && key.mods.shift)
+                && surface.doc.preedit.is_none()
+                && let Some(menu) = &self.secondary
+            {
+                if !key.repeat {
+                    let frame = view.frame(tx.rect.size());
+                    let offset = surface.handle.selection().focus;
+                    let info = InputPress {
+                        local: frame.caret(offset).origin(),
+                        line: frame.snapshot.byte_to_line_col(offset).0,
+                        offset,
+                        clicks: 1,
+                        mods: key.mods,
+                    };
+                    if let Some(hit) = self.authored_press(view, s, info) {
+                        menu(s, hit, tx);
+                    }
+                }
+                return true;
+            }
+            if let Some(action) = command(key)
+                && matches!(action,b'c'|b'x')
+                && (action == b'c' || !b.read_only)
+            {
+                copy = self.copy.as_ref().and_then(|f| f(s, action == b'x', tx));
+            }
+            if surface.doc.preedit.is_none()
+                && let Some((motion, extend)) = classify_caret_key_on(
+                    key,
+                    KeyPlatform::Linux,
+                    b.line_edges,
+                )
+                && self.current(view, s)
+            {
+                let frame = view.frame(tx.rect.size());
+                let mut port = surface.handle.0.borrow_mut();
+                let (primary, x) = destination(&frame, port.selection, motion, extend, port.column);
+                port.column = x;
+                drop(port);
+                let extra = surface
+                    .doc
+                    .extra
+                    .iter()
+                    .map(|&c| destination(&frame, c, motion, extend, None).0)
+                    .collect::<Vec<_>>();
+                self.select(view, s, tx, primary, extra, true);
+                return true;
+            }
+        }
+        if surface.doc.kind == Kind::View {
+            view.frame(tx.rect.size());
+            let Event::KeyDown(key) = event else {
+                return false;
+            };
+            return match command(key) {
+                Some(b'a') => {
+                    self.select(
+                        view,
+                        s,
+                        tx,
+                        Caret::selection(0, surface.doc.source.len()),
+                        vec![],
+                        false,
+                    );
+                    true
+                }
+                Some(b'c') => {
+                    let (a, b) = surface.handle.selection().range();
+                    if let Some(content) = copy {
+                        tx.copy(content);
+                    } else if a < b {
+                        tx.copy(&surface.doc.source[a..b]);
+                    }
+                    true
+                }
+                _ => false,
+            };
+        }
+        if let Event::Paste(text) = event
+            && !b.read_only
+            && self.paste.as_ref().is_some_and(|f| f(s, text, tx))
+        {
+            return true;
+        }
+        self.apply(view, s, tx, true, |edit| {
+            let mut result = ordinary(view, edit, event);
+            if copy.is_some() {
+                result.copy = copy;
+                result.handled = true;
+            }
+            result
+        })
+    }
+}

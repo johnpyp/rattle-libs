@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+
+//! UTF-8 text encoders and decoders. Store only the pending input and BOM
+//! decision between calls, so a checkpoint can resume in the middle of a scalar.
+
+use super::{
+    Kind,
+    OptionRead,
+    codec::{progress, utf8_text, write_utf8},
+    storage::{self, Data, Decoder, data, view},
+};
+use crate::builtins::{Data as Builtin, arg, describe, incompatible, methods, unknown};
+use crate::error::{Fault, Result};
+use crate::strings;
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Bytes;
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    crate::builtins::prototype(vm, "TextEncoder")?;
+    vm.getter("TextEncoder", "encoding")?;
+    methods(vm, "TextEncoder", &[("encode", 0), ("encodeInto", 2)])?;
+    vm.register("TextEncoder", 0)?;
+    crate::builtins::prototype(vm, "TextDecoder")?;
+    for key in ["encoding", "fatal", "ignoreBOM"] {
+        vm.getter("TextDecoder", key)?;
+    }
+    vm.method("TextDecoder", "decode", 0)?;
+    vm.register("TextDecoder", 0)
+}
+
+pub(super) fn decoder(vm: &mut Vm, fatal: bool, ignore_bom: bool) -> Result<Value> {
+    let state = Decoder {
+        fatal,
+        ignore_bom,
+        seen: false,
+        queue: Bytes::default(),
+    };
+    vm.builtin("TextDecoder", Builtin::Buffer(Data::Decoder(state)))
+}
+
+pub(super) fn call(vm: &mut Vm, name: &str, this: Value, args: &[Value]) -> Result<Value> {
+    let first = arg(args, 0);
+    let options = arg(args, 1);
+    match name {
+        "TextEncoder" => vm.builtin("TextEncoder", Builtin::Buffer(Data::Encoder)),
+        "TextDecoder" => {
+            if *first != Value::Undefined {
+                let label = vm.string(first)?.trim().to_ascii_lowercase();
+                if !matches!(label.as_str(), "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8"
+                    | "utf-8" | "utf8" | "x-unicode20utf8")
+                {
+                    return Err(Fault::range(
+                        format!("The \"{label}\" encoding is not supported; only UTF-8 is."),
+                    ));
+                }
+            }
+            OptionRead::Fatal(options.clone()).get(vm, options, "fatal")
+        }
+        "TextEncoder.prototype.encoding" => Ok(Value::String(String::from("utf-8"))),
+        "TextEncoder.prototype.encode" => {
+            let text = if *first == Value::Undefined {
+                String::new()
+            } else {
+                vm.string(first)?
+            };
+            vm.charge(1 + text.len() / 64)?;
+            storage::owned(vm, Kind::Uint8Array, strings::host_text(text).into_bytes())
+        }
+        "TextEncoder.prototype.encodeInto" => {
+            let Some(target) = view(vm, options).filter(|v| v.kind.bytes()).cloned() else {
+                return Err(Fault::type_error(format!(
+                    "TextEncoder.encodeInto expects a Uint8Array, received {}.", describe(vm, options)
+                )));
+            };
+            let text = vm.string(first)?;
+            vm.charge(1 + text.len().min(target.size) / 32)?;
+            let (read, written) = write_utf8(&text, target.bytes_mut(vm)?);
+            progress(vm, read, written)
+        }
+        _ => {
+            let Some(Data::Decoder(state)) = data(vm, &this) else {
+                return Err(incompatible(vm, name, &this));
+            };
+            match name {
+                "TextDecoder.prototype.encoding" => Ok(Value::String(String::from("utf-8"))),
+                "TextDecoder.prototype.fatal" => Ok(Value::Bool(state.fatal)),
+                "TextDecoder.prototype.ignoreBOM" => Ok(Value::Bool(state.ignore_bom)),
+                "TextDecoder.prototype.decode" => {
+                    if !matches!(options,Value::Undefined|Value::Null|Value::Object(_)) {
+                        return Err(Fault::type_error(
+                            "TextDecoder.decode expects an options object.",
+                        ));
+                    }
+                    OptionRead::Stream(super::options::Stream {
+                        receiver: this,
+                        input: first.clone(),
+                    })
+                    .get(vm, options, "stream")
+                }
+                _ => Err(unknown(name)),
+            }
+        }
+    }
+}
+
+pub(super) fn decode(
+    vm: &mut Vm,
+    receiver: &Value,
+    input: &Value,
+    streaming: bool,
+) -> Result<Value> {
+    let bytes = if *input == Value::Undefined {
+        &[][..]
+    } else {
+        storage::view_bytes(vm, input)?.ok_or_else(|| Fault::type_error(format!(
+            "TextDecoder.decode expects an ArrayBuffer or a Uint8Array, received {}.", describe(vm, input)
+        )))?
+    };
+    let Some(Data::Decoder(current)) = data(vm, receiver) else {
+        return Err(storage::invalid());
+    };
+    let buffered = current.queue.0.len();
+    storage::check_size(vm, buffered.saturating_add(bytes.len()))?;
+    let mut state = current.clone();
+    let mut joined = std::mem::take(&mut state.queue.0);
+    joined.extend_from_slice(bytes);
+    vm.charge(1 + joined.len() / 32)?;
+    let result = state.feed(&joined, streaming);
+    vm.reserve(state.queue.0.len().saturating_sub(buffered))?;
+    let Some(Builtin::Buffer(Data::Decoder(slot))) = vm.data_mut(receiver) else {
+        return Err(storage::invalid());
+    };
+    *slot = state;
+    let text = result?;
+    vm.check_string_length(text.len())?;
+    Ok(Value::String(text))
+}
+
+impl Decoder {
+    fn feed(&mut self, bytes: &[u8], streaming: bool) -> Result<String> {
+        let invalid = || Fault::type_error("TextDecoder.decode: the input is not valid utf-8.");
+        let mut end = bytes.len();
+        if streaming {
+            let mut offset = 0;
+            while let Err(error) = std::str::from_utf8(&bytes[offset..]) {
+                offset += error.valid_up_to();
+                if let Some(count) = error.error_len() {
+                    offset += count;
+                    if self.fatal {
+                        self.queue.0.extend_from_slice(&bytes[offset..]);
+                        return Err(invalid());
+                    }
+                } else {
+                    end = offset;
+                    self.queue.0.extend_from_slice(&bytes[offset..]);
+                    break;
+                }
+            }
+        }
+        let strip = !self.ignore_bom && !self.seen;
+        if !streaming {
+            self.seen = false;
+        }
+        let text = &bytes[..end];
+        if self.fatal && std::str::from_utf8(text).is_err() {
+            return Err(invalid());
+        }
+        if streaming && !text.is_empty() {
+            self.seen = true;
+        }
+        let text = if strip {
+            text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text)
+        } else {
+            text
+        };
+        Ok(utf8_text(text))
+    }
+}

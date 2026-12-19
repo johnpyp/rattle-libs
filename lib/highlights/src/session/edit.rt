@@ -1,0 +1,558 @@
+#![dialect(Rust)]
+
+// Adapted from Rune (MIT, Copyright 2026 Anomaly). See LICENSE-MIT.
+
+//! Incremental edit validation, UTF-8 / UTF-16 boundary checks, CRLF-aware byte edits,
+//! native batch staging, and lightweight `Lang::PLAIN` storage.
+
+use std::borrow::Cow;
+use std::ops::Range;
+use super::compact::rehydrate_compact_settled;
+use super::positions::Positions;
+use super::query::live_line_str;
+use super::types::line_ending_from_flags;
+use super::{
+    CompactFloor, EditError, EditReport, Engine, FreezeState, HighlightSession, LineBytePos,
+    LineChange, LineEnding, PendingCursor, SessionEdit, can_replace_compacted_live, init_engine,
+    should_compact, line_breaks, types::EditRange, MAX_EDITS, MAX_LINES,
+};
+use crate::MAX_SOURCE;
+
+mod live;
+
+impl HighlightSession {
+    /// Applies one incremental edit. Does not run tokenization; call [`step`](Self::step) or
+    /// [`flush`](Self::flush) afterward with the active viewport and budget.
+    pub fn apply_edit(&mut self, edit: SessionEdit<'_>) -> Result<EditReport, EditError> {
+        self.apply_edits(&[edit])
+    }
+
+    /// Validates, sorts, deduplicates no-ops, merges same-line entries, and applies a batch of
+    /// non-overlapping pre-edit replacements.
+    ///
+    /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
+    pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
+        if self.is_faulted() {
+            return Err(EditError::Faulted);
+        }
+        if self.is_evicted() {
+            return Err(EditError::Evicted);
+        }
+        let batch = self.resolve(edits)?;
+        let prev_lc = self.line_count();
+        if batch.edits.is_empty() {
+            return Ok(EditReport {
+                revision: self.revision,
+                changed: false,
+                previous_line_count: prev_lc,
+                line_count: prev_lc,
+                pending: self.is_pending(),
+                next_pending_line: self.next_pending_line(),
+                line_changes: Vec::new(),
+            });
+        }
+
+        if let Engine::Compact(doc) = &self.engine {
+            self.engine = rehydrate_compact_settled(self.lang, doc);
+        }
+        let next_byte_len = batch.byte_len;
+        let mut compact = None;
+        let changes = match &mut self.engine {
+            Engine::Evicted => return Err(EditError::Evicted),
+            Engine::Faulted | Engine::Compact(_) => {
+                self.revision = self.revision.saturating_add(1);
+                return Err(EditError::Faulted);
+            }
+            Engine::Plain(doc) => doc.apply_edits(&batch.edits, next_byte_len),
+            Engine::Auto(doc) => doc.apply_edits(&batch.edits),
+            Engine::Live {
+                lexer,
+                line_count,
+                byte_len,
+                pending,
+                compact_floor,
+            } => {
+                let Ok((new_lc, next_pending, line_changes)) = live::apply(lexer, &batch.edits)
+                else {
+                    self.engine = Engine::Faulted;
+                    self.revision = self.revision.saturating_add(1);
+                    return Err(EditError::Faulted);
+                };
+                *line_count = new_lc;
+                *byte_len = next_byte_len;
+                *pending = next_pending;
+                let before_cap = lexer.memory_bytes();
+                if check_compaction(compact_floor, next_byte_len, new_lc, before_cap) {
+                    compact = Some((before_cap, new_lc, next_pending));
+                }
+                line_changes
+            }
+        };
+        self.revision = self.revision.saturating_add(1);
+        if let Some((cap, new_lc, pending)) = compact {
+            let current = self.text();
+            let fresh = init_engine(self.lang, &current);
+            return Ok(self.try_replace_compacted_after_edit(
+                fresh,
+                cap,
+                prev_lc,
+                new_lc,
+                next_byte_len,
+                pending,
+                changes,
+            ));
+        }
+        Ok(EditReport {
+            revision: self.revision,
+            changed: true,
+            previous_line_count: prev_lc,
+            line_count: self.line_count(),
+            pending: self.is_pending(),
+            next_pending_line: self.next_pending_line(),
+            line_changes: changes,
+        })
+    }
+
+    // Resolve both coordinate systems and validate the complete batch before
+    // touching the backing document. A frozen document stays frozen on no-op
+    // edits. Shared line gaps are included exactly once in the staged batch.
+    fn resolve<'a>(&self, edits: &[SessionEdit<'a>]) -> Result<Batch<'a>, EditError> {
+        if edits.len() > MAX_EDITS {
+            return Err(EditError::TooLarge);
+        }
+        let mut positions = Positions::new(self, edits.len());
+        let mut items = Vec::with_capacity(edits.len());
+        let mut inserted = 0usize;
+        for edit in edits {
+            inserted = inserted.saturating_add(edit.new_text.len());
+            if inserted > MAX_SOURCE {
+                return Err(EditError::TooLarge);
+            }
+            let (a, b, ua, ub) = match edit.range {
+                EditRange::LineBytes { start, end } => {
+                    (start, end, positions.utf16(start)?, positions.utf16(end)?)
+                }
+                EditRange::Utf16 { start, end } => {
+                    (positions.utf8(start)?, positions.utf8(end)?, start, end)
+                }
+            };
+            if a > b {
+                return Err(EditError::InvertedRange);
+            }
+            items.push(ResolvedEdit {
+                sl: a.line,
+                sc_byte: a.byte,
+                sc_u16: ua.unit,
+                el: b.line,
+                ec_byte: b.byte,
+                ec_u16: ub.unit,
+                new_text: Cow::Borrowed(edit.new_text),
+            });
+        }
+        sort_and_check_overlaps(&mut items)?;
+        let mut merged: Vec<ResolvedEdit<'a>> = Vec::with_capacity(items.len());
+        let mut byte_len = self.byte_len();
+        let mut lines = self.line_count();
+        for e in items {
+            let (removed, identical) = self.compare_range(&positions, &e)?;
+            if identical {
+                continue;
+            }
+            byte_len = byte_len - removed + e.new_text.len();
+            lines = lines - (e.el - e.sl) + line_breaks(&e.new_text);
+            if let Some(prev) = merged.last_mut()
+                && prev.el == e.sl
+            {
+                let gap = slice_merge_gap(positions.text(e.sl), prev.ec_byte, e.sc_byte)?;
+                append_merged(&mut prev.new_text, gap, &e.new_text);
+                prev.el = e.el;
+                prev.ec_byte = e.ec_byte;
+                prev.ec_u16 = e.ec_u16;
+            } else {
+                merged.push(e);
+            }
+        }
+        if byte_len > MAX_SOURCE || lines > MAX_LINES {
+            return Err(EditError::TooLarge);
+        }
+        Ok(Batch {
+            edits: merged,
+            byte_len,
+        })
+    }
+
+    fn compare_range(
+        &self,
+        positions: &Positions<'_>,
+        e: &ResolvedEdit<'_>,
+    ) -> Result<(usize, bool), EditError> {
+        let mut offset = 0;
+        let mut identical = true;
+        let target = e.new_text.as_bytes();
+        for line in e.sl..=e.el {
+            let text = positions.text(line).ok_or(EditError::Faulted)?;
+            let a = if line == e.sl { e.sc_byte } else { 0 };
+            let b = if line == e.el { e.ec_byte } else { text.len() };
+            let slice = text.as_bytes().get(a..b).ok_or(EditError::Faulted)?;
+            identical &= target.get(offset..offset + slice.len()) == Some(slice);
+            offset += slice.len();
+            if line < e.el {
+                let ending = self
+                    .line_ending(line)
+                    .ok_or(EditError::Faulted)?
+                    .as_str()
+                    .as_bytes();
+                identical &= target.get(offset..offset + ending.len()) == Some(ending);
+                offset += ending.len();
+            }
+        }
+        Ok((offset, identical && target.len() == offset))
+    }
+
+    /// Installs `fresh` after an edit triggered compaction only when
+    /// [`can_replace_compacted_live`] confirms it is a strictly smaller live engine.
+    ///
+    /// Rejected candidates leave the existing live engine intact and return the incremental
+    /// [`EditReport`]; a non-shrinking `Engine::Live` also rebases `compact_floor` to
+    /// `before_cap` and `next_byte_len` so subsequent edits do not rebuild repeatedly.
+    pub(super) fn try_replace_compacted_after_edit(
+        &mut self,
+        fresh: Engine,
+        before_cap: usize,
+        prev_lc: usize,
+        new_lc: usize,
+        next_byte_len: usize,
+        next_pending: Option<PendingCursor>,
+        line_changes: Vec<LineChange>,
+    ) -> EditReport {
+        if can_replace_compacted_live(&fresh, before_cap) {
+            self.engine = fresh;
+            let Engine::Live {
+                line_count: clc,
+                pending: cp,
+                ..
+            } = &self.engine
+            else {
+                unreachable!("can_replace_compacted_live only accepts Engine::Live");
+            };
+            return EditReport {
+                revision: self.revision,
+                changed: true,
+                previous_line_count: prev_lc,
+                line_count: *clc,
+                pending: cp.is_some(),
+                next_pending_line: cp.map(|c| c.next_line),
+                line_changes: vec![LineChange { old_lines: 0..prev_lc, new_lines: 0..*clc }],
+            };
+        }
+        // Leave `compact_floor` untouched on `Faulted`/`Auto` (matching `compact()`) so transient fallbacks can retry.
+        if matches!(fresh, Engine::Live { .. })
+            && let Engine::Live { compact_floor, .. } = &mut self.engine
+        {
+            *compact_floor = if next_pending.is_none() {
+                CompactFloor::Settled {
+                    cap: before_cap,
+                    bytes: next_byte_len,
+                    freeze: FreezeState::Eligible,
+                }
+            } else {
+                CompactFloor::Initial {
+                    bytes: next_byte_len,
+                }
+            };
+        }
+        EditReport {
+            revision: self.revision,
+            changed: true,
+            previous_line_count: prev_lc,
+            line_count: new_lc,
+            pending: next_pending.is_some(),
+            next_pending_line: next_pending.map(|c| c.next_line),
+            line_changes,
+        }
+    }
+
+    /// Applies an edit addressed by whole-document UTF-8 byte offsets (including original line
+    /// terminators). Offsets splitting an existing `\r\n` pair, or edits forming a new `\r\n`
+    /// across adjacent `\r` and `\n` terminators, are widened so line breaks coalesce identically
+    /// across `Live`, `Plain`, and fresh sessions.
+    pub fn apply_byte_edit(
+        &mut self,
+        range: Range<usize>,
+        new_text: &str,
+    ) -> Result<EditReport, EditError> {
+        match &self.engine {
+            Engine::Evicted => return Err(EditError::Evicted),
+            Engine::Faulted => return Err(EditError::Faulted),
+            _ => {}
+        }
+        if new_text.len() > MAX_SOURCE {
+            return Err(EditError::TooLarge);
+        }
+        if range.start > range.end {
+            return Err(EditError::InvertedRange);
+        }
+        let total = self.byte_len();
+        if range.end > total {
+            return Err(EditError::ByteOutOfBounds {
+                offset: range.end,
+                len: total,
+            });
+        }
+        let (start_loc, end_loc) = self.locate_byte_pair(range.start, range.end)?;
+        let (mut start_pos, mut prepend_cr) = match start_loc {
+            ByteLoc::InLine(pos) => (pos, false),
+            ByteLoc::MidCrlf {
+                line,
+                line_byte_len,
+            } => { (LineBytePos::new(line, line_byte_len), true) }
+        };
+        let (mut end_pos, mut append_lf) = match end_loc {
+            ByteLoc::InLine(pos) => (pos, false),
+            ByteLoc::MidCrlf { line, .. } => (LineBytePos::new(line + 1, 0), true),
+        };
+        let after_cr = !prepend_cr
+            && start_pos.byte == 0
+            && start_pos.line > 0
+            && self.line_ending(start_pos.line - 1) == Some(LineEnding::Cr);
+        let before_lf = !append_lf
+            && self.line_byte_len(end_pos.line) == Some(end_pos.byte)
+            && self.line_ending(end_pos.line) == Some(LineEnding::Lf);
+        let starts_lf = new_text.starts_with('\n') || (new_text.is_empty() && append_lf);
+        let ends_cr = new_text.ends_with('\r') || (new_text.is_empty() && prepend_cr);
+        let joins_cr_lf = after_cr && before_lf && new_text.is_empty();
+        if after_cr && (starts_lf || joins_cr_lf) {
+            let prev = start_pos.line - 1;
+            let prev_len = self.line_byte_len(prev).unwrap_or(0);
+            start_pos = LineBytePos::new(prev, prev_len);
+            prepend_cr = true;
+        }
+        if before_lf && (ends_cr || joins_cr_lf) {
+            end_pos = LineBytePos::new(end_pos.line + 1, 0);
+            append_lf = true;
+        }
+        if !prepend_cr && !append_lf {
+            return self.apply_edit(SessionEdit::from_line_bytes(start_pos, end_pos, new_text));
+        }
+        let mut adjusted = String::with_capacity(
+            new_text.len() + usize::from(prepend_cr) + usize::from(append_lf),
+        );
+        if prepend_cr {
+            adjusted.push('\r');
+        }
+        adjusted.push_str(new_text);
+        if append_lf {
+            adjusted.push('\n');
+        }
+        self.apply_edit(SessionEdit::from_line_bytes(start_pos, end_pos, &adjusted))
+    }
+
+    fn locate_byte_pair(&self, start: usize, end: usize) -> Result<(ByteLoc, ByteLoc), EditError> {
+        let mut start_loc = None;
+        let mut end_loc = None;
+        match &self.engine {
+            Engine::Auto(doc) => doc.locate_byte_pair(start, end),
+            Engine::Plain(doc) => {
+                let total = doc.text.len();
+                let locate = |offset: usize| -> Result<ByteLoc, EditError> {
+                    let idx = doc.line_of_byte(offset);
+                    let l = doc
+                        .lines
+                        .get(idx)
+                        .ok_or(EditError::ByteOutOfBounds { offset, len: total })?;
+                    check_byte_in_line(
+                        idx,
+                        l.start,
+                        &doc.text[l.start..l.end],
+                        l.ending,
+                        offset,
+                    )?.ok_or(EditError::ByteOutOfBounds { offset, len: total })
+                };
+                Ok((locate(start)?, locate(end)?))
+            }
+            Engine::Live {
+                lexer,
+                line_count,
+                byte_len,
+                ..
+            } => {
+                let mut line_start = 0usize;
+                for idx in 0..*line_count {
+                    let li = idx as i32;
+                    let len = lexer
+                        .live_line_byte_len(li)
+                        .map_err(|_| EditError::Faulted)? as u32 as usize;
+                    let ending = line_ending_from_flags(
+                        lexer.live_line_flags(li).map_err(|_| EditError::Faulted)?,
+                    );
+                    let line_end = line_start.saturating_add(len);
+                    let next_start = line_end.saturating_add(ending.len_bytes());
+                    if start_loc.is_none() && (start < next_start || start == line_end) {
+                        let s = live_line_str(lexer, idx).ok_or(EditError::Faulted)?;
+                        start_loc = check_byte_in_line(idx, line_start, s, ending, start)?;
+                    }
+                    if end_loc.is_none() && (end < next_start || end == line_end) {
+                        let s = live_line_str(lexer, idx).ok_or(EditError::Faulted)?;
+                        end_loc = check_byte_in_line(idx, line_start, s, ending, end)?;
+                        if end_loc.is_some() {
+                            break;
+                        }
+                    }
+                    line_start = next_start;
+                }
+                let total = *byte_len;
+                Ok((
+                    start_loc.ok_or(EditError::ByteOutOfBounds {
+                        offset: start,
+                        len: total,
+                    })?,
+                    end_loc.ok_or(EditError::ByteOutOfBounds {
+                        offset: end,
+                        len: total,
+                    })?,
+                ))
+            }
+            Engine::Compact(doc) => {
+                let total = doc.byte_len();
+                let locate = |offset: usize| -> Result<ByteLoc, EditError> {
+                    let idx = doc.line_of_byte(offset);
+                    let line_start = doc.line_byte_offset(idx).unwrap_or(0);
+                    let s = doc.line_str(idx).unwrap_or("");
+                    let ending = doc.line_ending(idx).unwrap_or(LineEnding::None);
+                    check_byte_in_line(idx, line_start, s, ending, offset)?.ok_or(
+                        EditError::ByteOutOfBounds { offset, len: total },
+                    )
+                };
+                Ok((locate(start)?, locate(end)?))
+            }
+            Engine::Evicted => Err(EditError::Evicted),
+            Engine::Faulted => Err(EditError::Faulted),
+        }
+    }
+}
+
+struct Batch<'a> {
+    edits: Vec<ResolvedEdit<'a>>,
+    byte_len: usize,
+}
+
+fn check_compaction(floor: &mut CompactFloor, bytes: usize, lines: usize, capacity: usize) -> bool {
+    // During initial tokenization only a large shrink merits compaction.
+    // Reset the high-water mark after substantial document growth.
+    let growing = match floor {
+        CompactFloor::Initial { bytes: peak } => {
+            *peak = (*peak).max(bytes);
+            true
+        }
+        CompactFloor::Settled { bytes: peak, .. }
+            if bytes > *peak && bytes >= peak.saturating_mul(2) => {
+            *floor = CompactFloor::Initial { bytes };
+            true
+        }
+        CompactFloor::Settled { .. } => false,
+    };
+    should_compact(capacity, bytes, lines, *floor, growing)
+}
+
+pub(super) fn slice_merge_gap(
+    line: Option<&str>,
+    start: usize,
+    end: usize,
+) -> Result<&str, EditError> {
+    line.and_then(|s| s.get(start..end))
+        .ok_or(EditError::Faulted)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ByteLoc {
+    InLine(LineBytePos),
+    MidCrlf { line: usize, line_byte_len: usize },
+}
+
+pub(super) fn check_byte_in_line(
+    line: usize,
+    line_start: usize,
+    line_text: &str,
+    ending: LineEnding,
+    offset: usize,
+) -> Result<Option<ByteLoc>, EditError> {
+    let line_end = line_start + line_text.len();
+    if offset <= line_end {
+        let col = offset - line_start;
+        if !line_text.is_char_boundary(col) {
+            return Err(EditError::InvalidCharBoundary { offset });
+        }
+        return Ok(Some(ByteLoc::InLine(LineBytePos::new(line, col))));
+    }
+    if ending == LineEnding::Crlf && offset == line_end + 1 {
+        return Ok(Some(ByteLoc::MidCrlf {
+            line,
+            line_byte_len: line_text.len(),
+        }));
+    }
+    Ok(None)
+}
+
+pub(super) struct ResolvedEdit<'a> {
+    pub(super) sl: usize,
+    pub(super) sc_u16: usize,
+    pub(super) sc_byte: usize,
+    pub(super) el: usize,
+    pub(super) ec_u16: usize,
+    pub(super) ec_byte: usize,
+    pub(super) new_text: Cow<'a, str>,
+}
+
+fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditError> {
+    // Valid batches have strictly disjoint ranges; any equal keys fail the overlap check below.
+    items.sort_unstable_by_key(|e| (e.sl, e.sc_u16, e.el, e.ec_u16));
+    for pair in items.windows(2) {
+        let (prev, cur) = (&pair[0], &pair[1]);
+        if prev.el > cur.sl || (prev.el == cur.sl && prev.ec_u16 > cur.sc_u16) {
+            return Err(EditError::OverlappingEdits);
+        }
+        if prev.sl == cur.sl
+            && prev.sc_u16 == cur.sc_u16
+            && prev.el == cur.el
+            && prev.ec_u16 == cur.ec_u16
+            && prev.sl == prev.el
+            && prev.sc_u16 == prev.ec_u16
+        {
+            return Err(EditError::OverlappingEdits);
+        }
+    }
+    Ok(())
+}
+
+/// Pushes a [`LineChange`] onto `changes`, coalescing into the preceding span whenever the
+/// pre-edit range overlaps or touches `last.old_lines.end`.
+pub(super) fn push_coalesced_line_change(
+    changes: &mut Vec<LineChange>,
+    old_lines: Range<usize>,
+    new_lines: Range<usize>,
+) {
+    if let Some(last) = changes.last_mut()
+        && old_lines.start <= last.old_lines.end
+    {
+        last.old_lines.end = last.old_lines.end.max(old_lines.end);
+        last.new_lines.start = last.new_lines.start.min(new_lines.start);
+        last.new_lines.end = last.new_lines.end.max(new_lines.end);
+    } else {
+        changes.push(LineChange {
+            old_lines,
+            new_lines,
+        });
+    }
+}
+
+/// Append the original gap and replacement with one allocation on the first merge.
+fn append_merged(text: &mut Cow<'_, str>, gap: &str, tail: &str) {
+    if let Cow::Borrowed(head) = *text {
+        *text = Cow::Owned([head, gap, tail].concat());
+        return;
+    }
+    let s = text.to_mut();
+    s.reserve(gap.len() + tail.len());
+    s.push_str(gap);
+    s.push_str(tail);
+}

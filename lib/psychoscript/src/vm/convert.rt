@@ -1,0 +1,203 @@
+#![dialect(Rust)]
+
+//! Scalar coercions used by both the bytecode handlers and built-ins.
+//! Guest callbacks are dispatched by the interpreter, never by these helpers.
+
+use super::Vm;
+use crate::error::{Fault, Result};
+use crate::object::Kind;
+use crate::strings;
+use crate::value::Value;
+use std::mem::size_of;
+pub(crate) use crate::number_text::number_string;
+
+pub(crate) fn parse_number(text: &str) -> f64 {
+    let text = text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+    match text {
+        "" => return 0.0,
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => (),
+    }
+    if text.starts_with('0') && text.len() > 2 {
+        let radix = match text.as_bytes()[1] {
+            b'x' | b'X' => 16,
+            b'o' | b'O' => 8,
+            b'b' | b'B' => 2,
+            _ => 0,
+        };
+        if radix != 0 {
+            return crate::bigint::radix_number(&text[2..], radix);
+        }
+    }
+    if !text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'+' | b'-' | b'e' | b'E' | b'.')) {
+        return f64::NAN;
+    }
+    text.parse().unwrap_or(f64::NAN)
+}
+
+pub(crate) fn to_int32(n: f64) -> i32 {
+    if n.is_finite() {
+        (n % 4294967296.0) as i64 as i32
+    } else {
+        0
+    }
+}
+
+impl Vm<'_> {
+    pub fn string(&mut self, value: &Value) -> Result<String> {
+        self.text(value, &mut Vec::new())
+    }
+
+    fn text(&mut self, value: &Value, ancestors: &mut Vec<usize>) -> Result<String> {
+        Ok(match value {
+            Value::Undefined | Value::Hole => "undefined".to_owned(),
+            Value::Null => "null".to_owned(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => number_string(*n),
+            Value::String(s) | Value::BigInt(s) => s.clone(),
+            Value::Symbol(id) =>
+                format!("Symbol({})", self.state.symbols[*id].description.as_deref().unwrap_or("")),
+            Value::Object(id) => {
+                if ancestors.len() >= self.limits().max_value_depth {
+                    return Err(Fault::range("Too much nesting in string conversion."));
+                }
+                if ancestors.contains(id) {
+                    return Ok(String::new());
+                }
+                match &self.record(value)?.kind {
+                    Kind::Builtin(crate::builtins::Data::Buffer(_)) =>
+                        crate::builtins::buffer::as_text(self, value)?.unwrap_or_else(
+                            || format!("[object {}]", self.class_name(value)),
+                        ),
+                    Kind::Builtin(data) => crate::builtins::native_text(self, data).unwrap_or_else(
+                        || format!("[object {}]", self.class_name(value)),
+                    ),
+                    Kind::Boxed(primitive) => {
+                        let primitive = primitive.clone();
+                        self.text(&primitive, ancestors)?
+                    }
+                    Kind::Array(array) => {
+                        let len = array.length;
+                        self.charge(len)?;
+                        self.check_string_length(len.saturating_sub(1))?;
+                        let mut out = String::new();
+                        ancestors.push(*id);
+                        for i in 0..len {
+                            if i != 0 {
+                                out.push(',');
+                            }
+                            let item = self.get(value, &i.to_string())?;
+                            if !item.is_nullish() {
+                                let part = self.text(&item, ancestors)?;
+                                self.check_string_length(out.len().saturating_add(part.len()))?;
+                                out.push_str(&part);
+                            }
+                        }
+                        ancestors.pop();
+                        out
+                    }
+                    Kind::Function(_) | Kind::Class(_) => self.function_source(value)?,
+                    _ if self.class_name(value).ends_with("Error") => {
+                        let name = self.get(value, "name")?;
+                        let message = self.get(value, "message")?;
+                        let name = if let Value::String(name) = name {
+                            name
+                        } else {
+                            "Error".to_owned()
+                        };
+                        match message {
+                            Value::String(s) if !s.is_empty() && !name.is_empty() =>
+                                format!("{name}: {s}"),
+                            Value::String(s) if name.is_empty() => s,
+                            _ => name,
+                        }
+                    }
+                    _ => format!("[object {}]", self.class_name(value)),
+                }
+            }
+        })
+    }
+
+    pub fn number(&mut self, value: &Value) -> Result<f64> {
+        match value {
+            Value::Undefined | Value::Hole => Ok(f64::NAN),
+            Value::Null => Ok(0.0),
+            Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+            Value::Number(n) => Ok(*n),
+            Value::String(s) => Ok(parse_number(s)),
+            Value::BigInt(_) => Err(Fault::type_error(
+                "Cannot convert a BigInt value to a number.",
+            )),
+            Value::Symbol(_) => Err(Fault::type_error("Cannot convert a symbol to a number.")),
+            Value::Object(_) => {
+                if let Some(n) = self.data(value).and_then(crate::builtins::native_number) {
+                    return Ok(n);
+                }
+                let primitive = self.primitive(value)?;
+                self.number(&primitive)
+            }
+        }
+    }
+
+    pub(crate) fn primitive(&mut self, value: &Value) -> Result<Value> {
+        if !matches!(value, Value::Object(_)) {
+            return Ok(value.clone());
+        }
+        if let Kind::Boxed(primitive) = &self.record(value)?.kind {
+            return Ok(primitive.clone());
+        }
+        self.string(value).map(Value::String)
+    }
+
+    pub fn elements(&mut self, value: &Value) -> Result<Vec<Value>> {
+        if let Value::String(text) = value {
+            let length = strings::points(text).count();
+            self.check_array_length(length)?;
+            self.charge(length)?;
+            self.check_space(
+                length
+                    .saturating_mul(size_of::<Value>())
+                    .saturating_add(text.len()),
+            )?;
+            return Ok(
+                strings::points(text)
+                    .map(|c| Value::String(c.to_owned()))
+                    .collect(),
+            );
+        }
+        if let Some(values) = self.data(value).and_then(crate::builtins::set_values) {
+            self.charge(values.len())?;
+            return Ok(values);
+        }
+        if matches!(self.data(value), Some(crate::builtins::Data::Position(_)))
+            || matches!(self.class_name(value), "Map" | "URLSearchParams" | "Headers")
+        {
+            let iterator = crate::builtins::iterator(self, value.clone())?;
+            let mut items = Vec::new();
+            while let Some(item) = crate::builtins::next(self, &iterator)? {
+                self.charge(1)?;
+                self.check_array_length(items.len() + 1)?;
+                items.push(item);
+            }
+            return Ok(items);
+        }
+        let size = self.get(value, "length")?;
+        if size == Value::Undefined {
+            return Err(Fault::type_error("Value is not iterable."));
+        }
+        let len = self.number(&size)? as usize;
+        self.check_array_length(len)?;
+        self.charge(len)?;
+        let mut bytes = len.saturating_mul(size_of::<Value>());
+        self.check_space(bytes)?;
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let item = self.get(value, &i.to_string())?;
+            bytes = bytes.saturating_add(item.bytes());
+            self.check_space(bytes)?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+}

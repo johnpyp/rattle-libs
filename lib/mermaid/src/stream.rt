@@ -1,0 +1,182 @@
+#![dialect(Rust)]
+
+//! A preview is disposable. Only a strict parse of all the input can finish
+//! the diagram. A half-written label must never erase a useful drawing.
+
+use crate::{Document, Drawing, Error, ErrorKind, Options, limits};
+use rattle_mermaid_coverage::checkpoint;
+
+/// A stream of Mermaid source, without enclosing Markdown fences. Feed UTF-8
+/// fragments, read [Self::drawing] when [Self::push] reports a change, then
+/// call [Self::finish] to validate the complete diagram.
+#[derive(Default)]
+pub struct Stream {
+    options: Options,
+    source: String,
+    lines: usize,
+    cut: usize,
+    frame: Option<Frame>,
+}
+
+struct Frame {
+    document: Document,
+    drawing: Drawing,
+}
+
+impl Stream {
+    pub fn new(options: Options) -> Self {
+        Self {
+            options: Options {
+                limits: options.limits.effective(),
+                ..options
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Most recent drawable prefix, including any complete statements in
+    /// open flowchart groups. A new incomplete statement leaves it unchanged.
+    pub fn drawing(&self) -> Option<&Drawing> {
+        self.frame.as_ref().map(|frame| &frame.drawing)
+    }
+
+    /// Coalesce multiple candidate endings within a chunk. The Mermaid
+    /// grammar decides whether the candidate actually ends a statement.
+    /// Byte and physical line limits apply even to the unparsed suffix.
+    pub fn push(&mut self, delta: &str) -> Result<bool, Error> {
+        let limit = self.options.normalized()?.limits;
+        let used = self.source.len();
+        let end = delta
+            .rfind(['\r', '\n', ';', ']', ')', '}'])
+            .map_or(0, |i| i + 1);
+        let Some(next) = checkpoint(self.cut, used, delta.len(), end, limit.max_input_bytes) else {
+            return Err(Error::limit(
+                1,
+                "input bytes",
+                limit.max_input_bytes,
+                used.saturating_add(delta.len()),
+            ))
+        };
+        let mut lines = self.lines;
+        let mut last = self.source.as_bytes().last().copied();
+        for b in delta.bytes() {
+            if matches!(last, None | Some(b'\r' | b'\n')) && !(last == Some(b'\r') && b == b'\n') {
+                lines += 1;
+            }
+            last = Some(b);
+        }
+        limits::check(1, "source lines", limit.max_lines, lines)?;
+        self.lines = lines;
+        self.source.push_str(delta);
+        if next == self.cut {
+            return Ok(false)
+        }
+        let added = &self.source[self.cut..next];
+        self.cut = next;
+        if added.trim_matches([' ', '\t', '\r', '\n', ';']).is_empty() {
+            return Ok(false)
+        }
+        let document = match Document::preview(&self.source[..next], &self.options) {
+            Ok(Some(doc)) => doc,
+            Err(error) if matches!(error.kind, ErrorKind::Limit(_)) => return Err(error),
+            _ => return Ok(false),
+        };
+        let drawing = document.draw(&self.options)?;
+        let changed = self.drawing() != Some(&drawing);
+        self.frame = Some(Frame { document, drawing });
+        Ok(changed)
+    }
+
+    /// Reflow the last visible model without reparsing or losing unfinished input.
+    pub fn reflow(&mut self, columns: usize) -> Result<(), Error> {
+        let next = self.options.width(columns).normalized()?;
+        if let Some(frame) = &mut self.frame {
+            frame.drawing = frame.document.draw(&next)?;
+        }
+        self.options = next;
+        Ok(())
+    }
+
+    /// Always parse the entire source, even if the preview looks complete.
+    pub fn finish(self) -> Result<Drawing, Error> {
+        self.options.draw(&self.source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, draw};
+
+    #[test]
+    fn a_live_group_can_render_before_its_end_but_cannot_finish_early() {
+        let mut stream = Stream::default();
+        assert!(!stream.push("graph LR\n").unwrap());
+        assert!(stream.push("subgraph Prepare\nA[Read] --> B[Write]\n").unwrap());
+        let shown = stream.drawing().unwrap().text();
+        assert!(shown.contains("Prepare") && shown.contains("Write"));
+        assert!(stream.finish().is_err());
+    }
+
+    #[test]
+    fn only_new_candidates_replace_the_visible_model() {
+        let mut stream = Stream::new(Options::new().width(70));
+        assert!(stream.push("graph LR;A[Build] --> B[Test];").unwrap());
+        let initial = stream.drawing().unwrap().text().as_ptr();
+        for fragment in [" B", " --> C[De", "ploy"] {
+            assert!(!stream.push(fragment).unwrap());
+            assert_eq!(stream.drawing().unwrap().text().as_ptr(), initial);
+        }
+        assert!(stream.push("]").unwrap());
+        assert!(stream.drawing().unwrap().text().contains("Deploy"));
+        stream.reflow(24).unwrap();
+        assert!(stream.drawing().unwrap().rows().count() > 3);
+        let expected = Options::new().width(24).draw(stream.source()).unwrap();
+        assert_eq!(stream.finish().unwrap(), expected);
+    }
+
+    #[test]
+    fn source_retention_is_bounded_before_the_next_newline_and_counts_crlf_once() {
+        let options = Options::new().limits(Limits {
+            max_input_bytes: 15,
+            max_lines: 2,
+            ..Limits::HARD
+        });
+        let mut stream = Stream::new(options);
+        stream.push("graph TD\r").unwrap();
+        assert!(stream.push("\nA\r\n").unwrap());
+        assert!(stream.push("B").is_err());
+        assert!(stream.push("long").is_err());
+        assert_eq!(stream.source(), "graph TD\r\nA\r\n");
+        assert!(stream.finish().is_ok());
+    }
+
+    #[test]
+    fn final_drawing_agrees_with_the_one_shot_parser_across_chunk_boundaries() {
+        for source in [
+            "flowchart LR\nsubgraph A\nB[\"café;\n界\"]-->C\nend\nC-->D\n",
+            "sequenceDiagram\nA->>B: Ping\nB-->>A: Pong\n",
+            "pie showData\n\"Pass\": 3\n\"Fail\": 1\n",
+            "flowchart LR; A-->B; B-->\n",
+        ] {
+            let expected = draw(source);
+            for step in [1, 2, 7, 80] {
+                let mut stream = Stream::default();
+                let mut start = 0;
+                for (index, ch) in source.char_indices() {
+                    let end = index + ch.len_utf8();
+                    if end - start >= step || end == source.len() {
+                        stream.push(&source[start..end]).unwrap();
+                        start = end;
+                    }
+                }
+                assert!(stream.drawing().is_some(), "{source}");
+                assert_eq!(stream.finish(), expected);
+            }
+        }
+    }
+}

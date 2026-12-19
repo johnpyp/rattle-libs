@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+
+//! Coalesce adjacent matched lines before visiting a record. Selection can
+//! use the remaining suffix while reported captures see the full context.
+
+use super::{Lines, Match, SearchError, Sink, lines::next_end, matcher::Cursor, scan::Scan};
+
+/// First byte after the final line touched by this match.
+fn end_of_record(input: &[u8], hit: &Match, term: u8) -> usize {
+    if hit.end > hit.start && input[hit.end - 1] == term {
+        return hit.end;
+    }
+    hit.end + next_end(&input[hit.end..], term)
+}
+
+/// Byte ranges given to a visitor address its record exclusively. A group
+/// wholly outside that window (e.g. a look-behind) is unavailable there.
+pub(super) fn make_local(hit: &mut Match, start: usize, end: usize) {
+    hit.start -= start;
+    hit.end -= start;
+    for group in &mut hit.groups {
+        if let Some((a, b)) = *group {
+            *group = if a >= start && b <= end {
+                Some((a - start, b - start))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl<S: Sink> Scan<'_, S> {
+    /// Like grep-searcher, locate each new selection in the unsearched
+    /// suffix. Anchors and zero-width assertions may match its start.
+    /// Recover the printable ranges independently in the original input.
+    fn locate(&self, input: &[u8], at: usize) -> Result<Option<Match>, String> {
+        if at >= input.len() {
+            return Ok(None);
+        }
+        let Some(hit) = self.matcher.find(&input[at..], 0)? else {
+            return Ok(None);
+        };
+        hit.validate(input.len() - at, 0)?;
+        Ok(Some(Match::new(at + hit.start, at + hit.end)))
+    }
+
+    pub fn multiline(&mut self, input: &[u8]) -> Result<(), SearchError<S::Error>> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        if self.opts.invert {
+            return self.inverted(input);
+        }
+        let term = self.opts.terminator;
+        let mut cursor = Cursor::default();
+        let mut hits = Vec::new();
+        let mut from = 0;
+        let mut start = 0;
+        // Ordinary consuming expressions can report captures in one pass.
+        // With a limit, the last selected line may contain further hits.
+        let recheck = self.opts.max_count.is_some();
+        let mut end = 0;
+        let mut eof_context = false;
+        // In multiline search, the limit counts distinct matches. Adjacent
+        // hits may be printed as one block and a hit can span many lines.
+        let mut remaining = self.opts.max_count.unwrap_or(u64::MAX);
+        while remaining > 0 {
+            let next = if recheck {
+                self.locate(input, from)?
+            } else {
+                cursor.find(self.matcher, input)?
+            };
+            let Some(hit) = next else { break };
+            if hit.start == input.len() && input.last() == Some(&term) {
+                // A zero-width assertion at EOF can have before-context
+                // without a physical record of its own.
+                eof_context = self.opts.before > 0;
+                break;
+            }
+            if recheck {
+                from = hit.end;
+                if hit.is_empty() && from < input.len() {
+                    from = self.matcher.next_empty(input, hit.end);
+                    if from <= hit.end || from > input.len() {
+                        return Err(String::from(
+                            "Matcher must advance after an empty match.",
+                        ).into());
+                    }
+                }
+            }
+            // Find a skipped line only in the gap following the last line
+            // boundary. Long lines with many hits are scanned just once.
+            if hit.start >= end {
+                if let Some(i) = core::slice::words::rfind_byte(term, &input[end..hit.start]) {
+                    if !self.block(input, start, end, &mut hits, recheck)? {
+                        return Ok(());
+                    }
+                    start = end + i + 1;
+                    for line in Lines::new(&input[end..start], term) {
+                        if !self.record(line, &[], false, 1)? {
+                            return Ok(());
+                        }
+                    }
+                    end = start;
+                }
+            }
+            if hit.end > end || hit.start == end {
+                end = end_of_record(input, &hit, term);
+            }
+            if !recheck && self.opts.collect_matches && hit.start < input.len() {
+                hits.push(hit);
+            }
+            remaining -= 1;
+        }
+        if !self.block(input, start, end, &mut hits, recheck)? {
+            return Ok(());
+        }
+        let mut searched = input.len() as u64;
+        for line in Lines::new(&input[end..], term) {
+            if !self.opts.passthru && self.after == 0 && !eof_context {
+                break;
+            }
+            if remaining == 0 && !self.opts.passthru {
+                let before = self.after;
+                let reported = self.stats.matched_records;
+                let at = self.stats.bytes_searched as usize;
+                if !self.line_in(&input[..at + line.len()], at, &mut hits, false)? {
+                    return Ok(());
+                }
+                if self.stats.matched_records > reported {
+                    searched = self.stats.bytes_searched;
+                }
+                self.after = before - 1;
+            } else if !self.record(line, &[], false, 1)? {
+                return Ok(());
+            }
+        }
+        if eof_context && !self.flush_pending()? {
+            return Ok(());
+        }
+        self.stats.bytes_searched = searched;
+        Ok(())
+    }
+
+    fn block(
+        &mut self,
+        input: &[u8],
+        start: usize,
+        end: usize,
+        hits: &mut Vec<Match>,
+        recheck: bool,
+    ) -> Result<bool, SearchError<S::Error>> {
+        if start == end {
+            return Ok(true);
+        }
+        if recheck {
+            self.block_hits(input, start, end, hits)?;
+        } else {
+            for hit in hits.iter_mut() {
+                make_local(hit, start, end);
+            }
+        }
+        let bytes = &input[start..end];
+        let lines = Lines::new(bytes, self.opts.terminator).count() as u64;
+        let more = self.record(bytes, hits, true, lines)?;
+        hits.clear();
+        Ok(more)
+    }
+
+    fn block_hits(
+        &self,
+        input: &[u8],
+        start: usize,
+        end: usize,
+        hits: &mut Vec<Match>,
+    ) -> Result<(), SearchError<S::Error>> {
+        hits.clear();
+        if self.opts.collect_matches {
+            for item in self.matcher.matches_at(input, start) {
+                let mut hit = item?;
+                if hit.start >= end || hit.end > end {
+                    break;
+                }
+                make_local(&mut hit, start, end);
+                hits.push(hit);
+            }
+        }
+        Ok(())
+    }
+
+    fn inverted(&mut self, input: &[u8]) -> Result<(), SearchError<S::Error>> {
+        let term = self.opts.terminator;
+        let mut remaining = self.opts.max_count.unwrap_or(u64::MAX);
+        let mut start = 0;
+        let mut hits = Vec::new();
+        while remaining > 0 {
+            let Some(hit) = self.locate(input, start)? else {
+                break;
+            };
+            if hit.start == input.len() && input.last() == Some(&term) {
+                break;
+            }
+            let line_start = core::slice::words::rfind_byte(term, &input[start..hit.start]).map_or(
+                start,
+                |i| start + i + 1,
+            );
+            let end = end_of_record(input, &hit, term);
+            for line in Lines::new(&input[start..line_start], term) {
+                if !self.record(line, &[], false, 1)? {
+                    self.stats.bytes_searched = end as u64;
+                    return Ok(());
+                }
+            }
+            for line in Lines::new(&input[line_start..end], term) {
+                // A context record is always one line, even for a pattern
+                // that normally crosses a line boundary.
+                if self.opts.passthru || self.opts.before > 0 || self.after > 0 {
+                    self.inline_hits(line, &mut hits)?;
+                }
+                if !self.record(line, &hits, true, 1)? {
+                    return Ok(());
+                }
+            }
+            start = end;
+            remaining -= 1;
+        }
+        hits.clear();
+        for line in Lines::new(&input[start..], term) {
+            if remaining == 0 {
+                let at = self.stats.bytes_searched as usize;
+                self.block_hits(input, at, at + line.len(), &mut hits)?;
+            }
+            if !self.record(line, &hits, false, 1)? {
+                self.stats.bytes_searched = input.len() as u64;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn inline_hits(&self, line: &[u8], hits: &mut Vec<Match>) -> Result<(), SearchError<S::Error>> {
+        let mut cursor = Cursor::default();
+        hits.clear();
+        if !self.opts.collect_matches {
+            return Ok(());
+        }
+        while let Some(hit) = cursor.find(self.matcher, line)? {
+            if hit.start < line.len() {
+                hits.push(hit)
+            }
+        }
+        Ok(())
+    }
+}

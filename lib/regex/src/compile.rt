@@ -1,0 +1,556 @@
+#![dialect(Rust)]
+
+//! Lower the syntax tree into an ordered Thompson NFA. Building backwards
+//! means a fragment needs only its continuation, never a list of holes.
+
+use crate::ast::{Config, Expr, Look, Parsed, Ranges};
+use crate::{Error, syntax};
+use crate::dfa::Dfa;
+use crate::filter::Filter;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Options {
+    pub syntax: Config,
+    pub dfa_size_limit: usize,
+    pub ban: Option<u8>,
+    pub dot: Option<u8>,
+    pub exclude: bool,
+    pub exclude_crlf: Option<bool>,
+    pub smart: bool,
+}
+
+impl Options {
+    pub fn new(utf8: bool) -> Self {
+        Self {
+            syntax: Config {
+                utf8,
+                ..Config::default()
+            },
+            dfa_size_limit: 2 * (1 << 20),
+            ban: None,
+            dot: None,
+            exclude: false,
+            exclude_crlf: None,
+            smart: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Inst {
+    Matched(usize),
+    Byte(u8, usize),
+    Class(usize, usize),
+    Split(usize, usize),
+    Save(usize, usize),
+    Look(Look, usize),
+}
+
+impl Inst {
+    fn split(a: usize, b: usize, greedy: bool) -> Self {
+        if greedy {
+            Self::Split(a, b)
+        } else {
+            Self::Split(b, a)
+        }
+    }
+}
+
+pub(crate) struct Class {
+    pub unicode: bool,
+    pub ranges: Ranges,
+    pub low: [u64; 4],
+}
+
+impl Class {
+    fn new(ranges: Ranges, unicode: bool) -> Self {
+        let mut low = [0u64; 4];
+        for &(lo, hi) in &ranges.0 {
+            if lo > 255 {
+                break
+            }
+            for c in lo..=hi.min(255) {
+                low[(c / 64) as usize] |= 1u64 << (c % 64);
+            }
+        }
+        Self {
+            unicode,
+            ranges,
+            low,
+        }
+    }
+
+    pub fn contains(&self, c: u32) -> bool {
+        if c <= 255 {
+            (self.low[(c / 64) as usize] & (1u64 << (c % 64))) != 0
+        } else {
+            self.ranges.contains(c)
+        }
+    }
+}
+
+pub(crate) struct Program {
+    pub pattern: String,
+    pub start: usize,
+    pub code: Vec<Inst>,
+    pub classes: Vec<Class>,
+    pub names: Vec<Option<String>>,
+    pub static_len: Option<usize>,
+    pub utf8: bool,
+    pub line: u8,
+    pub literal: Option<Literal>,
+    pub dfa: Option<Dfa>,
+    pub filter: Option<Filter>,
+}
+
+pub(crate) struct Literal {
+    pub text: Vec<u8>,
+    pub fallback: Vec<usize>,
+}
+
+impl Literal {
+    fn new(text: Vec<u8>) -> Self {
+        // Each entry gives the longest proper prefix that is also a
+        // suffix, so even repeated near misses require one linear scan.
+        let mut fallback = vec![0; text.len()];
+        let mut matched = 0;
+        for i in 1..text.len() {
+            while matched > 0 && text[matched] != text[i] {
+                matched = fallback[matched - 1];
+            }
+            if text[matched] == text[i] {
+                matched += 1;
+            }
+            fallback[i] = matched;
+        }
+        Self { text, fallback }
+    }
+}
+
+impl Options {
+    fn parse(&self, pattern: &str) -> Result<Parsed, Error> {
+        let mut syntax = self.syntax.clone();
+        if let Some(dot) = self.dot {
+            syntax.line_terminator = dot
+        }
+        let config = &syntax;
+        let parse = |cfg: &Config| syntax::parse(pattern, cfg).map_err(|message| {
+            if message == "compiled regex exceeds size limit" {
+                Error::CompiledTooBig(config.size_limit)
+            } else {
+                Error::Syntax(message)
+            }
+        });
+        let mut parsed = parse(config)?;
+        if self.smart && !config.case_insensitive && parsed.any_literal && !parsed.any_uppercase {
+            let mut insensitive = config.clone();
+            insensitive.case_insensitive = true;
+            parsed = parse(&insensitive)?;
+        }
+        let mut live = vec![false; parsed.names.len()];
+        live[0] = true;
+        normalize(&mut parsed.expr, &mut live);
+        for (i, name) in parsed.names.iter_mut().enumerate() {
+            if !live[i] {
+                *name = None
+            }
+        }
+        parsed
+            .names
+            .truncate(live.iter().rposition(|&value| value).unwrap() + 1);
+        if self.exclude || self.ban.is_some() {
+            restrict(&mut parsed.expr, self)?;
+        }
+        Ok(parsed)
+    }
+}
+
+impl Program {
+    pub fn has_haystack_anchor(&self) -> bool {
+        self.code
+            .iter()
+            .any(|op| matches!(op,Inst::Look(Look::Start|Look::End,_)))
+    }
+
+    pub fn has_line_anchor(&self) -> bool {
+        self.code.iter().any(
+            |op| matches!(op,Inst::Look(Look::StartLine|Look::EndLine|Look::StartCRLF|Look::EndCRLF,_)),
+        )
+    }
+
+    pub fn can_consume(&self, byte: u8) -> bool {
+        if let Some(literal) = &self.literal {
+            return literal.text.contains(&byte)
+        }
+        self.code.iter().any(|op| match *op {
+            Inst::Byte(b, _) => b == byte,
+            Inst::Class(i, _) => {
+                let cls = &self.classes[i];
+                if cls.unicode && byte >= 128 {
+                    !cls.ranges.ascii()
+                } else {
+                    cls.contains(byte as u32)
+                }
+            }
+            _ => false,
+        })
+    }
+
+    pub fn compile(pattern: &str, options: &Options) -> Result<Self, Error> {
+        let Parsed { expr, names, .. } = options.parse(pattern)?;
+        let mut compiler = Compiler::new(options, true);
+        // Pure literals have no automaton to budget or execute.
+        let mut text = Vec::new();
+        let mut program = if literal_bytes(&expr, &mut text) && !text.is_empty() {
+            let mut optimized = compiler.finish(options, 0);
+            optimized.literal = Some(Literal::new(text));
+            optimized
+        } else {
+            let matched = compiler.emit(Inst::Matched(0))?;
+            let start = compiler.emit_expr(&expr, matched)?;
+            let mut program = compiler.finish(options, start);
+            let separator = (!program.can_consume(program.line)).then_some(program.line);
+            program.filter = Filter::new(&expr, separator);
+            program.dfa = Dfa::build(&program, options.dfa_size_limit);
+            program
+        };
+        program.pattern = pattern.to_owned();
+        program.names = names;
+        program.static_len = captured(&expr).map(|n| n + 1);
+        Ok(program)
+    }
+
+    /// Each branch has its own accepting state in the same automaton.
+    /// Recording all accepting states gives set membership in one scan.
+    pub fn set(patterns: &[String], options: &Options) -> Result<Self, Error> {
+        let mut compiler = Compiler::new(options, false);
+        let mut start = 0;
+        for (i, pattern) in patterns.iter().enumerate() {
+            let parsed = options.parse(pattern)?;
+            let matched = compiler.emit(Inst::Matched(i))?;
+            let entry = compiler.emit_expr(&parsed.expr, matched)?;
+            start = if i == 0 {
+                entry
+            } else {
+                compiler.emit(Inst::Split(start, entry))?
+            };
+        }
+        let mut program = compiler.finish(options, start);
+        program.dfa = Dfa::build(&program, options.dfa_size_limit);
+        Ok(program)
+    }
+}
+
+struct Compiler {
+    code: Vec<Inst>,
+    classes: Vec<Class>,
+    bytes: usize,
+    limit: usize,
+    capture: bool,
+}
+
+impl Compiler {
+    fn new(options: &Options, capture: bool) -> Self {
+        Self {
+            code: Vec::new(),
+            classes: Vec::new(),
+            bytes: 0,
+            limit: options.syntax.size_limit,
+            capture,
+        }
+    }
+
+    fn finish(self, options: &Options, start: usize) -> Program {
+        Program {
+            pattern: String::new(),
+            start,
+            code: self.code,
+            classes: self.classes,
+            names: Vec::new(),
+            static_len: None,
+            utf8: options.syntax.utf8,
+            line: options.syntax.line_terminator,
+            literal: None,
+            dfa: None,
+            filter: None,
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), Error> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limit {
+            Err(Error::CompiledTooBig(self.limit))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn emit(&mut self, op: Inst) -> Result<usize, Error> {
+        self.reserve(std::mem::size_of::<Inst>())?;
+        let ip = self.code.len();
+        self.code.push(op);
+        Ok(ip)
+    }
+
+    fn emit_expr(&mut self, expr: &Expr, next: usize) -> Result<usize, Error> {
+        // Count empty nodes too. Nested repetitions of an empty expression
+        // must not be able to do unbounded work with a zero-cost program.
+        self.reserve(1)?;
+        match expr {
+            Expr::Empty => Ok(next),
+            Expr::Look(look) => self.emit(Inst::Look(*look, next)),
+            Expr::Class(ranges, unicode) => {
+                if let Some(c) = singleton(ranges) {
+                    if c < 128 || !*unicode {
+                        return self.emit(Inst::Byte(c as u8, next))
+                    }
+                }
+                self.reserve(class_bytes(ranges, *unicode))?;
+                let id = self.classes.len();
+                self.classes.push(Class::new(ranges.clone(), *unicode));
+                self.emit(Inst::Class(id, next))
+            }
+            Expr::Capture(group, sub) => {
+                if !self.capture {
+                    return self.emit_expr(sub, next)
+                }
+                let end = self.emit(Inst::Save(2 * group + 1, next))?;
+                let inner = self.emit_expr(sub, end)?;
+                self.emit(Inst::Save(2 * group, inner))
+            }
+            Expr::Concat(parts) => {
+                let mut at = next;
+                for part in parts.iter().rev() {
+                    at = self.emit_expr(part, at)?;
+                }
+                Ok(at)
+            }
+            Expr::Alt(parts) => {
+                let mut branches = parts.iter().rev();
+                let Some(last) = branches.next() else {
+                    return Ok(next)
+                };
+                let mut at = self.emit_expr(last, next)?;
+                for branch in branches {
+                    let before = self.emit_expr(branch, next)?;
+                    at = self.emit(Inst::Split(before, at))?;
+                }
+                Ok(at)
+            }
+            Expr::Repeat {
+                sub,
+                min,
+                max,
+                greedy,
+            } => { self.repeat(sub, *min, *max, *greedy, next) }
+        }
+    }
+
+    fn repeat(
+        &mut self,
+        sub: &Expr,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        next: usize,
+    ) -> Result<usize, Error> {
+        let count = max.unwrap_or(min) as usize;
+        if count > self.limit - self.bytes {
+            return Err(Error::CompiledTooBig(self.limit))
+        }
+        let mut after = next;
+        let mut required = min;
+        if let Some(max) = max {
+            for _ in min..max {
+                let start = self.emit_expr(sub, after)?;
+                after = self.emit(Inst::split(start, next, greedy))?;
+            }
+        } else {
+            // A distinct optional entry and back edge preserve the priority
+            // of an empty capture on the first pass through a nullable star.
+            let loop_end = self.emit(Inst::Matched(0))?;
+            let start = self.emit_expr(sub, loop_end)?;
+            self.code[loop_end] = Inst::split(start, next, greedy);
+            if min == 0 {
+                after = if nullable(sub) {
+                    self.emit(Inst::split(start, next, greedy))?
+                } else {
+                    loop_end
+                };
+            } else {
+                after = start;
+                required -= 1;
+            }
+        }
+        for _ in 0..required {
+            after = self.emit_expr(sub, after)?;
+        }
+        Ok(after)
+    }
+}
+
+fn singleton(ranges: &Ranges) -> Option<u32> {
+    if let [(lo, hi)] = ranges.0.as_slice() {
+        if lo == hi {
+            return Some(*lo)
+        }
+    }
+    None
+}
+
+fn literal_bytes(expr: &Expr, out: &mut Vec<u8>) -> bool {
+    match expr {
+        Expr::Empty => true,
+        Expr::Concat(parts) => parts.iter().all(|part| literal_bytes(part, out)),
+        Expr::Class(ranges, unicode) => {
+            let Some(c) = singleton(ranges) else {
+                return false
+            };
+            if *unicode {
+                let mut buf = [0; 4];
+                out.extend_from_slice(char::from_u32(c).unwrap().encode_utf8(&mut buf).as_bytes());
+            } else {
+                out.push(c as u8);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// Keep the compilation budget comparable to a byte-oriented Thompson NFA.
+// Each interval needs a pair of scalar bounds. A Unicode interval also
+// carries the cost of a path through its widest UTF-8 encoding, where a
+// transition holds inclusive byte bounds and a destination. Execution
+// uses scalar ranges directly, so these transitions need no allocation.
+fn class_bytes(ranges: &Ranges, unicode: bool) -> usize {
+    let storage = std::mem::size_of::<Class>() + ranges.0.len() * std::mem::size_of::<(u32, u32)>();
+    if !unicode || ranges.ascii() {
+        return storage
+    }
+    let transitions: usize = ranges
+        .0
+        .iter()
+        .map(|&(_, hi)| char::from_u32(hi).unwrap().len_utf8())
+        .sum();
+    storage + transitions * std::mem::size_of::<(u8, u8, usize)>()
+}
+
+fn nullable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Empty | Expr::Look(_) => true,
+        Expr::Class(..) => false,
+        Expr::Concat(parts) => parts.iter().all(nullable),
+        Expr::Alt(parts) => parts.iter().any(nullable),
+        Expr::Repeat { sub, min, .. } => *min == 0 || nullable(sub),
+        Expr::Capture(_, sub) => nullable(sub),
+    }
+}
+
+/// A zero-count repeat contributes no instructions and no captures. Keep
+/// surviving groups at their original numbers, including holes. Lowering
+/// dead nested repeats first also bounds work for patterns like a{0}{N}.
+fn normalize(expr: &mut Expr, live: &mut [bool]) {
+    match expr {
+        Expr::Repeat { max: Some(0), .. } => *expr = Expr::Empty,
+        Expr::Repeat { sub, .. } => {
+            normalize(sub, live);
+            if matches!(**sub,Expr::Empty) {
+                *expr = Expr::Empty
+            }
+        }
+        Expr::Capture(i, sub) => {
+            live[*i] = true;
+            normalize(sub, live);
+        }
+        Expr::Concat(parts) | Expr::Alt(parts) => {
+            for p in parts.iter_mut() {
+                normalize(p, live)
+            }
+            if parts.iter().all(|p| matches!(p,Expr::Empty)) {
+                *expr = Expr::Empty
+            }
+        }
+        _ => {}
+    }
+}
+
+fn captured(expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::Capture(_, sub) => Some(1 + captured(sub)?),
+        Expr::Concat(parts) => {
+            let mut n = 0;
+            for part in parts {
+                n += captured(part)?
+            }
+            Some(n)
+        }
+        Expr::Alt(parts) => {
+            let n = captured(parts.first()?)?;
+            if parts.iter().skip(1).all(|p| captured(p) == Some(n)) {
+                Some(n)
+            } else {
+                None
+            }
+        }
+        Expr::Repeat { sub, min, max, .. } => {
+            if *max == Some(0) {
+                return Some(0)
+            }
+            let n = captured(sub)?;
+            if *min == 0 && n != 0 { None } else { Some(n) }
+        }
+        _ => Some(0),
+    }
+}
+
+/// Optional alphabet restrictions for clients which split their input
+/// into records. An impossible explicit literal is reported at build time.
+fn restrict(expr: &mut Expr, options: &Options) -> Result<(), Error> {
+    match expr {
+        Expr::Concat(parts) | Expr::Alt(parts) => {
+            for part in parts {
+                restrict(part, options)?;
+            }
+        }
+        Expr::Capture(_, sub) | Expr::Repeat { sub, .. } => restrict(sub, options)?,
+        Expr::Class(class, _) => {
+            if let Some(b) = options.ban {
+                if singleton(class) == Some(b as u32) {
+                    let needle = if b == 0 {
+                        String::from("\"\\0\"")
+                    } else {
+                        format!("{:?}",(b as char).to_string())
+                    };
+                    return Err(Error::Syntax(
+                        format!("pattern contains {needle} but it is impossible to match"),
+                    ))
+                }
+            }
+            if options.exclude {
+                let line = options.syntax.line_terminator;
+                let terminators: &[u8] = if options.exclude_crlf.unwrap_or(options.syntax.crlf) {
+                    b"\r\n"
+                } else {
+                    std::slice::from_ref(&line)
+                };
+                for &b in terminators {
+                    if b >= 128 {
+                        return Err(Error::Syntax("Line terminators must be ASCII.".into()))
+                    }
+                    if !class.contains(b as u32) {
+                        continue
+                    }
+                    *class = class.difference(&Ranges::single(b as u32));
+                    if class.is_empty() {
+                        return Err(Error::Syntax(
+                            format!("the literal {:?} is not allowed in a regex",(b as char).to_string()),
+                        ))
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}

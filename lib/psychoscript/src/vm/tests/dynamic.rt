@@ -1,0 +1,369 @@
+#![dialect(Rust)]
+
+use super::runtime::{evaluate, step};
+use crate::{CompileOptions, DiagnosticKind, Limits, Run, Runtime, Step};
+use rattle_json::{Json, json};
+
+fn checkpoint(runtime: &Runtime, run: &Run) -> Run {
+    let bytes = run.snapshot().unwrap();
+    let restored = runtime.restore(&bytes).unwrap();
+    assert_eq!(restored.snapshot().unwrap(), bytes);
+    assert_eq!(restored.pending(), run.pending());
+    assert_eq!(restored.steps(), run.steps());
+    assert_eq!(restored.heap_bytes(), run.heap_bytes());
+    restored
+}
+
+#[test]
+fn stored_async_helper_resumes_only_the_pending_host_operation() {
+    let runtime = Runtime::new()
+        .authority("guest")
+        .sync("store")
+        .sync("load")
+        .sync("text")
+        .function("tools.exec_command");
+    let mut run = runtime.start("
+        store('', 'async (cmd,max_output_tokens=1800)=>text((await tools.exec_command({cmd,max_output_tokens})).output)');
+        await eval(load(''))('pwd');
+    ").unwrap();
+    let Step::Sync(store) = step(&mut run) else { panic!() };
+    let source = store.args[1].clone();
+    run.resolve_undefined(store.id).unwrap();
+    let Step::Sync(load) = step(&mut run) else { panic!() };
+    assert_eq!(load.name, "load");
+    assert_eq!(load.args, vec![json!("")]);
+    run = checkpoint(&runtime, &run);
+    run.resolve(load.id, source).unwrap();
+    let Step::Waiting(calls) = step(&mut run) else { panic!() };
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, 3);
+    assert_eq!(calls[0].name, "tools.exec_command");
+    assert_eq!(calls[0].args, vec![json!({"cmd":"pwd","max_output_tokens":1800})]);
+    assert!(runtime.clone().authority("other").restore(&run.snapshot().unwrap()).is_err());
+    run = checkpoint(&runtime, &run);
+    assert_eq!(step(&mut run), Step::Waiting(calls.clone()));
+    run.resolve(calls[0].id, json!({"output":"/guest"})).unwrap();
+    let Step::Sync(text) = step(&mut run) else { panic!() };
+    assert_eq!((text.id, text.name.as_str()), (4, "text"));
+    assert_eq!(text.args, vec![json!("/guest")]);
+    run = checkpoint(&runtime, &run);
+    assert_eq!(step(&mut run), Step::Sync(text.clone()));
+    run.resolve_undefined(text.id).unwrap();
+    assert_eq!(step(&mut run), Step::Done(Json::Null));
+}
+
+#[test]
+fn eval_and_generated_functions_keep_their_source_and_lexical_identity_across_cells() {
+    let runtime = Runtime::new()
+        .compile_options(CompileOptions::new().typescript(true).last_expression(true))
+        .sync("pause")
+        .function("request");
+    let mut run = runtime.start(r#"
+        let total: number = 2;
+        const src = "async n => total += await request(n)";
+        const add = eval("let delta = pause(++total); total += delta; " + src);
+        const format = Function('n', 'return "total=" + n');
+        [add.toString() === src, format(total)]
+    "#).unwrap();
+    let Step::Sync(first) = step(&mut run) else { panic!() };
+    assert_eq!(first.args, vec![json!(3)]);
+    run = checkpoint(&runtime, &run);
+    run.resolve(first.id, json!(4)).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!([true,"total=7"])));
+    for n in 1..=3 {
+        run = checkpoint(&runtime, &run);
+        run.next_cell("[format(await add(2)), typeof delta, eval('total')]").unwrap();
+        let Step::Waiting(calls) = step(&mut run) else { panic!() };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, n + 1);
+        run = checkpoint(&runtime, &run);
+        run.resolve(calls[0].id, json!(2)).unwrap();
+        let total = 7 + 2 * n;
+        let label = format!("total={total}");
+        assert_eq!(step(&mut run), Step::Done(json!([label,"undefined",total])));
+    }
+}
+
+#[test]
+fn only_a_direct_intrinsic_call_sees_local_bindings() {
+    assert_eq!(evaluate("
+        (0, eval)('var x = 8');
+        const x = 5, alias = eval;
+        function shadow(eval) { return eval('x'); }
+        return [
+            eval('x'), (eval)('x'), eval(...['x']), shadow(name => name),
+            alias('x'), (0,eval)('x'), eval?.('x'), ({eval}).eval('x'),
+            eval.call(null,'x'), eval.apply(null,['x']), eval.bind(null)('x'),
+            ['x'].map(eval), Function('return ++x')(), x
+        ];
+    "), json!([5,5,5,"x",8,8,8,8,8,8,8,[8],9,5]));
+}
+
+#[test]
+fn eval_tracks_lexical_this_parameters_and_var_declaration_boundaries() {
+    assert_eq!(evaluate(r#"
+        const source = 'arguments[0]';
+        function make(n) {
+            const a = eval(source);
+            if (true) {
+                eval("var n; var m = 2; function next() { return ++n + m; }");
+            }
+            const read = eval("let base = this.offset; () => base + n");
+            return [a, next, read];
+        }
+        const [a, next, read] = make.call({offset: 10}, 3);
+        function strict() {
+            'use strict';
+            eval('var hidden = 1');
+            try { eval('010'); } catch (e) { return [typeof hidden,e.name]; }
+        }
+        eval("'use strict'; var hidden = 4");
+        const fixed = 1;
+        let conflict;
+        try { eval('var fresh; var fixed = 8'); } catch (e) { conflict = e.name; }
+        const items = [];
+        for (let i=0; i<3; i++) items.push(eval('() => i'));
+        return [a,next(),read(),next(),read(),strict(),typeof hidden,
+            conflict, typeof fresh, fixed, items.map(f=>f())];
+    "#), json!([3,6,14,7,15,["undefined","SyntaxError"],"undefined",
+        "SyntaxError","undefined",1,[0,1,2]]));
+}
+
+#[test]
+fn eval_completion_and_non_string_inputs_follow_script_semantics() {
+    assert_eq!(evaluate(r#"
+        const object = { toString() { throw 3; } };
+        const cases = ['', ' // only a comment', '1; var x; let y;', '1; {}',
+            '1; if (false) 2;', 'if (true) { 3; } else { 9; }',
+            'for (let i=0; i<3; i++) i', 'try { 4; } finally { 5; }',
+            'try { 2; throw 6; } catch (e) { e+1; } finally { 8; }'];
+        return [eval() === undefined, eval(object) === object, eval(false), eval(12),
+            cases.map(source => eval(source)), eval("let n=4; eval('++n')")];
+    "#), json!([true,true,false,12,[null,null,1,1,null,3,2,4,7],5]));
+}
+
+#[test]
+fn syntax_and_guest_exceptions_are_catchable_without_running_partial_input() {
+    let runtime = Runtime::new()
+        .compile_options(CompileOptions::new().typescript(true))
+        .sync("forbidden");
+    let mut run = runtime.start(r#"
+        function outcome(fn) {
+            try { fn(); return 'ran'; } catch (e) { return e.name || e; }
+        }
+        return [
+            outcome(()=>eval("forbidden(); let = ;")),
+            outcome(()=>eval("return 1")),
+            outcome(()=>eval("await 1")),
+            outcome(()=>eval("const n: number = 2; n")),
+            outcome(()=>eval("import f from 'x'")),
+            outcome(()=>eval("throw 'reason'")),
+            outcome(()=>eval("missing")),
+            outcome(()=>new eval("1")),
+            outcome(()=>Function("a) { forbidden() } function injected(", "return 1")),
+            outcome(()=>Function("a/*", "*/){ forbidden();")),
+            outcome(()=>Function("}", "forbidden()")),
+            outcome(()=>Function("return 1; } forbidden(); {")),
+            outcome(()=>Function("return 1 +")),
+            outcome(()=>Function("n: number", "return n")),
+            outcome(()=>Function("n=1", "'use strict'; return n"))
+        ];
+    "#).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!([
+        "SyntaxError","SyntaxError","SyntaxError","SyntaxError","SyntaxError",
+        "reason","ReferenceError","TypeError","SyntaxError","SyntaxError",
+        "SyntaxError","SyntaxError","SyntaxError","SyntaxError","SyntaxError"
+    ])));
+    assert!(run.pending().is_empty());
+}
+
+#[test]
+fn generated_function_families_use_the_guest_realm_and_resumable_conversions() {
+    let runtime = Runtime::new().sync("part").global("base", json!(9));
+    let mut run = runtime.start(r#"
+        const base = 3;
+        const partAt = n => ({ toString() { return part(n); } });
+        const f = new Function(partAt(0), partAt(1), partAt(2));
+        const Async = (async () => 0).constructor;
+        const Gen = (function*(){}).constructor;
+        const AsyncGen = (async function*(){}).constructor;
+        const later = Async("n", "return n + await Promise.resolve(base)");
+        const values = Gen("yield 1; yield 2");
+        const remote = AsyncGen("yield await Promise.resolve(base)")();
+        return [f(1), f.length, f.name, f.toString(), f.constructor === Function,
+            await later(3), [...values()], (await remote.next()).value];
+    "#).unwrap();
+    for (i, source) in ["a", "b = 2", "return base + a + b"].iter().enumerate() {
+        let Step::Sync(call) = step(&mut run) else { panic!() };
+        assert_eq!(call.args, vec![json!(i)]);
+        run = checkpoint(&runtime, &run);
+        run.resolve(call.id, json!(source)).unwrap();
+    }
+    assert_eq!(step(&mut run), Step::Done(json!([
+        12,1,"anonymous","function anonymous(a,b = 2\n) {\nreturn base + a + b\n}",
+        true,12,[1,2],9
+    ])));
+    checkpoint(&runtime, &run);
+}
+
+#[test]
+fn dynamic_code_cannot_create_host_authority() {
+    let runtime = Runtime::new().namespace("tools").function("tools.read");
+    let mut run = runtime.start(r#"
+        const failures = [];
+        for (const fn of [
+            () => eval('tools.write(1)'),
+            () => (0,eval)('tools.write(2)'),
+            Function('return tools.write(3)')
+        ]) {
+            try { await fn(); } catch (e) { failures.push(e.message); }
+        }
+        return [failures, eval("typeof require"), Function('return typeof process')(),
+            (0,eval)("typeof crypto"), eval("typeof setTimeout")];
+    "#).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!([
+        ["No function at tools.write.","No function at tools.write.","No function at tools.write."],
+        "undefined","undefined","undefined","undefined"
+    ])));
+    assert_eq!(run.state.host_calls, 0);
+}
+
+#[test]
+fn compilation_and_execution_share_noncatchable_run_budgets() {
+    for (source, limits, expected) in [
+        ("eval('x'.repeat(512))", Limits { max_source_bytes: 128, ..Limits::default() },
+            DiagnosticKind::CompileLimitExceeded),
+        ("Function('x'.repeat(512))", Limits { max_source_bytes: 128, ..Limits::default() },
+            DiagnosticKind::CompileLimitExceeded),
+        ("eval('() => 1')", Limits { max_functions: 1, ..Limits::default() },
+            DiagnosticKind::CompileLimitExceeded),
+        ("eval('1;'.repeat(120))", Limits { max_instructions: 100, ..Limits::default() },
+            DiagnosticKind::CompileLimitExceeded),
+        ("eval('('.repeat(30)+'1'+')'.repeat(30))",
+            Limits { max_compile_depth: 12, ..Limits::default() }, DiagnosticKind::CompileLimitExceeded),
+        ("eval('while (true) {}')", Limits { max_steps: 500, ..Limits::default() },
+            DiagnosticKind::StepExceeded),
+        ("eval('!'.repeat(5000))", Limits { max_steps: 500, ..Limits::default() },
+            DiagnosticKind::StepExceeded),
+        ("const f = () => eval('f()'); f()",
+            Limits { max_call_depth: 12, ..Limits::default() }, DiagnosticKind::StackLimitExceeded),
+        ("eval('host()')", Limits { max_host_calls: 0, ..Limits::default() },
+            DiagnosticKind::HostCallLimitExceeded),
+    ] {
+        let mut run = Runtime::new().limits(limits).sync("host")
+            .start(&format!("try {{ {source} }} catch {{ return 'caught' }}")).unwrap();
+        assert_eq!(run.advance(|| false).unwrap_err().kind, expected, "{source}");
+        assert!(run.pending().is_empty());
+    }
+}
+
+#[test]
+fn global_eval_and_function_share_only_the_guest_realm() {
+    let runtime = Runtime::new().sync("read").global("configured", json!(8));
+    let mut run = runtime.start(r#"
+        const local = 1;
+        const own = globalThis;
+        const bound = own.eval('var answer = configured; function next(){ return ++answer }');
+        const first = own.next();
+        let denied;
+        try { own.read = () => 2; } catch (e) { denied = e.name; }
+        own.extra = 4;
+        return [
+            typeof globalThis, own.globalThis === own, own.eval === eval,
+            own.eval('typeof local'), own.eval('this') === own,
+            Function('return this')() === own, Function("'use strict'; return this")() === undefined,
+            bound === undefined, first, answer, Function('return answer + extra')(),
+            own.read === read, denied, typeof own.process
+        ];
+    "#).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!([
+        "object",true,true,"undefined",true,true,true,true,9,9,13,true,"TypeError","undefined"
+    ])));
+    run = checkpoint(&runtime, &run);
+    let source = "return [typeof answer, typeof extra, typeof next]";
+    let mut fresh = runtime.start(source).unwrap();
+    assert_eq!(step(&mut fresh), Step::Done(json!(["undefined","undefined","undefined"])));
+    run.next_cell("extra++; return [next(), globalThis.answer, globalThis.extra]").unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!([10,10,5])));
+}
+
+#[test]
+fn global_accessors_and_generated_constructors_resume_without_replay() {
+    let runtime = Runtime::new().sync("record");
+    let mut run = runtime.start(r#"
+        Object.defineProperty(globalThis, "custom", {
+            get() { return record("get"); },
+            set(value) { record(value); }
+        });
+        const C = Function("x", "this.value = record(x)");
+        const item = new C(7);
+        return [item instanceof C, item.constructor === C, item.value,
+            (0, eval)("typeof custom"), Function("return custom = 42")()];
+    "#).unwrap();
+    for value in [json!(7), json!("get"), json!(42)] {
+        let Step::Sync(call) = step(&mut run) else { panic!() };
+        assert_eq!(call.args, vec![value]);
+        run = checkpoint(&runtime, &run);
+        run.resolve(call.id, json!(21)).unwrap();
+    }
+    assert_eq!(step(&mut run), Step::Done(json!([true,true,21,"number",42])));
+}
+
+#[test]
+fn repeated_code_has_fresh_closures_and_distinct_template_sites() {
+    let runtime = Runtime::new();
+    let mut run = runtime.start(r#"
+        const make = n => eval('() => n');
+        const first = make(1);
+        const second = make(2);
+        return [first(), second(), first === second];
+    "#).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!([1,2,false])));
+    assert_eq!(run.programs.len(), 2);
+    run = checkpoint(&runtime, &run);
+    run.next_cell(r#"
+        const tag = text => text;
+        const src = '() => tag`x`';
+        const f = eval(src), g = eval(src);
+        return [f() === f(), f() === g()];
+    "#).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!([true,false])));
+    checkpoint(&runtime, &run);
+}
+
+#[test]
+fn dynamic_code_is_billed_for_retained_memory_and_checked_for_cancellation() {
+    let source = "try { eval('1;'.repeat(2000)) } catch { return 'caught'; }";
+    let start = Runtime::new().start(source).unwrap().heap_bytes();
+    let mut run = Runtime::new().limits(Limits {
+        max_heap_bytes: start + 32 * 1024,
+        ..Limits::default()
+    }).start(source).unwrap();
+    assert_eq!(run.advance(|| false).unwrap_err().kind, DiagnosticKind::MemoryLimitExceeded);
+    let mut run = Runtime::new().start("try { eval('while(true) {}') } catch { return 1; }").unwrap();
+    let mut checks = 0;
+    let error = run.advance(|| { checks += 1; checks > 3 }).unwrap_err();
+    assert_eq!(error.kind, DiagnosticKind::Cancelled);
+    assert_eq!(run.advance(|| false).unwrap_err().kind, DiagnosticKind::Cancelled);
+}
+
+#[test]
+fn constructor_conversion_stops_on_a_symbol_and_charges_parked_arguments() {
+    let runtime = Runtime::new().sync("part");
+    let mut run = runtime.start(r#"
+        const body = { toString() { return part(); } };
+        const errors = [];
+        for (const key of [Symbol.iterator, { toString() { return Symbol.iterator; } }]) {
+            try { Function(key, body); } catch (e) { errors.push(e.name); }
+        }
+        const f = Function("a", "b", " ".repeat(32000) + "c", body);
+        return [errors, f(1, 2, 3)];
+    "#).unwrap();
+    let baseline = run.heap_bytes();
+    let Step::Sync(call) = step(&mut run) else { panic!() };
+    assert_eq!(call.id, 1);
+    assert!(run.heap_bytes() > baseline + 32_000);
+    run = checkpoint(&runtime, &run);
+    run.resolve(call.id, json!("return a + b + c")).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!([["TypeError","TypeError"],6])));
+}

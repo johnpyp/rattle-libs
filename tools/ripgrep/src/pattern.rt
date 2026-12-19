@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+
+//! Map command options to reusable search matchers. Auto mode only retries
+//! compilation. Runtime matching errors never switch engines during search.
+
+use crate::options::{Args, BinaryMode, BoundaryMode, CaseMode, EngineChoice};
+use rattle_search::{LineTerminator, Match, Matcher};
+use rattle_search_regex as native;
+use rattle_search_pcre2 as perl;
+
+pub type Pattern = Box<dyn Matcher + Sync>;
+
+pub fn compile(args: &Args, patterns: &[String], term: LineTerminator) -> Result<Pattern, String> {
+    if patterns.is_empty() {
+        // --files needs no compilation. An empty -f file has no positive
+        // matches, so an inverted search still selects all records.
+        return Ok(Box::new(Never))
+    }
+    match args.engine {
+        EngineChoice::Default => native(args, patterns, term).map_err(|mut message| {
+            if message.contains("backreferences") || message.contains("look-around") {
+                message.push_str(
+                    "\n\nConsider enabling PCRE2 with the --pcre2 flag, which can handle backreferences\nand look-around.",
+                );
+            }
+            message
+        }),
+        EngineChoice::PCRE2 => perl(args, patterns),
+        EngineChoice::Auto => native(args, patterns, term).or_else(|why| {
+            perl(args, patterns).map_err(|other| {
+                let divider = "~".repeat(79);
+                format!("regex could not be compiled with either the default regex engine or with PCRE2.\n\ndefault regex engine error:\n{divider}\n{why}\n{divider}\n\nPCRE2 regex engine error:\n{other}")
+            })
+        }),
+    }
+}
+
+fn native(args: &Args, patterns: &[String], term: LineTerminator) -> Result<Pattern, String> {
+    let mut builder = native::RegexMatcherBuilder::new();
+    builder
+        .case_insensitive(args.case == CaseMode::Insensitive)
+        .case_smart(args.case == CaseMode::Smart)
+        .fixed_strings(args.fixed_strings)
+        .whole_line(args.boundary == Some(BoundaryMode::Line))
+        .word(args.boundary == Some(BoundaryMode::Word))
+        .unicode(!args.no_unicode)
+        .multi_line(true)
+        .octal(false)
+        .dot_matches_new_line(args.multiline && args.multiline_dotall)
+        .crlf(args.crlf);
+    if !args.multiline {
+        builder.exclude_line_terminator(term);
+        if args.null_data {
+            builder.dot_terminator(b'\n');
+        }
+    }
+    if !args.null_data && args.binary != BinaryMode::AsText {
+        builder.ban_byte(Some(0));
+    }
+    if let Some(limit) = args.regex_size_limit {
+        builder.size_limit(limit);
+    }
+    if let Some(limit) = args.dfa_size_limit {
+        builder.dfa_size_limit(limit);
+    }
+    let matcher = builder.build_many(patterns).map_err(native_error)?;
+    Ok(Box::new(matcher.with_captures(args.replace.is_some())))
+}
+
+fn native_error(error: native::Error) -> String {
+    if let native::Error::CompiledTooBig(limit) = error {
+        return format!("compiled regex exceeds size limit of {limit}")
+    }
+    let mut message = error.to_string();
+    if message.contains("literal") && message.contains("not allowed") {
+        message.push_str(
+            "\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).\nWhen multiline mode is enabled, new line characters can be matched.",
+        );
+    } else if message.contains("pattern contains \"\\0\"") {
+        message.push_str(
+            "\n\nConsider enabling text mode with the --text flag (or -a for short). Otherwise,\nbinary detection is enabled and matching a NUL byte is impossible.",
+        );
+    }
+    message
+}
+
+fn perl(args: &Args, patterns: &[String]) -> Result<Pattern, String> {
+    let matcher = perl::RegexMatcherBuilder::new()
+        .case_insensitive(args.case == CaseMode::Insensitive)
+        .case_smart(args.case == CaseMode::Smart)
+        .fixed_strings(args.fixed_strings)
+        .whole_line(args.boundary == Some(BoundaryMode::Line))
+        .word(args.boundary == Some(BoundaryMode::Word))
+        .multi_line(true)
+        .dot_matches_new_line(args.multiline && args.multiline_dotall)
+        .crlf(args.crlf)
+        .jit_if_available(true)
+        .max_jit_stack_size(Some(10 * 1024 * 1024))
+        .utf(!args.no_unicode)
+        .ucp(!args.no_unicode)
+        .build_many(patterns)
+        .map_err(|e| e.to_string())?;
+    // grep advances one byte after a zero-width hit. Unicode mode uses
+    // UCP and PCRE2's support for matching arbitrary byte strings.
+    Ok(Box::new(
+        matcher
+            .with_captures(args.replace.is_some())
+            .with_byte_step(true),
+    ))
+}
+
+struct Never;
+
+impl Matcher for Never {
+    fn find(&self, _: &[u8], _: usize) -> Result<Option<Match>, String> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn alternatives_are_scoped_and_captures_retain_byte_ranges() {
+    for engine in [EngineChoice::Default, EngineChoice::PCRE2] {
+        let mut args = Args::new();
+        args.engine = engine;
+        args.replace = Some(b"$name".to_vec());
+        let matcher = compile(
+            &args,
+            &["(?i)foo".into(), "(?P<name>bar)".into()],
+            LineTerminator::default(),
+        )
+        .unwrap();
+        assert!(matcher.find(b"BAR",0).unwrap().is_none());
+        let hit = matcher.find(b"FOO bar", 3).unwrap().unwrap();
+        assert_eq!(hit.get(matcher.capture_index("name").unwrap()),Some((4,7)));
+    }
+}

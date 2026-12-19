@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+
+use std::io::BufReader;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use rattle_http1::{Limits, Response, codec};
+use crate::{Client, ErrorKind, PoolConfig, Request};
+use super::{server, send_fixture};
+
+fn origin(body: &'static str, count: usize) -> (String, thread::JoinHandle<()>) {
+    server(move |socket| {
+        let mut stream = BufReader::new(socket);
+        let limits = Limits::default();
+        for _ in 0..count {
+            assert!(codec::read_request(&mut stream, &limits).unwrap().is_some());
+            send_fixture(stream.get_mut(), Response::text(200, body));
+        }
+        assert!(codec::read_request(&mut stream, &limits).unwrap().is_none());
+    })
+}
+
+#[test]
+fn clones_reuse_by_origin_and_evict_the_least_recently_used_socket() {
+    let client = Client::new().pool(PoolConfig {
+        max_idle: 2,
+        ..PoolConfig::default()
+    });
+    let other = client.clone();
+    let (a, first) = origin("a", 3);
+    let (b, second) = origin("b", 1);
+    let (c, third) = origin("c", 1);
+    for (owner, url, body) in [
+        (&client, &a, "a"),
+        (&client, &b, "b"),
+        (&other, &a, "a"),
+        (&other, &c, "c"),
+    ] {
+        assert_eq!(owner.execute(&Request::get(url)).unwrap().body, body.as_bytes());
+    }
+    second.join().unwrap();
+    assert_eq!(other.idle_connections(), 2);
+    assert_eq!(client.execute(&Request::get(&a)).unwrap().body, b"a");
+    other.close_idle();
+    assert_eq!(client.idle_connections(), 0);
+    first.join().unwrap();
+    third.join().unwrap();
+}
+
+#[test]
+fn pool_waiting_counts_against_the_deadline_and_shutdown_releases_all_callers() {
+    let (entered, active) = mpsc::channel();
+    let (url, server) = server(move |socket| {
+        let mut input = BufReader::new(socket);
+        let limits = Limits::default();
+        assert!(codec::read_request(&mut input, &limits).unwrap().is_some());
+        entered.send(()).unwrap();
+        assert!(codec::read_request(&mut input, &limits).unwrap().is_none());
+    });
+    let client = Client::new().pool(PoolConfig {
+        max_connections_per_origin: 1,
+        ..PoolConfig::default()
+    });
+    let send = || {
+        let client = client.clone();
+        let url = url.clone();
+        thread::spawn(move || client.execute(&Request::get(&url)).unwrap_err().kind)
+    };
+    let first = send();
+    active.recv_timeout(Duration::from_secs(2)).unwrap();
+    let request = Request::get(&url).timeout(Duration::from_millis(50));
+    assert_eq!(client.execute(&request).unwrap_err().kind, ErrorKind::Timeout);
+    let waiting = send();
+    client.shutdown();
+    assert_eq!(first.join().unwrap(), ErrorKind::Cancelled);
+    assert_eq!(waiting.join().unwrap(), ErrorKind::Cancelled);
+    assert_eq!(client.execute(&request).unwrap_err().kind, ErrorKind::Cancelled);
+    assert_eq!(client.idle_connections(), 0);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_ambiguous_post_is_never_replayed() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        let request = codec::read_request(&mut input, &Limits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.body, b"once");
+        // Close after processing the request, before sending a response.
+    });
+    let client = Client::new();
+    let request = Request::post(&url)
+        .body(b"once")
+        .timeout(Duration::from_secs(1));
+    assert_eq!(client.execute(&request).unwrap_err().kind, ErrorKind::Interrupted);
+    assert_eq!(client.idle_connections(), 0);
+    worker.join().unwrap();
+}

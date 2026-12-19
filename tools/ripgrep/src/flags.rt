@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+//! Ordered CLI transitions, documentation and completions use the same flag
+//! metadata. Adapted from ripgrep 16.0.0, crates/core/flags (../LICENSE-MIT).
+
+mod apply;
+mod complete;
+mod definitions;
+mod docs;
+
+use crate::options::*;
+use definitions::{FLAGS, Id};
+use rattle_cli::lex::{Error, Lexer, Token};
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::{env, fs};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hint {
+    Other,
+    Filename,
+    Executable,
+    Filetype,
+    Encoding,
+}
+
+struct Flag {
+    id: Id,
+    long: &'static str,
+    short: Option<char>,
+    alias: Option<&'static str>,
+    negated: Option<&'static str>,
+    variable: Option<&'static str>,
+    category: &'static str,
+    help: &'static str,
+    choices: &'static str,
+    hint: Hint,
+}
+
+impl Flag {
+    fn names(&self) -> impl Iterator<Item = &'static str> {
+        [Some(self.long), self.negated, self.alias]
+            .into_iter()
+            .flatten()
+    }
+}
+
+fn lookup(name: &str) -> Option<&'static Flag> {
+    let shorthand = if name.len() == 1 {
+        name.chars().next()
+    } else {
+        None
+    };
+    FLAGS.iter().find(|flag| {
+        flag.long == name
+            || flag.negated == Some(name)
+            || flag.alias == Some(name)
+            || (shorthand.is_some() && shorthand == flag.short)
+    })
+}
+
+/// Perform the CLI pass first. Requests for help and version deliberately
+/// bypass configuration. Otherwise configuration precedes every CLI argument.
+pub fn parse() -> Result<Args, String> {
+    let words = env::args_os().skip(1).collect::<Vec<_>>();
+    let cli = parse_from(&words)?;
+    if cli.special.is_some() {
+        return Ok(cli);
+    }
+    let debug = |message: &str| {
+        if cli.logging.is_some() {
+            let _ = writeln!(io::stderr(), "rg: DEBUG|flags|{message}");
+        }
+    };
+    if cli.no_config {
+        debug("not reading config files because --no-config is present");
+        return Ok(cli);
+    }
+    let Some(path) = env::var_os("RIPGREP_CONFIG_PATH").filter(|p| !p.is_empty()) else {
+        debug("no extra arguments found from configuration file");
+        return Ok(cli);
+    };
+    let path = PathBuf::from(path);
+    let config = fs::File::open(&path)
+        .map(BufReader::new)
+        .and_then(config_words);
+    let mut combined = match config {
+        Ok(words) => words,
+        Err(err) => {
+            if !cli.no_messages {
+                let _ = writeln!(
+                        io::stderr(),
+                        "rg: failed to read the file specified in RIPGREP_CONFIG_PATH: {}: {err}",
+                        path.display()
+                    );
+            }
+            return Ok(cli);
+        }
+    };
+    if combined.is_empty() {
+        return Ok(cli);
+    }
+    if cli.logging.is_some() {
+        debug(&format!(
+            "{}: {} arguments loaded from config file",
+            path.display(),
+            combined.len()
+        ));
+    }
+    combined.extend(words);
+    parse_from(&combined)
+}
+
+/// Each non-comment line represents exactly one argument. The file does not
+/// use shell quoting, interpolation or continuation.
+fn config_words(mut input: impl BufRead) -> io::Result<Vec<OsString>> {
+    let mut words = Vec::new();
+    let mut storage = Vec::new();
+    while input.read_until(b'\n', &mut storage)? != 0 {
+        let line = match std::str::from_utf8(&storage) {
+            Ok(text) => text.trim().as_bytes(),
+            Err(_) => storage.trim_ascii(),
+        };
+        if !line.is_empty() && !line.starts_with(b"#") {
+            words.push(OsStr::from_bytes(line).to_os_string());
+        }
+        storage.clear();
+    }
+    Ok(words)
+}
+
+/// Format only for diagnostics. Lookup shares a namespace for long and
+/// short flags. The backend names "--G" as -G while the lexer remembers
+/// the actual spelling in its missing-value error.
+fn spelling(token: Token<'_>, canonical: bool) -> String {
+    match token {
+        Token::Long(name) if canonical && name.len() == 1 => format!("-{}", name.display()),
+        Token::Long(name) => format!("--{}", name.display()),
+        Token::Short(ch) => format!("-{ch}"),
+        Token::Value(_) => String::new(),
+    }
+}
+
+pub(crate) fn parse_from(words: &[OsString]) -> Result<Args, String> {
+    let mut args = Args::new();
+    let mut lexer = Lexer::new(words);
+    let mut previous = None;
+    while let Some(item) = lexer.next() {
+        let token = item.map_err(|error| match error {
+            Error::UnexpectedValue(value) => {
+                let name = previous
+                    .map(|token| spelling(token, false))
+                    .unwrap_or_default();
+                format!("invalid CLI arguments: unexpected argument for option '{name}': {value:?}")
+            }
+            Error::InvalidShort => "unrecognized flag -�".to_owned(),
+            Error::MissingValue => "invalid CLI arguments: missing value".to_owned(),
+        })?;
+        previous = Some(token);
+        let (flag, enabled) = match token {
+            Token::Value(raw) => {
+                args.inputs
+                    .push(InputSource::PositionalArgument(raw.to_owned()));
+                continue;
+            }
+            Token::Short(ch) => {
+                let flag = FLAGS
+                    .iter()
+                    .find(|flag| flag.short == Some(ch))
+                    .ok_or_else(|| format!("unrecognized flag -{ch}"))?;
+                (flag, true)
+            }
+            Token::Long(raw) => {
+                let name = raw.to_string_lossy();
+                let flag = lookup(&name).ok_or_else(|| unknown(&name))?;
+                (flag, flag.negated != Some(name.as_ref()))
+            }
+        };
+        let value = if enabled && flag.variable.is_some() {
+            lexer.value().map_err(|_| {
+                format!(
+                    "missing value for flag {}: missing argument for option '{}'",
+                    spelling(token, true),
+                    spelling(token, false)
+                )
+            })?
+        } else {
+            OsStr::new("")
+        };
+        match token {
+            Token::Short('h') => args.special = Some(SpecialMode::HelpShort),
+            Token::Long(raw) if raw == OsStr::new("help") => {
+                args.special = Some(SpecialMode::HelpLong)
+            }
+            Token::Short('V') => args.special = Some(SpecialMode::VersionShort),
+            Token::Long(raw) if raw == OsStr::new("version") => {
+                args.special = Some(SpecialMode::VersionLong)
+            }
+            _ => apply::update(&mut args, flag.id, enabled, value).map_err(|reason| {
+                format!("error parsing flag {}: {reason}", spelling(token, true))
+            })?,
+        }
+    }
+    Ok(args)
+}
+
+fn unknown(name: &str) -> String {
+    let mut message = format!("unrecognized flag --{name}");
+    let given = trigrams(name);
+    let mut suggestions = Vec::new();
+    for flag in FLAGS {
+        for word in flag.names() {
+            let candidate = trigrams(word);
+            let common = given.intersection(&candidate).count();
+            let union = given.len() + candidate.len() - common;
+            // A Jaccard index of at least 0.4, in declaration order.
+            if 5 * common >= 2 * union {
+                suggestions.push(format!("--{word}"));
+            }
+        }
+    }
+    if !suggestions.is_empty() {
+        message.push_str("\n\nsimilar flags that are available: ");
+        message.push_str(&suggestions.join(", "));
+    }
+    message
+}
+
+fn trigrams(text: &str) -> BTreeSet<[u8; 3]> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 {
+        let mut gram = [b'!'; 3];
+        gram[..bytes.len()].copy_from_slice(bytes);
+        return [gram].into_iter().collect();
+    }
+    bytes.windows(3).map(|g| [g[0], g[1], g[2]]).collect()
+}
+
+pub fn special(args: &Args) -> Result<Option<Vec<u8>>, String> {
+    let output = match (args.special, args.mode) {
+        (Some(SpecialMode::HelpShort), _) => docs::short(),
+        (Some(SpecialMode::HelpLong), _) => docs::long(),
+        (Some(SpecialMode::VersionShort), _) => format!("ripgrep {}", docs::VERSION),
+        (Some(SpecialMode::VersionLong), _) => docs::version(),
+        (Some(SpecialMode::VersionPCRE2), _) => docs::pcre2(),
+        (None, Mode::Generate(mode)) => complete::render(mode),
+        _ => return Ok(None),
+    };
+    Ok(Some(format!("{}\n", output.trim_end()).into_bytes()))
+}
+
+#[cfg(test)]
+mod tests;

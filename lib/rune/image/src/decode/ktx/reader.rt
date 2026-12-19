@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+//! One bounded reader for files and memory. The first checked pass budgets
+//! the index, metadata and requested mip levels before any texel allocation.
+
+use super::{BlockFormat, ImageError, Result, blocks, metadata, u32_at};
+use crate::{Image, ImageLimits};
+use crate::decode::{Decoded, Target};
+use std::io::{Read, Seek, SeekFrom};
+
+pub(crate) const MAGIC: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
+const HEADER: usize = 80;
+const INDEX_SIZE: usize = 24;
+const METADATA_CAP: u64 = 1 << 20;
+const BAD_INDEX: ImageError = ImageError::Invalid("KTX2 level index");
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: u64,
+    size: u64,
+}
+
+impl Span {
+    fn end(self) -> u64 {
+        self.start + self.size
+    }
+
+    fn check(self, used: &mut Vec<Self>) -> Result<()> {
+        if self.start.checked_add(self.size).is_none() || self.size == 0 {
+            return Err(BAD_INDEX)
+        }
+        for span in used.iter() {
+            if self.start < span.end() && span.start < self.end() {
+                return Err(BAD_INDEX)
+            }
+        }
+        used.push(self);
+        Ok(())
+    }
+}
+
+struct Reader<R> {
+    inner: R,
+    length: u64,
+    remaining: u64,
+}
+
+impl<R: Read + Seek> Reader<R> {
+    fn fetch(&mut self, span: Span) -> Result<Vec<u8>> {
+        self.remaining = self
+            .remaining
+            .checked_sub(span.size)
+            .ok_or(ImageError::Limit("encoded bytes"))?;
+        if span.end() > self.length {
+            return Err(ImageError::Invalid("truncated KTX2 data"))
+        }
+        self.inner.seek(SeekFrom::Start(span.start))?;
+        let mut data = vec![0;span.size as usize];
+        self.inner
+            .read_exact(&mut data)
+            .map_err(|_| ImageError::Invalid("truncated KTX2 data"))?;
+        Ok(data)
+    }
+}
+
+struct Level {
+    body: Span,
+    expanded: usize,
+    width: u32,
+    height: u32,
+}
+
+fn u64_at(data: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
+}
+
+fn metadata_span(data: &[u8], offset: usize) -> Result<Span> {
+    let span = Span {
+        start: u32_at(data, offset) as u64,
+        size: u32_at(data, offset + 4) as u64,
+    };
+    if span.size > METADATA_CAP {
+        return Err(ImageError::Limit("KTX2 metadata"))
+    }
+    if span.start % 4 != 0 || span.size % 4 != 0 {
+        return Err(ImageError::Invalid("KTX2 metadata alignment"))
+    }
+    Ok(span)
+}
+
+struct Header {
+    format: BlockFormat,
+    width: u32,
+    height: u32,
+    count: usize,
+    compressed: bool,
+    srgb: bool,
+}
+
+pub(crate) fn probe(bytes: &[u8], limits: ImageLimits) -> Result<[u32; 2]> {
+    let header = parse_header(bytes, limits)?;
+    Ok([header.width, header.height])
+}
+
+fn parse_header(header: &[u8], limits: ImageLimits) -> Result<Header> {
+    if header.len() < HEADER {
+        return Err(ImageError::Invalid("KTX2 header"))
+    }
+    let field = |offset| u32_at(header, offset);
+    if !header.starts_with(MAGIC) || field(16) != 1 {
+        return Err(ImageError::Invalid("KTX2 header"))
+    }
+    let (format, srgb) = BlockFormat::from_vk(field(12))?;
+    if field(28) != 0 || field(32) != 0 || field(36) != 1 {
+        return Err(ImageError::Unsupported("KTX2 texture shape"))
+    }
+    let (width, height) = (field(20), field(24));
+    limits.source(width, height)?;
+    let count = field(40).max(1) as usize;
+    if count > 32 - width.max(height).leading_zeros() as usize {
+        return Err(BAD_INDEX)
+    }
+    let compressed = match field(44) {
+        0 => false,
+        2 => true,
+        _ => return Err(ImageError::Unsupported("KTX2 supercompression")),
+    };
+    if u64_at(header, 64) != 0 || u64_at(header, 72) != 0 {
+        return Err(ImageError::Unsupported("KTX2 supercompression global data"))
+    }
+    Ok(Header {
+        format,
+        width,
+        height,
+        count,
+        compressed,
+        srgb,
+    })
+}
+
+pub(crate) fn read<R: Read + Seek>(
+    mut inner: R,
+    limits: ImageLimits,
+    target: Target,
+) -> Result<Decoded> {
+    let length = inner.seek(SeekFrom::End(0))?;
+    let mut reader = Reader {
+        inner,
+        length,
+        remaining: limits.max_encoded_bytes(),
+    };
+    let header = reader.fetch(Span {
+        start: 0,
+        size: HEADER as u64,
+    })?;
+    let Header {
+        format,
+        width,
+        height,
+        count,
+        compressed,
+        srgb,
+    } = parse_header(&header, limits)?;
+    let index_span = Span {
+        start: HEADER as u64,
+        size: (count * INDEX_SIZE) as u64,
+    };
+    let mut used = vec![Span{start:0,size:index_span.end()}];
+    let descriptor = metadata_span(&header, 48)?;
+    let keys = metadata_span(&header, 56)?;
+    descriptor.check(&mut used)?;
+    if keys.size > 0 {
+        keys.check(&mut used)?
+    }
+    let index = reader.fetch(index_span)?;
+    let encoding = metadata::Encoding::read(&reader.fetch(descriptor)?, srgb)?;
+    if keys.size != 0 {
+        metadata::check_keys(&reader.fetch(keys)?)?
+    }
+    let (tw, th) = target.dimensions(width, height);
+    let mut first = 0;
+    let mut levels = Vec::with_capacity(count);
+    for (i, entry) in index.chunks_exact(INDEX_SIZE).enumerate() {
+        let w = (width >> i).max(1);
+        let h = (height >> i).max(1);
+        let body = Span {
+            start: u64_at(entry, 0),
+            size: u64_at(entry, 8),
+        };
+        body.check(&mut used)?;
+        let expanded = format.bytes(w, h);
+        if u64_at(entry, 16) != expanded as u64
+            || (!compressed && (body.size != expanded as u64 || body.start % 16 != 0))
+        {
+            return Err(BAD_INDEX)
+        }
+        if w >= tw && h >= th {
+            first = i;
+        }
+        levels.push(Level {
+            body,
+            expanded,
+            width: w,
+            height: h,
+        });
+    }
+    let base = &levels[first];
+    limits.output(base.width, base.height, 1)?;
+    let end = if limits.mips() {
+        levels.len()
+    } else {
+        first + 1
+    };
+    let chosen = &levels[first..end];
+    let mut remaining = reader.remaining;
+    for level in chosen {
+        remaining = remaining
+            .checked_sub(level.body.size)
+            .ok_or(ImageError::Limit("encoded bytes"))?;
+        if level.expanded as u64 > limits.max_source_alloc() {
+            return Err(ImageError::Limit("KTX2 blocks"))
+        }
+    }
+    let mut frames = Vec::new();
+    for level in chosen {
+        let payload = reader.fetch(level.body)?;
+        let body = if compressed {
+            rattle_zstd::decompress_exact(&payload, level.expanded).map_err(|_| ImageError::Invalid(
+                "KTX2 Zstandard level",
+            ))?
+        } else {
+            payload
+        };
+        let mut frame = blocks(format, level.width, level.height, &body, encoding.srgb)?;
+        encoding.convert(&mut frame.rgba);
+        frames.push(frame);
+    }
+    // Honor authored mips exactly. Generate any missing lower resolutions
+    // from the final authored level using the normal linear-light filter.
+    if limits.mips() {
+        while let Some(frame) = frames.last() {
+            if frame.width == 1 && frame.height == 1 {
+                break
+            }
+            let next = frame.downsample((frame.width / 2).max(1), (frame.height / 2).max(1))?;
+            frames.push(next);
+        }
+    }
+    let intrinsic = if matches!(target,Target::Scaled(_)) {
+        [base.width as f32, base.height as f32]
+    } else {
+        [width as f32, height as f32]
+    };
+    Ok(Decoded::still(Image::from_levels(frames)?, intrinsic))
+}

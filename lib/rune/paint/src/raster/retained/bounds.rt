@@ -1,0 +1,207 @@
+#![dialect(Rust)]
+
+//! Conservative pixel extents for CPU and GLES. Compute in the same
+//! coordinate space and with the same geometry as the full renderers.
+
+use super::super::{buffer::Bounds, effects::blur_radii, shape::Round, vector};
+use crate::{Command, Damage, Rect, Transform};
+
+impl Bounds {
+    pub(in crate::raster) fn damage(self) -> Damage {
+        Damage {
+            x: self.x0 as u32,
+            y: self.y0 as u32,
+            width: self.width() as u32,
+            height: self.height() as u32,
+        }
+    }
+
+    pub(in crate::raster) fn union(self, b: Self) -> Self {
+        Self {
+            x0: self.x0.min(b.x0),
+            y0: self.y0.min(b.y0),
+            x1: self.x1.max(b.x1),
+            y1: self.y1.max(b.y1),
+        }
+    }
+}
+
+impl Damage {
+    pub(in crate::raster) fn bounds(self) -> Bounds {
+        Bounds {
+            x0: self.x as i32,
+            y0: self.y as i32,
+            x1: (self.x + self.width) as i32,
+            y1: (self.y + self.height) as i32,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Space {
+    pub transform: Transform,
+    pub scale: f32,
+    pub clip: Bounds,
+    pub changed: bool,
+    pub bytes: usize,
+}
+
+fn finite(r: Rect) -> bool {
+    [r.x, r.y, r.w, r.h, r.right(), r.bottom()]
+        .iter()
+        .all(|v| v.is_finite())
+}
+
+impl Space {
+    /// Push one compositing scope. Reserve a full-size mask for each
+    /// clip when checking whether the uncut frame could exceed limits.
+    pub fn enter(
+        &mut self,
+        cmd: &Command,
+        frame: Bounds,
+        previous: Option<Bounds>,
+    ) -> Option<Bounds> {
+        let pixels = frame.len();
+        match cmd {
+            Command::PushTransform(t) => {
+                self.transform = t.then(self.transform);
+                self.transform.inverse()?;
+                self.scale = self.transform.scale_factor();
+                if !(self.scale > 0. && self.scale.is_finite()) {
+                    return None
+                }
+            }
+            Command::PushClip { rect, .. } => {
+                self.clip = self.clip.intersect(self.map(*rect)?);
+                self.bytes += pixels;
+            }
+            Command::PushPathClip { path, .. } => {
+                self.clip = if self.changed {
+                    self.clip
+                        .intersect(vector::footprint(path, self.transform, None, frame)?)
+                } else {
+                    previous?
+                };
+                self.bytes += pixels;
+            }
+            Command::PushLayer(_) => self.bytes += pixels * 4,
+            _ => unreachable!(),
+        }
+        if self.bytes > 256 * 1024 * 1024 {
+            return None
+        }
+        Some(self.clip)
+    }
+
+    pub fn map(self, rect: Rect) -> Option<Bounds> {
+        let out = self.transform.bounds(rect);
+        if !finite(rect) || !finite(out) {
+            return None
+        }
+        Some(if rect.is_empty() {
+            Bounds::default()
+        } else {
+            Bounds::from(out)
+        })
+    }
+
+    /// A drawing command's physical pixel footprint after all enclosing
+    /// clips. Non-local effects are deliberately handled by full painting.
+    pub fn footprint(self, cmd: &Command, frame: Bounds) -> Option<Bounds> {
+        let scale = self.scale;
+        let bounds = match cmd {
+            Command::Rect { rect, .. }
+            | Command::Border { rect, .. }
+            | Command::Ellipse { rect, .. } => self.map(*rect)?,
+            Command::Line {
+                from,
+                to,
+                width,
+                ..
+            } => {
+                let r = *width * 0.5;
+                self.map(Rect::new(
+                    from.x.min(to.x) - r,
+                    from.y.min(to.y) - r,
+                    (to.x - from.x).abs() + width,
+                    (to.y - from.y).abs() + width,
+                ))?
+            }
+            Command::Path { path, .. } => vector::footprint(path, self.transform, None, frame)?,
+            Command::Stroke { path, style, .. } => vector::footprint(
+                path,
+                self.transform,
+                Some(*style),
+                frame,
+            )?,
+            Command::Shadow {
+                rect,
+                radii,
+                dx,
+                dy,
+                blur,
+                spread,
+                ..
+            } => {
+                let shape = Round::new(rect.translated(*dx, *dy), *radii, scale).expanded(*spread);
+                let pad = blur_radii(*blur * scale).ok()?.into_iter().sum::<usize>() as i32;
+                let area = self.map(shape.rect)?.expand(pad);
+                if area.intersect(frame.expand(pad)).len() > 32 * 1024 * 1024 {
+                    return None
+                }
+                area
+            }
+            Command::Image {
+                rect,
+                style,
+                image,
+                ..
+            } => {
+                let Some(([x, y, w, h], _)) = style.fit.placement_scaled(
+                    style.place,
+                    [rect.w, rect.h],
+                    (image.width(), image.height()),
+                    scale,
+                )
+                else {
+                    return Some(Bounds::default())
+                };
+                self.map(Rect::new(rect.x + x, rect.y + y, w, h))?
+            }
+            Command::Text { origin, layout, .. } => {
+                if scale > 128.0 || !(1. / scale).is_finite() {
+                    return None
+                }
+                let m = self.transform;
+                let p = m.apply(*origin);
+                let local = Transform::scale(1. / scale, 1. / scale).then(Transform::new(
+                    m.a,
+                    m.b,
+                    m.c,
+                    m.d,
+                    p.x.round(),
+                    p.y.round(),
+                ));
+                local.inverse()?;
+                let Some(ink) = layout.raster_bounds(scale) else {
+                    return Some(Bounds::default())
+                };
+                let rect = local.bounds(ink);
+                // The renderer rounds glyph origins, not the layout box.
+                // Allow one bilinear tap plus rounding error. For extreme
+                // coordinates avoid making a precision assumption at all.
+                if [
+                    ink.x, ink.y, ink.w, ink.h, p.x, p.y, rect.x, rect.y, rect.w, rect.h,
+                ]
+                .iter()
+                .any(|n| !n.is_finite() || n.abs() > 1_000_000.)
+                {
+                    return None;
+                }
+                Bounds::from(rect).expand(2)
+            }
+            _ => return None,
+        };
+        Some(bounds.intersect(self.clip))
+    }
+}

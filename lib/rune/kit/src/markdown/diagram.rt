@@ -1,0 +1,406 @@
+#![dialect(Rust)]
+
+//! The chat and desktop use the same bounded Mermaid grammar and reflow.
+//! An unfinished frame must never be mistaken for a successful final parse.
+
+mod scene;
+
+pub use scene::DiagramScene;
+use super::{Mermaid, figure::{Figure, Input}};
+use crate::{Kit, Button, Icon};
+use rattle_mermaid::{Drawing, Document, Options, Limits, Stream, Ink};
+use rune_runtime::{Color, El, Size, Span, col, row, rich_text, text};
+use rattle_width::width as columns;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::Arc;
+
+const LIMITS: Limits = Limits {
+    max_input_bytes: 32768,
+    max_lines: 512,
+    max_nodes: 128,
+    max_edges: 256,
+    max_cells: 32768,
+    max_output_bytes: 256 * 1024,
+    ..Limits::HARD
+};
+
+// Borrowed documents are owned by the application. Retain only a source
+// key and layout, separate from strict parses under the Markdown budgets.
+enum Stored {
+    Parsed(Document),
+    Supplied(String),
+}
+
+struct Entry {
+    document: Stored,
+    columns: usize,
+    drawing: Arc<Drawing>,
+}
+
+struct Preview {
+    live: Stream,
+    columns: usize,
+    drawing: Option<Arc<Drawing>>,
+}
+
+impl Preview {
+    fn update(&mut self, source: &str, columns: usize) -> Option<()> {
+        let resized = self.columns != columns;
+        if resized {
+            self.live.reflow(columns).ok()?;
+            self.columns = columns;
+        }
+        let from = self.live.source().len();
+        let changed = self.live.push(&source[from..]).ok()?;
+        if changed || resized {
+            self.drawing = self.live.drawing().cloned().map(Arc::new);
+        }
+        Some(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    ready: VecDeque<Entry>,
+    preview: Option<Preview>,
+    scenes: DiagramCache,
+}
+
+/// Retain the four most recent layouts in one view. A change of palette,
+/// cell dimensions or immutable drawing invalidates the prepared scene.
+#[derive(Default)]
+pub struct DiagramCache {
+    entries: VecDeque<Prepared>,
+}
+
+struct Prepared {
+    drawing: Arc<Drawing>,
+    kit: Kit,
+    cell: Size,
+    scene: Option<Rc<DiagramScene>>,
+}
+
+impl DiagramCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn scene(
+        &mut self,
+        k: &Kit,
+        drawing: &Arc<Drawing>,
+        cell: Size,
+    ) -> Option<Rc<DiagramScene>> {
+        let index = self.entries.iter().position(|e| {
+            Arc::ptr_eq(&e.drawing, drawing) && e.kit == *k && e.cell == cell
+        });
+        let entry = if let Some(i) = index {
+            self.entries.remove(i)?
+        } else {
+            Prepared {
+                drawing: drawing.clone(),
+                kit: *k,
+                cell,
+                scene: DiagramScene::with_cell_size(k, drawing, cell).map(Rc::new),
+            }
+        };
+        let scene = entry.scene.clone();
+        self.entries.push_front(entry);
+        self.entries.truncate(4);
+        scene
+    }
+}
+
+impl Cache {
+    fn draw(&mut self, figure: &Mermaid<'_>, columns: usize) -> Option<Arc<Drawing>> {
+        let source = figure.source;
+        let limits = match figure.input {
+            Input::Parsed(_) => Limits {
+                max_cells: LIMITS.max_cells,
+                max_output_bytes: LIMITS.max_output_bytes,
+                ..Limits::HARD
+            },
+            _ => LIMITS,
+        };
+        if columns < 10 || source.len() > limits.max_input_bytes {
+            return None
+        }
+        let options = Options::new().outline(true).limits(limits).width(columns);
+        if matches!(figure.input, Input::Preview) {
+            // A failed push can consume the suffix before discovering a
+            // diagram limit. Reuse only previews whose entire update succeeded.
+            let mut state = self
+                .preview
+                .take()
+                .filter(|p| source.starts_with(p.live.source()))
+                .unwrap_or_else(|| Preview {
+                    live: Stream::new(options),
+                    columns,
+                    drawing: None,
+                });
+            state.update(source, columns)?;
+            let result = state.drawing.clone();
+            self.preview = Some(state);
+            return result
+        }
+
+        let index = self.ready.iter().position(|entry| match (&entry.document, &figure.input) {
+            (Stored::Parsed(document), Input::Source) => document.source() == source,
+            (Stored::Supplied(key), Input::Parsed(_)) => key == source,
+            _ => false,
+        });
+        let entry = if let Some(index) = index {
+            let mut entry = self.ready.remove(index)?;
+            if entry.columns != columns {
+                let document = match (&entry.document, &figure.input) {
+                    (Stored::Parsed(document), _) => document,
+                    (_, Input::Parsed(document)) => *document,
+                    _ => return None,
+                };
+                entry.drawing = Arc::new(document.draw(&options).ok()?);
+                entry.columns = columns;
+            }
+            entry
+        } else {
+            let (document, drawing) = if let Input::Parsed(document) = figure.input {
+                (
+                    Stored::Supplied(source.to_owned()),
+                    document.draw(&options).ok()?,
+                )
+            } else {
+                let document = options.parse(source).ok()?;
+                let drawing = document.draw(&options).ok()?;
+                (Stored::Parsed(document), drawing)
+            };
+            Entry {
+                document,
+                columns,
+                drawing: Arc::new(drawing),
+            }
+        };
+        let drawing = entry.drawing.clone();
+        self.ready.push_front(entry);
+        self.ready.truncate(8);
+        Some(drawing)
+    }
+}
+
+fn ink(k: &Kit, ink: Ink) -> Color {
+    match ink {
+        Ink::Title | Ink::Text => k.c.text_base,
+        Ink::Line | Ink::Muted => k.c.text_muted,
+        Ink::Node(_) | Ink::Border => k.c.info.fg,
+        Ink::Accent | Ink::Arrow | Ink::Label => k.c.text_accent,
+        Ink::Good => k.c.success.fg,
+        Ink::Warn => k.c.warning.fg,
+        Ink::Bad => k.c.danger.fg,
+        Ink::Rgb(r, g, b) => Color::srgb_u8(r, g, b),
+    }
+}
+
+fn unicode<S>(k: &Kit, drawing: &Drawing) -> El<S> {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for row in drawing.rows() {
+        for part in row.spans() {
+            let next = offset + part.text.len();
+            spans.push(Span::new(offset, next).color(ink(k, part.ink)));
+            offset = next;
+        }
+        offset += 1;
+    }
+    rich_text(drawing.text(), spans)
+        .font(k.ty.mono)
+        .wrap_text(false)
+}
+
+impl<'a> Figure<'a, Document> {
+    /// Lay out a parsed model. The application keeps ownership of the parse.
+    pub fn new(document: &'a Document) -> Self {
+        Self {
+            input: Input::Parsed(document),
+            ..Self::from_source(document.source())
+        }
+    }
+
+    /// Add a title and a button that copies the exact received source.
+    pub fn framed(mut self, framed: bool) -> Self {
+        self.framed = framed;
+        self
+    }
+
+    /// Show the readable source if the drawing is unavailable.
+    pub fn build<S: 'static>(&self, k: &Kit) -> El<S> {
+        self.try_build(k).unwrap_or_else(|| self.fallback(k))
+    }
+
+    /// Return None when parsing, layout or the available width rules out a diagram.
+    pub fn try_build<S: 'static>(&self, k: &Kit) -> Option<El<S>> {
+        let char_width = if self.graphics {
+            scene::DX
+        } else {
+            rune_text::measure("00000000", k.ty.mono, None).w.max(8.0) / 8.0
+        };
+        let inset = if self.framed { 28.0 } else { 0.0 };
+        let columns_available = ((self.width - inset).max(1.0) / char_width) as usize;
+        let local = RefCell::<Cache>::default();
+        let mut diagrams = self
+            .cache
+            .map_or(&local, |cache| &cache.diagrams)
+            .borrow_mut();
+        let drawing = diagrams.draw(self, columns_available)?;
+        let wide = drawing.rows().map(|line| columns(line.text())).max()?;
+        if wide == 0 || wide > columns_available {
+            return None
+        }
+        let body = if self.graphics
+            && let Some(scene) = diagrams.scenes.scene(k, &drawing, scene::CELL)
+        {
+            scene.element(drawing.text())
+        } else {
+            unicode(k, &drawing)
+        };
+        if self.framed {
+            Some(frame(k, self.source, matches!(self.input, Input::Preview), body))
+        } else {
+            Some(col().role("figure").min_w(0.0).center_x().child(body))
+        }
+    }
+}
+
+fn frame<S: 'static>(k: &Kit, source: &str, live: bool, body: El<S>) -> El<S> {
+    let raw = source.to_owned();
+    let heading = row()
+        .center_y()
+        .justify_between()
+        .pad_left(12.0)
+        .pad_right(6.0)
+        .child(
+            text(if live { "Diagram preview" } else { "Diagram" })
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .min_w(0.0)
+                .shrink()
+                .max_lines(1),
+        )
+        .child(
+            Button::new("Copy")
+                .leading(Icon::Copy.build(13.0, k.c.text_muted))
+                .key("copy")
+                .quiet()
+                .compact(true)
+                .on_press_tx(move |_, tx| tx.copy(&raw))
+                .build(k)
+                .label("Copy Mermaid source"),
+        );
+    col()
+        .role("figure")
+        .min_w(0.0)
+        .clip(true)
+        .radius(k.radius.lg)
+        .border(1.0, k.c.border_base)
+        .fill(k.c.page)
+        .child(heading)
+        .child(
+            col()
+                .center_x()
+                .scroll_x()
+                .pad_x(10.0)
+                .pad_bottom(10.0)
+                .child(body),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(cache: &mut Cache, source: &str, columns: usize, live: bool) -> Option<Arc<Drawing>> {
+        let figure = if live {
+            Mermaid::preview(source)
+        } else {
+            Mermaid::from_source(source)
+        };
+        cache.draw(&figure, columns)
+    }
+
+    #[test]
+    fn old_blocks_and_partial_labels_preserve_the_open_drawing_until_reflow() {
+        let mut cache = Cache::default();
+        let graph = "graph LR\nA[Listen] --> B[Filter] --> C[Record]\n";
+        let initial = draw(&mut cache, graph, 70, true).unwrap();
+        let other = "flowchart TD\nT --> U\n";
+        let settled = draw(&mut cache, other, 70, false).unwrap();
+        let next = format!("{graph}C --> D[Ne");
+        let same = draw(&mut cache, &next, 70, true).unwrap();
+        assert!(Arc::ptr_eq(&initial, &same));
+        assert!(Arc::ptr_eq(&settled, &draw(&mut cache, other, 70, false).unwrap()));
+        let narrow = draw(&mut cache, &next, 22, true).unwrap();
+        assert!(narrow.rows().count() > initial.rows().count());
+        assert!(!narrow.text().contains("Next"));
+        let complete = format!("{next}xt]");
+        let live = draw(&mut cache, &complete, 22, true).unwrap();
+        assert!(live.text().contains("Next"));
+        assert_eq!(live, draw(&mut cache, &complete, 22, false).unwrap());
+        assert!(draw(&mut cache, &next, 22, false).is_none());
+    }
+
+    #[test]
+    fn borrowed_models_share_layout_at_one_width_and_keep_the_callers_parse() {
+        let mut cache = Cache::default();
+        let model = rattle_mermaid::parse("graph LR; A[Listen] --> B[Filter] --> C[Log]").unwrap();
+        let graph = Mermaid::new(&model);
+        let first = cache.draw(&graph, 80).unwrap();
+        let same = cache.draw(&graph, 80).unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let narrow = cache.draw(&graph, 20).unwrap();
+        assert!(narrow.rows().count() > first.rows().count());
+        assert_eq!(cache.ready.len(), 1);
+        assert!(matches!(cache.ready[0].document, Stored::Supplied(_)));
+        assert_eq!(model.source(), graph.source);
+    }
+
+    #[test]
+    fn native_scene_cache_tracks_geometry_and_palette() {
+        let mut cache = Cache::default();
+        let diagram = draw(&mut cache, "graph LR; A --> B", 60, false).unwrap();
+        let dark = Kit::new(true);
+        let light = Kit::new(false);
+        let cell = Size::new(8.25, 22.0);
+        let at = cache.scenes.scene(&dark, &diagram, cell).unwrap();
+        assert_eq!(at.size().h, 66.0);
+        assert!(Rc::ptr_eq(&at, &cache.scenes.scene(&dark, &diagram, cell).unwrap()));
+        assert!(!Rc::ptr_eq(&at, &cache.scenes.scene(&light, &diagram, cell).unwrap()));
+        assert!(cache.scenes.scene(&dark, &diagram, Size::new(f32::NAN, 22.0)).is_none());
+        for w in 9..16 {
+            cache
+                .scenes
+                .scene(&dark, &diagram, Size::new(w as f32, 20.));
+        }
+        assert_eq!(cache.scenes.entries.len(), 4);
+        assert!(!Rc::ptr_eq(&at, &cache.scenes.scene(&dark, &diagram, cell).unwrap()));
+        cache.scenes.clear();
+        assert!(cache.scenes.entries.is_empty());
+    }
+
+    #[test]
+    fn failed_updates_cannot_replay_a_stale_preview() {
+        let mut cache = Cache::default();
+        let mut source = "flowchart LR\nA-->B\n".to_owned();
+        assert!(draw(&mut cache, &source, 60, true).is_some());
+        for id in 0..LIMITS.max_nodes {
+            source.push_str(&format!("A-->N{id}\n"));
+        }
+        for _ in 0..2 {
+            assert!(draw(&mut cache, &source, 60, true).is_none());
+        }
+        let short = "graph LR\nRed --> Blue\n";
+        for i in 0..20 {
+            let source = format!("{short}Blue --> C{i}\n");
+            assert!(draw(&mut cache, &source, 60, false).is_some());
+        }
+        assert_eq!(cache.ready.len(), 8);
+    }
+}

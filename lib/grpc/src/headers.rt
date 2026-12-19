@@ -1,0 +1,266 @@
+#![dialect(Rust)]
+
+use crate::{Code, Config, Encoding, Error, Metadata, Result, Status, timeout};
+use crate::metadata::unique_str;
+use rattle_http2::Headers;
+use std::time::Duration;
+
+/// An RPC's initial request. The authority and scheme describe the caller's
+/// transport. Setting them does not open a socket or negotiate TLS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// An empty authority omits the HTTP/2 field for transports without a host.
+    pub authority: String,
+    pub path: String,
+    pub scheme: String,
+    pub metadata: Metadata,
+    pub timeout: Option<Duration>,
+    pub content_type: String,
+    pub user_agent: Option<String>,
+    pub message_type: Option<String>,
+    pub encoding: Encoding,
+    /// Peer-advertised on receipt. On send, intersected with the local config.
+    pub accepted_encodings: Vec<Encoding>,
+}
+
+impl Request {
+    pub fn new(authority: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            authority: authority.into(),
+            path: path.into(),
+            scheme: "http".to_owned(),
+            metadata: Metadata::new(),
+            timeout: None,
+            content_type: "application/grpc".to_owned(),
+            user_agent: Some("grpc-rattle/0.1".to_owned()),
+            message_type: None,
+            encoding: Encoding::Identity,
+            accepted_encodings: vec![Encoding::Identity, Encoding::Gzip, Encoding::Deflate],
+        }
+    }
+
+    pub fn https(mut self) -> Self {
+        self.scheme = "https".to_owned();
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: Metadata) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    pub fn encoding(mut self, encoding: Encoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
+    pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = content_type.into();
+        self
+    }
+
+    pub fn is_protobuf(&self) -> bool {
+        format_name(&self.content_type) == Some("proto")
+    }
+
+    fn check(&self) -> Result<()> {
+        if !matches!(self.scheme.as_str(), "http" | "https") {
+            return Err(Error::InvalidRequest("Expected http or https scheme"));
+        }
+        if !valid_path(&self.path) {
+            return Err(Error::InvalidRequest("Expected /Service/Method path"));
+        }
+        if format_name(&self.content_type).is_none() {
+            return Err(Error::InvalidRequest("Expected a gRPC content type"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn headers(&self, config: Config) -> Result<Headers> {
+        self.check()?;
+        let mut headers = Headers::new();
+        headers.append(":method", "POST");
+        headers.append(":scheme", &self.scheme);
+        if !self.authority.is_empty() {
+            headers.append(":authority", &self.authority);
+        }
+        headers.append(":path", &self.path);
+        if let Some(timeout) = self.timeout {
+            headers.append("grpc-timeout", &timeout::encode(timeout)?);
+        }
+        headers.append("te", "trailers");
+        headers.append("content-type", &self.content_type);
+        if let Some(name) = &self.message_type {
+            headers.append("grpc-message-type", name);
+        }
+        coding(
+            &mut headers,
+            self.encoding,
+            &config.accepted(&self.accepted_encodings),
+        );
+        if let Some(name) = &self.user_agent {
+            headers.append("user-agent", name);
+        }
+        self.metadata.write(&mut headers);
+        Ok(headers)
+    }
+
+    pub(crate) fn read(headers: &Headers, config: Config) -> std::result::Result<Self, Reject> {
+        let content_type = unique_str(headers, "content-type")?.unwrap_or("");
+        if format_name(content_type).is_none() {
+            return Err(Reject::Http(415));
+        }
+        if headers.get(":method") != Some("POST") {
+            return Err(Reject::Http(405));
+        }
+        if !unique_str(headers, "te")?.is_some_and(|v| v.eq_ignore_ascii_case("trailers")) {
+            return Err(Reject::Http(400));
+        }
+        let request = Self {
+            scheme: headers.get(":scheme").unwrap_or("").to_owned(),
+            authority: headers
+                .get(":authority")
+                .or_else(|| headers.get("host"))
+                .unwrap_or("")
+                .to_owned(),
+            path: headers.get(":path").unwrap_or("").to_owned(),
+            timeout: unique_str(headers, "grpc-timeout")?
+                .map(timeout::decode)
+                .transpose()?,
+            content_type: content_type.to_owned(),
+            user_agent: headers.get("user-agent").map(str::to_owned),
+            message_type: unique_str(headers, "grpc-message-type")?.map(str::to_owned),
+            metadata: Metadata::read(headers, config.http2.max_header_list_size)?,
+            encoding: read_coding(headers, &config.encodings()).map_err(Reject::Grpc)?,
+            accepted_encodings: advertised(headers),
+        };
+        request.check()?;
+        if request.timeout.is_some_and(|t| t.is_zero()) {
+            return Err(Reject::Grpc(Status::timeout()));
+        }
+        Ok(request)
+    }
+}
+
+pub(crate) enum Reject {
+    Http(u16),
+    Grpc(Status),
+}
+
+impl From<Error> for Reject {
+    fn from(error: Error) -> Self {
+        let code = match error {
+            Error::Http2(crate::Http2Error::HeaderListTooLarge) => Code::ResourceExhausted,
+            _ => Code::InvalidArgument,
+        };
+        Self::Grpc(Status::new(code, error.to_string()))
+    }
+}
+
+fn valid_path(path: &str) -> bool {
+    let Some((service, method)) = path.strip_prefix('/').and_then(|name| name.split_once('/'))
+    else {
+        return false;
+    };
+    !service.is_empty()
+        && !method.is_empty()
+        && !method.contains('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#'))
+}
+
+pub(crate) fn format_name(content_type: &str) -> Option<&str> {
+    let media = content_type.split(';').next()?.trim_end();
+    if media == "application/grpc" {
+        return Some("proto");
+    }
+    let format = media.strip_prefix("application/grpc+")?;
+    if format.is_empty()
+        || !format.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'))
+    {
+        return None;
+    }
+    Some(format)
+}
+
+impl Config {
+    pub(crate) fn encodings(&self) -> Vec<Encoding> {
+        let mut encodings = vec![Encoding::Identity];
+        if self.accept_gzip {
+            encodings.push(Encoding::Gzip);
+        }
+        if self.accept_deflate {
+            encodings.push(Encoding::Deflate);
+        }
+        encodings
+    }
+
+    pub(crate) fn accepted(&self, requested: &[Encoding]) -> Vec<Encoding> {
+        self.encodings()
+            .into_iter()
+            .filter(|coding| { *coding == Encoding::Identity || requested.contains(coding) })
+            .collect()
+    }
+}
+
+fn coding(headers: &mut Headers, encoding: Encoding, accepted: &[Encoding]) {
+    if encoding != Encoding::Identity {
+        headers.append("grpc-encoding", encoding.as_str());
+    }
+    let values = accepted.iter().map(|e| e.as_str()).collect::<Vec<_>>();
+    headers.append("grpc-accept-encoding", &values.join(","));
+}
+
+fn advertised(headers: &Headers) -> Vec<Encoding> {
+    let mut values = vec![Encoding::Identity];
+    for (key, raw) in headers.iter() {
+        if key == "grpc-accept-encoding" {
+            let Ok(names) = std::str::from_utf8(raw) else {
+                continue
+            };
+            for name in names.split(',') {
+                if let Some(encoding) = Encoding::parse(name.trim()) {
+                    if !values.contains(&encoding) {
+                        values.push(encoding);
+                    }
+                }
+            }
+        }
+    }
+    values
+}
+
+pub(crate) fn read_coding(
+    headers: &Headers,
+    accepted: &[Encoding],
+) -> std::result::Result<Encoding, Status> {
+    let name = unique_str(headers, "grpc-encoding")
+        .map_err(|_| Status::internal("Invalid grpc-encoding"))?
+        .unwrap_or("identity");
+    Encoding::parse(name)
+        .filter(|e| accepted.contains(e))
+        .ok_or_else(|| {
+            let names = accepted
+                .iter()
+                .map(|e| e.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Status::new(
+                Code::Unimplemented,
+                format!("Unsupported grpc-encoding (expected {names})"),
+            )
+        })
+}
+
+pub(crate) fn response(config: Config, content_type: &str, encoding: Encoding) -> Headers {
+    let mut headers = Headers::response(200);
+    headers.append("content-type", content_type);
+    coding(&mut headers, encoding, &config.encodings());
+    headers
+}

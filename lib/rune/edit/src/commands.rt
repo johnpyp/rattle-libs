@@ -1,0 +1,310 @@
+#![dialect(Rust)]
+
+//! Native text selectors and application-level edit commands. The caller
+//! owns the kill buffer. A password can consume a paste but never exports.
+
+use super::{Caret, Edit, EditResult, KeyEvent, Mods, TextEdit, next_char, prev_char};
+use rattle_grapheme::UnicodeSegmentation;
+use rune_core::TextStyle;
+use rune_text::Layout;
+
+macro_rules! commands {
+    (moves [$($movement:ident),*] actions [$($action:ident),*]) => {
+        #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+        pub enum EditCmd {
+            $($movement{extend:bool},)*
+            $($action,)*
+        }
+
+        impl EditCmd {
+            pub fn from_macos_selector(selector:&str)->Option<Self> {
+                let name=selector.strip_suffix(':')?;
+                let extend=name.ends_with("AndModifySelection");
+                let stem=name.strip_suffix("AndModifySelection").unwrap_or(name);
+                let mut chars=stem.chars();
+                let first=chars.next()?;
+                if !first.is_ascii_lowercase() {return None;}
+                let key=format!("{}{}",first.to_ascii_uppercase(),chars.as_str());
+                match key.as_str() {
+                    "MoveParagraphForward"|"MoveParagraphBackward" if !extend=>None,
+                    $(stringify!($movement)=>Some(Self::$movement{extend}),)*
+                    "DeleteBackwardByDecomposingPreviousCharacter" if !extend=>Some(Self::DeleteBackward),
+                    "InsertParagraphSeparator" if !extend=>Some(Self::InsertNewline),
+                    "InsertTabIgnoringFieldEditor" if !extend=>Some(Self::InsertTab),
+                    $(stringify!($action) if !extend=>Some(Self::$action),)*
+                    _=>None
+                }
+            }
+
+            pub fn is_read_only_safe(self)->bool {
+                matches!(self,$(Self::$movement{..}|)*Self::SelectWord|Self::SelectAll|Self::SelectLine|Self::SelectParagraph)
+            }
+        }
+    };
+}
+
+commands! {
+    moves [
+        MoveForward,MoveBackward,MoveLeft,MoveRight,MoveUp,MoveDown,
+        MoveWordForward,MoveWordBackward,MoveWordLeft,MoveWordRight,
+        MoveToBeginningOfLine,MoveToEndOfLine,MoveToLeftEndOfLine,MoveToRightEndOfLine,
+        MoveToBeginningOfParagraph,MoveToEndOfParagraph,MoveToBeginningOfDocument,MoveToEndOfDocument,
+        MoveParagraphForward,MoveParagraphBackward,PageUp,PageDown
+    ]
+    actions [
+        DeleteBackward,DeleteForward,DeleteWordBackward,DeleteWordForward,
+        DeleteToBeginningOfLine,DeleteToEndOfLine,DeleteToBeginningOfParagraph,DeleteToEndOfParagraph,
+        Transpose,Yank,SelectAll,SelectLine,SelectParagraph,SelectWord,
+        InsertNewline,InsertNewlineIgnoringFieldEditor,InsertLineBreak,InsertTab,InsertBacktab
+    ]
+}
+
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct KeyCommands {
+    pub cmds:Vec<EditCmd>,
+    pub from_selector:bool,
+}
+
+impl KeyCommands {
+    pub fn from_macos_selectors<S: AsRef<str>>(selectors: &[S]) -> Self {
+        let mut list = Self::default();
+        for selector in selectors {
+            let name = selector.as_ref();
+            if name.is_empty() || name == "noop:" {
+                continue;
+            }
+            list.from_selector = true;
+            if let Some(cmd) = EditCmd::from_macos_selector(name) {
+                list.cmds.push(cmd);
+            }
+        }
+        list
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.from_selector && self.cmds.is_empty()
+    }
+}
+
+impl TextEdit {
+    pub fn apply_commands(
+        &mut self,
+        commands: &[EditCmd],
+        mut layout: Option<&Layout>,
+        read_only: bool,
+        mut kill_buffer: Option<&mut String>,
+        page_lines: usize,
+    ) -> EditResult {
+        let mut outcome = EditResult::default();
+        for &command in commands {
+            let before = self.content_revision();
+            let result = self.apply_command(
+                command,
+                layout,
+                read_only,
+                kill_buffer.as_deref_mut(),
+                page_lines,
+            );
+            outcome.handled |= result.handled;
+            outcome.submitted |= result.submitted;
+            if result.copy.is_some() {
+                outcome.copy = result.copy;
+            }
+            if before != self.content_revision() {
+                layout = None;
+            }
+        }
+        outcome
+    }
+
+    pub fn apply_command(
+        &mut self,
+        cmd: EditCmd,
+        layout: Option<&Layout>,
+        read_only: bool,
+        kill_buffer: Option<&mut String>,
+        page_lines: usize,
+    ) -> EditResult {
+        use EditCmd::*;
+        if (read_only || self.read_only) && !cmd.is_read_only_safe() || self.is_composing() {
+            return EditResult::default();
+        }
+        let fallback;
+        let layout = match layout {
+            Some(l) => l,
+            None => {
+                fallback = Layout::new(&self.display_text(), TextStyle::new(15.0, 400.0), None);
+                &fallback
+            }
+        };
+        let line = self.line_range(self.line_of_byte(self.caret()));
+        let line_end = line.end;
+        let goto = |edit: &mut Self, to: usize, extend: bool| {
+            edit.set_selection(if extend { edit.anchor() } else { to }, to);
+        };
+        let key = |edit: &mut Self, name: &str, mods: Mods, extend: bool| {
+            edit.key(
+                &KeyEvent::new(
+                    name,
+                    Mods {
+                        shift: extend,
+                        ..mods
+                    },
+                ),
+                layout,
+            )
+        };
+        match cmd {
+            MoveForward { extend } | MoveBackward { extend } => {
+                let to = if matches!(cmd,MoveForward{..}) {
+                    next_char(&self.text, self.caret())
+                } else {
+                    prev_char(&self.text, self.caret())
+                };
+                let to = self.atomic_edge(to, to > self.caret());
+                goto(self, to, extend);
+            }
+            MoveLeft { extend } => return key(self, "ArrowLeft", Mods::NONE, extend),
+            MoveRight { extend } => return key(self, "ArrowRight", Mods::NONE, extend),
+            MoveUp { extend } => return key(self, "ArrowUp", Mods::NONE, extend),
+            MoveDown { extend } => return key(self, "ArrowDown", Mods::NONE, extend),
+            MoveWordForward { extend } | MoveWordRight { extend } => return key(
+                self,
+                "ArrowRight",
+                Mods::ALT,
+                extend,
+            ),
+            MoveWordBackward { extend } | MoveWordLeft { extend } => return key(
+                self,
+                "ArrowLeft",
+                Mods::ALT,
+                extend,
+            ),
+            MoveToBeginningOfLine { extend } | MoveToLeftEndOfLine { extend } => return key(
+                self,
+                "Home",
+                Mods::NONE,
+                extend,
+            ),
+            MoveToEndOfLine { extend } | MoveToRightEndOfLine { extend } => return key(
+                self,
+                "End",
+                Mods::NONE,
+                extend,
+            ),
+            MoveToBeginningOfDocument { extend } => goto(self, 0, extend),
+            MoveToEndOfDocument { extend } => {
+                let end = self.text.len();
+                goto(self, end, extend);
+            }
+            MoveToBeginningOfParagraph { extend } => goto(self, line.start, extend),
+            MoveToEndOfParagraph { extend } => goto(self, line.end, extend),
+            MoveParagraphForward { extend } => return key(self, "ArrowDown", Mods::ALT, extend),
+            MoveParagraphBackward { extend } => return key(self, "ArrowUp", Mods::ALT, extend),
+            PageUp { extend } | PageDown { extend } => {
+                let name = if matches!(cmd,PageUp{..}) {
+                    "ArrowUp"
+                } else {
+                    "ArrowDown"
+                };
+                for _ in 0..page_lines.max(1).min(layout.lines().len() + 1) {
+                    key(self, name, Mods::NONE, extend);
+                }
+            }
+            DeleteBackward => return key(self, "Backspace", Mods::NONE, false),
+            DeleteForward => return key(self, "Delete", Mods::NONE, false),
+            DeleteWordForward => return key(self, "Delete", Mods::ALT, false),
+            DeleteWordBackward => return key(self, "Backspace", Mods::ALT, false),
+            DeleteToBeginningOfLine
+            | DeleteToEndOfLine
+            | DeleteToBeginningOfParagraph
+            | DeleteToEndOfParagraph => {
+                let at = self.caret();
+                let edge = match cmd {
+                    DeleteToBeginningOfParagraph => line.start,
+                    DeleteToEndOfParagraph => line.end,
+                    DeleteToBeginningOfLine => self.model_index(layout.line_edge(
+                        self.display_caret(),
+                        false,
+                    )),
+                    _ => self.model_index(layout.line_edge(self.display_caret(), true))
+                };
+                let mut range = self.user_selection();
+                if range.is_empty() {
+                    let target = if at == line_end
+                        && at == edge
+                        && matches!(cmd,DeleteToEndOfLine|DeleteToEndOfParagraph)
+                    {
+                        next_char(&self.text, at)
+                    } else {
+                        edge
+                    };
+                    range = self.snap(Caret::selection(at, target)).ordered();
+                }
+                if !self.password
+                    && !range.is_empty()
+                    && let Some(buffer) = kill_buffer
+                {
+                    buffer.clear();
+                    buffer.push_str(&self.text[range.clone()]);
+                }
+                self.clear_extra_carets();
+                self.replace(range, "", Edit::Other, true);
+            }
+            Transpose => self.transpose(),
+            Yank => if let Some(text) = kill_buffer
+                && !text.is_empty()
+            {
+                self.paste(text);
+            },
+            SelectAll => self.select_all(),
+            SelectLine => {
+                let range = layout.visual_line(self.display_caret());
+                self.set_selection(self.model_index(range.start), self.model_index(range.end));
+            }
+            SelectParagraph => self.set_selection(line.start, line.end),
+            SelectWord => {
+                if self.is_masked() {
+                    self.select_all();
+                } else if let Some((start, word)) = self
+                    .text
+                    .as_str()
+                    .split_word_bound_indices()
+                    .find(|(at, w)| *at <= self.caret() && self.caret() < *at + w.len())
+                {
+                    self.set_selection(start, start + word.len());
+                }
+            }
+            InsertNewline => return key(self, "Enter", Mods::NONE, false),
+            InsertNewlineIgnoringFieldEditor | InsertLineBreak => {
+                if !self.multiline {
+                    return EditResult::default();
+                }
+                self.newline(cmd == InsertLineBreak);
+            }
+            InsertTab => if self.selection_in_list() {
+                self.indent_list();
+            } else {
+                self.insert_user("\t");
+            },
+            InsertBacktab => {
+                self.outdent_list();
+            }
+        }
+        EditResult::handled()
+    }
+
+    fn transpose(&mut self) {
+        if self.password || self.has_any_selection() || self.has_extra_carets() {
+            return;
+        }
+        let end = next_char(&self.text, self.caret());
+        let mid = prev_char(&self.text, end);
+        let start = prev_char(&self.text, mid);
+        if start == mid || self.pills().any(|(r, _)| r.start < end && r.end > start) {
+            return;
+        }
+        let swapped = format!("{}{}",&self.text[mid..end],&self.text[start..mid]);
+        self.splice(start..end, &swapped, Edit::Other);
+    }
+}

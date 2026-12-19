@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+//! SCM_RIGHTS on Linux LP64. Control records have a 16-byte header and
+//! their payloads are padded up to the next 8-byte boundary.
+
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::ptr;
+use super::{abi, last_error};
+
+const MAX_FDS: usize = 64;
+const HEADER: usize = 16;
+const SPACE: usize = HEADER + MAX_FDS * 4;
+
+// A word buffer gives the control header its native alignment. Access its
+// fields via native-endian bytes so unaligned or partial records are safe.
+struct Control([u64; SPACE / 8]);
+
+impl Control {
+    fn bytes(&mut self) -> &mut [u8] {
+        // Every bit pattern of u64 is valid, the array spans SPACE bytes,
+        // and this view exclusively borrows the storage.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<u8>(), SPACE) }
+    }
+
+    fn pack(&mut self, fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+        if fds.is_empty() {
+            return Ok(0)
+        }
+        if fds.len() > MAX_FDS {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Too many D-Bus descriptors"));
+        }
+        let data = self.bytes();
+        let length = HEADER + fds.len() * 4;
+        data[..8].copy_from_slice(&length.to_ne_bytes());
+        data[8..12].copy_from_slice(&abi::SOCKET.to_ne_bytes());
+        data[12..16].copy_from_slice(&abi::RIGHTS.to_ne_bytes());
+        for (slot, fd) in data[HEADER..].chunks_exact_mut(4).zip(fds) {
+            slot.copy_from_slice(&fd.as_raw_fd().to_ne_bytes());
+        }
+        Ok((length + 7) & !7)
+    }
+
+    fn unpack(&mut self, length: usize, out: &mut Vec<OwnedFd>) -> io::Result<()> {
+        let mut data = &self.bytes()[..length.min(SPACE)];
+        while data.len() >= HEADER {
+            let len = usize::from_ne_bytes(data[..8].try_into().unwrap());
+            if len < HEADER || len > data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid ancillary record size",
+                ));
+            }
+            let level = i32::from_ne_bytes(data[8..12].try_into().unwrap());
+            let kind = i32::from_ne_bytes(data[12..16].try_into().unwrap());
+            if level == abi::SOCKET && kind == abi::RIGHTS {
+                for slot in data[HEADER..len].chunks_exact(4) {
+                    let fd = i32::from_ne_bytes(slot.try_into().unwrap());
+                    // Only recvmsg supplies these records. SCM_RIGHTS installs
+                    // each descriptor in this process, transferring ownership.
+                    if fd >= 0 {
+                        out.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                    }
+                }
+            }
+            let next = (len + 7) & !7;
+            if next >= data.len() {
+                break
+            }
+            data = &data[next..];
+        }
+        Ok(())
+    }
+
+    fn header(&mut self, iov: &mut abi::IoVec, length: usize) -> abi::Message {
+        abi::Message {
+            name: ptr::null_mut(),
+            name_len: 0,
+            iov,
+            count: 1,
+            control: self.bytes().as_mut_ptr(),
+            control_len: length,
+            flags: 0,
+        }
+    }
+}
+
+pub(crate) fn send_with_fds(
+    socket: BorrowedFd<'_>,
+    bytes: &[u8],
+    fds: &[BorrowedFd<'_>],
+) -> io::Result<usize> {
+    let mut control = Control([0; SPACE / 8]);
+    let length = control.pack(fds)?;
+    let mut iov = abi::IoVec {
+        ptr: bytes.as_ptr().cast_mut(),
+        len: bytes.len(),
+    };
+    let message = control.header(&mut iov, length);
+    loop {
+        // sendmsg reads the supplied slices and ancillary data synchronously.
+        let n = unsafe { abi::sendmsg(socket.as_raw_fd(), &message, abi::MSG_NOSIGNAL) };
+        if n >= 0 {
+            return Ok(n as usize)
+        }
+        let err = last_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err)
+        }
+    }
+}
+
+pub(crate) fn recv_with_fds(
+    socket: BorrowedFd<'_>,
+    bytes: &mut [u8],
+    out: &mut Vec<OwnedFd>,
+) -> io::Result<usize> {
+    let mut control = Control([0; SPACE / 8]);
+    let mut iov = abi::IoVec {
+        ptr: bytes.as_mut_ptr(),
+        len: bytes.len(),
+    };
+    let mut message = control.header(&mut iov, SPACE);
+    let count = loop {
+        // The mutable slice and aligned control buffer remain live throughout.
+        // Ask the kernel to set CLOEXEC atomically on received descriptors.
+        let n = unsafe { abi::recvmsg(socket.as_raw_fd(), &mut message, abi::MSG_CMSG_CLOEXEC) };
+        if n >= 0 {
+            break n as usize
+        }
+        let err = last_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err)
+        }
+    };
+    let start = out.len();
+    // Adopt descriptors even on a truncated frame, then close all descriptors
+    // from that frame if it cannot be used.
+    let result = control.unpack(message.control_len, out);
+    if result.is_err() || message.flags & abi::MSG_CTRUNC != 0 {
+        out.truncate(start);
+        result?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated D-Bus descriptor list",
+        ));
+    }
+    Ok(count)
+}

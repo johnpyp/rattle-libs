@@ -1,0 +1,238 @@
+#![dialect(Rust)]
+
+//! A call transfers control back to the scheduler. Even a chain of bound
+//! functions or native callbacks never recurses on the host stack.
+
+use super::{Vm, engine::Turn, stack::invalid};
+use crate::error::{Fault, Result};
+use crate::object::{Callable, Closure, Descriptor, Kind};
+use crate::promise::Outcome;
+use crate::task::{Action, Finish, Frame, Invoke, Script, Task};
+use crate::value::Value;
+
+fn site(task: &Task) -> Option<(usize, usize, usize)> {
+    let Frame::Script(frame) = task.frames.last()? else {
+        return None;
+    };
+    Some((frame.program, frame.function, frame.pc.checked_sub(1)?))
+}
+
+impl Vm<'_> {
+    pub(crate) fn closure(&mut self, frame: &Script, index: usize) -> Result<Value> {
+        let code = self.programs[frame.program].program.clone();
+        let function = code.functions.get(index).ok_or_else(invalid)?;
+        self.capture(frame.scope);
+        let arrow = function.arrow;
+        let closure = Closure {
+            program: frame.program,
+            function: index,
+            scope: frame.scope,
+            receiver: arrow.then(|| frame.receiver.clone()),
+            home: if arrow {
+                frame.home.clone()
+            } else {
+                Value::Undefined
+            },
+            new_target: if arrow {
+                frame.new_target.clone()
+            } else {
+                Value::Undefined
+            },
+        };
+        let prototype = match (function.generator, function.is_async) {
+            (true, true) => "AsyncGeneratorFunction",
+            (true, false) => "GeneratorFunction",
+            (false, true) => "AsyncFunction",
+            (false, false) => "Function",
+        };
+        let value = self.function_object(
+            prototype,
+            &function.name,
+            function.arity,
+            Callable::Script(closure),
+        )?;
+        if function.generator {
+            let class = if function.is_async {
+                "AsyncGenerator"
+            } else {
+                "Generator"
+            };
+            let prototype = self.create(self.class_prototype(class)?)?;
+            self.define(
+                &value,
+                "prototype",
+                Descriptor {
+                    value: prototype,
+                    writable: true,
+                    ..Descriptor::default()
+                },
+            )?;
+        }
+        Ok(value)
+    }
+
+    pub(super) fn call(&mut self, id: usize, task: &mut Task, mut call: Invoke) -> Result<Turn> {
+        let function = match self.record(&call.callee).map(|o| &o.kind) {
+            Ok(Kind::Function(function)) => function.clone(),
+            Ok(Kind::Namespace(name)) => {
+                if call.construct {
+                    return Err(Fault::type_error("Host functions are not constructors."));
+                }
+                return self.namespace_call(id, task, name.clone(), call.args);
+            }
+            Ok(Kind::Class(_)) => {
+                task.action = Action::Return(self.class_call(call)?);
+                return Ok(Turn::Continue);
+            }
+            _ => {
+                let label = self.call_label(task);
+                let kind = if call.construct {
+                    "constructor"
+                } else {
+                    "function"
+                };
+                return Err(Fault::type_error(format!("{label} is not a {kind}.")));
+            }
+        };
+        task.action = match function {
+            Callable::Script(body) => return self.script_call(task, body, call),
+            Callable::Native(name) if name == "eval" => {
+                if call.construct {
+                    return Err(Fault::type_error("eval is not a constructor."));
+                }
+                return self.evaluate(task, call.args, false);
+            }
+            Callable::Native(name) if name == "Array.fromAsync" => return self.array_from_async(
+                task, call,
+            ),
+            Callable::Native(name) if name.starts_with("crypto.") => {
+                return self.request_random(id, task, name, call);
+            }
+            Callable::Native(name)
+                if name.starts_with("Generator.") || name.starts_with("AsyncGenerator.") => {
+                return self.generator_method(task, &name, call);
+            }
+            Callable::Native(name) => {
+                self.native_site = site(task);
+                let result = self.native_call(&name, call);
+                self.native_site = None;
+                Action::Return(result?)
+            }
+            Callable::Host(name) => {
+                if call.construct {
+                    return Err(Fault::type_error("Host functions are not constructors."));
+                }
+                return self.host_call(id, task, name, call.args);
+            }
+            Callable::Bound(mut bound) => {
+                self.check_array_length(bound.args.len().saturating_add(call.args.len()))?;
+                self.charge(bound.args.len())?;
+                if !call.construct {
+                    call.receiver = bound.receiver;
+                }
+                if call.new_target == call.callee {
+                    call.new_target = bound.callee.clone();
+                }
+                call.callee = bound.callee;
+                bound.args.append(&mut call.args);
+                call.args = bound.args;
+                Action::Call(call)
+            }
+            Callable::Resolver(resolver) => {
+                if call.construct {
+                    return Err(Fault::type_error("Promise callbacks are not constructors."));
+                }
+                let value = call.args.into_iter().next().unwrap_or_default();
+                let result = if resolver.reject {
+                    Outcome::Rejected(value)
+                } else {
+                    Outcome::Fulfilled(value)
+                };
+                self.settle(resolver.promise, result)?;
+                Action::Return(Value::Undefined)
+            }
+        };
+        Ok(Turn::Continue)
+    }
+
+    /// The original expression that invoked the current native function.
+    /// Internal calls made by deferred callbacks have no source expression.
+    pub fn call_site(&self) -> Option<&str> {
+        self.site_label(self.native_site)
+    }
+
+    fn call_label(&self, task: &Task) -> &str {
+        self.site_label(site(task)).unwrap_or("The called value")
+    }
+
+    fn site_label(&self, site: Option<(usize, usize, usize)>) -> Option<&str> {
+        let (program, function, offset) = site?;
+        let code = &self.programs[program].program.functions[function];
+        code.calls.get(&offset).map(String::as_str)
+    }
+
+    fn script_call(&mut self, task: &mut Task, body: Closure, mut call: Invoke) -> Result<Turn> {
+        let code = &self.programs[body.program];
+        let function = &code.program.functions[body.function];
+        let generated = body.function == 1 && matches!(code.goal, crate::compiler::Goal::Function(_));
+        if call.construct && (!generated || function.is_async || function.generator) {
+            let name = self.call_label(task);
+            return Err(Fault::type_error(format!(
+                "{name} is not a constructor: only classes can be constructed with new. Use a class, or call it as a function that returns an object."
+            )));
+        }
+        if task.calls.saturating_add(task.parent_calls) >= 10_000 {
+            return Err(Fault::range("Maximum call stack size exceeded"));
+        }
+        let arrow = function.arrow;
+        let asynchronous = function.is_async && !function.generator;
+        let receiver = if call.construct {
+            let prototype = match self.get(&call.callee, "prototype")? {
+                value @ Value::Object(_) => value,
+                _ => self.class_prototype("Object")?,
+            };
+            let receiver = self.create(prototype)?;
+            call.new_target = call.callee.clone();
+            self.add_frame(task, Frame::Class(super::classes::Continuation::Constructor(
+                receiver.clone(),
+            )))?;
+            receiver
+        } else if !arrow && !function.strict && call.receiver.is_nullish()
+            && code.goal != crate::compiler::Goal::Cell
+        {
+            self.global("globalThis")?
+        } else {
+            body.receiver.unwrap_or(call.receiver)
+        };
+        let scope = self.enter_variables(body.scope)?;
+        let script = Script {
+            program: body.program,
+            function: body.function,
+            pc: 0,
+            scope,
+            root: scope,
+            receiver,
+            callee: call.callee,
+            home: body.home,
+            new_target: if arrow {
+                body.new_target
+            } else {
+                call.new_target
+            },
+            args: call.args,
+            stack: Vec::new(),
+            handlers: Vec::new(),
+        };
+        if asynchronous {
+            let promise = self.new_promise()?;
+            let mut child = Task::new(Action::Execute, Finish::Resolve(promise));
+            self.add_frame(&mut child, Frame::Script(script))?;
+            task.action = Action::Return(Value::Object(promise));
+            return Ok(Turn::Start(child));
+        } else {
+            self.add_frame(task, Frame::Script(script))?;
+            task.action = Action::Execute;
+        }
+        Ok(Turn::Continue)
+    }
+}

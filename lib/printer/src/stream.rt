@@ -1,0 +1,185 @@
+#![dialect(Rust)]
+
+//! Adapters for rattle_search::Sink. The latest search determines match
+//! status and binary offset. Statistics accumulate on each successful finish.
+
+use super::{
+    Binary, Counts, Error, File, Instant, Mode, Path, Printer, Record, Search, Stats, Write,
+};
+use super::builder::{StandardBuilder, SummaryBuilder, JSONBuilder};
+use rattle_search::{Matcher, Sink};
+
+pub(super) struct Destination<W: Write> {
+    printer: Printer,
+    writer: W,
+    written: bool,
+}
+
+impl<W: Write> Destination<W> {
+    pub(super) fn new(printer: Printer, writer: W) -> Self {
+        Self {
+            printer,
+            writer,
+            written: false,
+        }
+    }
+
+    fn session(&mut self, matcher: &dyn Matcher, path: Option<&Path>) -> Session<'_, W> {
+        let file = self
+            .printer
+            .file(&mut self.writer, path, matcher, &Search::default());
+        Session {
+            file,
+            written: &mut self.written,
+            stats: Stats::default(),
+            matches: 0,
+            found: false,
+            binary: None,
+            gap: false,
+        }
+    }
+}
+
+struct Session<'a, W: Write> {
+    file: File<'a, W>,
+    written: &'a mut bool,
+    stats: Stats,
+    matches: u64,
+    found: bool,
+    binary: Option<u64>,
+    gap: bool,
+}
+
+impl<W: Write> Session<'_, W> {
+    fn begin(&mut self, options: &Search) -> Result<bool, Error> {
+        let file = &mut self.file;
+        let mode = file.printer.options.output();
+        if matches!(mode,Mode::FilesWithMatches|Mode::FilesWithoutMatch)
+            && file.location.is_none()
+        {
+            return Err(Error::MissingPath)
+        }
+        self.binary = None;
+        self.matches = 0;
+        self.found = false;
+        self.gap = false;
+        file.search = *options;
+        file.prior_output = *self.written;
+        file.start = Instant::now();
+        file.bytes_printed = 0;
+        file.staging.reset();
+        if mode == Mode::Json && file.printer.layout.always_begin_end {
+            file.json_begin();
+            file.send()?;
+            *self.written = true;
+        }
+        Ok(true)
+    }
+
+    fn event(&mut self, mut record: Record<'_>) -> Result<bool, Error> {
+        if !self.file.search.line_number {
+            record.line_number = 0;
+        }
+        record.gap |= std::mem::take(&mut self.gap);
+        record.binary_offset = record.binary_offset.or(self.binary);
+        let keep = self.file.try_visit(record)?;
+        *self.written |= self.file.bytes_printed > 0;
+        Ok(keep)
+    }
+
+    fn finish(&mut self, counts: &Counts) -> Result<(), Error> {
+        let mut counts = *counts;
+        counts.binary_offset = counts.binary_offset.or(self.binary);
+        let stats = self.file.finish_inner(&counts)?;
+        self.stats += stats;
+        self.matches = counts.matched_records;
+        self.binary = counts.binary_offset;
+        let opts = &self.file.printer.options;
+        let hidden = !matches!(opts.output(),Mode::Standard|Mode::Json)
+            && matches!(self.file.search.binary,Binary::Quit(_))
+            && self.binary.is_some();
+        let positive = self.matches > 0 && !hidden;
+        self.found = if opts.mode == Mode::FilesWithoutMatch {
+            !positive
+        } else {
+            positive
+        };
+        *self.written |= self.file.bytes_printed > 0;
+        Ok(())
+    }
+}
+
+// The three public printers have identical writer ownership and search
+// callbacks. Their type-specific configuration and stats access differ.
+macro_rules! stream {
+    ($printer:ident,$builder:ident,$sink:ident) => {
+        pub struct $printer<W:Write>(pub(super) Destination<W>);
+        pub struct $sink<'a,W:Write>(Session<'a,W>);
+
+        impl<W:Write> $printer<W>{
+            pub fn new(writer:W)->Self{$builder::new().build(writer)}
+
+            pub fn sink(&mut self,matcher:&dyn Matcher)->$sink<'_,W>{
+                $sink(self.0.session(matcher,None))
+            }
+
+            pub fn sink_with_path(&mut self,matcher:&dyn Matcher,path:impl AsRef<Path>)->$sink<'_,W>{
+                $sink(self.0.session(matcher,Some(path.as_ref())))
+            }
+
+            pub fn has_written(&self)->bool{self.0.written}
+            pub fn get_mut(&mut self)->&mut W{&mut self.0.writer}
+            pub fn into_inner(self)->W{self.0.writer}
+        }
+
+        impl<W:Write> $sink<'_,W>{
+            pub fn has_match(&self)->bool{self.0.found}
+            pub fn match_count(&self)->u64{self.0.matches}
+            pub fn binary_byte_offset(&self)->Option<u64>{self.0.binary}
+        }
+
+        impl<W:Write> Sink for $sink<'_,W>{
+            type Error=Error;
+            fn begin(&mut self,options:&Search)->Result<bool,Error>{self.0.begin(options)}
+            fn matched(&mut self,record:Record<'_>)->Result<bool,Error>{self.0.event(record)}
+            fn context(&mut self,record:Record<'_>)->Result<bool,Error>{self.0.event(record)}
+            fn context_break(&mut self)->Result<bool,Error>{self.0.gap=true;Ok(true)}
+            fn binary_data(&mut self,offset:u64)->Result<bool,Error>{self.0.binary=Some(offset);Ok(true)}
+            fn finish(&mut self,counts:&Counts)->Result<(),Error>{self.0.finish(counts)}
+        }
+    }
+}
+stream!(Standard,StandardBuilder,StandardSink);
+stream!(Summary,SummaryBuilder,SummarySink);
+stream!(JSON,JSONBuilder,JSONSink);
+
+impl<W: Write> Standard<W> {
+    pub fn new_no_color(writer: W) -> Self {
+        StandardBuilder::new().build_no_color(writer)
+    }
+}
+
+impl<W: Write> Summary<W> {
+    pub fn new_no_color(writer: W) -> Self {
+        SummaryBuilder::new().build_no_color(writer)
+    }
+}
+
+impl<W: Write> StandardSink<'_, W> {
+    pub fn stats(&self) -> Option<&Stats> {
+        self.0.file.printer.options.stats.then_some(&self.0.stats)
+    }
+}
+
+impl<W: Write> SummarySink<'_, W> {
+    pub fn stats(&self) -> Option<&Stats> {
+        let opts = &self.0.file.printer.options;
+        (opts.stats || opts.mode == Mode::CountMatches).then_some(&self.0.stats)
+    }
+}
+
+impl<W: Write> JSONSink<'_, W> {
+    pub fn stats(&self) -> &Stats {
+        &self.0.stats
+    }
+}

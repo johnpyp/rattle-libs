@@ -1,0 +1,243 @@
+#![dialect(Rust)]
+
+//! Draw shaped glyph IDs at the requested scale, retaining fractional
+//! horizontal bearings. Cairo's native premultiplied ARGB surface is
+//! converted to the portable bitmap contract before releasing the surface.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::ptr;
+use super::{Span, points, engine, ffi::*};
+use super::super::{Bitmap, Glyph, GlyphPlacement, GlyphSource};
+use crate::document::Fragment;
+use crate::masks::{Cache, Key, Mask};
+use super::fonts::Fonts;
+
+fn copy(surface: Handle, width: u32, height: u32) -> Option<Bitmap> {
+    unsafe {
+        cairo_surface_flush(surface);
+        let data = cairo_image_surface_get_data(surface);
+        let stride = cairo_image_surface_get_stride(surface);
+        if data.is_null() || stride < (width * 4) as i32 {
+            return None
+        }
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        let mut color = false;
+        let mut visible = false;
+        for y in 0..height as usize {
+            let row = data.add(y * stride as usize);
+            for x in 0..width as usize {
+                let argb = ptr::read_unaligned(row.add(x * 4).cast::<u32>());
+                let [a, r, g, b] = argb.to_be_bytes();
+                color |= a != r || a != g || a != b;
+                visible |= a != 0;
+                let straight = |v: u8| if a == 0 {
+                    0
+                } else {
+                    ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
+                };
+                pixels.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+            }
+        }
+        if !visible {
+            return None
+        }
+        if !color {
+            for i in 0..(width * height) as usize {
+                pixels[i] = pixels[4 * i + 3];
+            }
+            pixels.truncate((width * height) as usize);
+            pixels.shrink_to_fit();
+        }
+        Some(Bitmap {
+            width,
+            height,
+            pixels,
+            color,
+        })
+    }
+}
+
+fn mask(font: Handle, mut info: GlyphInfo, scale: f32, phase: u8) -> Option<Mask> {
+    unsafe {
+        let mut ink = Bounds::default();
+        pango_font_get_glyph_extents(font, info.id, &mut ink, ptr::null_mut());
+        if ink.w <= 0 || ink.h <= 0 {
+            return None
+        }
+        let left = (points(ink.x) * scale).floor() as i32;
+        let top = (points(ink.y) * scale).floor() as i32;
+        let (width, height) = rune_text_geometry::padded(
+            (points(ink.w) * scale).ceil() as u32,
+            (points(ink.h) * scale).ceil() as u32,
+        )?;
+        let (left, top) = (left.saturating_sub(2), top.saturating_sub(2));
+        let surface = cairo_image_surface_create(0, width as i32, height as i32);
+        if cairo_surface_status(surface) != 0 {
+            cairo_surface_destroy(surface);
+            return None
+        }
+        let cr = cairo_create(surface);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+        cairo_scale(cr, scale as f64, scale as f64);
+        cairo_move_to(
+            cr,
+            (phase as f64 * 0.25 - left as f64) / scale as f64,
+            -(top as f64) / scale as f64,
+        );
+        info.x_offset = 0;
+        info.y_offset = 0;
+        let mut cluster = 0;
+        let mut sequence = GlyphString {
+            len: 1,
+            glyphs: &mut info,
+            clusters: &mut cluster,
+            space: 1,
+        };
+        pango_cairo_show_glyph_string(cr, font, &mut sequence);
+        cairo_destroy(cr);
+        let image = copy(surface, width, height);
+        cairo_surface_destroy(surface);
+        image.map(|bitmap| Mask {
+            left,
+            top,
+            bitmap: Arc::new(bitmap),
+        })
+    }
+}
+
+impl Fragment<'_> {
+    fn walk(
+        &self,
+        mut emit: impl FnMut(&mut Fonts, Handle, GlyphInfo, u32, usize, bool, f32, f32),
+    ) {
+        let mut fonts = engine();
+        unsafe {
+            let iter = pango_layout_get_iter(self.native.ptr);
+            let mut last = ptr::null_mut();
+            let mut index = 0;
+            loop {
+                let line = pango_layout_iter_get_line_readonly(iter);
+                if line != last {
+                    if !last.is_null() {
+                        index += 1
+                    }
+                    last = line;
+                }
+                let run = pango_layout_iter_get_run_readonly(iter);
+                if !run.is_null() {
+                    let item = &*(*run).item;
+                    let font = item.analysis.font;
+                    let seq = &*(*run).sequence;
+                    let mut logical = Bounds::default();
+                    pango_layout_iter_get_run_extents(iter, ptr::null_mut(), &mut logical);
+                    let mut x = points(logical.x) + self.dx(index);
+                    let baseline = self.rows[index].baseline
+                        + points(
+                            pango_layout_iter_get_run_baseline(iter)
+                                - pango_layout_iter_get_baseline(iter),
+                        );
+                    for i in 0..seq.len as usize {
+                        let info = *seq.glyphs.add(i);
+                        let cluster = (item.offset + *seq.clusters.add(i)) as u32;
+                        emit(
+                            &mut fonts,
+                            font,
+                            info,
+                            cluster + self.byte as u32,
+                            index + self.line,
+                            item.analysis.level & 1 != 0,
+                            x + points(info.x_offset),
+                            baseline - points(info.y_offset),
+                        );
+                        x += points(info.width);
+                    }
+                }
+                if pango_layout_iter_next_run(iter) == 0 {
+                    break
+                }
+            }
+            pango_layout_iter_free(iter);
+        }
+    }
+
+    pub fn placements(&self, result: &mut Vec<GlyphPlacement>) {
+        let mut faces: BTreeMap<usize, (Arc<str>, bool)> = BTreeMap::new();
+        self.walk(|_, font, info, cluster, line, rtl, x, y| {
+            let (family, embedded) = faces.entry(font as usize).or_insert_with(|| {
+                let (name, embedded) = super::fonts::face(font);
+                (Arc::from(name), embedded)
+            });
+            result.push(GlyphPlacement {
+                glyph_id: info.id,
+                family: family.clone(),
+                embedded: *embedded,
+                cluster,
+                line,
+                rtl,
+                x,
+                y,
+                advance: points(info.width),
+            });
+        });
+    }
+
+    pub fn rasterize(
+        &self,
+        spans: &[Span],
+        scale: f32,
+        mut pool: Option<&mut Cache>,
+        output: &mut Vec<Glyph>,
+    ) {
+        let mut local = BTreeMap::new();
+        self.walk(|fonts, font, info, byte, _, _, x, y| {
+            let origin = x * scale;
+            let y = (y * scale).round() as i32;
+            let phase = ((origin - origin.floor()) * 4.0).floor() as u8;
+            // Pointer identity suffices for this one locked walk. Only
+            // stable font identities cross into the owner's shared cache.
+            let key = (
+                font as usize,
+                info.id,
+                info.width,
+                info.raster_flags(),
+                phase,
+            );
+            let entry = local.entry(key).or_insert_with(|| {
+                let render = || mask(font, info, scale, phase);
+                if let Some(store) = &mut pool
+                    && let Some(font) = fonts.font_id(font)
+                {
+                    store.get_or_render(
+                        Key::Ink {
+                            font,
+                            scale: scale.to_bits(),
+                            glyph: info.id,
+                            advance: info.width,
+                            flags: info.raster_flags(),
+                            phase,
+                        },
+                        render,
+                    )
+                } else {
+                    render()
+                }
+            });
+            if let Some(entry) = entry {
+                let at = spans.partition_point(|v| v.end <= byte);
+                let color = spans
+                    .get(at)
+                    .filter(|v| v.start <= byte)
+                    .and_then(|v| v.color);
+                output.push(Glyph {
+                    x: (origin.floor() as i32).saturating_add(entry.left),
+                    y: y.saturating_add(entry.top),
+                    bitmap: entry.bitmap.clone(),
+                    color,
+                    opacity: 1.,
+                    source: GlyphSource::Cluster(byte),
+                });
+            }
+        });
+    }
+}

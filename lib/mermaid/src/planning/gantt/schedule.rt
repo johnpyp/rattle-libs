@@ -1,0 +1,185 @@
+#![dialect(Rust)]
+
+//! Resolve start and end instants independently. This permits forward
+//! references and `until` relationships without requiring either whole task
+//! to be known first. A cycle affects only its dependent rows.
+use super::*;
+use rattle_datetime::Timestamp;
+use std::collections::{BTreeMap, VecDeque};
+
+enum Rule {
+    At(i64),
+    After,
+    Until,
+    Length(Duration),
+    Unknown(&'static str),
+}
+
+struct Point {
+    rule: Rule,
+    needs: Vec<usize>,
+}
+
+impl Point {
+    fn new(rule: Rule) -> Self {
+        Self {
+            rule,
+            needs: Vec::new(),
+        }
+    }
+
+    fn references(s: &str, ids: &BTreeMap<&str, usize>, start: bool) -> Self {
+        let mut point = Self::new(if start { Rule::After } else { Rule::Until });
+        for id in s.split_whitespace() {
+            let Some(&index) = ids.get(id) else {
+                return Self::new(Rule::Unknown("unknown task"));
+            };
+            point.needs.push(index * 2 + start as usize);
+        }
+        point
+    }
+
+    fn start(raw: &RawTask, i: usize, ids: &BTreeMap<&str, usize>, fmt: &str) -> Self {
+        if raw.start.is_empty() {
+            return if i == 0 {
+                Self::new(Rule::At(0))
+            } else {
+                Self {
+                    rule: Rule::After,
+                    needs: vec![2 * i - 1],
+                }
+            };
+        }
+        if let Some(names) = after(&raw.start, "after") {
+            return Self::references(names, ids, true);
+        }
+        match dates::parse(&raw.start, fmt) {
+            Some(ms) => Self::new(Rule::At(ms)),
+            None => Self::new(Rule::Unknown("invalid start")),
+        }
+    }
+
+    fn end(raw: &RawTask, i: usize, ids: &BTreeMap<&str, usize>, plan: &Plan) -> Self {
+        if let Some(names) = after(&raw.end, "until") {
+            return Self::references(names, ids, false);
+        }
+        if let Some(length) = Duration::parse(&raw.end) {
+            return Self {
+                rule: Rule::Length(length),
+                needs: vec![2 * i],
+            };
+        }
+        match dates::parse(&raw.end, &plan.dates) {
+            Some(ms) => Self::new(Rule::At(ms + if plan.inclusive { DAY } else { 0 })),
+            None => Self::new(Rule::Unknown("invalid end")),
+        }
+    }
+
+    fn value(
+        &self,
+        known: &[Result<i64, &'static str>],
+        cal: &Calendar,
+    ) -> Result<i64, &'static str> {
+        match self.rule {
+            Rule::At(t) => Ok(t),
+            Rule::Unknown(reason) => Err(reason),
+            Rule::Length(span) => cal
+                .end(known[self.needs[0]]?, span)
+                .ok_or("no working date"),
+            Rule::After | Rule::Until => {
+                let mut deps = self.needs.iter();
+                let first = deps.next().ok_or("missing task")?;
+                let mut bound = known[*first]?;
+                for &i in deps {
+                    bound = if matches!(self.rule, Rule::After) {
+                        bound.max(known[i]?)
+                    } else {
+                        bound.min(known[i]?)
+                    };
+                }
+                Ok(bound)
+            }
+        }
+    }
+}
+
+pub(super) fn resolve(plan: &mut Plan, cal: &Calendar, options: &Options) -> Result<(), Error> {
+    let mut ids = BTreeMap::new();
+    let mut bytes = 0;
+    for (i, raw) in plan.tasks.iter().enumerate() {
+        limits::check(
+            raw.task.line,
+            "Gantt tasks",
+            options.limits.max_nodes,
+            i + 1,
+        )?;
+        bytes += raw.task.name.len();
+        limits::check(
+            raw.task.line,
+            "Gantt label bytes",
+            options.limits.max_label_bytes,
+            bytes,
+        )?;
+        ids.insert(raw.id.as_str(), i);
+    }
+    let mut points = Vec::new();
+    let mut users = vec![Vec::new(); plan.tasks.len() * 2];
+    let mut remaining = Vec::new();
+    let mut queue = VecDeque::new();
+    let mut edges = 0;
+    for (i, raw) in plan.tasks.iter().enumerate() {
+        let start = Point::start(raw, i, &ids, &plan.dates);
+        let end = Point::end(raw, i, &ids, plan);
+        for p in [start, end] {
+            let n = points.len();
+            if !matches!(p.rule, Rule::Length(_)) {
+                edges += p.needs.len();
+                limits::check(
+                    raw.task.line,
+                    "Gantt dependencies",
+                    options.limits.max_edges,
+                    edges,
+                )?;
+            }
+            if p.needs.is_empty() {
+                queue.push_back(n);
+            }
+            for &other in &p.needs {
+                users[other].push(n);
+            }
+            remaining.push(p.needs.len());
+            points.push(p);
+        }
+    }
+    let mut known: Vec<Result<i64, &'static str>> = vec![Err("dependency cycle"); points.len()];
+    while let Some(n) = queue.pop_front() {
+        let task = &plan.tasks[n / 2].task;
+        let mut instant = points[n].value(&known, cal);
+        if n % 2 == 0 && !task.tags.milestone && !task.tags.vertical {
+            instant = instant.and_then(|ms| cal.start(ms).ok_or("no working date"));
+        }
+        known[n] = instant.and_then(|ms| {
+            Timestamp::from_millisecond(ms)
+                .map(|_| ms)
+                .map_err(|_| "date out of range")
+        });
+        for &child in &users[n] {
+            remaining[child] -= 1;
+            if remaining[child] == 0 {
+                queue.push_back(child);
+            }
+        }
+    }
+    for (i, raw) in plan.tasks.iter_mut().enumerate() {
+        let task = &mut raw.task;
+        match (known[i * 2], known[i * 2 + 1]) {
+            (Ok(start), Ok(end)) if start <= end => {
+                task.start = start;
+                task.end = end;
+            }
+            (Ok(_), Ok(_)) => task.issue = Some("end precedes start"),
+            (Err(issue), _) | (_, Err(issue)) => task.issue = Some(issue),
+        }
+    }
+    Ok(())
+}

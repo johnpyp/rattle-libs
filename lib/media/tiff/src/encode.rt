@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+
+//! Classic little-endian TIFF with one contiguous RGBA strip. The only
+//! offset patched after compression is the final strip byte count.
+
+use std::io::{self, Write};
+use rattle_media_codec::binary::allocate;
+use crate::{Error, Level, Limits, Pixels, Result, Tags};
+use rattle_compression::{self, zlib};
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Options {
+    /// None writes a directly addressable strip without compression.
+    pub deflate:Option<Level>,
+}
+
+const LARGE: Error = Error::Limit("classic TIFF file length");
+
+struct File {
+    data: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for File {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.data.len() {
+            return Err(io::ErrorKind::Other.into());
+        }
+        self.data
+            .try_reserve(buf.len())
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        self.data.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn failed(error: rattle_compression::Error) -> Error {
+    match error {
+        rattle_compression::Error::Io(io::ErrorKind::Other) => Error::Limit("output bytes"),
+        rattle_compression::Error::Io(io::ErrorKind::OutOfMemory) => Error::Allocation,
+        _ => Error::Invalid("TIFF compressor"),
+    }
+}
+
+fn entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32) {
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+pub fn encode(frame: &Pixels, options: &Options, limits: &Limits) -> Result<Vec<u8>> {
+    encode_with_tags(frame, options, Tags::default(), limits)
+}
+
+/// Store orientation and an optional ICC profile without changing the pixels.
+pub fn encode_with_tags(
+    frame: &Pixels,
+    options: &Options,
+    tags: Tags<'_>,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    let raw = limits.rgba_len(frame.width(), frame.height())?;
+    let profile = tags.icc.unwrap_or(&[]);
+    limits.check_metadata(profile.len())?;
+    if !profile.is_empty() && profile.len() < 5 {
+        return Err(Error::Invalid("TIFF color profile"))
+    }
+    let count = 15 + usize::from(!profile.is_empty());
+    let bits = 8 + 2 + 12 * count + 4;
+    let resolution = bits + 8;
+    let color = resolution + 8;
+    let start = color + profile.len() + profile.len() % 2;
+    let offset = u32::try_from(start).map_err(|_| LARGE)?;
+    let total = if options.deflate.is_some() {
+        start
+    } else {
+        start.checked_add(raw).ok_or(LARGE)?
+    };
+    limits.check_output(total)?;
+    if total > u32::MAX as usize {
+        return Err(LARGE)
+    }
+    let mut data = allocate(total)?;
+    data.extend_from_slice(b"II*\0\x08\0\0\0");
+    data.extend_from_slice(&(count as u16).to_le_bytes());
+    entry(&mut data, 256, 4, 1, frame.width());
+    entry(&mut data, 257, 4, 1, frame.height());
+    entry(&mut data, 258, 3, 4, bits as u32);
+    entry(
+        &mut data,
+        259,
+        3,
+        1,
+        if options.deflate.is_some() { 8 } else { 1 },
+    );
+    entry(&mut data, 262, 3, 1, 2);
+    entry(&mut data, 273, 4, 1, offset);
+    entry(&mut data, 274, 3, 1, tags.orientation as u32);
+    entry(&mut data, 277, 3, 1, 4);
+    entry(&mut data, 278, 4, 1, frame.height());
+    let length = data.len() + 8;
+    entry(&mut data, 279, 4, 1, 0);
+    entry(&mut data, 282, 5, 1, resolution as u32);
+    entry(&mut data, 283, 5, 1, resolution as u32);
+    entry(&mut data, 284, 3, 1, 1);
+    entry(&mut data, 296, 3, 1, 2);
+    entry(&mut data, 338, 3, 1, 2);
+    if !profile.is_empty() {
+        entry(&mut data, 34675, 7, profile.len() as u32, color as u32);
+    }
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&[8, 0, 8, 0, 8, 0, 8, 0]);
+    data.extend_from_slice(&72u32.to_le_bytes());
+    data.extend_from_slice(&1u32.to_le_bytes());
+    data.extend_from_slice(profile);
+    data.resize(start, 0);
+    if let Some(level) = options.deflate {
+        limits.check_scratch(32768)?;
+        let file = File {
+            data,
+            limit: limits.max_output_bytes.min(u32::MAX as usize),
+        };
+        let mut writer = zlib::encoder(file, level).map_err(failed)?;
+        writer
+            .write_all(frame.rgba())
+            .map_err(|e| failed(e.into()))?;
+        data = writer.finish().map_err(failed)?.data;
+    } else {
+        data.extend_from_slice(frame.rgba());
+    }
+    let size = (data.len() - start) as u32;
+    data[length..length + 4].copy_from_slice(&size.to_le_bytes());
+    Ok(data)
+}

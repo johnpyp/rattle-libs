@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+//! Gregorian timestamps and the related v1, v2 and v6 layouts.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+use super::{GenerateError, Uuid, Version, generate::random};
+
+const UNIX_TICKS: u64 = 122_192_928_000_000_000;
+const TICKS_PER_SECOND: u64 = 10_000_000;
+const MAX_TICKS: u64 = (1 << 60) - 1;
+const MAX_SEQUENCE: u16 = (1 << 14) - 1;
+
+/// A 60-bit count of 100 ns intervals since 1582-10-15 UTC and a 14-bit
+/// clock sequence. Use the same fields for the v1 and v6 encodings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gregorian {
+    ticks: u64,
+    sequence: u16,
+}
+
+impl Gregorian {
+    pub fn new(ticks: u64, sequence: u16) -> Result<Self, GenerateError> {
+        if ticks > MAX_TICKS {
+            return Err(GenerateError::TicksOutOfRange);
+        }
+        if sequence > MAX_SEQUENCE {
+            return Err(GenerateError::SequenceOutOfRange);
+        }
+        Ok(Self { ticks, sequence })
+    }
+
+    /// Signed whole seconds since 1970 plus a nonnegative fraction. Truncate
+    /// toward the start of the preceding 100 ns interval.
+    pub fn from_unix(seconds: i64, nanos: u32, sequence: u16) -> Result<Self, GenerateError> {
+        if nanos >= 1_000_000_000 {
+            return Err(GenerateError::NanosOutOfRange);
+        }
+        let ticks = seconds as i128 * TICKS_PER_SECOND as i128
+            + (nanos / 100) as i128
+            + UNIX_TICKS as i128;
+        Self::new(
+            u64::try_from(ticks).map_err(|_| GenerateError::TicksOutOfRange)?,
+            sequence,
+        )
+    }
+
+    pub const fn ticks(self) -> u64 {
+        self.ticks
+    }
+
+    pub const fn sequence(self) -> u16 {
+        self.sequence
+    }
+
+    pub const fn to_unix(self) -> (i64, u32) {
+        let seconds = (self.ticks / TICKS_PER_SECOND) as i64
+            - (UNIX_TICKS / TICKS_PER_SECOND) as i64;
+        (seconds, (self.ticks % TICKS_PER_SECOND) as u32 * 100)
+    }
+
+    const fn tail(self, node: [u8; 6]) -> [u8; 8] {
+        let [a, b, c, d, e, f] = node;
+        let [high, low] = self.sequence.to_be_bytes();
+        [high, low, a, b, c, d, e, f]
+    }
+}
+
+impl Uuid {
+    /// Preserve the supplied sequence and node. The caller owns clock and
+    /// node policy for this deterministic constructor.
+    pub const fn new_v1(time: Gregorian, node: [u8; 6]) -> Self {
+        let ticks = time.ticks;
+        let fields = Self::from_fields(
+            ticks as u32,
+            (ticks >> 32) as u16,
+            (ticks >> 48) as u16,
+            time.tail(node),
+        );
+        Self::rfc(fields.0, 1)
+    }
+
+    /// Rearrange the 60 time bits into chronological order, skipping version.
+    pub const fn new_v6(time: Gregorian, node: [u8; 6]) -> Self {
+        let high = (time.ticks >> 12) << 16 | (time.ticks & 0xfff);
+        let fields = Self::from_u64_pair(high, u64::from_be_bytes(time.tail(node)));
+        Self::rfc(fields.0, 6)
+    }
+
+    /// Return the exact time and sequence from RFC v1 or v6.
+    pub fn gregorian(self) -> Option<Gregorian> {
+        let (high, low) = self.as_u64_pair();
+        let ticks = match self.kind()? {
+            Version::V1 => ((high & 0xfff) << 48) | (((high >> 16) & 0xffff) << 32) | (high >> 32),
+            Version::V6 => ((high >> 16) << 12) | (high & 0xfff),
+            _ => return None,
+        };
+        Some(Gregorian {
+            ticks,
+            sequence: (low >> 48) as u16 & MAX_SEQUENCE,
+        })
+    }
+
+    pub fn node_id(self) -> Option<[u8; 6]> {
+        match self.kind()? {
+            Version::V1 | Version::V2 | Version::V6 => Some(self.0[10..].try_into().unwrap()),
+            _ => None,
+        }
+    }
+
+    /// Reorder v6 as v1. Keep a v1 unchanged. Other versions return None.
+    pub fn to_v1(self) -> Option<Self> {
+        Some(Self::new_v1(self.gregorian()?, self.node_id()?))
+    }
+
+    /// Reorder v1 as v6. Keep a v6 unchanged. Other versions return None.
+    pub fn to_v6(self) -> Option<Self> {
+        Some(Self::new_v6(self.gregorian()?, self.node_id()?))
+    }
+
+    /// Use a fresh random node and sequence. Panics on clock or entropy failure.
+    pub fn now_v1() -> Self {
+        Self::try_now_v1().expect("Cannot generate a UUIDv1")
+    }
+
+    pub fn try_now_v1() -> Result<Self, GenerateError> {
+        let (time, node) = now()?;
+        Ok(Self::new_v1(time, node))
+    }
+
+    /// Use a fresh random node and sequence. Panics on clock or entropy failure.
+    pub fn now_v6() -> Self {
+        Self::try_now_v6().expect("Cannot generate a UUIDv6")
+    }
+
+    pub fn try_now_v6() -> Result<Self, GenerateError> {
+        let (time, node) = now()?;
+        Ok(Self::new_v6(time, node))
+    }
+}
+
+// Reserve strictly increasing 100 ns ticks in this process. The multicast
+// bit distinguishes generated nodes from physical interface addresses.
+fn now() -> Result<(Gregorian, [u8; 6]), GenerateError> {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let elapsed = UNIX_EPOCH.try_elapsed().map_err(GenerateError::Clock)?;
+    let ticks = elapsed.as_nanos() / 100 + UNIX_TICKS as u128;
+    if ticks > MAX_TICKS as u128 {
+        return Err(GenerateError::TicksOutOfRange);
+    }
+    let [hi, lo, a, b, c, d, e, f] = random()?;
+    let sequence = u16::from_be_bytes([hi, lo]) & MAX_SEQUENCE;
+    let mut prev = LAST.load(Ordering::Relaxed);
+    loop {
+        let time = Gregorian::new((ticks as u64).max(prev + 1), sequence)?;
+        match LAST.compare_exchange_weak(prev, time.ticks, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok((time, [a | 1, b, c, d, e, f])),
+            Err(actual) => prev = actual,
+        }
+    }
+}

@@ -1,0 +1,185 @@
+#![dialect(Rust)]
+
+use crate::error::{codec_status, internal};
+use crate::{CallId, Metadata, Method, Request, RpcResult, Status};
+use rattle_serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+/// Per-call state. Initial metadata is committed with the first response.
+/// Trailing metadata is included on both success and failure.
+pub struct Context {
+    id: CallId,
+    request: Request,
+    deadline: Option<Instant>,
+    pub(crate) headers: Option<Metadata>,
+    pub(crate) send_headers: bool,
+    pub(crate) trailers: Metadata,
+}
+
+impl Context {
+    pub(crate) fn new(id: CallId, request: Request, deadline: Option<Instant>) -> Self {
+        Self {
+            id,
+            request,
+            deadline,
+            headers: Some(Metadata::new()),
+            send_headers: false,
+            trailers: Metadata::new(),
+        }
+    }
+
+    pub fn id(&self) -> CallId {
+        self.id
+    }
+
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    pub fn initial_metadata(&mut self) -> Option<&mut Metadata> {
+        self.headers.as_mut()
+    }
+
+    /// Commit initial metadata on the next poll, even if the first response
+    /// is not ready. Subsequent calls are harmless.
+    pub fn flush_initial_metadata(&mut self) {
+        self.send_headers = true;
+    }
+
+    pub fn trailing_metadata(&mut self) -> &mut Metadata {
+        &mut self.trailers
+    }
+}
+
+/// Return one step at a time. The server pauses request delivery until a
+/// producer returns Pending, so a slow consumer cannot force a response queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next<T> {
+    /// Send a response. Poll again when the transport is ready for another.
+    Message(T),
+    /// Send a final response and successful trailers together.
+    Last(T),
+    /// Accept more input, or poll again on the next application wake-up.
+    Pending,
+    /// Wait for a wake-up without accepting more request messages. Deadlines
+    /// and cancellation continue to run, and other calls remain independent.
+    Paused,
+    /// Send successful trailers without another response.
+    Done,
+}
+
+/// One instance per RPC, independent of other calls on the same connection.
+/// Callbacks run on the connection's owner and should not block. A producer
+/// waiting for external work can return Pending and wake the driver when ready.
+pub trait Stream<I, O>: Send {
+    fn message(&mut self, ctx: &mut Context, input: I) -> RpcResult<()>;
+
+    fn half_close(&mut self, _ctx: &mut Context) -> RpcResult<()> {
+        Ok(())
+    }
+
+    fn poll(&mut self, ctx: &mut Context) -> RpcResult<Next<O>>;
+
+    /// Called on failure, peer reset, deadline, transport loss or driver drop.
+    fn cancelled(&mut self, _ctx: &mut Context, _status: &Status) {}
+}
+
+pub(crate) trait Dispatch: Send {
+    fn input(&mut self, ctx: &mut Context, data: Option<&[u8]>) -> RpcResult<()>;
+    fn poll(&mut self, ctx: &mut Context) -> RpcResult<Next<Vec<u8>>>;
+    fn cancelled(&mut self, ctx: &mut Context, status: &Status);
+}
+
+pub(crate) struct Typed<I, O, S> {
+    method: Method<I, O>,
+    handler: S,
+    single: Option<I>,
+    half_closed: bool,
+    sent: bool,
+}
+
+impl<I, O, S> Typed<I, O, S> {
+    pub(crate) fn new(method: Method<I, O>, handler: S) -> Self {
+        Self {
+            method,
+            handler,
+            single: None,
+            half_closed: false,
+            sent: false,
+        }
+    }
+}
+
+impl<I: Deserialize + Send, O: Serialize, S: Stream<I, O>> Dispatch for Typed<I, O, S> {
+    fn input(&mut self, ctx: &mut Context, data: Option<&[u8]>) -> RpcResult<()> {
+        let streaming = self.method.kind().client_streaming();
+        if let Some(bytes) = data {
+            if self.single.is_some() {
+                return Err(internal("More than one request to a single-request RPC"));
+            }
+            let input = self
+                .method
+                .request_codec()
+                .decode(bytes)
+                .map_err(codec_status)?;
+            if streaming {
+                self.handler.message(ctx, input)
+            } else {
+                // Delay side effects until the peer's exact cardinality is known.
+                self.single = Some(input);
+                Ok(())
+            }
+        } else {
+            self.half_closed = true;
+            if !streaming {
+                let input = self
+                    .single
+                    .take()
+                    .ok_or_else(|| internal("Missing request message"))?;
+                self.handler.message(ctx, input)?;
+            }
+            self.handler.half_close(ctx)
+        }
+    }
+
+    fn poll(&mut self, ctx: &mut Context) -> RpcResult<Next<Vec<u8>>> {
+        let kind = self.method.kind();
+        if !kind.client_streaming() && !self.half_closed {
+            return Ok(Next::Pending);
+        }
+        let next = self.handler.poll(ctx)?;
+        let last = matches!(next, Next::Last(_));
+        match next {
+            Next::Message(value) | Next::Last(value) => {
+                if self.sent && !kind.server_streaming() {
+                    return Err(internal("Too many response messages"));
+                }
+                self.sent = true;
+                let data = self
+                    .method
+                    .response_codec()
+                    .encode(&value)
+                    .map_err(codec_status)?;
+                Ok(if last {
+                    Next::Last(data)
+                } else {
+                    Next::Message(data)
+                })
+            }
+            Next::Done if !self.sent && !kind.server_streaming() => Err(internal(
+                "Missing response message",
+            )),
+            Next::Done => Ok(Next::Done),
+            Next::Pending => Ok(Next::Pending),
+            Next::Paused => Ok(Next::Paused),
+        }
+    }
+
+    fn cancelled(&mut self, ctx: &mut Context, status: &Status) {
+        self.handler.cancelled(ctx, status)
+    }
+}

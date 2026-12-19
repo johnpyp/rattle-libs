@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn collect(decoder: &mut Decoder, mut chunk: &[u8], events: &mut Vec<Event>) {
+    while let Some(event) = decoder.next(&mut chunk).unwrap() {
+        events.push(event);
+    }
+    assert!(chunk.is_empty());
+}
+
+#[test]
+fn utf8_bom_multiline_and_all_three_delimiters_survive_every_chunk_boundary() {
+    let bytes =
+        "\u{feff}id: α\r\nretry: 0025\n: ping\revent: tick\ndata: café\r\ndata:  終\r\rdata:\n\ndata: partial\n".as_bytes();
+    for cut in 0..=bytes.len() {
+        let mut decoder = Decoder::new(128);
+        let mut events = Vec::new();
+        collect(&mut decoder, &bytes[..cut], &mut events);
+        collect(&mut decoder, &bytes[cut..], &mut events);
+        assert_eq!(events, vec![
+            Event { name: "tick".into(), data: "café\n 終".into(), last_event_id: "α".into() },
+            Event { name: "message".into(), data: "".into(), last_event_id: "α".into() },
+        ]);
+        assert_eq!(decoder.retry_ms(), Some(25));
+    }
+}
+
+#[test]
+fn metadata_without_data_updates_the_cursor_but_does_not_dispatch() {
+    let mut decoder = Decoder::new(128);
+    let mut events = Vec::new();
+    collect(
+        &mut decoder,
+        b"retry: 8\nretry: +9\nid: 42\nevent: ignored\n\n",
+        &mut events,
+    );
+    assert_eq!(decoder.last_event_id(), "42");
+    assert_eq!(decoder.retry_ms(), Some(8));
+    collect(
+        &mut decoder,
+        b"id: bad\0id\nData: ignore\ndata\n\nid\ndata:x\n\n",
+        &mut events,
+    );
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].last_event_id, "42");
+    assert_eq!(events[0].name, "message");
+    assert_eq!(events[1].last_event_id, "");
+    assert_eq!(decoder.last_event_id(), "");
+}
+
+#[test]
+fn frames_round_trip_including_empty_data_and_trailing_newlines() {
+    for data in ["", "\n", "\n\n", "hello\n", "  :\n data: α\n", "\0"] {
+        let frame = encode("tick", data, Some("1")).unwrap();
+        let mut decoder = Decoder::new(frame.len());
+        let mut bytes = frame.as_bytes();
+        let message = decoder.next(&mut bytes).unwrap().unwrap();
+        assert_eq!(message.name, "tick");
+        assert_eq!(message.last_event_id, "1");
+        assert_eq!(message.data, data);
+        assert!(bytes.is_empty());
+    }
+}
+
+#[test]
+fn limits_cover_ignored_lines_and_poison_the_decoder_on_invalid_data() {
+    let mut d = Decoder::new(7);
+    let mut input = &b"data:x\r\n\r\nabc\nabc\n\ndata:y\n\n"[..];
+    assert_eq!(d.next(&mut input).unwrap().unwrap().data, "x");
+    assert_eq!(d.next(&mut input), Err(Error::TooLarge));
+    assert_eq!(d.next(&mut input), Err(Error::TooLarge));
+    let mut bad = Decoder::new(100);
+    let mut input = &b"data:\xff\n\ndata: ignored\n\n"[..];
+    assert_eq!(bad.next(&mut input), Err(Error::InvalidUtf8));
+    assert_eq!(bad.next(&mut input), Err(Error::InvalidUtf8));
+}
+
+#[test]
+fn field_values_cannot_inject_another_event() {
+    assert_eq!(encode("bad\n", "", None), Err(Error::InvalidField));
+    assert_eq!(encode("ok", "a\rb", None), Err(Error::InvalidField));
+    assert_eq!(encode("ok", "data", Some("bad\0")), Err(Error::InvalidField));
+    assert_eq!(encode("", "\n\nid: 2", None).unwrap(), "data: \ndata: \ndata: id: 2\n\n");
+}
+
+#[test]
+fn reconnect_keeps_the_cursor_until_an_explicit_reset() {
+    let mut decoder = Decoder::resuming(128, "event-7");
+    let mut records = Vec::new();
+    collect(
+        &mut decoder,
+        b": heartbeat\n\nretry: 200\n\ndata: next\n\n",
+        &mut records,
+    );
+    assert_eq!(records[0].last_event_id, "event-7");
+    assert_eq!(decoder.last_event_id(), "event-7");
+    collect(&mut decoder, b"id:\n\ndata: reset\n\n", &mut records);
+    assert_eq!(records[1].last_event_id, "");
+    assert_eq!(decoder.last_event_id(), "");
+}
+
+#[test]
+fn dispatch_preserves_the_unread_tail_at_each_delimiter_position() {
+    // Move delimiters and multibyte text across input chunks and scan lanes.
+    for pad in 0..=65 {
+        let prefix = "x".repeat(pad);
+        let line = format!("data: {prefix}🦀");
+        let input = format!("{line}\r\ndata:\r\n\r\nid: next\n\n");
+        let limit = line.len() + 1 + "data:\n".len();
+        let expected = format!("{prefix}🦀\n");
+        let mut decoder = Decoder::new(limit);
+        let mut bytes = input.as_bytes();
+        assert_eq!(decoder.next(&mut bytes).unwrap().unwrap().data, expected);
+        // The LF from CRLF is consumed on the next call, even across chunks.
+        assert_eq!(bytes, b"\nid: next\n\n");
+        assert_eq!(decoder.next(&mut bytes), Ok(None));
+        assert_eq!(decoder.last_event_id(), "next");
+        for chunk in [1, 2, 7, 8, 15, 16, 31, 32, 33, 64] {
+            let mut decoder = Decoder::new(limit);
+            let mut events = Vec::new();
+            for part in input.as_bytes().chunks(chunk) {
+                collect(&mut decoder, part, &mut events);
+            }
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, expected);
+            assert_eq!(decoder.last_event_id(), "next");
+        }
+    }
+}
+
+#[test]
+fn size_errors_stop_at_the_first_excess_byte_even_on_an_ignored_line() {
+    let mut bytes = b": invalid \xff ignored ".to_vec();
+    bytes.extend_from_slice(&[b'x'; 64]);
+    let delimiter = bytes.len();
+    bytes.extend_from_slice(b"\nrest");
+    for limit in 0..=delimiter {
+        for chunk in [1, 7, 8, 31, 32, 33, bytes.len()] {
+            let mut decoder = Decoder::new(limit);
+            let mut consumed = 0;
+            for mut part in bytes.chunks(chunk) {
+                let len = part.len();
+                let event = decoder.next(&mut part);
+                consumed += len - part.len();
+                if event.is_err() {
+                    assert_eq!(event, Err(Error::TooLarge));
+                    let remaining = part;
+                    assert_eq!(decoder.next(&mut part), Err(Error::TooLarge));
+                    assert_eq!(part, remaining);
+                    break;
+                }
+                assert_eq!(event, Ok(None));
+            }
+            assert_eq!(consumed, limit + 1);
+        }
+    }
+    let mut empty = Decoder::new(0);
+    let mut separators = &b"\n\r\n\r\n"[..];
+    assert_eq!(empty.next(&mut separators), Ok(None));
+    assert!(separators.is_empty());
+
+    let mut decoder = Decoder::new(usize::MAX);
+    let mut invalid = &b"\r\n: invalid \xff\nrest"[..];
+    assert_eq!(decoder.next(&mut invalid), Err(Error::InvalidUtf8));
+    assert_eq!(invalid, b"rest");
+}

@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+
+use crate::error::internal;
+use crate::stream::Dispatch;
+use crate::{CallId, Code, Context, Metadata, Next, Result, Router, Status};
+use rattle_grpc::{Connection, Error as TransportError, Event, Http2Error};
+use std::collections::BTreeMap;
+
+struct Active {
+    ctx: Context,
+    handler: Box<dyn Dispatch>,
+}
+
+/// One application-driven server connection. Each active RPC owns its handler.
+pub struct Server {
+    connection: Connection,
+    router: Router,
+    calls: BTreeMap<CallId, Active>,
+}
+
+impl Server {
+    pub(crate) fn new(router: Router, connection: Connection) -> Self {
+        Self {
+            connection,
+            router,
+            calls: BTreeMap::new(),
+        }
+    }
+
+    connection_api!();
+
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.connection.take_output()
+    }
+
+    /// Report a transport loss before dropping the connection.
+    pub fn disconnected(&mut self) {
+        self.connection.disconnected();
+        self.cancel_all();
+        // The transport queues terminal notifications for disconnected calls.
+        while let Ok(Some(_)) = self.connection.next_event(&mut &[][..]) {}
+    }
+
+    fn cancel_all(&mut self) {
+        let status = Status::new(Code::Cancelled, "gRPC transport disconnected");
+        for active in self.calls.values_mut() {
+            active.handler.cancelled(&mut active.ctx, &status);
+        }
+        self.calls.clear();
+    }
+
+    /// Process a transport chunk. Also pass an empty slice when a timer or
+    /// application producer wakes the driver and after draining output.
+    pub fn receive(&mut self, input: &mut &[u8]) -> Result<()> {
+        self.consume(input)?;
+        // Give each live producer one turn after processing resets, timers
+        // and flow-control updates. Even an infinite iterator must yield.
+        let ids: Vec<_> = self.calls.keys().copied().collect();
+        for id in ids {
+            self.poll(id)?;
+        }
+        // Resuming a stream can uncover already-buffered input or half-close.
+        self.consume(input)
+    }
+
+    fn consume(&mut self, input: &mut &[u8]) -> Result<()> {
+        while let Some(event) = self.connection.next_event(input)? {
+            match event {
+                Event::Request { id, request } => {
+                    let mut ctx = Context::new(id, request, self.connection.deadline(id));
+                    match self.router.start(&mut ctx) {
+                        Ok(handler) => {
+                            self.calls.insert(id, Active { ctx, handler });
+                            self.poll(id)?;
+                        }
+                        Err(status) => self.complete(ctx, failure(status))?,
+                    }
+                }
+                Event::Message { id, data } => self.input(id, Some(&data))?,
+                Event::HalfClosed { id } => self.input(id, None)?,
+                Event::Finished { id, status } => {
+                    if let Some(mut active) = self.calls.remove(&id) {
+                        active.handler.cancelled(&mut active.ctx, &status);
+                    }
+                }
+                Event::Metadata { .. } => return Err(TransportError::WrongRole.into()),
+                Event::Goaway { .. } | Event::Pong(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn input(&mut self, id: CallId, data: Option<&[u8]>) -> Result<()> {
+        let Some(active) = self.calls.get_mut(&id) else {
+            return Ok(());
+        };
+        match active.handler.input(&mut active.ctx, data) {
+            Ok(()) => self.poll(id),
+            Err(status) => self.finish(id, failure(status)),
+        }
+    }
+
+    fn poll(&mut self, id: CallId) -> Result<()> {
+        if !self.connection.is_open(id) {
+            return Ok(());
+        }
+        if !self.connection.can_send(id) {
+            self.connection.pause(id)?;
+            return Ok(());
+        }
+        let Some(active) = self.calls.get_mut(&id) else {
+            return Ok(());
+        };
+        let next = match active.handler.poll(&mut active.ctx) {
+            Ok(next) => next,
+            Err(status) => return self.finish(id, failure(status)),
+        };
+        if active
+            .ctx
+            .deadline()
+            .is_some_and(|end| end <= std::time::Instant::now())
+        {
+            return self.finish(
+                id,
+                Status::new(Code::DeadlineExceeded, "RPC deadline exceeded"),
+            );
+        }
+        let last = matches!(next, Next::Last(_));
+        if active.ctx.send_headers || last || matches!(next, Next::Message(_)) {
+            if let Some(headers) = active.ctx.headers.take() {
+                if let Err(error) = self.connection.respond(id, &headers) {
+                    return self.finish(id, send_failure(error)?);
+                }
+            }
+        }
+        match next {
+            Next::Done => self.finish(id, Status::ok()),
+            Next::Pending => Ok(self.connection.resume(id)?),
+            Next::Paused => Ok(self.connection.pause(id)?),
+            Next::Message(data) | Next::Last(data) => {
+                if let Err(error) = self.connection.send(id, data) {
+                    return self.finish(id, send_failure(error)?);
+                }
+                if last {
+                    self.finish(id, Status::ok())
+                } else {
+                    Ok(self.connection.pause(id)?)
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, id: CallId, status: Status) -> Result<()> {
+        if let Some(mut active) = self.calls.remove(&id) {
+            if !status.is_ok() {
+                active.handler.cancelled(&mut active.ctx, &status);
+            }
+            self.complete(active.ctx, status)?;
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, ctx: Context, mut status: Status) -> Result<()> {
+        let id = ctx.id();
+        merge_trailers(&mut status.metadata, &ctx.trailers)?;
+        if let Some(headers) = ctx.headers {
+            if !headers.is_empty() {
+                if let Err(error) = self.connection.respond(id, &headers) {
+                    status = send_failure(error)?;
+                }
+            }
+        }
+        match self.connection.finish(id, status) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Invalid application trailers affect this call alone. If
+                // even the minimal status cannot fit, reset the stream.
+                let fallback = send_failure(error)?;
+                match self.connection.finish(id, fallback) {
+                    Err(TransportError::Http2(Http2Error::HeaderListTooLarge)) => Ok(
+                        self.connection.cancel(id)?,
+                    ),
+                    result => Ok(result?),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
+fn failure(status: Status) -> Status {
+    if status.is_ok() {
+        internal("Handler returned OK as an error")
+    } else {
+        status
+    }
+}
+
+fn send_failure(error: TransportError) -> Result<Status> {
+    match error {
+        TransportError::MessageTooLarge { .. }
+        | TransportError::Http2(Http2Error::HeaderListTooLarge) => Ok(Status::new(
+            Code::ResourceExhausted,
+            "Response exceeds a configured limit",
+        )),
+        TransportError::InvalidMetadata | TransportError::InvalidDetails => Ok(internal(
+            "Invalid response metadata",
+        )),
+        TransportError::Compression => Ok(internal("Response compression failed")),
+        other => Err(other.into()),
+    }
+}
+
+fn merge_trailers(target: &mut Metadata, extra: &Metadata) -> Result<()> {
+    for (key, value) in extra.iter() {
+        if key.ends_with("-bin") {
+            target.append_bin(key, value)?;
+        } else {
+            target.append(
+                key,
+                std::str::from_utf8(value).map_err(|_| TransportError::InvalidMetadata)?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl rattle_grpc::Endpoint for Server {
+    type Event = ();
+    type Error = crate::Error;
+
+    fn next_event(&mut self, input: &mut &[u8]) -> Result<Option<()>> {
+        self.receive(input)?;
+        Ok(None)
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        Server::take_output(self)
+    }
+
+    fn pending_output(&self) -> usize {
+        Server::pending_output(self)
+    }
+
+    fn is_closed(&self) -> bool {
+        Server::is_closed(self)
+    }
+
+    fn is_drained(&self) -> bool {
+        Server::is_drained(self)
+    }
+
+    fn disconnected(&mut self) -> Result<()> {
+        Server::disconnected(self);
+        Ok(())
+    }
+}

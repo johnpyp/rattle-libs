@@ -1,0 +1,315 @@
+#![dialect(Rust)]
+
+//! Stream scanlines into bounded IDAT or fdAT chunks. The encoded file is the
+//! only full-frame allocation on the RGBA path.
+
+use super::{Error, Level, Limits, METHODS, Pixels, Result, SIGNATURE, chunk, predict};
+use rattle_compression::{self as compression, zlib};
+use std::io::{self, Write};
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum Filter {
+    #[default] Adaptive,
+    None,
+    Sub,
+    Up,
+    Average,
+    Paeth,
+}
+
+impl Filter {
+    fn methods(self) -> &'static [u8] {
+        match self {
+            Self::Adaptive => &METHODS,
+            Self::None => &[0],
+            Self::Sub => &[1],
+            Self::Up => &[2],
+            Self::Average => &[3],
+            Self::Paeth => &[4],
+        }
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Options {
+    pub filter:Filter,
+    pub level: Level,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            filter: Filter::Adaptive,
+            level: Level::Fast,
+        }
+    }
+}
+
+pub fn encode(pixels: &Pixels, options: &Options, limits: &Limits) -> Result<Vec<u8>> {
+    encode_rgba(
+        pixels.width(),
+        pixels.height(),
+        pixels.rgba(),
+        options,
+        limits,
+    )
+}
+
+/// Encode a borrowed, tightly packed straight-alpha sRGB frame.
+pub fn encode_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    options: &Options,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    if rgba.len() != limits.rgba_len(width, height)? {
+        return Err(Error::Invalid("RGBA byte count"))
+    }
+    image(width, height, rgba, None, options, limits)
+}
+
+/// Choose the smallest legal sample depth for the supplied palette. The
+/// caller owns quantisation. No palette entries or indices are reordered.
+pub fn encode_indexed(
+    width: u32,
+    height: u32,
+    indices: &[u8],
+    palette: &[[u8; 4]],
+    options: &Options,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    if limits.rgba_len(width, height)? / 4 != indices.len() {
+        return Err(Error::Invalid("index count"))
+    }
+    if palette.is_empty() || palette.len() > 256 {
+        return Err(Error::BadOptions("PNG palette length"))
+    }
+    if indices.iter().any(|&index| index as usize >= palette.len()) {
+        return Err(Error::Invalid("palette index"))
+    }
+    image(width, height, indices, Some(palette), options, limits)
+}
+
+const BLOCK: usize = 32768;
+
+struct Blocks<'a> {
+    file: &'a mut Vec<u8>,
+    block: Vec<u8>,
+    sequence: Option<&'a mut u32>,
+    limit: usize,
+}
+
+impl Blocks<'_> {
+    fn drain(&mut self) -> io::Result<()> {
+        let prefix = if self.sequence.is_some() { 4 } else { 0 };
+        if self.block.len() > prefix {
+            self.file
+                .try_reserve(self.block.len() + 24)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            if let Some(sequence) = self.sequence.as_deref_mut() {
+                if *sequence > i32::MAX as u32 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                self.block[..4].copy_from_slice(&sequence.to_be_bytes());
+                *sequence += 1;
+                chunk(self.file, b"fdAT", &self.block);
+            } else {
+                chunk(self.file, b"IDAT", &self.block);
+            }
+            self.block.truncate(prefix);
+        }
+        Ok(())
+    }
+}
+
+impl Write for Blocks<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(BLOCK - self.block.len());
+        // Reserve 12 bytes for the chunk framing and 12 for IEND.
+        if self.file.len() + self.block.len() + n + 24 > self.limit {
+            return Err(io::Error::from(io::ErrorKind::Other))
+        }
+        self.block.extend_from_slice(&bytes[..n]);
+        if self.block.len() == BLOCK {
+            self.drain()?
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.drain()
+    }
+}
+
+fn failed(error: compression::Error) -> Error {
+    match error {
+        compression::Error::Io(io::ErrorKind::Other) => Error::Limit("output bytes"),
+        compression::Error::Io(io::ErrorKind::OutOfMemory) => Error::Allocation,
+        _ => Error::Invalid("PNG compressor"),
+    }
+}
+
+fn image(
+    width: u32,
+    height: u32,
+    source: &[u8],
+    palette: Option<&[[u8; 4]]>,
+    options: &Options,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    let mut writer = Writer::new(width, height, palette, options, limits)?;
+    writer.raster(width, source, None)?;
+    Ok(writer.finish())
+}
+
+pub(super) struct Writer<'a> {
+    file: Vec<u8>,
+    depth: usize,
+    indexed: bool,
+    limits: &'a Limits,
+    options: &'a Options,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(
+        width: u32,
+        height: u32,
+        palette: Option<&[[u8; 4]]>,
+        options: &'a Options,
+        limits: &'a Limits,
+    ) -> Result<Self> {
+        if width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(Error::Limit("PNG dimensions"))
+        }
+        let (kind, depth) = if let Some(colors) = palette {
+            let bits = match colors.len() {
+                1..=2 => 1,
+                3..=4 => 2,
+                5..=16 => 4,
+                _ => 8
+            };
+            (3, bits)
+        } else {
+            (6, 8)
+        };
+        let mut file = SIGNATURE.to_vec();
+        let mut header = [0u8; 13];
+        header[..4].copy_from_slice(&width.to_be_bytes());
+        header[4..8].copy_from_slice(&height.to_be_bytes());
+        header[8] = depth as u8;
+        header[9] = kind;
+        chunk(&mut file, b"IHDR", &header);
+        chunk(&mut file, b"sRGB", &[0]);
+        if let Some(colors) = palette {
+            let mut rgb = Vec::with_capacity(colors.len() * 3);
+            let mut alpha = Vec::with_capacity(colors.len());
+            for color in colors {
+                rgb.extend_from_slice(&color[..3]);
+                alpha.push(color[3]);
+            }
+            chunk(&mut file, b"PLTE", &rgb);
+            while alpha.last() == Some(&255) {
+                alpha.pop();
+            }
+            if !alpha.is_empty() {
+                chunk(&mut file, b"tRNS", &alpha);
+            }
+        }
+        limits.check_output(file.len() + 24)?;
+        Ok(Self {
+            file,
+            depth,
+            indexed: palette.is_some(),
+            options,
+            limits,
+        })
+    }
+
+    pub fn control(&mut self, tag: &[u8; 4], data: &[u8]) -> Result<()> {
+        self.limits.check_output(self.file.len() + data.len() + 24)?;
+        self.file
+            .try_reserve(data.len() + 24)
+            .map_err(|_| Error::Allocation)?;
+        chunk(&mut self.file, tag, data);
+        Ok(())
+    }
+
+    pub fn raster(&mut self, width: u32, source: &[u8], sequence: Option<&mut u32>) -> Result<()> {
+        let depth = self.depth;
+        let bpp = if self.indexed { 1 } else { 4 };
+        let row = if self.indexed {
+            (width as usize * depth).div_ceil(8)
+        } else {
+            width as usize * 4
+        };
+        self.limits.check_scratch(
+            row.checked_mul(if depth == 8 { 3 } else { 4 })
+                .and_then(|n| n.checked_add(BLOCK + 2))
+                .ok_or(Error::Limit("PNG buffers"))?,
+        )?;
+        let mut block = Vec::with_capacity(BLOCK);
+        if sequence.is_some() {
+            block.resize(4, 0);
+        }
+        let output = Blocks {
+            file: &mut self.file,
+            block,
+            sequence,
+            limit: self.limits.max_output_bytes,
+        };
+        let mut encoder = zlib::encoder(output, self.options.level).map_err(failed)?;
+        let mut best = vec![0u8;row+1];
+        let mut candidate = vec![0u8;row+1];
+        let mut above = vec![0u8;row];
+        let mut packed = vec![0u8; if depth == 8 { 0 } else { row }];
+        for pixels in source.chunks_exact(width as usize * bpp) {
+            let line = if depth == 8 {
+                pixels
+            } else {
+                packed.fill(0);
+                for (i, &index) in pixels.iter().enumerate() {
+                    let bit = i * depth;
+                    packed[bit / 8] |= index << (8 - depth - bit % 8);
+                }
+                &packed
+            };
+            let mut best_score = u64::MAX;
+            for &method in self.options.filter.methods() {
+                candidate[0] = method;
+                let mut score = 0u64;
+                for i in 0..row {
+                    let (a, c) = if i >= bpp {
+                        (line[i - bpp], above[i - bpp])
+                    } else {
+                        (0, 0)
+                    };
+                    let delta = line[i].wrapping_sub(predict(method, a, above[i], c));
+                    candidate[i + 1] = delta;
+                    score += (delta as i8).unsigned_abs() as u64;
+                    if score >= best_score {
+                        break
+                    }
+                }
+                if score < best_score {
+                    std::mem::swap(&mut best, &mut candidate);
+                    best_score = score;
+                    if score == 0 {
+                        break
+                    }
+                }
+            }
+            encoder.push(&best).map_err(failed)?;
+            above.copy_from_slice(line);
+        }
+        let mut out = encoder.finish().map_err(failed)?;
+        out.drain()
+            .map_err(|e| failed(compression::Error::Io(e.kind())))?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        chunk(&mut self.file, b"IEND", &[]);
+        self.file
+    }
+}

@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+use super::table::DECODE_TABLE;
+use super::{CODES, LENGTHS, Reader, write};
+use crate::Error;
+
+// The former bit-by-bit decoder is an independent test oracle for
+// symbol boundaries, including errors and partial codes at every split.
+// 257 leaves make 256 internal nodes. Node 0 is the root. Each
+// transition is either an internal node or 256 + the decoded symbol.
+const fn tree() -> [[u16; 2]; 256] {
+    let mut nodes = [[0u16; 2]; 256];
+    let mut next = 1u16;
+    let mut symbol = 0;
+    while symbol < LENGTHS.len() {
+        let mut bits = LENGTHS[symbol];
+        let mut node = 0usize;
+        while bits > 0 {
+            bits -= 1;
+            let bit = ((CODES[symbol] >> bits) & 1) as usize;
+            if bits == 0 {
+                nodes[node][bit] = 256 + symbol as u16;
+            } else {
+                if nodes[node][bit] == 0 {
+                    nodes[node][bit] = next;
+                    next += 1;
+                }
+                node = nodes[node][bit] as usize;
+            }
+        }
+        symbol += 1;
+    }
+    nodes
+}
+
+const TREE: &[[u16; 2]; 256] = &tree();
+
+#[derive(Clone, Copy, Default)]
+struct BitReader {
+    node: usize,
+}
+
+impl BitReader {
+    fn read(&mut self, bytes: &[u8], mut emit: impl FnMut(u8)) -> Result<(), Error> {
+        for &byte in bytes {
+            for shift in (0..8).rev() {
+                let bit = ((byte >> shift) & 1) as usize;
+                let next = TREE[self.node][bit] as usize;
+                match next {
+                    512 => return Err(Error::InvalidHuffman),
+                    256.. => {
+                        emit(next as u8);
+                        self.node = 0;
+                    }
+                    _ => self.node = next,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), Error> {
+        // Only the empty suffix or one to seven one-bits (EOS prefix)
+        // constitute legal padding. A complete EOS is rejected in read.
+        let mut node = 0;
+        for _ in 0..=7 {
+            if self.node == node {
+                return Ok(());
+            }
+            node = TREE[node][1] as usize;
+        }
+        Err(Error::InvalidHuffman)
+    }
+}
+
+fn compare(src: &[u8], width: usize) {
+    let mut reader = Reader::default();
+    let mut reference = BitReader::default();
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for fragment in src.chunks(width) {
+        let result = reader.read(fragment, |b| actual.push(b));
+        let oracle = reference.read(fragment, |b| expected.push(b));
+        assert_eq!(result, oracle);
+        assert_eq!(actual, expected);
+        if result.is_err() {
+            return;
+        }
+        // A copy can end here even as the original continues.
+        assert_eq!(reader.finish(), reference.finish());
+    }
+}
+
+#[test]
+fn every_short_input_matches_whole_and_fragmented() {
+    for word in 0..=u16::MAX {
+        let bytes = word.to_be_bytes();
+        compare(&bytes, 1);
+        compare(&bytes, 2);
+    }
+}
+
+#[test]
+fn long_codes_between_short_pairs_survive_every_split() {
+    // The three control bytes use 30-bit codes. Vary their alignment
+    // and end with enough short pairs to require another word refill.
+    let mut input = b"www.example.com\n\r\x16\xff00000000000000000000".to_vec();
+    for _ in 0..8 {
+        let mut encoded = Vec::new();
+        write(&mut encoded, &input);
+        for split in 0..=encoded.len() {
+            let mut reader = Reader::default();
+            let mut decoded = Vec::new();
+            reader.read(&encoded[..split], |b| decoded.push(b)).unwrap();
+            reader.read(&[], |_| panic!("unexpected symbol")).unwrap();
+            reader.read(&encoded[split..], |b| decoded.push(b)).unwrap();
+            reader.finish().unwrap();
+            assert_eq!(decoded, input);
+        }
+        input.insert(0, b'0');
+    }
+}
+
+#[test]
+fn arbitrary_streams_and_long_code_prefixes_match_the_bit_reader() {
+    // As in h2's decode tests, bias half the inputs towards EOS and
+    // long codes. Exercise both sides of the eight-byte refill boundary.
+    let mut seed = 0xdeadbeefcafeu64;
+    for mask in [0u8, 0xe0] {
+        for n in 0..10_000 {
+            let mut bytes = [0u8; 40];
+            let src = &mut bytes[..n % 40 + 1];
+            for b in src.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = seed as u8 | mask;
+            }
+            compare(src, src.len());
+            compare(src, n % 13 + 1);
+        }
+    }
+}
+
+#[test]
+fn generated_table_covers_the_canonical_alphabet_and_rejects_eos() {
+    let mut visited = [false; 15 * 256];
+    for (symbol, &code) in CODES.iter().enumerate() {
+        let mut bits = LENGTHS[symbol];
+        let mut table = 0;
+        while bits > 8 {
+            bits -= 8;
+            let index = table * 256 + ((code >> bits) & 255) as usize;
+            visited[index] = true;
+            let branch = DECODE_TABLE[index];
+            assert_ne!(branch & 0x8000, 0);
+            table = ((branch >> 8) & 0x7f) as usize;
+            assert_ne!(table, 0);
+        }
+        let start = table * 256 + ((code << (8 - bits)) & 255) as usize;
+        for index in start..start + (1 << (8 - bits)) {
+            visited[index] = true;
+            if symbol == 256 {
+                assert_eq!(DECODE_TABLE[index] & 0xff00, 0x8000);
+            } else {
+                assert_eq!(DECODE_TABLE[index], ((bits as u16) << 8) | symbol as u16);
+            }
+        }
+    }
+    assert!(visited.iter().all(|seen| *seen));
+}
+
+#[test]
+fn padding_is_checked_once_and_complete_eos_fails_during_read() {
+    for n in 0..8 {
+        // Five bits per '0' covers every possible final alignment.
+        let zeros = vec![b'0'; n];
+        let mut encoded = Vec::new();
+        write(&mut encoded, &zeros);
+        let mut reader = Reader::default();
+        let mut decoded = Vec::new();
+        reader.read(&encoded, |b| decoded.push(b)).unwrap();
+        assert_eq!(decoded, zeros);
+        reader.finish().unwrap();
+        reader
+            .read(&[0xff], |_| panic!("unexpected symbol"))
+            .unwrap();
+        assert_eq!(reader.finish(), Err(Error::InvalidHuffman));
+        // The remaining suffix is now 8..15 one-bits. Supply just enough
+        // bytes to complete the 30-bit EOS at this alignment.
+        let padding = (8 - (n * 5) % 8) % 8;
+        let more = (30 - padding - 8).div_ceil(8);
+        for _ in 1..more {
+            reader
+                .read(&[0xff], |_| panic!("unexpected symbol"))
+                .unwrap();
+        }
+        assert_eq!(reader.read(&[0xff], |_| {}), Err(Error::InvalidHuffman));
+    }
+}

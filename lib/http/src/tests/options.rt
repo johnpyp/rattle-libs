@@ -1,0 +1,296 @@
+#![dialect(Rust)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::time::Duration;
+use rattle_http1::{Error, Limits as WireLimits, Response as Reply, codec};
+use crate::{Client, ErrorKind, Limits, PlainHttp, Request, origin};
+use super::server;
+
+#[test]
+fn url_policy_is_local_to_one_client_and_never_disables_the_address_guard() {
+    let external = "http://SERVICE.invalid:80/v1/ping";
+    let local = "http://127.0.0.1:8080/";
+    let client = Client::new().plain_http(PlainHttp::Allow);
+    assert_eq!(client.origin(external).unwrap(), "http://service.invalid");
+    assert_eq!(client.resolve(external, "../next").unwrap(), "http://service.invalid/next");
+    assert_eq!(origin(external).unwrap_err().kind, ErrorKind::Invalid);
+    assert_eq!(Client::new().origin(external).unwrap_err().kind, ErrorKind::Invalid);
+    assert!(Client::new().origin(local).is_ok());
+    assert!(client.origin("http://private@host.test/").is_err());
+    // A zero deadline exercises request validation without ever dialing.
+    let check = Request::get(external).timeout(Duration::ZERO);
+    assert_eq!(check.execute().err().unwrap().kind, ErrorKind::Invalid);
+    assert_eq!(client.execute(&check).err().unwrap().kind, ErrorKind::Timeout);
+    let restricted = Client::public_only().plain_http(PlainHttp::Allow);
+    let error = restricted.execute(&Request::get(local)).err().unwrap();
+    assert!(error.message.contains("restricted"));
+    let strict = Client::new().plain_http(PlainHttp::Deny);
+    assert!(strict.origin(local).is_err());
+    assert_eq!(strict.resolve("https://host.test/v1", local).unwrap_err().kind, ErrorKind::Invalid);
+    assert_eq!(strict.origin("https://host.test:443/").unwrap(), "https://host.test");
+}
+
+#[test]
+fn duration_and_size_settings_are_checked_before_opening_a_socket() {
+    let url = "http://127.0.0.1:1/";
+    let request = Request::post(url)
+        .timeout(Duration::from_nanos(1))
+        .connect_timeout(Duration::ZERO);
+    assert_eq!(request.timeout_ms, 1);
+    assert_eq!(request.execute().err().unwrap().kind, ErrorKind::Timeout);
+    let request = Request::get(url).timeout(Duration::MAX);
+    assert_eq!(request.timeout_ms, u64::MAX);
+    assert_eq!(request.send(&|| true).err().unwrap().kind, ErrorKind::Cancelled);
+    for limits in [
+        Limits {
+            max_url_bytes: url.len() - 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_request_bytes: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_header_bytes: 12,
+            ..Limits::default()
+        },
+        Limits {
+            max_headers: 1,
+            ..Limits::default()
+        },
+    ] {
+        let client = Client::new().limits(limits);
+        let error = client
+            .execute(&Request::post(url).body(b"x"))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+    }
+}
+
+#[test]
+fn bounded_informational_replies_never_reach_the_body_callback() {
+    for maximum in [0, 1] {
+        let (url, worker) = server(|stream| {
+            let mut input = BufReader::new(stream);
+            codec::read_request(&mut input, &WireLimits::default())
+                .unwrap()
+                .unwrap();
+            input
+                .get_mut()
+                .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+        });
+        let client = Client::new().limits(Limits {
+            max_informational: maximum,
+            ..Limits::default()
+        });
+        let mut calls = 0;
+        let response = client.read(&Request::get(&url), &|| false, |head, bytes| {
+            assert_eq!(head.status, 204);
+            assert!(bytes.is_empty());
+            calls += 1;
+            Ok(true)
+        });
+        assert_eq!(calls, maximum);
+        assert_eq!(response.is_ok(), maximum == 1);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn changing_the_transport_drops_cached_connections() {
+    for reuse in [false, true] {
+        let (url, worker) = server(|stream| {
+            let mut input = BufReader::new(stream);
+            let limits = WireLimits::default();
+            assert!(codec::read_request(&mut input, &limits).unwrap().is_some());
+            let reply = Reply::new(204)
+                .with_header("Set-Cookie", "a=1")
+                .with_header("Set-Cookie", "b=2");
+            codec::write_response(input.get_mut(), "GET", &reply, &limits).unwrap();
+            assert!(codec::read_request(&mut input, &limits).unwrap().is_none());
+        });
+        let client = if reuse {
+            Client::new()
+        } else {
+            Client::new().idle_timeout(Duration::ZERO)
+        };
+        let request = Request::get(&url);
+        let response = client.execute(&request).unwrap();
+        assert!(response.is_success());
+        assert_eq!(response.header_values("SET-cookie").collect::<Vec<_>>(), vec!["a=1", "b=2"]);
+        assert_eq!(client.idle_connections() > 0, reuse);
+        let client = client.plain_http(PlainHttp::Deny);
+        assert!(client.idle_connections() == 0);
+        assert_eq!(client.execute(&request).err().unwrap().kind, ErrorKind::Invalid);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn request_buffer_and_stream_limits_are_independent_on_a_reused_connection() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        let limits = WireLimits::default();
+        for data in ["ok", "abc", "oversized"] {
+            let request = codec::read_request(&mut input, &limits).unwrap().unwrap();
+            assert_eq!(request.body, b"payload");
+            let reply = Reply::text(200, data);
+            codec::write_response(input.get_mut(), "POST", &reply, &limits).unwrap();
+        }
+    });
+    let client = Client::new().limits(Limits {
+        max_request_bytes: 7,
+        max_buffered_bytes: 2,
+        max_streamed_bytes: 3,
+        ..Limits::default()
+    });
+    let request = Request::post(&url).body(b"payload");
+    assert_eq!(client.execute(&request).unwrap().body, b"ok");
+    assert!(client.execute(&Request::post(&url).body(b"toolarge")).is_err());
+    assert!(client.idle_connections() > 0);
+    let mut out = Vec::new();
+    let response = client
+        .read(&request, &|| false, |_, bytes| {
+            out.extend_from_slice(bytes);
+            Ok(true)
+        })
+        .unwrap();
+    assert!(response.body.is_empty());
+    assert_eq!(out, b"abc");
+    let error = client.execute(&request).err().unwrap();
+    assert!(error.message.contains("body limit"));
+    assert!(client.idle_connections() == 0);
+    worker.join().unwrap();
+}
+
+#[test]
+fn chunked_streams_never_deliver_over_budget_bytes() {
+    for metadata in [5, 256] {
+        let (url, worker) = server(|stream| {
+            let mut input = BufReader::new(stream);
+            codec::read_request(&mut input, &WireLimits::default())
+                .unwrap()
+                .unwrap();
+            input
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let client = Client::new().limits(Limits {
+            max_streamed_bytes: 3,
+            max_chunk_metadata_bytes: metadata,
+            ..Limits::default()
+        });
+        let mut out = Vec::new();
+        let error = client
+            .read(&Request::get(&url), &|| false, |_, bytes| {
+                out.extend_from_slice(bytes);
+                Ok(true)
+            })
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(error.message.contains(if metadata == 5 { "chunk metadata" } else { "body limit" }));
+        assert_eq!(out, b"ab");
+        assert!(client.idle_connections() == 0);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn one_connection_can_send_fixed_and_chunked_uploads_without_buffering_the_reply() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        let limits = WireLimits::default();
+        for expected in [Some("4"), None] {
+            let request = codec::read_request(&mut input, &limits).unwrap().unwrap();
+            assert_eq!(request.headers.get("content-length"), expected);
+            assert_eq!(request.headers.get("transfer-encoding"), if expected.is_some() {None} else {Some("chunked")});
+            let reply = Reply::new(200).with_body(request.body);
+            codec::write_response(input.get_mut(), "POST", &reply, &limits).unwrap();
+        }
+    });
+    let client = Client::new().limits(Limits {
+        max_request_bytes: 6,
+        max_buffered_bytes: 4,
+        max_streamed_bytes: 6,
+        ..Limits::default()
+    });
+    let request = Request::post(&url);
+    let mut source = &b"abcd\0\xffrest"[..];
+    assert_eq!(client.upload(&request, &mut source, Some(4), &|| false).unwrap().body, b"abcd");
+    assert_eq!(source, b"\0\xffrest");
+    for (head, len) in [
+        (Request::post(&url).body(b"other"), Some(4)),
+        (Request::post(&url), Some(7)),
+    ] {
+        assert_eq!(client.upload(&head, &mut source, len, &|| false).err().unwrap().kind, ErrorKind::Invalid);
+        assert_eq!(source, b"\0\xffrest");
+        assert!(client.idle_connections() > 0);
+    }
+    let mut echo = Vec::new();
+    let response = client
+        .upload_stream(&request, &mut source, None, &|| false, |_, chunk| {
+            echo.extend_from_slice(chunk);
+            Ok(true)
+        })
+        .unwrap();
+    assert!(response.body.is_empty() && source.is_empty());
+    assert_eq!(echo, b"\0\xffrest");
+    worker.join().unwrap();
+}
+
+#[test]
+fn an_early_final_response_preserves_the_upload_reader() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(input.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        input
+            .get_mut()
+            .write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        assert!(codec::read_request(&mut input, &WireLimits::default()).unwrap().is_none());
+    });
+    let request = Request::post(&url).header("Expect", "100-continue");
+    let mut source = &b"do not send"[..];
+    let client = Client::new();
+    let response = client
+        .upload(&request, &mut source, None, &|| false)
+        .unwrap();
+    assert_eq!(response.status, 413);
+    assert!(!response.is_success());
+    assert_eq!(source, b"do not send");
+    assert!(client.idle_connections() == 0);
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_failed_upload_does_not_write_a_successful_chunk_terminator() {
+    for length in [None, Some(8)] {
+        let (url, worker) = server(|stream| {
+            let mut input = BufReader::new(stream);
+            let err = codec::read_request(&mut input, &WireLimits::default()).unwrap_err();
+            assert_eq!(err, Error::Truncated);
+        });
+        let client = Client::new().limits(Limits {
+            max_request_bytes: if length.is_some() { 8 } else { 2 },
+            ..Limits::default()
+        });
+        let mut source = &b"abc"[..];
+        let result = client.upload(&Request::post(&url), &mut source, length, &|| false);
+        assert_eq!(result.err().unwrap().kind, ErrorKind::Invalid);
+        assert!(client.idle_connections() == 0);
+        worker.join().unwrap();
+    }
+}

@@ -1,0 +1,310 @@
+#![dialect(Rust)]
+
+//! A line index keeps original byte positions even when scalars normalize
+//! line endings. The parser owns a single cursor and never backtracks a node.
+
+mod block;
+mod flow;
+mod properties;
+mod scalar;
+
+use crate::{
+    Collection, DEPTH_CEILING, Document, Error, ErrorKind, Kind, Limits, Mark, Node, Result, Style,
+};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    text: &'a str,
+    offset: usize,
+    indent: usize,
+    content: usize,
+    newline: bool,
+}
+
+impl<'a> Line<'a> {
+    fn new(text: &'a str, offset: usize, newline: bool) -> Self {
+        let indent = text.len() - text.trim_start_matches(' ').len();
+        let content = text.len() - text.trim_start_matches([' ', '\t']).len();
+        Self {
+            text,
+            offset,
+            indent,
+            content,
+            newline,
+        }
+    }
+
+    fn body(&self) -> &'a str {
+        &self.text[self.content..]
+    }
+
+    fn boundary(&self) -> bool {
+        boundary(self.text, "---") || boundary(self.text, "...")
+    }
+}
+
+fn boundary(text: &str, token: &str) -> bool {
+    text.strip_prefix(token)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+fn index(input: &str, limits: Limits) -> Result<Vec<Line<'_>>> {
+    if input.len() > limits.max_bytes {
+        return Err(Error::new(ErrorKind::Limit("input byte")));
+    }
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    while offset < input.len() {
+        if lines.len() >= limits.max_lines {
+            return Err(Error::new(ErrorKind::Limit("line")));
+        }
+        let remaining = &input[offset..];
+        let length = remaining.find(['\r', '\n']).unwrap_or(remaining.len());
+        let text = &remaining[..length];
+        let newline = length < remaining.len();
+        // YAML printable set, including tabs and escaped controls in strings.
+        if let Some((bad, _)) = text.char_indices().find(|(_, c)| !matches!(c,
+            '\t'|' '..='~'|'\u{85}'|'\u{a0}'..='\u{d7ff}'|'\u{e000}'..='\u{fffd}'|'\u{10000}'..='\u{10ffff}'))
+        {
+            return Err(Error::at(
+                Mark {
+                    offset: offset + bad,
+                    line: lines.len() + 1,
+                    column: bad + 1,
+                },
+                ErrorKind::Syntax("Escape the non-printable character in a double quoted string."),
+            ))
+        }
+        lines.push(Line::new(text, offset, newline));
+        offset += length
+            + if remaining[length..].starts_with("\r\n") {
+                2
+            } else {
+                newline as usize
+            };
+    }
+    Ok(lines)
+}
+
+struct Reader<'a> {
+    lines: Vec<Line<'a>>,
+    row: usize,
+    col: usize,
+    size: usize,
+    limits: Limits,
+    nodes: usize,
+    aliases: usize,
+    tag_bytes: usize,
+    tags: BTreeMap<String, String>,
+}
+
+pub(super) fn read(text: &str, limits: Limits) -> Result<Vec<Document>> {
+    let lines = index(text, limits)?;
+    let mut parser = Reader {
+        lines,
+        row: 0,
+        col: 0,
+        size: text.len(),
+        limits,
+        nodes: 0,
+        aliases: 0,
+        tag_bytes: 0,
+        tags: BTreeMap::new(),
+    };
+    parser.stream()
+}
+
+#[derive(Default)]
+struct Properties {
+    mark: Option<Mark>,
+    anchor: Option<String>,
+    tag: Option<String>,
+}
+
+impl Properties {
+    fn merge(&mut self, other: Self) -> Result<()> {
+        if let Some(mark) = other.mark {
+            if self.tag.is_some() && other.tag.is_some()
+                || self.anchor.is_some() && other.anchor.is_some()
+            {
+                return Err(Error::at(
+                    mark,
+                    ErrorKind::Syntax("A node accepts one tag and one anchor."),
+                ));
+            }
+            self.mark = self.mark.or(Some(mark));
+            if other.tag.is_some() {
+                self.tag = other.tag;
+            }
+            if other.anchor.is_some() {
+                self.anchor = other.anchor;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Reader<'a> {
+    fn eof(&self) -> bool {
+        self.row >= self.lines.len()
+    }
+
+    fn line(&self) -> Line<'a> {
+        self.lines
+            .get(self.row)
+            .copied()
+            .unwrap_or(Line::new("", self.size, false))
+    }
+
+    fn tail(&self) -> &'a str {
+        &self.line().text[self.col..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.tail().as_bytes().first().copied()
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            offset: self.line().offset + self.col,
+            line: self.row + 1,
+            column: self.col + 1,
+        }
+    }
+
+    fn mark_at(&self, row: usize, column: usize) -> Mark {
+        Mark {
+            offset: self.lines[row].offset + column,
+            line: row + 1,
+            column: column + 1,
+        }
+    }
+
+    fn syntax(&self, reason: &'static str) -> Error {
+        Error::at(self.mark(), ErrorKind::Syntax(reason))
+    }
+
+    fn depth(&self, depth: usize) -> Result<()> {
+        if depth > self.limits.max_depth.min(DEPTH_CEILING) {
+            return Err(Error::limit(self.mark(), "nesting"));
+        }
+        Ok(())
+    }
+
+    fn node(&mut self, mark: Mark, properties: Properties, kind: Kind) -> Result<Node> {
+        self.nodes += 1;
+        if self.nodes > self.limits.max_nodes {
+            return Err(Error::limit(mark, "node"));
+        }
+        Ok(Node {
+            mark: properties.mark.unwrap_or(mark),
+            anchor: properties.anchor,
+            tag: properties.tag,
+            kind,
+        })
+    }
+
+    fn empty(&mut self, properties: Properties) -> Result<Node> {
+        self.node(
+            self.mark(),
+            properties,
+            Kind::Scalar(Style::Plain, String::new()),
+        )
+    }
+
+    fn space(&mut self) -> bool {
+        let old = self.col;
+        self.col = self.line().text.len() - self.tail().trim_start_matches([' ', '\t']).len();
+        self.col != old
+    }
+
+    fn consume(&mut self, b: u8) -> bool {
+        if self.peek() == Some(b) {
+            self.col += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn next(&mut self) {
+        self.row += 1;
+        self.col = 0;
+    }
+
+    fn comment_or_end(&self) -> bool {
+        self.tail().is_empty() || self.peek() == Some(b'#')
+    }
+
+    /// Enter at the start of a line; leave on the first token of content.
+    fn skip_lines(&mut self) {
+        while !self.eof() {
+            self.col = self.line().content;
+            if !self.comment_or_end() {
+                break;
+            }
+            self.next();
+        }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let separated = self.space();
+        if !(self.tail().is_empty() || separated && self.peek() == Some(b'#')) {
+            return Err(self.syntax("Unexpected text after the end of a YAML node."));
+        }
+        self.next();
+        self.skip_lines();
+        Ok(())
+    }
+
+    fn stream(&mut self) -> Result<Vec<Document>> {
+        let mut docs = Vec::new();
+        self.skip_lines();
+        while !self.eof() {
+            if self.col == 0 && self.tail().starts_with('\u{feff}') {
+                // Re-index the line so --- and ... still act as column-one
+                // markers. The absolute offset retains the BOM's three bytes.
+                let line = self.line();
+                self.lines[self.row] = Line::new(&line.text[3..], line.offset + 3, line.newline);
+                self.skip_lines();
+                if self.eof() {
+                    break;
+                }
+            }
+            if boundary(self.line().text, "...") {
+                self.col = 3;
+                self.finish()?;
+                continue;
+            }
+            if docs.len() >= self.limits.max_documents {
+                return Err(Error::limit(self.mark(), "document"));
+            }
+            self.tags.clear();
+            let directives = self.directives()?;
+            let explicit_start = boundary(self.line().text, "---");
+            if directives && !explicit_start {
+                return Err(self.syntax("Start the document with --- after directives."));
+            }
+            if explicit_start {
+                self.col = 3;
+            }
+            let root = self.root(explicit_start)?;
+            let explicit_end = boundary(self.line().text, "...");
+            if explicit_end {
+                self.col = 3;
+                self.finish()?;
+            } else if !self.eof() && !boundary(self.line().text, "---") {
+                return Err(self.syntax(
+                    "Unexpected content. Use --- before another YAML document.",
+                ));
+            }
+            docs.push(Document {
+                root,
+                explicit_start,
+                explicit_end,
+            });
+        }
+        Ok(docs)
+    }
+}

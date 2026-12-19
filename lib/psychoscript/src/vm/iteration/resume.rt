@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+//! Resume a single property read, invocation or await in the iterator
+//! protocol. Each handoff records its next stage before running guest code.
+
+use super::*;
+
+impl Vm<'_> {
+    pub(crate) fn continue_iteration(
+        &mut self,
+        task: &mut Task,
+        mut state: Continuation,
+        result: std::result::Result<Value, Value>,
+    ) -> Result<Turn> {
+        if matches!(state.stage, Stage::Abort(_) | Stage::AbortReturn(_) | Stage::AbortWait(_)) {
+            return self.abort_step(task, state, result);
+        }
+        if let Err(reason) = &result
+            && matches!(state.stage, Stage::Resolved | Stage::Mapped | Stage::Append)
+            && !matches!(state.read, Read::Delegate(Method::Return))
+            && !state.read.array_like()
+        {
+            let iterator = self.cursor(&state.target)?.iterator;
+            self.exhausted(&state.target, true)?;
+            state.stage = Stage::Abort(reason.clone());
+            return self.read_iter_property(task, state, iterator, "return");
+        }
+        if let Err(reason) = &result
+            && state.mode == Mode::FromSync
+            && matches!(state.stage, Stage::Result | Stage::Close)
+        {
+            let failed = self.new_promise()?;
+            self.settle(failed, crate::promise::Outcome::Rejected(reason.clone()))?;
+            state.stage = if matches!(state.stage, Stage::Close) {
+                Stage::Closed
+            } else {
+                Stage::Awaited
+            };
+            return self.iter_callback(task, state, Action::Await(Value::Object(failed)));
+        }
+        if matches!(state.stage, Stage::Return | Stage::Close | Stage::Closed | Stage::ReturnValue | Stage::CloseDone)
+        {
+            return self.close_step(task, state, result);
+        }
+        let value = result.map_err(Fault::Throw)?;
+        match state.stage {
+            Stage::Gather => {
+                if let Read::Async(array) = &state.read {
+                    array.initialize(self, &state.target)?;
+                }
+                state.stage = Stage::Method;
+                self.open_iterator(task, state)
+            }
+            Stage::Length | Stage::ArrayItem | Stage::Mapped | Stage::Append => self.array_step(
+                task, state, value,
+            ),
+            Stage::Abort(_) | Stage::AbortReturn(_) | Stage::AbortWait(_) => Err(invalid()),
+            Stage::Method => {
+                if value.is_nullish() && state.mode == Mode::Async {
+                    state.mode = Mode::FromSync;
+                    return self.open_iterator(task, state);
+                }
+                if value.is_nullish() && matches!(state.read, Read::Async(_)) {
+                    return self.array_like(task, state);
+                }
+                if value.is_nullish() {
+                    return Err(state.missing(self));
+                }
+                if !self.is_callable(&value) {
+                    return Err(Fault::type_error("Iterator method must be a function."));
+                }
+                let action = Action::Call(Invoke::new(value, state.target.clone(), Vec::new()));
+                state.stage = Stage::Open;
+                self.iter_callback(task, state, action)
+            }
+            Stage::Open => {
+                if !matches!(value, Value::Object(_)) {
+                    return Err(Fault::type_error("Iterator method result must be an object."));
+                }
+                state.target = value.clone();
+                state.stage = Stage::Next;
+                self.read_iter_property(task, state, value, "next")
+            }
+            Stage::Next => {
+                if !self.is_callable(&value) {
+                    return Err(Fault::type_error("Iterator next must be a function."));
+                }
+                let cursor = Cursor {
+                    iterator: state.target,
+                    next: value,
+                    mode: state.mode,
+                    done: false,
+                };
+                let handle = self.allocate("IteratorRecord", Value::Null, Kind::Iteration(cursor))?;
+                if let Read::Delegate(method) = state.read {
+                    return self.delegate_next(task, handle, method, Value::Undefined);
+                }
+                if matches!(state.read, Read::Spread(_) | Read::Gather(_) | Read::Async(_)) {
+                    state.target = handle;
+                    return self.pull(task, state);
+                }
+                self.push(script(task)?, handle)?;
+                Ok(Turn::Continue)
+            }
+            Stage::Delegate(argument) => {
+                let Read::Delegate(method) = state.read else {
+                    return Err(invalid());
+                };
+                let receiver = self.cursor(&state.target)?.iterator;
+                if value.is_nullish() {
+                    if method == Method::Return {
+                        return self.control(task, Control::Return(argument));
+                    }
+                    if method == Method::Throw {
+                        state.stage = Stage::Return;
+                        return self.read_iter_property(task, state, receiver, "return");
+                    }
+                }
+                if !self.is_callable(&value) {
+                    let name = match method {
+                        Method::Next => "next",
+                        Method::Throw => "throw",
+                        Method::Return => "return"
+                    };
+                    return Err(Fault::type_error(format!("Iterator {name} must be a function.")));
+                }
+                state.stage = Stage::Result;
+                self.iter_callback(
+                    task,
+                    state,
+                    Action::Call(Invoke::new(value, receiver, vec![argument])),
+                )
+            }
+            Stage::Result if state.mode == Mode::Async => {
+                state.stage = Stage::Awaited;
+                self.iter_callback(task, state, Action::Await(value))
+            }
+            Stage::Result | Stage::Awaited => {
+                if !matches!(value, Value::Object(_)) {
+                    let method = match state.read {
+                        Read::Delegate(Method::Return) => "return",
+                        Read::Delegate(Method::Throw) => "throw",
+                        _ => "next",
+                    };
+                    let error = Fault::type_error(
+                        format!("Iterator {method}() result must be an object."),
+                    );
+                    if state.mode == Mode::FromSync {
+                        let reason = self.exception(error)?;
+                        return self.continue_iteration(task, state, Err(reason));
+                    }
+                    return Err(error);
+                }
+                state.stage = Stage::Done(value.clone());
+                self.read_iter_property(task, state, value, "done")
+            }
+            Stage::Done(output) => {
+                if value.truthy() && matches!(state.read, Read::Delegate(_)) {
+                    state.stage = Stage::Final;
+                    return self.read_iter_property(task, state, output, "value");
+                }
+                if value.truthy() && state.mode == Mode::FromSync {
+                    state.stage = Stage::Terminal;
+                    return self.read_iter_property(task, state, output, "value");
+                }
+                state.stage = Stage::Item;
+                if value.truthy() {
+                    self.iter_end(task, state.read)
+                } else {
+                    self.read_iter_property(task, state, output, "value")
+                }
+            }
+            Stage::Item if state.mode == Mode::FromSync => {
+                state.stage = Stage::Resolved;
+                self.iter_callback(task, state, Action::Await(value))
+            }
+            Stage::Resolved if state.mode == Mode::FromSync && !state.read.array_like() => {
+                // The async-from-sync adapter awaits the item. Its consumer
+                // then awaits the resulting iterator record separately.
+                state.stage = Stage::Adapted(value);
+                self.iter_callback(task, state, Action::Await(Value::Undefined))
+            }
+            Stage::Adapted(ref item) => {
+                let item = item.clone();
+                self.accept_item(task, state, item)
+            }
+            Stage::Item | Stage::Resolved => self.accept_item(task, state, value),
+            Stage::Final if state.mode == Mode::FromSync => {
+                state.stage = Stage::FinalAwaited;
+                self.iter_callback(task, state, Action::Await(value))
+            }
+            Stage::Final | Stage::FinalAwaited => {
+                self.delegate_set(task, Value::Undefined)?;
+                if matches!(state.read, Read::Delegate(Method::Return)) {
+                    self.control(task, Control::Return(value))
+                } else {
+                    self.push(script(task)?, value)?;
+                    Ok(Turn::Continue)
+                }
+            }
+            Stage::Terminal => {
+                state.stage = Stage::Exhausted;
+                self.iter_callback(task, state, Action::Await(value))
+            }
+            Stage::Exhausted => self.iter_end(task, state.read),
+            Stage::Return | Stage::Close | Stage::Closed | Stage::ReturnValue | Stage::CloseDone =>
+                Err(invalid()),
+        }
+    }
+}

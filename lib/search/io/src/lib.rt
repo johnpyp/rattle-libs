@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+//! Compose byte searches with transcoding and optional read-only mappings.
+//! One immutable input policy can be shared by independent search workers.
+
+mod stream;
+#[cfg(test)]
+mod tests;
+
+use rattle_mmap::{Advice, Mmap};
+use rattle_search::{Matcher, Options, Record, SearchError, Searcher, Sink, Stats, sinks::Records};
+use rattle_text::Decoder;
+pub use rattle_text::Encoding;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug)]
+enum Decode {
+    Raw,
+    Auto,
+    Explicit(Encoding),
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug)]
+pub struct Input {
+    decode: Decode,
+    sniff: bool,
+    passthru: bool,
+    strict: bool,
+    map: bool,
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            decode: Decode::Auto,
+            sniff: true,
+            passthru: false,
+            strict: false,
+            map: false,
+        }
+    }
+}
+
+impl Input {
+    /// Decode UTF-16 with a leading byte-order mark. Unmarked bytes pass
+    /// through unchanged, as do the bytes after any initial UTF-8 mark.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// No transcoding, even for an input starting with a byte-order mark.
+    pub fn raw(mut self) -> Self {
+        self.decode = Decode::Raw;
+        self
+    }
+
+    pub fn encoding(mut self, encoding: Encoding) -> Self {
+        self.decode = Decode::Explicit(encoding);
+        self
+    }
+
+    pub fn bom_sniffing(mut self, yes: bool) -> Self {
+        self.sniff = yes;
+        self
+    }
+
+    /// For explicit encodings, remove a UTF-8 mark but keep the selected
+    /// decoder instead of switching to UTF-8.
+    pub fn utf8_passthru(mut self, yes: bool) -> Self {
+        self.passthru = yes;
+        self
+    }
+
+    /// Reject malformed text in a selected decoder instead of substituting
+    /// replacement characters. Unmarked automatic input remains arbitrary bytes.
+    pub fn strict(mut self, yes: bool) -> Self {
+        self.strict = yes;
+        self
+    }
+
+    /// Try a file-backed mapping for eligible whole files. Other inputs use
+    /// the ordinary streaming path. The default is false.
+    ///
+    /// # Safety
+    /// When enabled, every mapped file must remain unchanged and untruncated
+    /// throughout each search, including while callbacks run. This obligation
+    /// applies to all copies of this policy.
+    pub unsafe fn memory_map(mut self, yes: bool) -> Self {
+        self.map = yes;
+        self
+    }
+
+    fn decoder(&self, encoding: Encoding) -> Decoder {
+        Decoder::new(encoding)
+            .bom_sniffing(self.sniff)
+            .utf8_passthru(self.passthru)
+    }
+
+    pub fn search_reader_into<S: Sink>(
+        &self,
+        searcher: &mut Searcher,
+        matcher: &dyn Matcher,
+        source: impl Read,
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        match self.decode {
+            Decode::Auto if self.sniff => searcher.search_transformed(
+                matcher,
+                source,
+                |limited| stream::Auto::new(limited, self.strict),
+                sink,
+            ),
+            Decode::Raw | Decode::Auto => searcher.search_reader(matcher, source, sink),
+            Decode::Explicit(encoding) => {
+                let decoder = self.decoder(encoding);
+                searcher.search_transformed(
+                    matcher,
+                    source,
+                    |limited| {
+                        if self.strict {
+                            decoder.strict_reader(limited)
+                        } else {
+                            decoder.reader(limited)
+                        }
+                    },
+                    sink,
+                )
+            }
+        }
+    }
+
+    pub fn search_slice_into<S: Sink>(
+        &self,
+        searcher: &mut Searcher,
+        matcher: &dyn Matcher,
+        data: &[u8],
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        let convert = match self.decode {
+            Decode::Raw => false,
+            Decode::Auto => self.sniff && Encoding::for_bom(data).is_some(),
+            Decode::Explicit(_) => true,
+        };
+        if convert {
+            self.search_reader_into(searcher, matcher, data, sink)
+        } else {
+            searcher.search_slice(matcher, data, sink)
+        }
+    }
+
+    fn mapped(&self, mut file: &File) -> Option<Mmap> {
+        if !self.map || matches!(self.decode, Decode::Explicit(_)) {
+            return None;
+        }
+        // A positioned reader expects its cursor to be respected. A mapping
+        // always starts at byte zero and leaves the file cursor unchanged.
+        if file.seek(SeekFrom::Current(0)).ok()? != 0 {
+            return None;
+        }
+        // SAFETY: mapping can be enabled only through memory_map's contract.
+        let map = unsafe { Mmap::map(file) }.ok()?;
+        // Some virtual files have useful content despite reporting size 0.
+        if map.is_empty() {
+            return None;
+        }
+        let _ = map.advise(Advice::Sequential);
+        Some(map)
+    }
+
+    pub fn search_file_into<S: Sink>(
+        &self,
+        searcher: &mut Searcher,
+        matcher: &dyn Matcher,
+        file: &File,
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        if let Some(map) = self.mapped(file) {
+            return self.search_slice_into(searcher, matcher, map.as_slice(), sink);
+        }
+        self.search_reader_into(searcher, matcher, file, sink)
+    }
+
+    pub fn search_path_into<S: Sink>(
+        &self,
+        searcher: &mut Searcher,
+        matcher: &dyn Matcher,
+        path: impl AsRef<Path>,
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        self.search_file_into(searcher, matcher, &File::open(path.as_ref())?, sink)
+    }
+
+    pub fn search_reader(
+        &self,
+        matcher: &dyn Matcher,
+        source: impl Read,
+        options: &Options,
+        visit: impl FnMut(Record<'_>) -> Result<bool, String>,
+    ) -> Result<Stats, SearchError> {
+        self.search_reader_into(
+            &mut Searcher::with_options(*options),
+            matcher,
+            source,
+            &mut Records(visit),
+        )
+    }
+
+    pub fn search_slice(
+        &self,
+        matcher: &dyn Matcher,
+        data: &[u8],
+        options: &Options,
+        visit: impl FnMut(Record<'_>) -> Result<bool, String>,
+    ) -> Result<Stats, SearchError> {
+        self.search_slice_into(
+            &mut Searcher::with_options(*options),
+            matcher,
+            data,
+            &mut Records(visit),
+        )
+    }
+
+    pub fn search_file(
+        &self,
+        matcher: &dyn Matcher,
+        file: &File,
+        options: &Options,
+        visit: impl FnMut(Record<'_>) -> Result<bool, String>,
+    ) -> Result<Stats, SearchError> {
+        self.search_file_into(
+            &mut Searcher::with_options(*options),
+            matcher,
+            file,
+            &mut Records(visit),
+        )
+    }
+
+    pub fn search_path(
+        &self,
+        matcher: &dyn Matcher,
+        path: impl AsRef<Path>,
+        options: &Options,
+        visit: impl FnMut(Record<'_>) -> Result<bool, String>,
+    ) -> Result<Stats, SearchError> {
+        self.search_path_into(
+            &mut Searcher::with_options(*options),
+            matcher,
+            path,
+            &mut Records(visit),
+        )
+    }
+}

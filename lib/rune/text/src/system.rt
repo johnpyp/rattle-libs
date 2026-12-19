@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+//! Explicit per-owner LRU. The lock protecting the native font backend never
+//! owns a user string. Retained display lists can outlive this cache.
+
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, Weak};
+use super::masks::{Cache as MaskCache, Source};
+use super::{Layout, Options, Paragraph, Size, Span, TextStyle, linux};
+
+const DEFAULT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LAYOUTS: usize = 1024;
+
+#[derive(Debug)]
+struct Entry {
+    layout: Layout,
+    spans: Vec<Span>,
+    used: u64,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+pub struct TextSystem {
+    entries: HashMap<u64, Entry>,
+    clock: u64,
+    budget: usize,
+    used: usize,
+    generation: usize,
+    masks: Option<Arc<Mutex<MaskCache>>>,
+    // A live display list can outlast the bounded cache. One weak hint
+    // lets the next edit borrow its unchanged prefix and suffix too.
+    previous: Weak<Paragraph>,
+}
+
+impl Default for TextSystem {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_BYTES)
+    }
+}
+
+fn key(text: &str, style: TextStyle, spans: &[Span], opts: Options) -> u64 {
+    let mut hash = DefaultHasher::new();
+    text.hash(&mut hash);
+    style.hash(&mut hash);
+    (
+        opts.width.map(f32::to_bits),
+        opts.max_lines,
+        opts.elide,
+        opts.by_line,
+        opts.wrap,
+        opts.direction,
+        opts.alignment,
+    )
+    .hash(&mut hash);
+    for span in spans {
+        (
+            span.start,
+            span.end,
+            span.weight.map(f32::to_bits),
+            span.size.map(f32::to_bits),
+        )
+        .hash(&mut hash);
+        (
+            span.mono,
+            span.italic,
+            span.bg_pad.to_bits(),
+            span.color,
+            span.bg,
+            span.underline,
+            span.strike,
+        )
+        .hash(&mut hash);
+    }
+    hash.finish()
+}
+
+impl TextSystem {
+    /// Estimated bytes of retained geometry and rasterized glyphs. A zero
+    /// budget disables caching for sensitive or one-shot text.
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+            budget: bytes,
+            used: 0,
+            generation: linux::fonts::generation(),
+            masks: MaskCache::owner(bytes),
+            previous: Weak::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        // Detach surviving layouts. They can still draw, but cannot
+        // repopulate this owner's cache after a reset or font reload.
+        self.masks = MaskCache::owner(self.budget);
+        self.previous = Weak::new();
+        self.entries.clear();
+        self.used = 0;
+        self.clock = 0;
+    }
+
+    /// Number of native layouts retained by the LRU. A by-line document
+    /// can contribute several paragraph shapes.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn layout(&mut self, text: &str, style: TextStyle, width: Option<f32>) -> Layout {
+        self.rich(
+            text,
+            style,
+            &[],
+            Options {
+                width,
+                ..Options::default()
+            },
+        )
+    }
+
+    pub fn measure(&mut self, text: &str, style: TextStyle, width: Option<f32>) -> Size {
+        self.layout(text, style, width).size()
+    }
+
+    pub fn rich(&mut self, text: &str, style: TextStyle, spans: &[Span], opts: Options) -> Layout {
+        if self.budget == 0 {
+            return Layout::rich(text, style, spans, opts);
+        }
+        let generation = linux::fonts::generation();
+        // Leave enough clock ticks for one paragraph per input byte.
+        if generation != self.generation || self.clock >= u64::MAX - u32::MAX as u64 {
+            self.clear();
+            self.generation = generation;
+        }
+        if opts.by_line && opts.max_lines.is_none() {
+            let previous = self
+                .previous
+                .upgrade()
+                .map(|inner| Layout(inner, None))
+                .filter(|p| p.options() == opts && p.style() == style);
+            if let Some(document) = self.document(text, style, spans, opts, previous.as_ref()) {
+                if generation == linux::fonts::generation() {
+                    self.previous = Arc::downgrade(&document.0);
+                    return document;
+                }
+                // A concurrent font registration must not mix generations
+                // inside a document. Reshape once under a single engine lock.
+                self.clear();
+                self.generation = linux::fonts::generation();
+            }
+        }
+        self.single(text, style, spans, opts)
+    }
+
+    pub(super) fn source(&self) -> Source {
+        self.masks.as_ref().map(Arc::downgrade).unwrap_or_default()
+    }
+
+    pub(super) fn single(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        spans: &[Span],
+        opts: Options,
+    ) -> Layout {
+        self.clock += 1;
+        let hash = key(text, style, spans, opts);
+        if let Some(entry) = self.entries.get_mut(&hash)
+            && entry.layout.text() == text
+            && entry.layout.options() == opts
+            && entry.layout.style() == style
+            && entry.spans.as_slice() == spans
+        {
+            entry.used = self.clock;
+            return entry.layout.clone()
+        }
+        let layout = Layout::shape(text, style, spans, opts, self.source());
+        let available = self.budget - MaskCache::budget(self.budget);
+        let bytes = 512usize
+            .saturating_add(text.len().saturating_mul(24))
+            .saturating_add(spans.len().saturating_mul(192))
+            .saturating_add((layout.width() * layout.height()) as usize);
+        if bytes <= available {
+            if let Some(old) = self.entries.remove(&hash) {
+                self.used -= old.bytes
+            }
+            while self.used > available - bytes || self.entries.len() >= MAX_LAYOUTS {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.used)
+                    .map(|(&h, _)| h)
+                else {
+                    break
+                };
+                if let Some(old) = self.entries.remove(&oldest) {
+                    self.used -= old.bytes
+                }
+            }
+            self.entries.insert(
+                hash,
+                Entry {
+                    layout: layout.clone(),
+                    spans: spans.to_vec(),
+                    used: self.clock,
+                    bytes,
+                },
+            );
+            self.used += bytes;
+        }
+        layout
+    }
+}

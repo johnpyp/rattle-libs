@@ -1,0 +1,423 @@
+#![dialect(Rust)]
+
+//! A connection has one phase, at most one queued write and at most one
+//! outstanding callback. The next phase cannot run until that write drains.
+
+use std::io::BufReader;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::Instant;
+use crate::head::{Length, Plan};
+use crate::socket::Socket;
+use crate::{Error, RequestHead, Response, Result, encode};
+use super::dispatch::{Completed, Dispatch, Part};
+use super::exchange::Feed;
+use super::input::{Body, Decode, Head, Received};
+use super::output::Output;
+use super::ready::{self, Bell, Signal};
+use super::{Admission, Exchange, Routing, bounded_error};
+
+pub(super) struct Service<C> {
+    pub jobs: Dispatch<C>,
+    pub bell: Arc<Bell>,
+    pub closing: Arc<AtomicBool>,
+    pub routing: Routing<C>,
+    pub allow_upgrade: bool,
+    pub upgrades: usize,
+    pub max_upgrades: usize,
+}
+
+impl<C> Service<C> {
+    pub fn stopping(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+}
+
+struct Incoming<C> {
+    context: C,
+    head: RequestHead,
+    plan: Plan,
+    body: Body,
+}
+
+enum Phase<C> {
+    Head(Head),
+    Admitting,
+    Body(Box<Incoming<C>>),
+    Callback,
+    Stream(Feed, Option<Instant>),
+    Polling,
+    Complete,
+}
+
+pub(super) struct Connection<C> {
+    id: u64,
+    requests: usize,
+    method: String,
+    close: bool,
+    input: Option<BufReader<Socket>>,
+    phase: Phase<C>,
+    output: Option<Output>,
+    read_deadline: Option<Instant>,
+    write_deadline: Option<Instant>,
+}
+
+impl<C: Send + 'static> Connection<C> {
+    pub fn new(id: u64, socket: Socket, service: &Service<C>) -> Self {
+        let limits = service.jobs.limits;
+        Self {
+            id,
+            requests: 0,
+            method: String::new(),
+            close: false,
+            input: Some(BufReader::with_capacity(4096, socket)),
+            phase: Phase::Head(Head::new(limits.max_header_bytes)),
+            output: None,
+            read_deadline: Instant::now().checked_add(limits.read_timeout),
+            write_deadline: None,
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.output.is_some() {
+            return self.write_deadline;
+        }
+        match self.phase {
+            Phase::Head(_) | Phase::Admitting | Phase::Body(_) => self.read_deadline,
+            Phase::Stream(_, when) => when,
+            _ => None,
+        }
+    }
+
+    pub fn interest(&self) -> Option<(RawFd, u32)> {
+        let fd = self.input.as_ref()?.get_ref().as_raw_fd();
+        let stream = matches!(self.phase, Phase::Stream(..) | Phase::Polling);
+        let mask = if self.output.is_some() {
+            ready::WRITE | if stream { ready::HANGUP } else { 0 }
+        } else if stream {
+            ready::HANGUP
+        } else if matches!(self.phase, Phase::Head(_) | Phase::Body(_)) {
+            ready::READ
+        } else {
+            return None;
+        };
+        Some((fd, mask))
+    }
+
+    pub fn notified(&self, request: usize) -> bool {
+        self.requests == request && self.output.is_none() && matches!(self.phase, Phase::Stream(..))
+    }
+
+    fn queue(&mut self, service: &Service<C>, output: Output) {
+        self.output = Some(output);
+        self.write_deadline = Instant::now().checked_add(service.jobs.limits.write_timeout);
+    }
+
+    fn reject(&mut self, service: &Service<C>, mut reply: Response) -> Result<()> {
+        if reply.status < 200 {
+            return Err(Error::InvalidState);
+        }
+        reply.headers.set("connection", "close");
+        let limits = &service.jobs.limits;
+        let bytes = std::mem::take(&mut reply.body);
+        let frame = encode::response(&self.method, &reply, bytes.len(), limits)?;
+        let output = Output::response(frame, bytes, &service.jobs.memory)?;
+        self.close = true;
+        self.phase = Phase::Complete;
+        self.queue(service, output);
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        service: &mut Service<C>,
+        context: C,
+        head: RequestHead,
+        plan: Plan,
+        received: Option<Received>,
+    ) -> Result<()> {
+        if plan.upgrading && service.upgrades >= service.max_upgrades {
+            return Err(Error::Busy);
+        }
+        let limits = service.jobs.limits;
+        self.requests += 1;
+        let exchange = Exchange::new(
+            self.input.take().ok_or(Error::InvalidState)?,
+            limits,
+            &head,
+            plan,
+            self.requests == limits.max_requests_per_connection,
+            received,
+            Signal::new(self.id, self.requests, &service.bell),
+            service.jobs.memory.clone(),
+        );
+        self.phase = Phase::Callback;
+        service
+            .jobs
+            .request(self.id, exchange, head, context, plan.upgrading)?;
+        if plan.upgrading {
+            service.upgrades += 1;
+        }
+        Ok(())
+    }
+
+    fn route(&mut self, service: &mut Service<C>, head: RequestHead, plan: Plan) -> Result<()> {
+        match &service.routing {
+            Routing::Direct(context) => {
+                let context = context();
+                self.submit(service, context, head, plan, None)
+            }
+            Routing::Buffered(context) => {
+                let limit = service.jobs.limits.max_body_bytes;
+                let admission = Admission::Read {
+                    limit,
+                    context: context(),
+                };
+                self.accept(service, head, plan, admission)
+            }
+            Routing::Inspect(authorize) => {
+                self.phase = Phase::Admitting;
+                service.jobs.admit(
+                    self.id,
+                    head,
+                    plan,
+                    authorize.clone(),
+                    self.read_deadline,
+                    service.closing.clone(),
+                )
+            }
+        }
+    }
+
+    fn accept(
+        &mut self,
+        service: &mut Service<C>,
+        head: RequestHead,
+        plan: Plan,
+        admission: Admission<C>,
+    ) -> Result<()> {
+        if service.stopping() {
+            return Err(Error::Stopping);
+        }
+        if self.read_deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(Error::Timeout);
+        }
+        match admission {
+            Admission::Reject(reply) => self.reject(service, reply),
+            Admission::Upgrade(context) if plan.upgrading => {
+                self.submit(service, context, head, plan, None)
+            }
+            Admission::Upgrade(_) => Err(Error::ProtocolSwitch),
+            Admission::Read { .. } if plan.upgrading => Err(Error::ProtocolSwitch),
+            Admission::Read { limit, context } => {
+                let body = Body::new(
+                    plan.length,
+                    limit,
+                    service.jobs.limits,
+                    &service.jobs.memory,
+                )?;
+                if plan.length == Length::Fixed(0) {
+                    return self.submit(service, context, head, plan, Some(body.finish()));
+                }
+                self.phase = Phase::Body(Box::new(Incoming {
+                    context,
+                    head,
+                    plan,
+                    body,
+                }));
+                if plan.expect_continue {
+                    let response = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+                    self.queue(service, Output::head(response, &service.jobs.memory)?);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn completed(&mut self, service: &mut Service<C>, done: Completed<C>) -> Result<()> {
+        match done {
+            Completed::Admission(head, plan, decision) => {
+                // A slow authorization may finish after the reactor already
+                // queued a timeout response for this connection.
+                if matches!(self.phase, Phase::Admitting) {
+                    self.accept(service, head, plan, decision)?;
+                }
+            }
+            Completed::Response(reply, upgrade) => {
+                if upgrade {
+                    service.upgrades -= 1;
+                }
+                let reply = reply.ok_or(Error::Closed)?;
+                self.input = Some(reply.input);
+                self.close = reply.close;
+                self.phase = match reply.stream {
+                    Some(feed) => Phase::Stream(feed, Some(Instant::now())),
+                    None => Phase::Complete,
+                };
+                if let Some(output) = reply.output {
+                    self.queue(service, output);
+                }
+            }
+            Completed::Stream(feed, part) => {
+                match part? {
+                    Part::Wait(delay) => {
+                        self.phase = Phase::Stream(feed, Instant::now().checked_add(delay));
+                    }
+                    Part::Chunk(output) => {
+                        self.phase = Phase::Stream(feed, Some(Instant::now()));
+                        self.queue(service, output);
+                    }
+                    Part::Last(output) => {
+                        self.phase = Phase::Complete;
+                        self.queue(service, output);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // No retry after a partial response. Until the first final reply, use
+    // the application's error envelope and preserve HEAD body suppression.
+    pub fn advance(
+        &mut self,
+        service: &mut Service<C>,
+        mask: u32,
+        done: Option<Completed<C>>,
+    ) -> bool {
+        if mask & ready::ENDED != 0 && matches!(self.phase, Phase::Stream(..) | Phase::Polling) {
+            return false;
+        }
+        let update = match done {
+            Some(completion) => self.completed(service, completion),
+            None => Ok(()),
+        };
+        match update.and_then(|()| self.drive(service)) {
+            Ok(keep) => keep,
+            Err(error) => {
+                if self.output.is_some()
+                    || self.input.is_none()
+                    || matches!(self.phase, Phase::Stream(..) | Phase::Polling | Phase::Complete)
+                {
+                    return false;
+                }
+                let reply = bounded_error((service.jobs.errors)(error), &service.jobs.limits);
+                let status = reply.status;
+                self.reject(service, reply)
+                    .or_else(|_| self.reject(service, Response::new(status)))
+                    .is_ok()
+            }
+        }
+    }
+
+    fn drive(&mut self, service: &mut Service<C>) -> Result<bool> {
+        let limits = service.jobs.limits;
+        loop {
+            let now = Instant::now();
+            let stopping = service.stopping();
+            if let Some(out) = &mut self.output {
+                if self.write_deadline.is_some_and(|at| at <= now) {
+                    return Ok(false);
+                }
+                let socket = self.input.as_mut().ok_or(Error::InvalidState)?.get_mut();
+                if !out.write(socket)? {
+                    return Ok(true);
+                }
+                self.output = None;
+                self.write_deadline = None;
+            }
+            match &mut self.phase {
+                Phase::Head(buffer) => {
+                    if stopping {
+                        return Ok(false);
+                    }
+                    let input = self.input.as_mut().ok_or(Error::InvalidState)?;
+                    let status = if self.read_deadline.is_some_and(|at| at <= now) {
+                        Err(Error::Timeout)
+                    } else {
+                        buffer.read(input)
+                    };
+                    match status {
+                        Ok(false) => return Ok(true),
+                        Err(Error::Truncated) if buffer.idle() => return Ok(false),
+                        Err(Error::Timeout) if buffer.idle() && self.requests > 0 => return Ok(
+                            false,
+                        ),
+                        _ => {}
+                    }
+                    let mut head = RequestHead::default();
+                    let parsed = buffer.parse(&mut head, &limits, service.allow_upgrade);
+                    self.method = head.method.clone();
+                    if let Err(error) = status {
+                        return Err(match parsed {
+                            Err(Error::Truncated) | Ok(_) => error,
+                            Err(malformed) => malformed,
+                        });
+                    }
+                    let plan = parsed?;
+                    self.route(service, head, plan)?;
+                }
+                Phase::Admitting => {
+                    if self.read_deadline.is_some_and(|at| at <= now) {
+                        return Err(Error::Timeout);
+                    }
+                    return Ok(!stopping);
+                }
+                Phase::Body(incoming) => {
+                    if stopping {
+                        return Ok(false);
+                    }
+                    if self.read_deadline.is_some_and(|at| at <= now) {
+                        return Err(Error::Timeout);
+                    }
+                    if !incoming
+                        .body
+                        .read(self.input.as_mut().ok_or(Error::InvalidState)?)?
+                    {
+                        return Ok(true);
+                    }
+                    let Phase::Body(incoming) = std::mem::replace(&mut self.phase, Phase::Callback)
+                    else {
+                        return Err(Error::InvalidState);
+                    };
+                    let Incoming {
+                        context,
+                        head,
+                        plan,
+                        body,
+                    } = *incoming;
+                    self.submit(service, context, head, plan, Some(body.finish()))?;
+                    return Ok(true);
+                }
+                Phase::Stream(feed, due) => {
+                    let ready = feed.signal.take();
+                    if !ready && !stopping && due.is_none_or(|at| at > now) {
+                        return Ok(true);
+                    }
+                    let Phase::Stream(feed, _) = std::mem::replace(&mut self.phase, Phase::Polling)
+                    else {
+                        return Err(Error::InvalidState);
+                    };
+                    service.jobs.poll(self.id, feed, stopping)?;
+                    return Ok(true);
+                }
+                Phase::Callback | Phase::Polling => return Ok(true),
+                Phase::Complete => {
+                    if stopping || self.close {
+                        return Ok(false);
+                    }
+                    self.input
+                        .as_mut()
+                        .ok_or(Error::InvalidState)?
+                        .get_mut()
+                        .start_read();
+                    self.method.clear();
+                    self.phase = Phase::Head(Head::new(limits.max_header_bytes));
+                    self.read_deadline = now.checked_add(limits.read_timeout);
+                    // A single read can contain several pipelined requests.
+                    // Drive the next head before waiting for socket readiness.
+                }
+            }
+        }
+    }
+}

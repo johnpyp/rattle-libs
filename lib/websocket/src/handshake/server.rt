@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+
+use std::io::{BufReader, Read, Write};
+use rattle_http::http1::{self as http, Exchange, RequestHead, Response, Upgraded, codec, upgrade};
+use crate::WebSocket;
+use super::*;
+
+/// A server accepts non-browser clients by default. Explicitly authorize
+/// browser origins. Always authenticate separately, before accepting.
+#[derive(Default)]
+pub struct Server {
+    preferences: Preferences,
+    headers: Headers,
+    limits: Limits,
+    origins: Vec<String>,
+    allow_any: bool,
+    require_origin: bool,
+}
+
+impl Server {
+    preferences!();
+
+    /// Add an exact serialized Origin to the allowlist.
+    pub fn allow_origin(mut self, value: &str) -> Self {
+        self.origins.push(value.to_owned());
+        self
+    }
+
+    pub fn any_origin(mut self) -> Self {
+        self.allow_any = true;
+        self
+    }
+
+    pub fn require_origin(mut self, required: bool) -> Self {
+        self.require_origin = required;
+        self
+    }
+
+    fn select(&self, request: &Headers) -> Result<(Headers, Connection)> {
+        self.preferences.validate(&self.headers)?;
+        match single(request, VERSION)? {
+            Some("13") => {}
+            Some(_) => return Err(Error::Version),
+            None => return Err(Error::Handshake("missing version")),
+        }
+        match origin(request)? {
+            Some(value) if !self.allow_any && !self.origins.iter().any(|item| item == value) =>
+                return Err(Error::Origin),
+            None if self.require_origin => return Err(Error::Origin),
+            _ => {}
+        }
+        let mut fields = self.headers.clone();
+        let connection = self.preferences.select(request, &mut fields)?;
+        Ok((fields, connection))
+    }
+
+    /// Accept regular fields after validating the extended CONNECT pseudo-headers.
+    pub fn accept_connect(&self, headers: &Headers) -> Result<(Headers, Connection)> {
+        clean_connect(headers)?;
+        self.select(headers)
+    }
+
+    /// Validate a parsed HTTP/1.1 offer. Send the returned fields with
+    /// rattle_http::http1::upgrade::write_response before forwarding frames.
+    pub fn negotiate(&self, request: &RequestHead) -> Result<(Headers, Connection)> {
+        upgrade::validate_request(request, &self.limits)?;
+        if request.method != "GET" {
+            return Err(Error::Handshake("expected GET"));
+        }
+        has_websocket(&request.headers, false)?;
+        let key = single(&request.headers, KEY)?.ok_or(Error::Handshake("missing key"))?;
+        if base64::STANDARD.decoded_len(key) != Ok(16) {
+            return Err(Error::Handshake("invalid key"));
+        }
+        let (mut fields, connection) = self.select(&request.headers)?;
+        fields.append("upgrade", "websocket");
+        fields.append("connection", "Upgrade");
+        fields.append(ACCEPT, &accept_value(key));
+        upgrade::validate_response(&fields, &self.limits)?;
+        Ok((fields, connection))
+    }
+
+    /// For rattle_http::server::Server::allow_upgrade().serve_with(...). A failed
+    /// negotiation receives an HTTP rejection and returns Ok(None).
+    pub fn upgrade<'a>(
+        &self,
+        exchange: &'a mut Exchange,
+        request: &RequestHead,
+    ) -> http::Result<Option<WebSocket<Upgraded<'a>>>> {
+        let (headers, connection) = match self.negotiate(request) {
+            Ok(result) => result,
+            Err(error) => {
+                exchange.send(rejection(&error))?;
+                return Ok(None);
+            }
+        };
+        let stream = exchange.upgrade(&headers)?;
+        Ok(Some(WebSocket::from_parts(stream, connection, Vec::new()).with_headers(headers)))
+    }
+
+    /// Read the bounded HTTP head. Inspect path and credentials before
+    /// selecting accept or reject. The caller sets transport deadlines.
+    pub fn receive<S: Read + Write>(&self, stream: S) -> Result<Pending<'_, S>> {
+        let mut input = BufReader::new(stream);
+        let request = match upgrade::read_request(&mut input, &self.limits) {
+            Ok(request) => request,
+            Err(error) => {
+                let failure = Error::Http(error);
+                let _ = codec::write_response(
+                    input.get_mut(),
+                    "GET",
+                    &rejection(&failure),
+                    &self.limits,
+                );
+                return Err(failure);
+            }
+        };
+        Ok(Pending {
+            input,
+            request,
+            server: self,
+        })
+    }
+
+    pub fn accept<S: Read + Write>(&self, stream: S) -> Result<WebSocket<S>> {
+        self.receive(stream)?.accept()
+    }
+}
+
+fn rejection(error: &Error) -> Response {
+    let response = match error {
+        Error::Origin => Response::new(403),
+        Error::Version => Response::new(400).with_header(VERSION, "13"),
+        Error::InvalidConfig => Response::new(500),
+        Error::Http(error) => Response::new(error.status()),
+        _ => Response::new(400),
+    };
+    response.with_header("connection", "close")
+}
+
+pub struct Pending<'a, S> {
+    input: BufReader<S>,
+    request: RequestHead,
+    server: &'a Server,
+}
+
+impl<S: Read + Write> Pending<'_, S> {
+    pub fn request(&self) -> &RequestHead {
+        &self.request
+    }
+
+    pub fn reject(mut self, mut reply: Response) -> Result<()> {
+        if reply.status < 200 {
+            return Err(Error::InvalidConfig);
+        }
+        reply.headers.set("connection", "close");
+        codec::write_response(
+            self.input.get_mut(),
+            &self.request.method,
+            &reply,
+            &self.server.limits,
+        )?;
+        Ok(())
+    }
+
+    pub fn accept(mut self) -> Result<WebSocket<S>> {
+        let (headers, connection) = match self.server.negotiate(&self.request) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = self.reject(rejection(&error));
+                return Err(error);
+            }
+        };
+        upgrade::write_response(self.input.get_mut(), &headers, &self.server.limits)?;
+        let ahead = self.input.buffer().to_vec();
+        Ok(WebSocket::from_parts(self.input.into_inner(), connection, ahead).with_headers(headers))
+    }
+}

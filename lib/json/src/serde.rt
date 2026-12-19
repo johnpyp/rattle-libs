@@ -1,0 +1,261 @@
+#![dialect(Rust)]
+
+//! Decode directly from a borrowed JSON tree. Encoding targets either a tree
+//! or a bounded text sink, without inspecting a schema or a dynamic type.
+
+use super::{Json, Limits, Number, s};
+use rattle_serde::{
+    Describe, Deserialize, Deserializer, Error, ErrorKind, Map, Result, Sequence, Serialize,
+    Serializer, Type, View,
+};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+
+mod write;
+
+impl Describe for Json {
+    fn describe() -> Type {
+        Type::Any
+    }
+}
+
+impl Describe for Number {
+    fn describe() -> Type {
+        Type::Number
+    }
+}
+
+impl Deserializer for Json {
+    fn view(&self) -> View<'_, Self> {
+        match self {
+            Self::Null => View::Null,
+            Self::Bool(v) => View::Bool(*v),
+            Self::Number(n) => View::Number(n.as_str()),
+            Self::String(v) => View::String(v),
+            Self::Array(v) => View::Array(v),
+            Self::Object(v) => View::Object(v),
+        }
+    }
+}
+
+impl Serialize for Json {
+    fn serialize<S: Serializer>(&self, target: S) -> Result<S::Output> {
+        match self {
+            Self::Null => target.null(),
+            Self::Bool(v) => target.boolean(*v),
+            Self::Number(n) => target.number(n.as_str()),
+            Self::String(v) => target.string(v),
+            Self::Array(v) => v.serialize(target),
+            Self::Object(v) => v.serialize(target),
+        }
+    }
+}
+
+impl Deserialize for Json {
+    fn deserialize<D: Deserializer>(source: &D) -> Result<Self> {
+        Ok(match source.view() {
+            View::Null => Self::Null,
+            View::Bool(v) => Self::Bool(v),
+            View::Number(n) => Self::Number(number(n)?),
+            View::String(v) => s(v),
+            View::Bytes(v) => Self::Array(v.iter().map(|b| super::n(*b as u64)).collect()),
+            View::Datetime(v) => s(v.as_str()),
+            View::Array(_) => Self::Array(Vec::<Self>::deserialize(source)?),
+            View::Object(_) => Self::Object(BTreeMap::<String, Self>::deserialize(source)?),
+        })
+    }
+}
+
+fn invalid_number() -> Error {
+    Error::new(ErrorKind::Range, "Expected a JSON number.")
+}
+
+fn number(text: &str) -> Result<Number> {
+    text.parse().map_err(|_| invalid_number())
+}
+
+impl Serialize for Number {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Output> {
+        serializer.number(self.as_str())
+    }
+}
+
+impl Deserialize for Number {
+    fn deserialize<D: Deserializer>(source: &D) -> Result<Self> {
+        match source.view() {
+            View::Number(n) => number(n),
+            _ => Err(Error::expected("a number")),
+        }
+    }
+}
+
+/// An encoder for callers that need a mutable document or schema validation.
+pub struct JsonSerializer;
+
+pub struct Array(Vec<Json>);
+
+pub struct Object(BTreeMap<String, Json>);
+
+impl Serializer for JsonSerializer {
+    type Output = Json;
+    type Sequence = Array;
+    type Map = Object;
+
+    fn null(self) -> Result<Json> {
+        Ok(Json::Null)
+    }
+
+    fn boolean(self, value: bool) -> Result<Json> {
+        Ok(Json::Bool(value))
+    }
+
+    fn signed(self, value: i128, _: u8) -> Result<Json> {
+        Ok(Json::Number(Number(value.to_string())))
+    }
+
+    fn unsigned(self, value: u128, _: u8) -> Result<Json> {
+        Ok(Json::Number(Number(value.to_string())))
+    }
+
+    fn number(self, text: &str) -> Result<Json> {
+        Ok(Json::Number(number(text)?))
+    }
+
+    fn string(self, text: &str) -> Result<Json> {
+        Ok(s(text))
+    }
+
+    fn sequence(self, len: usize, write: impl FnOnce(&mut Array) -> Result<()>) -> Result<Json> {
+        let mut values = Array(Vec::with_capacity(len.min(4096)));
+        write(&mut values)?;
+        check_length(len, values.0.len())?;
+        Ok(Json::Array(values.0))
+    }
+
+    fn map(self, write: impl FnOnce(&mut Object) -> Result<()>) -> Result<Json> {
+        let mut fields = Object(BTreeMap::new());
+        write(&mut fields)?;
+        Ok(Json::Object(fields.0))
+    }
+}
+
+impl Sequence for Array {
+    fn element<T: Serialize>(&mut self, value: &T) -> Result<()> {
+        let item = to_value(value).map_err(|e| e.index(self.0.len()))?;
+        self.0.push(item);
+        Ok(())
+    }
+}
+
+impl Map for Object {
+    fn entry<T: Serialize>(&mut self, key: &str, value: &T) -> Result<()> {
+        if self.0.contains_key(key) {
+            return Err(duplicate(key))
+        }
+        self.0
+            .insert(key.to_owned(), to_value(value).map_err(|e| e.field(key))?);
+        Ok(())
+    }
+}
+
+fn check_length(expected: usize, actual: usize) -> Result<()> {
+    if expected != actual {
+        return Err(Error::new(
+            ErrorKind::Length,
+            "Sequence length disagrees with its declaration.",
+        ));
+    }
+    Ok(())
+}
+
+fn duplicate(key: &str) -> Error {
+    Error::new(ErrorKind::DuplicateField, "Emit each field only once.").field(key)
+}
+
+pub fn to_value<T: Serialize>(value: &T) -> Result<Json> {
+    value.serialize(JsonSerializer)
+}
+
+pub fn from_value<T: Deserialize>(value: &Json) -> Result<T> {
+    T::deserialize(value)
+}
+
+impl Json {
+    /// Read a named member with the same omission and null rules as a
+    /// derived record. A conversion error includes the member in its path.
+    pub fn field_as<T: Deserialize>(&self, key: &str) -> Result<T> {
+        let fields = self
+            .as_object()
+            .ok_or_else(|| Error::expected("an object"))?;
+        fields
+            .get(key)
+            .map_or_else(T::missing, T::deserialize)
+            .map_err(|e| e.field(key))
+    }
+}
+
+pub fn from_str<T: Deserialize>(input: &str) -> crate::Result<T> {
+    Limits::default().from_str(input)
+}
+
+pub fn from_slice<T: Deserialize>(input: &[u8]) -> crate::Result<T> {
+    Limits::default().from_slice(input)
+}
+
+pub fn from_reader<T: Deserialize>(reader: impl Read) -> crate::Result<T> {
+    Limits::default().from_reader(reader)
+}
+
+pub fn to_string<T: Serialize>(value: &T) -> crate::Result<String> {
+    Limits::default().to_string(value)
+}
+
+pub fn to_string_pretty<T: Serialize>(value: &T) -> crate::Result<String> {
+    Limits::default().to_string_pretty(value)
+}
+
+pub fn to_vec<T: Serialize>(value: &T) -> crate::Result<Vec<u8>> {
+    Limits::default().to_vec(value)
+}
+
+pub fn to_writer<T: Serialize>(writer: impl Write, value: &T) -> crate::Result<()> {
+    Limits::default().to_writer(writer, value)
+}
+
+impl Limits {
+    pub fn from_str<T: Deserialize>(&self, text: &str) -> crate::Result<T> {
+        Ok(from_value(&self.parse(text)?)?)
+    }
+
+    pub fn from_slice<T: Deserialize>(&self, input: &[u8]) -> crate::Result<T> {
+        Ok(from_value(&self.parse_bytes(input)?)?)
+    }
+
+    /// Read through EOF, consuming at most one byte beyond the byte limit.
+    pub fn from_reader<T: Deserialize>(&self, reader: impl Read) -> crate::Result<T> {
+        Ok(from_value(&self.read(reader)?)?)
+    }
+
+    pub fn to_string<T: Serialize>(&self, value: &T) -> crate::Result<String> {
+        write::render(value, *self, false)
+    }
+
+    pub fn to_string_pretty<T: Serialize>(&self, value: &T) -> crate::Result<String> {
+        write::render(value, *self, true)
+    }
+
+    pub fn to_vec<T: Serialize>(&self, value: &T) -> crate::Result<Vec<u8>> {
+        Ok(self.to_string(value)?.into_bytes())
+    }
+
+    /// Encode and validate before writing. Only an I/O failure can leave
+    /// a partial document in the sink. The caller decides when to flush.
+    pub fn to_writer<T: Serialize>(&self, mut writer: impl Write, value: &T) -> crate::Result<()> {
+        writer
+            .write_all(self.to_string(value)?.as_bytes())
+            .map_err(|e| crate::DocumentError::Write(e.kind()))
+    }
+}
+
+#[cfg(test)]
+mod tests;

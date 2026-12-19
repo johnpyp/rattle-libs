@@ -1,0 +1,229 @@
+#![dialect(Rust)]
+
+use super::*;
+use chain::ResultKind;
+
+impl Compiler<'_> {
+    pub(super) fn expression(&mut self, id: Expr) -> Compile<()> {
+        self.named_expression(id, None)
+    }
+
+    pub(super) fn named_expression(&mut self, id: Expr, inferred: Option<&str>) -> Compile<()> {
+        let tree = self.tree;
+        let node = tree.expr(id);
+        let previous = self.at;
+        self.at = node.start;
+        self.enter()?;
+        match &node.kind {
+            Expression::Name(name) => {
+                self.emit(Op::Get(name.clone()))?;
+            }
+            Expression::This => {
+                self.emit(Op::This)?;
+            }
+            Expression::Super => return Err(self.error(self.at, "Unexpected super")),
+            Expression::Null => {
+                self.emit(Op::Null)?;
+            }
+            Expression::Bool(value) => {
+                self.emit(Op::Bool(*value))?;
+            }
+            Expression::Number(value) => {
+                self.emit(Op::Number(*value))?;
+            }
+            Expression::BigInt(value) => {
+                self.emit(Op::BigInt(value.clone()))?;
+            }
+            Expression::String(value) => {
+                self.emit(Op::String(value.clone()))?;
+            }
+            Expression::Regex(pattern, flags) => {
+                self.emit(Op::Regex(pattern.clone(), flags.clone()))?;
+            }
+            Expression::Template {
+                tag,
+                cooked,
+                raw,
+                values,
+            } => {
+                if let Some(tag) = tag {
+                    self.callee(*tag)?;
+                    self.emit(Op::Template(cooked.clone(), raw.clone()))?;
+                    for &value in values {
+                        self.expression(value)?
+                    }
+                    self.emit(Op::Call(1 + values.len()))?;
+                } else {
+                    self.emit(Op::String(cooked[0].clone().unwrap()))?;
+                    for (index, &value) in values.iter().enumerate() {
+                        self.expression(value)?;
+                        self.emit(Op::Unary(Unary::ToString))?;
+                        self.emit(Op::Binary(Binary::Add))?;
+                        let suffix = cooked[index + 1].as_ref().unwrap();
+                        if !suffix.is_empty() {
+                            self.emit(Op::String(suffix.clone()))?;
+                            self.emit(Op::Binary(Binary::Add))?;
+                        }
+                    }
+                }
+            }
+            Expression::Array(items) => {
+                if items.len() > self.limits.max_array_length {
+                    return Err(self.goal.limit(self.source, self.at, "Array literal exceeds the array length limit"))
+                }
+                self.emit(Op::NewArray)?;
+                for &item in items {
+                    if let Some(item) = item {
+                        self.array_item(item)?;
+                    } else {
+                        self.emit(Op::ArrayHole)?;
+                    }
+                }
+            }
+            Expression::Object(fields) => self.object(fields)?,
+            Expression::Spread(_) => return Err(self.error(self.at, "Unexpected spread element")),
+            Expression::Function(index) => self.closure(*index, inferred, true)?,
+            Expression::Class(index) => self.class(*index, inferred)?,
+            Expression::Group(inner) => self.named_expression(*inner, inferred)?,
+            Expression::Sequence(values) => {
+                for (index, &value) in values.iter().enumerate() {
+                    if index > 0 {
+                        self.emit(Op::Pop)?;
+                    }
+                    self.expression(value)?;
+                }
+            }
+            Expression::Unary(op, target) => {
+                if *op == Unary::Typeof
+                    && let Expression::Name(name) = &tree.expr(tree.ungroup(*target)).kind
+                {
+                    self.emit(Op::GetOptional(name.clone()))?;
+                } else {
+                    self.expression(*target)?;
+                }
+                self.emit(Op::Unary(*op))?;
+            }
+            Expression::Update { op, prefix, target } => self.update(*op, *prefix, *target)?,
+            Expression::Delete(target) => self.delete(*target)?,
+            Expression::Await(value) => {
+                if !self.frame.function.is_async {
+                    return Err(self.error(self.at, "Cannot use await outside an async function"))
+                }
+                self.expression(*value)?;
+                self.emit(Op::Await)?;
+            }
+            Expression::Yield { delegate, value } => {
+                if let Some(value) = value {
+                    self.expression(*value)?;
+                } else {
+                    self.emit(Op::Undef)?;
+                }
+                self.emit(if *delegate { Op::YieldStar } else { Op::Yield })?;
+            }
+            Expression::Binary(op, left, right) => self.binary(*op, *left, *right)?,
+            Expression::Assign(op, target, value) => self.assign(*op, *target, *value)?,
+            Expression::Conditional(test, yes, no) => {
+                self.expression(*test)?;
+                let other = self.emit(Op::JumpIfFalse(0))?;
+                self.expression(*yes)?;
+                let end = self.emit(Op::Jump(0))?;
+                self.patch(other);
+                self.expression(*no)?;
+                self.patch(end);
+            }
+            Expression::Call { .. } | Expression::Member { .. } => self.chain(
+                id,
+                ResultKind::Value,
+            )?,
+            Expression::New(callee, args) => {
+                self.expression(*callee)?;
+                let spread = self.arguments(args)?;
+                self.record_call(*callee);
+                self.emit(if spread {
+                    Op::ConstructSpread
+                } else {
+                    Op::Construct(args.len())
+                })?;
+            }
+            Expression::NewTarget => {
+                self.emit(Op::NewTarget)?;
+            }
+            Expression::Import(value) => {
+                self.expression(*value)?;
+                self.emit(Op::DynamicImport)?;
+            }
+            Expression::Unsupported(name) => {
+                self.emit(Op::Unsupported((*name).into()))?;
+            }
+        }
+        self.depth -= 1;
+        self.at = previous;
+        Ok(())
+    }
+
+    fn binary(&mut self, op: Infix, left: Expr, right: Expr) -> Compile<()> {
+        self.expression(left)?;
+        if let Infix::Binary(binary) = op {
+            self.expression(right)?;
+            self.emit(Op::Binary(binary))?;
+        } else {
+            self.emit(Op::Dup)?;
+            let end = self.emit(match op {
+                Infix::And => Op::JumpIfFalse(0),
+                Infix::Or => Op::JumpIfTrue(0),
+                Infix::Nullish => Op::JumpIfNotNullish(0),
+                _ => unreachable!(),
+            })?;
+            self.emit(Op::Pop)?;
+            self.expression(right)?;
+            self.patch(end);
+        }
+        Ok(())
+    }
+
+    pub(super) fn array_item(&mut self, item: Expr) -> Compile<()> {
+        if let Expression::Spread(source) = self.tree.expr(item).kind {
+            self.expression(source)?;
+            self.emit(Op::ArraySpread)?;
+        } else {
+            self.expression(item)?;
+            self.emit(Op::ArrayPush)?;
+        }
+        Ok(())
+    }
+
+    fn object(&mut self, fields: &[Property]) -> Compile<()> {
+        self.emit(Op::NewObject)?;
+        for field in fields {
+            match field {
+                Property::Spread(source) => {
+                    self.expression(*source)?;
+                    self.emit(Op::ObjectSpread)?;
+                }
+                Property::Data(Key::Name(key), value) => {
+                    self.named_expression(*value, Some(key))?;
+                    self.emit(Op::DefineProp(key.clone()))?;
+                }
+                Property::Data(key, value) => {
+                    self.key(key)?;
+                    self.expression(*value)?;
+                    self.emit(Op::DefineElem)?;
+                }
+                Property::Method(key, kind, index) => {
+                    self.key(key)?;
+                    self.method(*index, key, *kind)?;
+                    self.emit(match kind {
+                        MethodKind::Method => Op::DefineElem,
+                        MethodKind::Get => Op::DefineAccessor(false),
+                        MethodKind::Set => Op::DefineAccessor(true),
+                    })?;
+                }
+                Property::Default(_, target) => return Err(self.error(
+                    self.tree.expr(*target).start,
+                    "Shorthand property assignments are valid only in destructuring patterns",
+                )),
+            }
+        }
+        Ok(())
+    }
+}

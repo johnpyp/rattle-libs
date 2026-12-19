@@ -1,0 +1,251 @@
+#![dialect(Rust)]
+
+//! Decode representation bytes after transport framing. Preserve the
+//! original headers and on-wire counts, including Content-Length.
+
+use crate::exchange::Budget;
+use crate::{Error, Headers, Limits, Response, Result};
+use rattle_compression::{Error as CompressionError, Format, IncrementalDecoder};
+
+/// How a client negotiates and delivers HTTP response content.
+/// Explicit request headers always take precedence during negotiation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Decompression {
+    /// Offer gzip and deflate and decode supported content codings.
+    #[default]
+    Auto,
+    /// Request identity and reject encoded bodies.
+    Identity,
+    /// Leave Accept-Encoding alone and deliver bytes after transfer framing.
+    Raw,
+}
+
+impl Decompression {
+    pub(super) fn negotiate(self, headers: &mut Headers) {
+        if self == Self::Raw || headers.get("accept-encoding").is_some() {
+            return;
+        }
+        let value = if self == Self::Identity || headers.get("range").is_some() {
+            "identity"
+        } else {
+            "gzip, deflate"
+        };
+        headers.append("accept-encoding", value);
+    }
+
+    fn layers(
+        self,
+        response: &Response,
+        limits: &Limits,
+        output_limit: usize,
+    ) -> Result<Vec<IncrementalDecoder>> {
+        let mut layers = Vec::new();
+        if self == Self::Raw {
+            return Ok(layers);
+        }
+        // The first coding applied is the last to decode. Bound every
+        // intermediate layer even when the final body would be tiny.
+        for part in response
+            .header_values("content-encoding")
+            .flat_map(|v| v.split(','))
+        {
+            let coding = part.trim_matches([' ', '\t']);
+            if coding.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            if self == Self::Identity {
+                return Err("Expected an unencoded HTTP response.".into());
+            }
+            if response.status == 206 {
+                return Err("Use raw mode for an encoded partial HTTP response.".into());
+            }
+            if layers.len() >= limits.max_decoding_layers.min(8) {
+                return Err("Too many HTTP content encodings.".into());
+            }
+            let format = if coding.eq_ignore_ascii_case("gzip")
+                || coding.eq_ignore_ascii_case("x-gzip")
+            {
+                Format::Gzip
+            } else if coding.eq_ignore_ascii_case("deflate") {
+                // HTTP deflate includes the zlib header and checksum.
+                Format::Zlib
+            } else {
+                return Err("Unsupported HTTP content encoding.".into());
+            };
+            let limit = if layers.is_empty() {
+                output_limit
+            } else {
+                limits.max_intermediate_bytes
+            };
+            layers.push(format.incremental(limit));
+        }
+        layers.reverse();
+        Ok(layers)
+    }
+}
+
+fn coding_error(error: CompressionError) -> Error {
+    match error {
+        CompressionError::LimitExceeded => "Decoded HTTP response body limit exceeded.".into(),
+        CompressionError::DictionaryRequired(_) => "Unsupported HTTP compression dictionary.".into(),
+        _ => format!("Invalid compressed HTTP response ({error}).").into(),
+    }
+}
+
+struct Delivery<'a, F> {
+    budget: Budget<'a>,
+    receive: F,
+}
+
+impl<F: FnMut(&Response, &[u8]) -> Result<bool>> Delivery<'_, F> {
+    fn deliver(
+        &mut self,
+        head: &Response,
+        layers: &mut [IncrementalDecoder],
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let Some((decoder, next)) = layers.split_first_mut() else {
+            self.budget.left()?;
+            return (self.receive)(head, bytes);
+        };
+        // Check for cancellation even when a series of empty members or
+        // metadata fields consumes input without producing a callback.
+        for mut fragment in bytes.chunks(8192) {
+            loop {
+                self.budget.left()?;
+                let Some(chunk) = decoder.next_chunk(&mut fragment).map_err(coding_error)? else {
+                    break;
+                };
+                if !self.deliver(head, next, chunk)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+enum Phase {
+    Head {
+        policy: Decompression,
+        limits: Limits,
+        head_only: bool,
+        response_limit: usize,
+    },
+    Empty,
+    Body {
+        layers: Vec<IncrementalDecoder>,
+        encoded_left: usize,
+    },
+    Stopped,
+}
+
+impl Phase {
+    fn validate_length(&self, head: &Response) -> Result<()> {
+        if let Self::Body { encoded_left, .. } = self
+            && let Some(length) = head
+                .header("content-length")
+                .and_then(|s| s.parse::<usize>().ok())
+            && length > *encoded_left
+        {
+            return Err("HTTP response body limit exceeded.".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Receiver<'a, F> {
+    phase: Phase,
+    output: Delivery<'a, F>,
+}
+
+impl<'a, F: FnMut(&Response, &[u8]) -> Result<bool>> Receiver<'a, F> {
+    pub fn new(
+        policy: Decompression,
+        method: &str,
+        limits: &Limits,
+        response_limit: usize,
+        budget: Budget<'a>,
+        receive: F,
+    ) -> Self {
+        Self {
+            phase: Phase::Head {
+                policy,
+                limits: *limits,
+                head_only: method == "HEAD",
+                response_limit,
+            },
+            output: Delivery { budget, receive },
+        }
+    }
+
+    pub fn receive(&mut self, head: &Response, bytes: &[u8]) -> Result<bool> {
+        let more = match &mut self.phase {
+            Phase::Head {
+                policy,
+                limits,
+                head_only,
+                response_limit,
+            } => {
+                self.output.budget.left()?;
+                if !bytes.is_empty() {
+                    return Err("Missing HTTP response head.".into());
+                }
+                // HEAD and 304 may describe an encoded representation without
+                // sending any of its bytes. No decoder should expect a trailer.
+                self.phase = if *head_only || matches!(head.status, 204 | 205 | 304) {
+                    Phase::Empty
+                } else {
+                    let layers = policy.layers(head, limits, *response_limit)?;
+                    // With no coding, each byte also counts toward delivery.
+                    let encoded_left = if layers.is_empty() {
+                        limits.max_encoded_bytes.min(*response_limit)
+                    } else {
+                        limits.max_encoded_bytes
+                    };
+                    Phase::Body {
+                        layers,
+                        encoded_left,
+                    }
+                };
+                let more = (self.output.receive)(head, &[])?;
+                if more {
+                    self.phase.validate_length(head)?;
+                }
+                more
+            }
+            Phase::Stopped => false,
+            _ if bytes.is_empty() => true,
+            Phase::Empty => return Err("Unexpected HTTP response body.".into()),
+            Phase::Body {
+                layers,
+                encoded_left,
+            } => {
+                *encoded_left = encoded_left
+                    .checked_sub(bytes.len())
+                    .ok_or("HTTP response body limit exceeded.")?;
+                self.output.deliver(head, layers, bytes)?
+            }
+        };
+        if !more {
+            self.phase = Phase::Stopped;
+        }
+        Ok(more)
+    }
+
+    /// Check the completed message before returning the connection to the pool.
+    /// An explicit early stop abandons the remaining bytes.
+    pub fn finish(self) -> Result<()> {
+        match self.phase {
+            Phase::Head { .. } => return Err("Missing HTTP response head.".into()),
+            Phase::Stopped => return Ok(()),
+            Phase::Empty => {}
+            Phase::Body { layers, .. } => {
+                for layer in layers {
+                    layer.finish().map_err(coding_error)?;
+                }
+            }
+        }
+        self.output.budget.left().map(|_| ())
+    }
+}

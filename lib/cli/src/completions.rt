@@ -1,0 +1,369 @@
+#![dialect(Rust)]
+
+//! Static scripts. Completing a word never starts the application.
+use crate::{Arg, Command, Error, Parser, Value, ValueHint, write_output};
+use crate::spec::Kind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Value for Shell {
+    fn value_arg(id: &str) -> Arg {
+        Arg::new(id).choices(&["bash", "zsh", "fish"])
+    }
+
+    fn parse_value(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "bash" => Ok(Self::Bash),
+            "zsh" => Ok(Self::Zsh),
+            "fish" => Ok(Self::Fish),
+            _ => Err("Choose bash, zsh or fish."),
+        }
+    }
+}
+
+/// Include Completions(Completions) in a Parser enum for a ready-made command.
+#[derive(Parser)]
+#[command(about = "Generate shell completions for Bash, Zsh or Fish")]
+pub struct Completions {
+    /// Shell that will load the script
+    pub shell: Shell,
+}
+
+impl Completions {
+    pub fn print<T: Parser>(&self) -> Result<(), String> {
+        let script = T::command()
+            .completions(self.shell)
+            .map_err(|e| e.to_string())?;
+        write_output(&script)
+    }
+}
+
+impl Command {
+    pub fn completions(&self, shell: Shell) -> Result<String, Error> {
+        self.validate().map_err(Error::definition)?;
+        let mut script = Script {
+            shell,
+            program: &self.name,
+            switches: String::new(),
+            transitions: String::new(),
+            slots: String::new(),
+            options: String::new(),
+        };
+        script.visit(self, &self.name)?;
+        let template = match shell {
+            Shell::Bash => include_str!("completions/bash.sh"),
+            Shell::Zsh => include_str!("completions/zsh.zsh"),
+            Shell::Fish => include_str!("completions/fish.fish"),
+        };
+        Ok(
+            template
+                .replace("@name@", &self.name)
+                .replace("@switches@", &script.switches)
+                .replace("@transitions@", &script.transitions)
+                .replace("@slots@", &script.slots)
+                .replace("@options@", &script.options),
+        )
+    }
+}
+
+struct Script<'a> {
+    shell: Shell,
+    program: &'a str,
+    switches: String,
+    transitions: String,
+    slots: String,
+    options: String,
+}
+
+enum Transition<'a> {
+    Command(&'a str),
+    Required,
+    Optional,
+}
+
+impl Script<'_> {
+    fn visit(&mut self, cmd: &Command, scope: &str) -> Result<(), Error> {
+        // Shell completion engines can evaluate words in their action
+        // language. Only emit literal choice words, never expressions.
+        for arg in &cmd.args {
+            for value in &arg.choices {
+                if value.is_empty()
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_+.-".contains(&b))
+                {
+                    return Err(Error::definition("Use simple choice words for shell completions."));
+                }
+            }
+        }
+        let mut commands = Vec::new();
+        for (_, child) in &cmd.children {
+            let next = format!("{scope}/{}", child.name);
+            self.transition(scope, &child.name, Transition::Command(&next));
+            commands.push((child.name.as_str(), child.about.as_str()));
+            self.visit(child, &next)?;
+        }
+        if !commands.is_empty() {
+            self.transition(scope, "help", Transition::Command(scope));
+            commands.push(("help", "Show help for a command"));
+        }
+        let builtins = cmd.builtins();
+        let args: Vec<&Arg> = cmd.args.iter().chain(builtins.iter()).collect();
+        // A short cluster can end in an option that consumes the next word.
+        // Strip its leading switches before matching the value-taking option.
+        if args.iter().any(|arg| arg.short.is_some() && !arg.switch()) {
+            let mut switches = String::new();
+            for arg in &args {
+                if let Some(key) = arg.short
+                    && arg.switch()
+                {
+                    switches.push(key);
+                }
+            }
+            let case = match self.shell {
+                Shell::Fish =>
+                    format!("                case '{scope}'\n                    set word (string replace -r -- '^-[{switches}]+' '-' \"$word\")\n"),
+                _ => format!("            '{scope}') switches={switches} ;;\n"),
+            };
+            self.switches.push_str(&case);
+        }
+        for arg in &args {
+            if !arg.switch() {
+                for flag in flags(arg) {
+                    let next = if arg.default_missing.is_some() {
+                        Transition::Optional
+                    } else {
+                        Transition::Required
+                    };
+                    self.transition(scope, &flag, next);
+                }
+            }
+        }
+        match self.shell {
+            Shell::Bash => self.bash(scope, &args, &commands),
+            Shell::Zsh => self.zsh(scope, &args, &commands),
+            Shell::Fish => self.fish(scope, &args, &commands),
+        }
+        Ok(())
+    }
+
+    fn transition(&mut self, scope: &str, word: &str, next: Transition<'_>) {
+        let text = match self.shell {
+            Shell::Fish => {
+                let action = match next {
+                    Transition::Command(path) =>
+                        format!("set scope {path}\n                set pos 0"),
+                    Transition::Required => "set pending 1".into(),
+                    Transition::Optional => "set pending \"$word\"".into(),
+                };
+                format!("            case '{scope}:{word}'\n                {action}\n")
+            }
+            Shell::Zsh => {
+                let action = match next {
+                    Transition::Command(path) => format!("scope={path}; first=$((at+1))"),
+                    Transition::Required => String::from("((at+=1))"),
+                    Transition::Optional => String::from("optional=1"),
+                };
+                format!("            '{scope}:{word}') {action} ;;\n")
+            }
+            Shell::Bash => {
+                let action = match next {
+                    Transition::Command(path) => format!("scope={path}; pos=0"),
+                    Transition::Required => "pending=\"$word\"".into(),
+                    Transition::Optional => "pending=\"$word\"; optional=1".into(),
+                };
+                format!("            '{scope}:{word}') {action} ;;\n")
+            }
+        };
+        self.transitions.push_str(&text);
+    }
+
+    fn bash(&mut self, scope: &str, args: &[&Arg], commands: &[(&str, &str)]) {
+        let mut names: Vec<String> = commands
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        let mut pos = 0;
+        for arg in args {
+            let mut words = flags(arg);
+            if arg.positional() {
+                words.push(pos.to_string());
+                pos += 1;
+            } else {
+                names.extend(words.iter().cloned());
+            }
+            let action = match arg.hint {
+                ValueHint::File => String::from("files=f"),
+                ValueHint::Directory => String::from("files=d"),
+                ValueHint::None if !arg.choices.is_empty() =>
+                    format!("values=({})", arg.choices.join(" ")),
+                ValueHint::None => continue,
+            };
+            for word in words {
+                if arg.positional() && arg.kind == Kind::Many {
+                    self.slots.push_str(
+                        &format!("        '{scope}:'[0-9]*) if ((pos>={word})); then {action}; fi ;;\n"),
+                    );
+                } else {
+                    self.slots
+                        .push_str(&format!("        '{scope}:{word}') {action} ;;\n"));
+                }
+            }
+        }
+        self.options.push_str(
+            &format!("            '{scope}') values+=({}) ;;\n", names.join(" ")),
+        );
+    }
+
+    fn zsh(&mut self, scope: &str, args: &[&Arg], commands: &[(&str, &str)]) {
+        let mut specs = Vec::new();
+        let mut pos = 0;
+        for arg in args {
+            let action = match arg.hint {
+                ValueHint::File => String::from("_files"),
+                ValueHint::Directory => String::from("_files -/"),
+                ValueHint::None if !arg.choices.is_empty() =>
+                    format!("({})", arg.choices.join(" ")),
+                // An empty action can suppress completion of the flag
+                // following a bare option. Explicitly offer no values.
+                ValueHint::None if arg.default_missing.is_some() => String::from("()"),
+                ValueHint::None => String::new(),
+            };
+            if arg.positional() {
+                pos += 1;
+                let index = if arg.kind == Kind::Many {
+                    "*".into()
+                } else {
+                    pos.to_string()
+                };
+                let separator = if arg.required() || arg.kind == Kind::Many {
+                    ":"
+                } else {
+                    "::"
+                };
+                specs.push(format!("'{index}{separator}{}:{action}'", ztext(&arg.value_name)));
+            } else {
+                let names = flags(arg);
+                let exclusion = if arg.count || arg.kind == Kind::Many {
+                    "*".into()
+                } else {
+                    format!("({})", names.join(" "))
+                };
+                for name in names {
+                    let suffix = if arg.switch() {
+                        ""
+                    } else if name.starts_with("--") && arg.default_missing.is_some() {
+                        "'\"$optional_suffix\"'"
+                    } else if name.starts_with("--") {
+                        "="
+                    } else {
+                        "+"
+                    };
+                    let mut text = format!("'{exclusion}{name}{suffix}[{}]", ztext(&arg.help));
+                    if !arg.switch() {
+                        if arg.default_missing.is_some() {
+                            text.push(':');
+                        }
+                        text.push_str(&format!(":{}:{action}", ztext(&arg.value_name)));
+                    }
+                    text.push('\'');
+                    specs.push(text);
+                }
+            }
+        }
+        if !commands.is_empty() {
+            specs.push("'1:command:->commands'".into());
+        }
+        self.options
+            .push_str(&format!("        '{scope}')\n            _arguments -s"));
+        for spec in specs {
+            self.options
+                .push_str(&format!(" \\\n                {spec}"));
+        }
+        self.options.push('\n');
+        if !commands.is_empty() {
+            self.options.push_str(
+                "            if [[ $state == commands ]]; then\n                commands=(\n",
+            );
+            for (name, about) in commands {
+                self.options.push_str(&format!("                    '{name}:{}'\n", ztext(about)));
+            }
+            self.options.push_str(
+                "                )\n                _describe 'command' commands\n            fi\n",
+            );
+        }
+        self.options.push_str("        ;;\n");
+    }
+
+    fn fish(&mut self, scope: &str, args: &[&Arg], commands: &[(&str, &str)]) {
+        let prefix = format!("complete -c {} -n '__{}_at {scope}", self.program, self.program);
+        for (name, about) in commands {
+            self.options.push_str(&format!("{prefix}' -a '{name}' -d '{}'\n", fish_text(about)));
+        }
+        let mut pos = 0;
+        for arg in args {
+            let mut line = if arg.positional() {
+                let mode = if arg.kind == Kind::Many { " many" } else { "" };
+                let line = format!("{prefix} {pos}{mode}'");
+                pos += 1;
+                line
+            } else {
+                format!("{prefix}'")
+            };
+            if let Some(long) = &arg.long {
+                line.push_str(&format!(" -l {long}"));
+            }
+            if let Some(short) = arg.short {
+                line.push_str(&format!(" -s {short}"));
+            }
+            if !arg.positional() && !arg.switch() && arg.default_missing.is_none() {
+                line.push_str(" -r");
+            }
+            let action = match arg.hint {
+                ValueHint::File => String::from(" -F"),
+                ValueHint::Directory => String::from(" -a '(__fish_complete_directories)'"),
+                ValueHint::None if !arg.choices.is_empty() =>
+                    format!(" -a '{}'", arg.choices.join(" ")),
+                ValueHint::None => String::new(),
+            };
+            let help = fish_text(&arg.help);
+            // Fish's optional option arguments are normally attached.
+            // Also offer candidates after a separating space.
+            if arg.default_missing.is_some() && !action.is_empty() {
+                let names = flags(arg).join(" ");
+                self.options
+                    .push_str(&format!("{prefix} value {names}'{action} -d '{help}'\n"));
+            }
+            self.options
+                .push_str(&format!("{line}{action} -d '{help}'\n"));
+        }
+    }
+}
+
+fn flags(arg: &Arg) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(short) = arg.short {
+        names.push(format!("-{short}"));
+    }
+    if let Some(long) = &arg.long {
+        names.push(format!("--{long}"));
+    }
+    names
+}
+
+fn ztext(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace(':', "\\:")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('\'', "'\\''")
+}
+
+fn fish_text(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('\'', "\\'")
+}

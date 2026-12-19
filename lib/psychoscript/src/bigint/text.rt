@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+
+//! Source literals and BigInt(string) share the range check. Comparisons
+//! accept strings beyond that range without constructing unbounded integers.
+
+use super::{MAX_BITS, TOO_LARGE, checked};
+use crate::error::{Fault, Result};
+use rattle_bigint::BigInt;
+use rattle_json::Json;
+use std::{cmp::Ordering, sync::LazyLock};
+
+// ceil(MAX_BITS * log10(2)). Only decimal numbers exactly this long
+// require an exact comparison with the limiting power of two.
+const MAX_DIGITS: usize = 315_634;
+
+fn fits_decimal(digits: &str, negative: bool) -> bool {
+    static BOUNDARY: LazyLock<String> = LazyLock::new(|| (BigInt::one() << MAX_BITS).to_string());
+    match digits.len().cmp(&MAX_DIGITS) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => {
+            let order = digits.cmp(BOUNDARY.as_str());
+            order.is_lt() || negative && order.is_eq()
+        }
+    }
+}
+
+/// Check a serialized BigInt without changing its spelling or allocating
+/// an integer per occurrence. String equality relies on canonical decimal.
+pub(crate) fn valid(decimal: &str) -> bool {
+    if decimal == "0" {
+        return true;
+    }
+    let digits = decimal.strip_prefix('-').unwrap_or(decimal);
+    !digits.is_empty()
+        && !digits.starts_with('0')
+        && fits_decimal(digits, decimal.starts_with('-'))
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+struct Integer<'a> {
+    negative: bool,
+    digits: &'a str,
+    radix: u32,
+}
+
+impl<'a> Integer<'a> {
+    // Digits have already been validated by the lexer or read().
+    fn new(digits: &'a str, radix: u32, negative: bool) -> Self {
+        let digits = digits.trim_start_matches('0');
+        if digits.is_empty() {
+            Self {
+                negative: false,
+                digits: "0",
+                radix,
+            }
+        } else {
+            Self {
+                negative,
+                digits,
+                radix,
+            }
+        }
+    }
+
+    fn read(trimmed: &'a str) -> Option<Self> {
+        let (prefix, radix) = match trimmed.as_bytes() {
+            [] => return Some(Self::new("0", 10, false)),
+            [b'+' | b'-', ..] => (1, 10),
+            [b'0', b'x' | b'X', ..] => (2, 16),
+            [b'0', b'o' | b'O', ..] => (2, 8),
+            [b'0', b'b' | b'B', ..] => (2, 2),
+            _ => (0, 10),
+        };
+        let digits = &trimmed[prefix..];
+        if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
+            return None;
+        }
+        Some(Self::new(digits, radix, trimmed.starts_with('-')))
+    }
+
+    fn decimal(&self) -> Result<String> {
+        if self.radix == 10 {
+            if !fits_decimal(self.digits, self.negative) {
+                return Err(Fault::range(TOO_LARGE));
+            }
+            return Ok(if self.negative {
+                format!("-{}", self.digits)
+            } else {
+                self.digits.to_owned()
+            });
+        }
+        let width = self.radix.trailing_zeros() as usize;
+        if self.digits.len() > MAX_BITS.div_ceil(width) {
+            return Err(Fault::range(TOO_LARGE));
+        }
+        let value = BigInt::from_str_radix(self.digits, self.radix).map_err(|_| Fault::syntax(
+            "Invalid BigInt digits.",
+        ))?;
+        Ok(checked(value)?.to_string())
+    }
+
+    // Compare a validated digit string against an already canonical BigInt.
+    fn compare(&self, other: &str) -> Ordering {
+        if self.radix != 10 {
+            // A decimal digit needs at most four bits. Avoid constructing
+            // a huge non-decimal value just to compare it with a short one.
+            let width = self.radix.trailing_zeros() as usize;
+            let minimum = (self.digits.len() - 1).saturating_mul(width);
+            if other.starts_with('-') || minimum > other.len().saturating_mul(4) {
+                return Ordering::Greater;
+            }
+            // All non-decimal forms are unsigned, so overflow is greater
+            // than any representable BigInt.
+            return match self.decimal() {
+                Ok(text) => compare_decimal(&text, other),
+                Err(_) => Ordering::Greater,
+            };
+        }
+        compare_parts(self.negative, self.digits, other)
+    }
+}
+
+/// A binary, octal or hexadecimal Number after its prefix. Conversion
+/// rounds once. Even a megabyte of input needs at most 1026 binary bits.
+pub(crate) fn radix_number(digits: &str, radix: u32) -> f64 {
+    if !matches!(radix, 2 | 8 | 16)
+        || digits.is_empty()
+        || !digits.bytes().all(|b| (b as char).is_digit(radix))
+    {
+        return f64::NAN;
+    }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return 0.0;
+    }
+    if digits.len() > 1024usize.div_ceil(radix.trailing_zeros() as usize) {
+        return f64::INFINITY;
+    }
+    BigInt::from_str_radix(digits, radix).map_or(f64::NAN, |n| n.to_f64())
+}
+
+/// Unsigned source literal after the lexer has removed separators and the prefix.
+pub(crate) fn digits(input: &str, radix: u32) -> std::result::Result<String, String> {
+    Integer::new(input, radix, false)
+        .decimal()
+        .map_err(|_| format!("RangeError: {TOO_LARGE}"))
+}
+
+fn trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace() && c != '\u{85}')
+}
+
+// The diagnostic quotes the first 64 UTF-16 code units. When the slice
+// splits a surrogate pair, JSON spells the high surrogate as an escape.
+fn sample(text: &str) -> String {
+    let mut units = 0;
+    for (offset, ch) in text.char_indices() {
+        if units + ch.len_utf16() > 64 {
+            let mut quoted = Json::String(text[..offset].to_owned()).encode();
+            if units == 63 {
+                let high = 0xd800 + ((ch as u32 - 0x10000) >> 10);
+                quoted.pop();
+                quoted.push_str(&format!("\\u{high:04x}\""));
+            }
+            return quoted;
+        }
+        units += ch.len_utf16();
+    }
+    Json::String(text.to_owned()).encode()
+}
+
+pub(super) fn parse(text: &str) -> Result<String> {
+    let trimmed = trim(text);
+    let parsed = Integer::read(trimmed).ok_or_else(|| {
+        Fault::syntax(format!("Cannot convert {} to a BigInt.", sample(text)))
+    })?;
+    // PsychoScript bounds the full trimmed spelling, including the sign
+    // or radix prefix. Comparisons still ignore arbitrary leading zeroes.
+    if trimmed.len() > MAX_DIGITS + 1 {
+        return Err(Fault::range(TOO_LARGE));
+    }
+    parsed.decimal()
+}
+
+/// Read a canonical decimal payload from a value or checkpoint.
+pub(super) fn integer(text: &str) -> Result<BigInt> {
+    if text.len() > MAX_DIGITS + 1 {
+        return Err(Fault::range(TOO_LARGE));
+    }
+    checked(
+        text.parse()
+            .map_err(|_| Fault::syntax("Invalid BigInt digits."))?,
+    )
+}
+
+fn compare_parts(negative: bool, digits: &str, other: &str) -> Ordering {
+    let sign = other.starts_with('-');
+    if negative != sign {
+        return sign.cmp(&negative);
+    }
+    let right = if sign { &other[1..] } else { other };
+    let order = digits
+        .len()
+        .cmp(&right.len())
+        .then_with(|| digits.cmp(right));
+    if negative { order.reverse() } else { order }
+}
+
+pub(super) fn compare_decimal(left: &str, right: &str) -> Ordering {
+    compare_parts(
+        left.starts_with('-'),
+        left.strip_prefix('-').unwrap_or(left),
+        right,
+    )
+}
+
+pub(super) fn compare_string(decimal: &str, text: &str) -> Option<Ordering> {
+    Some(Integer::read(trim(text))?.compare(decimal).reverse())
+}
+
+/// Numeric sort filters NaNs before comparing. At most 309 decimal
+/// digits can participate in a comparison with a finite double.
+pub(crate) fn compare_number(decimal: &str, number: f64) -> Ordering {
+    if number.is_infinite() {
+        return if number.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    if decimal.len() > 310 {
+        return if decimal.starts_with('-') {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    decimal
+        .parse::<BigInt>()
+        .ok()
+        .and_then(|n| n.cmp_f64(number))
+        .unwrap_or(Ordering::Equal)
+}

@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+
+//! Evan Wallace's ThumbHash format. A low-resolution placeholder needs
+//! only a few low-frequency coefficients per channel. No embedded metadata.
+
+use crate::{Error, Filter, Limits, Pixels, Resize, Result};
+use std::f32::consts::PI;
+
+const INVALID: Error = Error::Invalid("ThumbHash");
+
+struct Channel {
+    dc: f32,
+    scale: f32,
+    nx: usize,
+    ny: usize,
+    ac: [f32; 28],
+    count: usize,
+}
+
+impl Channel {
+    fn new(nx: usize, ny: usize, dc: f32, scale: f32) -> Self {
+        Self {
+            dc,
+            scale,
+            nx,
+            ny,
+            ac: [0.0; 28],
+            count: 0,
+        }
+    }
+
+    fn analyze(samples: &[[f32; 4]], width: usize, c: usize, nx: usize, ny: usize) -> Self {
+        let height = samples.len() / width;
+        let mut channel = Self::new(nx, ny, 0.0, 0.0);
+        let mut fx = [0.0f32; 100];
+        for cy in 0..ny {
+            for cx in 0..(nx * (ny - cy)).div_ceil(ny) {
+                let mut value = 0.0;
+                if cx < width && cy < height {
+                    for (x, f) in fx[..width].iter_mut().enumerate() {
+                        *f = (PI / width as f32 * cx as f32 * (x as f32 + 0.5)).cos();
+                    }
+                    for (y, row) in samples.chunks_exact(width).enumerate() {
+                        let fy = (PI / height as f32 * cy as f32 * (y as f32 + 0.5)).cos();
+                        for (p, &f) in row.iter().zip(&fx) {
+                            value += p[c] * f * fy
+                        }
+                    }
+                    value /= samples.len() as f32;
+                }
+                if cx == 0 && cy == 0 {
+                    channel.dc = value
+                } else {
+                    channel.ac[channel.count] = value;
+                    channel.count += 1;
+                    channel.scale = channel.scale.max(value.abs());
+                }
+            }
+        }
+        channel
+    }
+
+    fn unpack(&mut self, data: &[u8], offset: &mut usize) -> Result<()> {
+        for y in 0..self.ny {
+            for _ in usize::from(y == 0)..(self.nx * (self.ny - y)).div_ceil(self.ny) {
+                let packed = data.get(*offset / 2).ok_or(Error::Truncated)?;
+                let nibble = (*packed >> ((*offset % 2) * 4)) & 15;
+                self.ac[self.count] = (nibble as f32 / 7.5 - 1.0) * self.scale;
+                self.count += 1;
+                *offset += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn value(&self, fx: &[f32; 7], fy: &[f32; 7]) -> f32 {
+        let mut sum = 0.0;
+        let mut index = 0;
+        for y in 0..self.ny {
+            for x in usize::from(y == 0)..(self.nx * (self.ny - y)).div_ceil(self.ny) {
+                sum += self.ac[index] * fx[x] * (2.0 * fy[y]);
+                index += 1;
+            }
+        }
+        self.dc + sum
+    }
+}
+
+/// Downsample if necessary and return a standard packed ThumbHash.
+pub fn encode(frame: &Pixels, limits: &Limits) -> Result<Vec<u8>> {
+    limits.rgba_len(frame.width(), frame.height())?;
+    let resized;
+    let frame = if frame.width().max(frame.height()) > 100 {
+        resized = Resize {
+            filter: Filter::Box,
+            ..Resize::thumbnail(100, 100)
+        }
+        .apply(frame, limits)?;
+        &resized
+    } else {
+        frame
+    };
+    let (w, h) = (frame.width() as usize, frame.height() as usize);
+    let source = frame.rgba().as_chunks::<4>().0;
+    let mut average = [0.0f32; 3];
+    let mut alpha = 0.0;
+    for p in source {
+        let a = p[3] as f32 / 255.0;
+        for k in 0..3 {
+            average[k] += a / 255.0 * p[k] as f32
+        }
+        alpha += a;
+    }
+    if alpha > 0.0 {
+        for c in &mut average {
+            *c /= alpha
+        }
+    }
+    let transparent = alpha < source.len() as f32;
+    let max = if transparent { 5.0 } else { 7.0 };
+    let nx = (max * w as f32 / w.max(h) as f32).round().max(1.0) as usize;
+    let ny = (max * h as f32 / w.max(h) as f32).round().max(1.0) as usize;
+    limits.check_scratch(source.len() * 16)?;
+    let mut samples = Vec::with_capacity(source.len());
+    for pixel in source {
+        let a = pixel[3] as f32 / 255.0;
+        let color = |k: usize| average[k] * (1.0 - a) + a / 255.0 * pixel[k] as f32;
+        let (r, g, b) = (color(0), color(1), color(2));
+        samples.push([(r + g + b) / 3.0, (r + g) / 2.0 - b, r - g, a]);
+    }
+    let l = Channel::analyze(&samples, w, 0, nx.max(3), ny.max(3));
+    let p = Channel::analyze(&samples, w, 1, 3, 3);
+    let q = Channel::analyze(&samples, w, 2, 3, 3);
+    let a = if transparent {
+        Channel::analyze(&samples, w, 3, 5, 5)
+    } else {
+        Channel::new(0, 0, 1.0, 0.0)
+    };
+    let high = (l.dc * 63.0).round() as u32
+        | (((31.5 + 31.5 * p.dc).round() as u32) << 6)
+        | (((31.5 + 31.5 * q.dc).round() as u32) << 12)
+        | (((31.0 * l.scale).round() as u32) << 18)
+        | ((transparent as u32) << 23);
+    let low = (if w > h { ny } else { nx }) as u16
+        | (((63.0 * p.scale).round() as u16) << 3)
+        | (((63.0 * q.scale).round() as u16) << 9)
+        | ((u16::from(w > h)) << 15);
+    let mut out = Vec::with_capacity(25);
+    out.extend_from_slice(&high.to_le_bytes()[..3]);
+    out.extend_from_slice(&low.to_le_bytes());
+    if transparent {
+        out.push((a.dc * 15.0).round() as u8 | (((a.scale * 15.0).round() as u8) << 4));
+    }
+    let mut odd = false;
+    for channel in [&l, &p, &q, &a] {
+        for &value in &channel.ac[..channel.count] {
+            let normalized = if channel.scale == 0.0 {
+                0.0
+            } else {
+                0.5 + 0.5 * value / channel.scale
+            };
+            let bits = (15.0 * normalized).round() as u8;
+            if odd {
+                *out.last_mut().unwrap() |= bits << 4
+            } else {
+                out.push(bits)
+            }
+            odd = !odd;
+        }
+    }
+    limits.check_output(out.len())?;
+    Ok(out)
+}
+
+fn basis(index: usize, length: usize) -> [f32; 7] {
+    let mut result = [0.0f32; 7];
+    for (c, v) in result.iter_mut().enumerate() {
+        *v = (PI / length as f32 * (index as f32 + 0.5) * c as f32).cos();
+    }
+    result
+}
+
+/// Reconstruct a small RGBA placeholder, at most 32 pixels per side.
+pub fn decode(hash: &[u8], limits: &Limits) -> Result<Pixels> {
+    limits.check_input(hash.len())?;
+    let &[a, b, c, d, e, ..] = hash else {
+        return Err(Error::Truncated)
+    };
+    let high = u32::from_le_bytes([a, b, c, 0]);
+    let low = u16::from_le_bytes([d, e]);
+    let alpha = high >> 23 != 0;
+    let major = if alpha { 5 } else { 7 };
+    let short = (low & 7) as usize;
+    if short == 0 || short > major {
+        return Err(INVALID)
+    }
+    let (nx, ny) = if low >> 15 != 0 {
+        (major, short.max(3))
+    } else {
+        (short.max(3), major)
+    };
+    let mut l = Channel::new(
+        nx,
+        ny,
+        (high & 63) as f32 / 63.0,
+        ((high >> 18) & 31) as f32 / 31.0,
+    );
+    let mut p = Channel::new(
+        3,
+        3,
+        ((high >> 6) & 63) as f32 / 31.5 - 1.0,
+        ((low >> 3) & 63) as f32 / 63.0 * 1.25,
+    );
+    let mut q = Channel::new(
+        3,
+        3,
+        ((high >> 12) & 63) as f32 / 31.5 - 1.0,
+        ((low >> 9) & 63) as f32 / 63.0 * 1.25,
+    );
+    let mut a = if alpha {
+        let extra = *hash.get(5).ok_or(Error::Truncated)?;
+        Channel::new(5, 5, (extra & 15) as f32 / 15.0, (extra >> 4) as f32 / 15.0)
+    } else {
+        Channel::new(0, 0, 1.0, 0.0)
+    };
+    let mut offset = if alpha { 12 } else { 10 };
+    for channel in [&mut l, &mut p, &mut q, &mut a] {
+        channel.unpack(hash, &mut offset)?
+    }
+    if offset.div_ceil(2) != hash.len() {
+        return Err(INVALID)
+    }
+    let w = (32 * nx + major / 2) / major;
+    let h = (32 * ny + major / 2) / major;
+    let mut pixels = Pixels::new(w as u32, h as u32, limits)?;
+    let mut columns = [[0.0; 7]; 32];
+    for (x, col) in columns[..w].iter_mut().enumerate() {
+        *col = basis(x, w)
+    }
+    for (y, row) in pixels
+        .rgba_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_exact_mut(w)
+        .enumerate()
+    {
+        let fy = basis(y, h);
+        for (pixel, fx) in row.iter_mut().zip(&columns) {
+            let light = l.value(fx, &fy);
+            let blue = light - 2.0 / 3.0 * p.value(fx, &fy);
+            let delta = q.value(fx, &fy);
+            let red = (3.0 * light - blue + delta) / 2.0;
+            *pixel = [red, red - delta, blue, a.value(fx, &fy)].map(|v| (255.0
+                * v.clamp(0.0, 1.0)) as u8);
+        }
+    }
+    Ok(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_and_transparent_hashes_are_bounded_and_uniform() {
+        let limits = Limits::default();
+        for (w, h) in [(1, 1), (7, 2), (1, 100), (8, 8), (240, 240), (193, 30)] {
+            for alpha in [0, 128, 255] {
+                let image = Pixels::from_rgba(
+                    w,
+                    h,
+                    [110, 120, 130, alpha].repeat((w * h) as usize),
+                    &limits,
+                )
+                .unwrap();
+                let hash = encode(&image, &limits).unwrap();
+                assert!(hash.len()<=25);
+                let preview = decode(&hash, &limits).unwrap();
+                assert_eq!(preview.width().max(preview.height()),32);
+                for pixel in preview.rgba().as_chunks::<4>().0 {
+                    assert_eq!(pixel,&preview.rgba()[..4]);
+                    assert!(pixel[3].abs_diff(alpha)<=9);
+                }
+                assert!(decode(&hash[..hash.len()-1],&limits).is_err());
+            }
+        }
+    }
+}

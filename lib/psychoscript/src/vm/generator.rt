@@ -1,0 +1,403 @@
+#![dialect(Rust)]
+
+//! Yield detaches one script frame. Reattaching it restores the exact
+//! operand stack, lexical environment and pending finally completions.
+//! Async next requests form a FIFO chain on the previous request promise.
+
+use super::{Vm, engine::Turn, stack::{frame_bytes, invalid}};
+use crate::builtins::incompatible;
+use crate::bytecode::Op;
+use crate::error::{Diagnostic, DiagnosticKind, Fault, Result};
+use crate::object::{Descriptor, Kind};
+use crate::promise::{Listener, Outcome};
+use crate::snapshot::Check;
+use crate::task::{Action, Control, Finish, Frame, Invoke, Script, Task};
+use crate::value::Value;
+use rattle_serde::Serde;
+use std::mem::size_of;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serde)]
+enum Phase {
+    Initial,
+    Running,
+    Yielded,
+    Complete,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Generator {
+    script: Option<Script>,
+    phase: Phase,
+    asynchronous: bool,
+    tail: Option<usize>,
+    delegate: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serde)]
+pub(super) enum Method {
+    Next,
+    Return,
+    Throw,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Resume {
+    index: usize,
+    promise: Option<usize>,
+    method: Method,
+    value: Value,
+}
+
+impl Resume {
+    pub(super) fn storage(&self) -> usize {
+        self.value.bytes()
+    }
+
+    pub(super) fn task(self) -> Result<Task> {
+        let promise = self.promise.ok_or_else(invalid)?;
+        Ok(Task::new(Action::Resume(self), Finish::Resolve(promise)))
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> std::result::Result<(), Diagnostic> {
+        check.generator(self.index)?;
+        if let Some(promise) = self.promise {
+            check.promise(promise)?;
+        }
+        check.value(&self.value)
+    }
+}
+
+impl Generator {
+    pub(super) fn stop(&mut self) -> usize {
+        if self.phase == Phase::Running {
+            self.phase = Phase::Complete;
+        }
+        self.tail = None;
+        self.script.as_ref().map_or(0, |s| s.stack.len())
+    }
+
+    pub(crate) fn validate(
+        &self,
+        check: &Check<'_>,
+    ) -> std::result::Result<Option<&Script>, Diagnostic> {
+        if self.script.is_some() != matches!(self.phase, Phase::Initial | Phase::Yielded) {
+            return Err(Diagnostic::snapshot("Inconsistent generator frame."));
+        }
+        if let Some(promise) = self.tail {
+            check.promise(promise)?;
+        }
+        check.value(&self.delegate)?;
+        Ok(self.script.as_ref())
+    }
+}
+
+impl Vm<'_> {
+    /// A generator function inherits from an ordinary, non-callable object
+    /// under Function.prototype. Its instances have another, per-function
+    /// prototype above the shared generator methods.
+    pub(super) fn install_generators(&mut self) -> Result<()> {
+        let function = self.class_prototype("Function")?;
+        let async_function = self.create(function.clone())?;
+        self.state
+            .prototypes
+            .insert("AsyncFunction".into(), async_function);
+        let async_iterator = self.create(self.class_prototype("Object")?)?;
+        let iterator_key = self.registration_key("@@asyncIterator")?;
+        let identity = self.native("AsyncGenerator.prototype.@@asyncIterator", 0)?;
+        self.define(&async_iterator, &iterator_key, Descriptor::hidden(identity))?;
+        for (name, parent, callable) in [
+            (
+                "Generator",
+                self.class_prototype("Iterator")?,
+                "GeneratorFunction",
+            ),
+            ("AsyncGenerator", async_iterator, "AsyncGeneratorFunction"),
+        ] {
+            let methods = self.create(parent)?;
+            let functions = self.create(function.clone())?;
+            self.define(
+                &functions,
+                "prototype",
+                Descriptor {
+                    value: methods.clone(),
+                    ..Descriptor::default()
+                },
+            )?;
+            self.define(
+                &methods,
+                "constructor",
+                Descriptor {
+                    value: functions.clone(),
+                    ..Descriptor::default()
+                },
+            )?;
+            self.state.prototypes.insert(callable.into(), functions);
+            self.state.prototypes.insert(name.into(), methods);
+            for op in ["next", "return", "throw"] {
+                self.method(name, op, 1)?;
+            }
+        }
+        // The specialized constructors are reachable through function
+        // prototypes but are not independent global bindings.
+        for name in ["AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"] {
+            let proto = self.class_prototype(name)?;
+            let constructor = self.native(name, 1)?;
+            self.record_mut(&constructor)?.prototype = self.global("Function")?;
+            self.define(&constructor, "prototype", Descriptor {
+                value: proto.clone(),
+                ..Descriptor::default()
+            })?;
+            self.define(&proto, "constructor", Descriptor {
+                value: constructor,
+                configurable: true,
+                ..Descriptor::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn generator(&mut self, script: Script, asynchronous: bool) -> Result<Value> {
+        let name = if asynchronous {
+            "AsyncGenerator"
+        } else {
+            "Generator"
+        };
+        let index = self.state.generators.len();
+        let prototype = match self.get(&script.callee, "prototype")? {
+            object @ Value::Object(_) => object,
+            _ => self.class_prototype(name)?,
+        };
+        let object = self.allocate(name, prototype, Kind::Generator(index))?;
+        self.reserve(
+            size_of::<Generator>()
+                + script.args.len() * size_of::<Value>()
+                + script.args.iter().map(Value::bytes).sum::<usize>(),
+        )?;
+        self.state.generators.push(Generator {
+            script: Some(script),
+            phase: Phase::Initial,
+            asynchronous,
+            tail: None,
+            delegate: Value::Undefined,
+        });
+        Ok(object)
+    }
+
+    pub(super) fn generator_method(
+        &mut self,
+        task: &mut Task,
+        name: &str,
+        call: Invoke,
+    ) -> Result<Turn> {
+        if call.construct {
+            return Err(Fault::type_error("Not a constructor."));
+        }
+        let method = match name.rsplit('.').next().unwrap_or_default() {
+            "next" => Method::Next,
+            "return" => Method::Return,
+            "throw" => Method::Throw,
+            "@@iterator" | "@@asyncIterator" => {
+                task.action = Action::Return(call.receiver);
+                return Ok(Turn::Continue);
+            }
+            _ => return Err(invalid()),
+        };
+        let asynchronous = name.starts_with("AsyncGenerator.");
+        let index = match self.record(&call.receiver).map(|object| &object.kind) {
+            Ok(Kind::Generator(index))
+                if self
+                    .state
+                    .generators
+                    .get(*index)
+                    .is_some_and(|state| state.asynchronous == asynchronous) => *index,
+            _ => {
+                let fault = incompatible(self, name, &call.receiver);
+                if !asynchronous {
+                    return Err(fault);
+                }
+                let promise = self.new_promise()?;
+                let reason = self.exception(fault)?;
+                self.settle(promise, Outcome::Rejected(reason))?;
+                task.action = Action::Return(Value::Object(promise));
+                return Ok(Turn::Continue);
+            }
+        };
+        let value = call.args.into_iter().next().unwrap_or_default();
+        let generator = self.state.generators.get(index).ok_or_else(invalid)?;
+        if !generator.asynchronous {
+            task.action = Action::Resume(Resume {
+                index,
+                method,
+                value,
+                promise: None,
+            });
+            return Ok(Turn::Continue);
+        }
+        let previous = generator.tail;
+        let promise = self.new_promise()?;
+        self.state.generators[index].tail = Some(promise);
+        let resume = Resume {
+            index,
+            method,
+            value,
+            promise: Some(promise),
+        };
+        task.action = Action::Return(Value::Object(promise));
+        if let Some(id) = previous
+            && let Kind::Promise(p) = &self.state.heap.objects[id].kind
+            && p.outcome.is_none()
+        {
+            self.listen(id, Listener::Resume(resume))?;
+            Ok(Turn::Continue)
+        } else {
+            Ok(Turn::Start(resume.task()?))
+        }
+    }
+
+    pub(super) fn resume_generator(&mut self, task: &mut Task, request: Resume) -> Result<Turn> {
+        let Resume {
+            index,
+            method,
+            value,
+            promise,
+        } = request;
+        if method == Method::Return && promise.is_some() {
+            self.add_frame(task, Frame::GeneratorReturn(index))?;
+            task.action = Action::Await(value);
+            return Ok(Turn::Continue);
+        }
+        let generator = self.state.generators.get_mut(index).ok_or_else(invalid)?;
+        let phase = generator.phase;
+        if phase == Phase::Running {
+            return Err(Fault::type_error("Generator is already running."));
+        }
+        if phase == Phase::Complete || phase == Phase::Initial && method != Method::Next {
+            generator.phase = Phase::Complete;
+            generator.script = None;
+            if method == Method::Throw {
+                return Err(Fault::Throw(value));
+            }
+            let item = if method == Method::Return {
+                value
+            } else {
+                Value::Undefined
+            };
+            task.action = Action::Return(self.iter_result(item, true)?);
+            return Ok(Turn::Continue);
+        }
+        let frame = generator.script.take().ok_or_else(invalid)?;
+        let delegate = generator.delegate.clone();
+        generator.phase = Phase::Running;
+        let bytes = frame.args.len() * size_of::<Value>()
+            + frame.args.iter().map(Value::bytes).sum::<usize>();
+        self.state.heap_bytes = self.state.heap_bytes.saturating_sub(bytes);
+        self.add_frame(task, Frame::Generator(index))?;
+        self.add_frame(task, Frame::Script(frame))?;
+        if delegate != Value::Undefined {
+            return self.delegate_next(task, delegate, method, value);
+        }
+        task.action = match method {
+            Method::Next if phase == Phase::Initial => Action::Execute,
+            Method::Next => Action::Return(value),
+            Method::Throw => Action::Throw(value),
+            Method::Return => return self.control(task, Control::Return(value)),
+        };
+        Ok(Turn::Continue)
+    }
+
+    pub(super) fn return_to_generator(
+        &mut self,
+        task: &mut Task,
+        index: usize,
+        result: std::result::Result<Value, Value>,
+    ) -> Result<Turn> {
+        let (method, value) = match result {
+            Ok(value) => (Method::Return, value),
+            Err(reason) => (Method::Throw, reason),
+        };
+        self.resume_generator(
+            task,
+            Resume {
+                index,
+                method,
+                value,
+                promise: None,
+            },
+        )
+    }
+
+    pub(super) fn suspend_generator(&mut self, task: &mut Task, op: Op) -> Result<Turn> {
+        let index = current(task)?;
+        let asynchronous = self.state.generators[index].asynchronous;
+        let Some(Frame::Script(script)) = task.frames.last_mut() else {
+            return Err(invalid());
+        };
+        let value = self.pop(script)?;
+        if op == Op::YieldStar {
+            return self.delegate_open(task, value, asynchronous);
+        }
+        self.emit_yield(task, value)
+    }
+
+    pub(super) fn emit_yield(&mut self, task: &mut Task, value: Value) -> Result<Turn> {
+        if self.state.generators[current(task)?].asynchronous {
+            self.add_frame(task, Frame::Yield)?;
+            task.action = Action::Await(value);
+            Ok(Turn::Continue)
+        } else {
+            self.yield_value(task, value)
+        }
+    }
+
+    pub(super) fn yield_value(&mut self, task: &mut Task, value: Value) -> Result<Turn> {
+        let frame = self.drop_frame(task)?;
+        self.reserve(frame_bytes(&frame).saturating_sub(size_of::<Frame>()))?;
+        let Frame::Script(frame) = frame else {
+            return Err(invalid());
+        };
+        let Frame::Generator(index) = self.drop_frame(task)? else {
+            return Err(invalid());
+        };
+        let generator = self.state.generators.get_mut(index).ok_or_else(invalid)?;
+        generator.script = Some(frame);
+        generator.phase = Phase::Yielded;
+        task.action = Action::Return(self.iter_result(value, false)?);
+        Ok(Turn::Continue)
+    }
+
+    pub(super) fn delegate_set(&mut self, task: &Task, cursor: Value) -> Result<()> {
+        let index = current(task)?;
+        self.state.generators[index].delegate = cursor;
+        Ok(())
+    }
+
+    pub(super) fn generator_finished(
+        &mut self,
+        index: usize,
+        result: std::result::Result<Value, Value>,
+    ) -> Result<Value> {
+        let generator = self.state.generators.get_mut(index).ok_or_else(invalid)?;
+        generator.phase = Phase::Complete;
+        generator.delegate = Value::Undefined;
+        let value = result.map_err(Fault::Throw)?;
+        if generator.asynchronous && self.is_promise(&value) {
+            return self.defer(Action::Await(value), vec![Frame::GeneratorDone]);
+        }
+        self.iter_result(value, true)
+    }
+
+    pub(super) fn iter_result(&mut self, value: Value, done: bool) -> Result<Value> {
+        self.object(vec![("value".into(), value), ("done".into(), Value::Bool(done))])
+    }
+}
+
+fn current(task: &Task) -> Result<usize> {
+    if let [.., Frame::Generator(index), Frame::Script(_)] = task.frames.as_slice() {
+        Ok(*index)
+    } else {
+        Err(Fault::limit(
+            DiagnosticKind::ExecutionFailure,
+            "Yield outside a generator.",
+        ))
+    }
+}

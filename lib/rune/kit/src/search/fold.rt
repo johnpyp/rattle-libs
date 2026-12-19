@@ -1,0 +1,556 @@
+#![dialect(Rust)]
+// Adapted from Rune (MIT). See lib/rune/LICENSE.
+
+mod mapping;
+
+use std::ops::Range;
+use mapping::{fold_single, full_fold, is_mark, normalize_width_kana, plain_letter};
+use rattle_grapheme::grapheme_indices;
+use rattle_normalization::{Form, Normalizer};
+
+// Small ASCII queries use direct comparison. A longer, repeated prefix
+// could otherwise cost one full query comparison at every text position.
+const DIRECT_LIMIT: usize = 32;
+
+/// Map sentinel for bytes inside a single grapheme (combining marks, Hangul Jamo tails, multi-byte
+/// UTF-8 continuations): strictly rejected as match boundaries so queries never half-match a
+/// grapheme.
+const MID_GRAPHEME: usize = usize::MAX;
+
+/// Map sentinel for internal letter boundaries inside a multi-letter expansion (`ﬁ` -> `f|i`,
+/// `ß` -> `s|s`, `æ` -> `a|e`): matches starting or ending here widen to the enclosing source
+/// character rather than failing.
+const MID_LIGATURE: usize = usize::MAX - 1;
+
+/// Unicode case folding, width and accent rules with
+/// Turkish and Azerbaijani's dotted and dotless i where the interface is in one of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fold {
+    /// `I` folds to dotless `ı`, `İ` to `i`.
+    turkic: bool,
+}
+
+impl Fold {
+    /// Select dotted and dotless I behavior from a BCP 47 language tag.
+    pub fn for_language(tag: &str) -> Fold {
+        let language = tag.split('-').next().unwrap_or("");
+        Fold {
+            turkic: language.eq_ignore_ascii_case("tr") || language.eq_ignore_ascii_case("az"),
+        }
+    }
+
+    /// Non-overlapping matches of `query` in `text`, byte ranges of `text`.
+    pub fn find(self, text: &str, query: &str) -> Vec<Range<usize>> {
+        if text.is_empty() || query.is_empty() {
+            return Vec::new();
+        }
+        if query.len() <= DIRECT_LIMIT && !self.turkic && query.is_ascii() && text.is_ascii() {
+            let mut matches = Vec::new();
+            scan_ascii(text.as_bytes(), query.as_bytes(), |r| {
+                matches.push(r);
+                false
+            });
+            return matches;
+        }
+        let mut scratch = FoldScratch::default();
+        FoldSearcher::new(self, query).find(text, &mut scratch)
+    }
+
+    /// Whether `text` holds `query` after trimming. An empty filter matches everything.
+    pub fn contains(self, text: &str, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() {
+            return true;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        if query.len() <= DIRECT_LIMIT && !self.turkic && query.is_ascii() && text.is_ascii() {
+            let needle = query.as_bytes();
+            return text
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle));
+        }
+        let mut scratch = FoldScratch::default();
+        FoldSearcher::new(self, query).contains(text, &mut scratch)
+    }
+}
+
+/// Caller-owned scratch buffers reused across repeated [`FoldSearcher`] calls so steady-state
+/// searches reuse normalized text and original byte positions.
+///
+/// Holds no thread-local state and implements [`Send`] and [`Sync`].
+#[derive(Clone, Debug)]
+pub struct FoldScratch {
+    hay: String,
+    map: Vec<usize>,
+    scratch: String,
+    nfd: String,
+    normalizer: Normalizer,
+    pi: Vec<usize>,
+}
+
+/// A query folded once under a [`Fold`] mode for repeated matching against many haystacks with a
+/// reusable [`FoldScratch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldSearcher {
+    fold: Fold,
+    needle: String,
+    strip: bool,
+    ascii: bool,
+    prefix: Vec<usize>,
+}
+
+impl FoldSearcher {
+    /// Compiles `query` once under `fold` (without trimming whitespace).
+    pub fn new(fold: Fold, query: &str) -> Self {
+        let ascii = query.is_ascii() && !fold.turkic;
+        let (needle, strip) = if ascii {
+            (query.to_ascii_lowercase(), true)
+        } else {
+            let mut scratch = FoldScratch::new();
+            let strip = !scratch.accented(query);
+            scratch.fold_into(fold.turkic, query, strip);
+            (scratch.hay, strip)
+        };
+        let mut prefix = Vec::new();
+        if needle.len() > DIRECT_LIMIT {
+            prefix_table(&needle, &mut prefix);
+        }
+        Self {
+            fold,
+            needle,
+            strip,
+            ascii,
+            prefix,
+        }
+    }
+
+    /// The [`Fold`] mode this searcher was compiled with.
+    pub const fn fold(&self) -> Fold {
+        self.fold
+    }
+
+    /// Whether the compiled query is empty and never yields a match.
+    pub fn is_empty(&self) -> bool {
+        self.needle.is_empty()
+    }
+
+    /// Non-overlapping matches of the compiled query in `text`, byte ranges of `text`, reusing
+    /// `scratch` for any folding buffers.
+    pub fn find(&self, text: &str, scratch: &mut FoldScratch) -> Vec<Range<usize>> {
+        let mut matches = Vec::new();
+        self.find_into(text, scratch, &mut matches);
+        matches
+    }
+
+    /// Appends non-overlapping matches of the compiled query in `text` (byte ranges of `text`) to
+    /// `out`, reusing `scratch` for any folding buffers.
+    pub fn find_into(&self, text: &str, scratch: &mut FoldScratch, out: &mut Vec<Range<usize>>) {
+        self.for_each_match(text, scratch, |r| out.push(r));
+    }
+
+    /// Whether `text` holds at least one valid match of the compiled query, stopping on the first
+    /// match without allocating a result [`Vec`]. Matches `!self.find(text, scratch).is_empty()`
+    /// An empty query returns false. Whitespace is significant.
+    pub fn contains(&self, text: &str, scratch: &mut FoldScratch) -> bool {
+        self.scan(text, scratch, |_| true)
+    }
+
+    /// Invokes `visit` for each non-overlapping match of the compiled query in `text` as a byte
+    /// range of `text`, reusing `scratch` without allocating an intermediate match [`Vec`].
+    pub fn for_each_match(
+        &self,
+        text: &str,
+        scratch: &mut FoldScratch,
+        mut visit: impl FnMut(Range<usize>),
+    ) {
+        self.scan(text, scratch, |r| {
+            visit(r);
+            false
+        });
+    }
+
+    /// Visits non-overlapping matches of the compiled query in `text` as source UTF-8 byte ranges.
+    /// Stops early and returns `true` as soon as `visit` returns `true`.
+    fn scan(
+        &self,
+        text: &str,
+        scratch: &mut FoldScratch,
+        mut visit: impl FnMut(Range<usize>) -> bool,
+    ) -> bool {
+        if text.is_empty() || self.needle.is_empty() {
+            return false;
+        }
+        if self.ascii && text.is_ascii() {
+            if !self.prefix.is_empty() {
+                return scan_kmp(text, &self.needle, None, 0, 0, &self.prefix, visit);
+            }
+            return scan_ascii(text.as_bytes(), self.needle.as_bytes(), visit);
+        }
+        scratch.fold_into(self.fold.turkic, text, self.strip);
+        let hay = scratch.hay.as_str();
+        let map = scratch.map.as_slice();
+        let needle = self.needle.as_str();
+        if !self.prefix.is_empty() {
+            return scan_kmp(hay, needle, Some(map), 0, 0, &self.prefix, visit);
+        }
+        let mut pos = 0usize;
+        let mut last_end = 0usize;
+        while let Some(rel) = hay[pos..].find(needle) {
+            let f0 = pos + rel;
+            let f1 = f0 + needle.len();
+            if let Some((s0, s1, w1)) = resolve_match(map, f0, f1) {
+                if s0 >= last_end {
+                    if visit(s0..s1) {
+                        return true;
+                    }
+                    last_end = s1;
+                }
+                pos = w1;
+            } else {
+                prefix_table(needle, &mut scratch.pi);
+                return scan_kmp(hay, needle, Some(map), f0 + 1, last_end, &scratch.pi, visit);
+            }
+        }
+        false
+    }
+}
+
+/// Scans non-overlapping ASCII case-insensitive matches of non-empty `needle` in `hay`. Stops
+/// early and returns `true` as soon as `visit` returns `true`.
+fn scan_ascii(hay: &[u8], needle: &[u8], mut visit: impl FnMut(Range<usize>) -> bool) -> bool {
+    let Some(end) = hay.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let mut i = 0;
+    while i <= end {
+        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            if visit(i..i + needle.len()) {
+                return true;
+            }
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Maps a match over folded bytes `[f0..f1)` back to source bytes `(s0, s1)` plus the widened
+/// folded end `w1`. Rejects `MID_GRAPHEME` boundaries and widens `MID_LIGATURE` boundaries to the
+/// enclosing source character.
+fn resolve_match(map: &[usize], f0: usize, f1: usize) -> Option<(usize, usize, usize)> {
+    let (&m0, &m1) = (map.get(f0)?, map.get(f1)?);
+    if m0 == MID_GRAPHEME || m1 == MID_GRAPHEME {
+        return None;
+    }
+    let mut w0 = f0;
+    if m0 == MID_LIGATURE {
+        while w0 > 0 && map[w0] >= MID_LIGATURE {
+            w0 -= 1;
+        }
+    }
+    let mut w1 = f1;
+    if m1 == MID_LIGATURE {
+        while w1 + 1 < map.len() && map[w1] >= MID_LIGATURE {
+            w1 += 1;
+        }
+    }
+    let (s0, s1) = (map[w0], map[w1]);
+    (s0 < MID_LIGATURE && s1 < MID_LIGATURE && s0 < s1).then_some((s0, s1, w1))
+}
+
+fn prefix_table(needle: &str, pi: &mut Vec<usize>) {
+    let pat = needle.as_bytes();
+    let m = pat.len();
+    pi.clear();
+    pi.resize(m, 0);
+    let mut k = 0usize;
+    for i in 1..m {
+        while k > 0 && pat[k] != pat[i] {
+            k = pi[k - 1];
+        }
+        if pat[k] == pat[i] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+}
+
+/// A mapped source is already folded. For plain ASCII, fold each byte on demand
+/// and return its existing position. A rejected grapheme boundary falls back
+/// to the longest accepted prefix, retaining possible overlapping matches.
+fn scan_kmp(
+    hay: &str,
+    needle: &str,
+    map: Option<&[usize]>,
+    start: usize,
+    mut last_end: usize,
+    pi: &[usize],
+    mut visit: impl FnMut(Range<usize>) -> bool,
+) -> bool {
+    let bytes = hay.as_bytes();
+    let pat = needle.as_bytes();
+    let m = pat.len();
+    let mut matched = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        let byte = if map.is_some() {
+            bytes[i]
+        } else {
+            bytes[i].to_ascii_lowercase()
+        };
+        while matched > 0 && pat[matched] != byte {
+            matched = pi[matched - 1];
+        }
+        if pat[matched] == byte {
+            matched += 1;
+        }
+        if matched == m {
+            let (f0, f1) = (i + 1 - m, i + 1);
+            let range = match map {
+                Some(map) => resolve_match(map, f0, f1),
+                None => Some((f0, f1, f1)),
+            };
+            if let Some((s0, s1, w1)) = range {
+                if s0 >= last_end {
+                    if visit(s0..s1) {
+                        return true;
+                    }
+                    last_end = s1;
+                }
+                matched = 0;
+                i = w1;
+                continue;
+            }
+            matched = pi[matched - 1];
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_fast_ascii(b: u8, turkic: bool) -> bool {
+    b < 0x80 && b != b'\r' && !(turkic && b == b'I')
+}
+
+/// Whether `bytes[i]` (at a grapheme boundary) is guaranteed to form a standalone 1-byte grapheme
+/// that folds by `to_ascii_lowercase` alone: `bytes[i]` is safe ASCII and no non-ASCII byte (such
+/// as a combining mark like `e\u{0301}`) or `\r` immediately follows it.
+fn can_fast_forward(bytes: &[u8], i: usize, turkic: bool) -> bool {
+    is_fast_ascii(bytes[i], turkic)
+        && bytes
+            .get(i + 1)
+            .is_none_or(|&next| next < 0x80 && next != b'\r')
+}
+
+/// Returns the exclusive end of the maximal fast-forwardable ASCII run starting at grapheme
+/// boundary `start`.
+fn fast_ascii_run_end(bytes: &[u8], start: usize, turkic: bool) -> usize {
+    let mut end = start;
+    while end < bytes.len() && is_fast_ascii(bytes[end], turkic) {
+        end += 1;
+    }
+    // Hold back the final ASCII byte when followed by a non-ASCII byte (which may be a combining
+    // mark or joiner extending the same grapheme cluster) or `\r`. When `end == bytes.len()`
+    // nothing follows. When `bytes[end] == b'I'` in Turkic mode, UAX #29 still guarantees a break
+    // between any non-`\r` ASCII byte and `'I'`.
+    if end > start && end < bytes.len() && (bytes[end] >= 0x80 || bytes[end] == b'\r') {
+        end -= 1;
+    }
+    end
+}
+
+impl Default for FoldScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FoldScratch {
+    fn decompose(&mut self) {
+        self.nfd.clear();
+        self.normalizer.push_str(&self.scratch, &mut self.nfd);
+        self.normalizer.finish(&mut self.nfd);
+    }
+
+    /// Creates an empty scratch buffer set without allocating until first use.
+    pub fn new() -> Self {
+        Self {
+            hay: String::new(),
+            map: Vec::new(),
+            scratch: String::new(),
+            nfd: String::new(),
+            normalizer: Normalizer::new(Form::Nfd),
+            pi: Vec::new(),
+        }
+    }
+
+    /// Whether `query` names an accent or a letter that folds to plain Latin (`ł`, `ø`, `æ`):
+    /// then the text must have it too. `"İ"` and its NFD form `"I\u{0307}"` stay unaccented so
+    /// `"İ"` still folds to plain `'i'`.
+    fn accented(&mut self, query: &str) -> bool {
+        if query.is_ascii() {
+            return false;
+        }
+        for (_, g) in grapheme_indices(query) {
+            if g.is_ascii() {
+                continue;
+            }
+            normalize_width_kana(g, &mut self.scratch);
+            self.decompose();
+            let rest = self.nfd.strip_prefix("I\u{0307}").unwrap_or(&self.nfd);
+            if rest.chars().any(|c| is_mark(c)
+                || c.to_lowercase().any(|lc| plain_letter(lc).is_some()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Folds `s` into `self.hay`, and writes into `self.map` for each byte of the result (plus
+    /// one past the end) the source byte where its grapheme starts, `MID_LIGATURE` at an internal
+    /// letter boundary of a multi-letter expansion, or `MID_GRAPHEME` inside a grapheme.
+    fn fold_into(&mut self, turkic: bool, s: &str, strip: bool) {
+        self.hay.clear();
+        self.map.clear();
+        self.scratch.clear();
+        self.nfd.clear();
+        self.hay.reserve(s.len());
+        self.map.reserve(s.len() + 1);
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let end = fast_ascii_run_end(bytes, i, turkic);
+            if end > i {
+                self.map.extend(i..end);
+                for &byte in &bytes[i..end] {
+                    self.hay.push(byte.to_ascii_lowercase() as char);
+                }
+                i = end;
+                continue;
+            }
+            let base = i;
+            for (rel, g) in grapheme_indices(&s[base..]) {
+                let at = base + rel;
+                if g.len() == 1 {
+                    let b = g.as_bytes()[0];
+                    self.map.push(at);
+                    if b == b'I' && turkic {
+                        self.hay.push('ı');
+                        self.map.resize(self.hay.len(), MID_GRAPHEME);
+                    } else {
+                        self.hay.push(b.to_ascii_lowercase() as char);
+                    }
+                } else if g == "\r\n" {
+                    self.hay.push('\r');
+                    self.map.push(at);
+                    self.hay.push('\n');
+                    self.map.push(at + 1);
+                } else {
+                    self.fold_grapheme(turkic, at, g, strip);
+                }
+                i = at + g.len();
+                if i < bytes.len() && can_fast_forward(bytes, i, turkic) {
+                    break;
+                }
+            }
+        }
+        self.map.push(s.len());
+    }
+
+    fn fold_grapheme(&mut self, turkic: bool, at: usize, g: &str, strip: bool) {
+        normalize_width_kana(g, &mut self.scratch);
+        self.decompose();
+        let out = &mut self.hay;
+        let map = &mut self.map;
+        let mut first = true;
+        let mut has_alpha = false;
+
+        if turkic && self.nfd == "I" {
+            push_char(out, map, 'ı', at, &mut first);
+            return;
+        }
+
+        let rest = if let Some(after) = self.nfd.strip_prefix("I\u{0307}") {
+            push_char(out, map, 'i', at, &mut first);
+            has_alpha = true;
+            after
+        } else {
+            self.nfd.as_str()
+        };
+
+        for c in rest.chars() {
+            if c == '\u{0345}' {
+                let marker = if first {
+                    first = false;
+                    at
+                } else {
+                    MID_LIGATURE
+                };
+                map.push(marker);
+                out.push('ι');
+                map.resize(out.len(), MID_GRAPHEME);
+                has_alpha = true;
+                continue;
+            }
+            if strip && has_alpha && is_mark(c) {
+                continue;
+            }
+            if c.is_alphabetic() {
+                has_alpha = true;
+            }
+            if let Some(exp) = full_fold(c) {
+                push_expansion(out, map, exp, at, &mut first);
+                continue;
+            }
+            let folded = fold_single(c);
+            if folded.is_ascii() {
+                push_char(out, map, folded.to_ascii_lowercase(), at, &mut first);
+                continue;
+            }
+            for lc in folded.to_lowercase() {
+                if strip {
+                    if let Some(plain) = plain_letter(lc) {
+                        push_expansion(out, map, plain, at, &mut first);
+                        continue;
+                    }
+                }
+                push_char(out, map, lc, at, &mut first);
+            }
+        }
+    }
+}
+
+fn push_char(out: &mut String, map: &mut Vec<usize>, c: char, at: usize, first: &mut bool) {
+    map.push(if *first {
+        *first = false;
+        at
+    } else {
+        MID_GRAPHEME
+    });
+    out.push(c);
+    map.resize(out.len(), MID_GRAPHEME);
+}
+
+fn push_expansion(out: &mut String, map: &mut Vec<usize>, exp: &str, at: usize, first: &mut bool) {
+    for (i, c) in exp.char_indices() {
+        let marker = if *first {
+            *first = false;
+            at
+        } else if i > 0 {
+            MID_LIGATURE
+        } else {
+            MID_GRAPHEME
+        };
+        map.push(marker);
+        out.push(c);
+        map.resize(out.len(), MID_GRAPHEME);
+    }
+}
+
+#[cfg(test)]
+mod tests;

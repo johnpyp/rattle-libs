@@ -1,0 +1,180 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::{Codec, Result};
+
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self) -> u64 {
+        let mut n = self.0;
+        n ^= n << 13;
+        n ^= n >> 7;
+        n ^= n << 17;
+        self.0 = n;
+        n
+    }
+    fn bytes(&mut self, max: u64) -> Vec<u8> {
+        let size = self.next() % max;
+        (0..size).map(|_| self.next() as u8).collect()
+    }
+}
+
+#[test]
+fn full_width_varints_and_zigzag() {
+    let mut generator = Gen(0xed84422834d51408);
+    let mut values = vec![0, 1, 127, 128, u64::MAX, i64::MAX as u64, i64::MIN as u64];
+    for bit in 1..64 {
+        values.extend_from_slice(&[(1u64 << bit) - 1, 1u64 << bit, (1u64 << bit) + 1]);
+    }
+    for _ in 0..4096 {
+        values.push(generator.next());
+    }
+    for n in values {
+        let mut bytes = Vec::new();
+        wire::encode_varint(n, &mut bytes);
+        assert_eq!(bytes.len(), wire::varint_len(n));
+        assert_eq!(wire::decode_varint(&bytes).unwrap(), (n, bytes.len()));
+        assert!(wire::decode_varint(&bytes[..bytes.len() - 1]).is_err());
+        assert_eq!(wire::unzigzag64(wire::zigzag64(n as i64)), n as i64);
+        assert_eq!(wire::unzigzag32(wire::zigzag32(n as i32)), n as i32);
+    }
+}
+
+#[test]
+fn arbitrary_byte_sequences_preserve_wire_ranges() {
+    let mut generator = Gen(0x35adefc063921111);
+    let codec = Codec::<Stock>::new().unwrap();
+    for case in 0..8192 {
+        let bytes = generator.bytes(96);
+        let mut next = 0;
+        let mut accepted = true;
+        for record in wire::Reader::new(&bytes).unwrap() {
+            match record {
+                Ok(field) => {
+                    assert_eq!(field.offset, next);
+                    next += field.raw().len();
+                    assert!(field.payload_offset <= next);
+                    assert_eq!(field.raw(), &bytes[field.offset..next]);
+                }
+                Err(error) => {
+                    assert!(error.offset.unwrap() <= bytes.len(), "{case}: {error:?}");
+                    accepted = false;
+                }
+            }
+        }
+        if accepted {
+            assert_eq!(next, bytes.len())
+        }
+        match codec.decode_preserving(&bytes) {
+            Ok(item) => {
+                assert!(accepted);
+                let output = codec.encode_preserving(&item).unwrap();
+                let actual = codec.decode_preserving(&output).unwrap();
+                assert_eq!(item, actual, "case {case}");
+            }
+            Err(error) => assert!(error.offset.unwrap() <= bytes.len(), "{case}: {error:?}"),
+        }
+    }
+}
+
+#[test]
+fn encoded_size_boundaries_recursive_frames_and_large_arrays() {
+    let codec = Codec::<Link>::new().unwrap();
+    for length in [0, 1, 126, 127, 128, 129, 16380, 16383, 16384, 16385] {
+        let value = Link {
+            label: "root".into(),
+            next: Some(Box::new(Link {
+                label: "a".repeat(length),
+                next: None,
+            })),
+        };
+        let bytes = codec.encode_length_delimited(&value).unwrap();
+        let (size, used) = wire::decode_varint(&bytes).unwrap();
+        assert_eq!(size as usize + used, bytes.len());
+        let mut stream = bytes.as_slice();
+        let actual = codec.decode_length_delimited(&mut stream).unwrap();
+        assert!(stream.is_empty());
+        assert_eq!(actual, value);
+    }
+    let mut generator = Gen(0xa25005d96c1905b5);
+    let codec = Codec::<Batch>::new().unwrap();
+    for size in [0, 1, 2, 15, 25, 26, 40, 64, 128, 500, 3500] {
+        let value = Batch {
+            id: generator.next(),
+            changes: (0..size).map(|_| generator.next() as i32).collect(),
+        };
+        let bytes = codec.encode(&value).unwrap();
+        assert_eq!(codec.decode(&bytes).unwrap(), value);
+        let mut expanded = wire::Writer::new();
+        expanded.varint(1, value.id).unwrap();
+        for change in &value.changes {
+            expanded.sint32(2, *change).unwrap();
+        }
+        assert_eq!(codec.decode(expanded.as_slice()).unwrap(), value);
+    }
+}
+
+#[test]
+fn nested_groups_and_incomplete_messages_obey_hard_limits() {
+    let limits = Limits {
+        max_depth: usize::MAX,
+        ..Limits::default()
+    };
+    let mut groups = vec![11; 1600];
+    groups.extend_from_slice(&vec![12; 1600]);
+    let group = wire::Reader::with_limits(&groups, limits)
+        .unwrap()
+        .collect::<Result<Vec<_>>>();
+    assert_eq!(group.unwrap_err().kind, ErrorKind::Limit);
+    let mut tail = Vec::new();
+    for _ in 0..150 {
+        let mut child = wire::Writer::new();
+        child.bytes(2, &tail).unwrap();
+        tail = child.finish();
+    }
+    let codec = Codec::<Link>::with_limits(limits).unwrap();
+    assert_eq!(codec.decode(&tail).unwrap_err().kind, ErrorKind::Limit);
+}
+
+#[test]
+fn deterministic_mixed_native_numbers() {
+    #[derive(Serde, Describe, Debug)]
+    struct Both {
+        #[serde(id = 1)]
+        x: f32,
+        #[serde(id = 2)]
+        y: f64,
+        #[serde(id = 3, hint = "protobuf:sfixed32")]
+        a: i32,
+        #[serde(id = 4, hint = "protobuf:fixed64")]
+        b: u64,
+        #[serde(id = 5)]
+        c: i64,
+        #[serde(id = 6, hint = "protobuf:sint64")]
+        d: i64,
+    }
+    let codec = Codec::<Both>::new().unwrap();
+    let mut generator = Gen(0xd317725adb214fa0);
+    for _ in 0..2048 {
+        let (x, y) = (
+            f32::from_bits(generator.next() as u32),
+            f64::from_bits(generator.next()),
+        );
+        let original = Both {
+            x,
+            y,
+            a: generator.next() as i32,
+            b: generator.next(),
+            c: generator.next() as i64,
+            d: generator.next() as i64,
+        };
+        let decoded = codec.decode(&codec.encode(&original).unwrap()).unwrap();
+        assert!((decoded.x.is_nan() && x.is_nan()) || decoded.x.to_bits() == x.to_bits());
+        assert!((decoded.y.is_nan() && y.is_nan()) || decoded.y.to_bits() == y.to_bits());
+        assert_eq!(
+            (decoded.a, decoded.b, decoded.c, decoded.d),
+            (original.a, original.b, original.c, original.d)
+        );
+    }
+}

@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+
+//! Read the locale list and Collator options through the VM's accessors.
+//! Every conversion can suspend. Text ordering itself stays in the shared
+//! collation library, without consulting the machine's locale settings.
+
+use crate::builtins::{Continuation, arg, to_primitive};
+use crate::builtins::validate::{Check, Checked, require};
+use crate::error::{Fault, Result};
+use crate::task::Frame;
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_collation::{CaseFirst, Collator, Error, Sensitivity};
+use rattle_serde::Serde;
+use std::cmp::Ordering;
+
+const OPTIONS: &[&str] = &[
+    "usage",
+    "localeMatcher",
+    "collation",
+    "numeric",
+    "caseFirst",
+    "sensitivity",
+    "ignorePunctuation",
+];
+
+#[derive(Clone,Copy,Debug,Serde)]
+enum Phase {
+    Length,
+    Locale,
+    Tag,
+    Option,
+    Setting,
+}
+
+#[derive(Clone,Debug,Serde)]
+pub(crate) struct Compare {
+    left:String,
+    right:String,
+    locales:Value,
+    options:Value,
+    count:usize,
+    tags:Vec<Value>,
+    settings:Vec<Value>,
+    phase:Phase,
+}
+
+fn range(reason: impl std::fmt::Display) -> Fault {
+    Fault::range(format!("String.localeCompare: {reason}"))
+}
+
+fn compare(vm: &mut Vm, profile: Collator, left: &str, right: &str) -> Result<Value> {
+    if left == right {
+        return Ok(Value::Number(0.0));
+    }
+    let mut charge = |units: usize| {
+        vm.charge(units)?;
+        vm.reserve(units.saturating_mul(16))
+    };
+    let mut key = |text: &str| {
+        if crate::strings::has_mark(text) {
+            profile.try_sort_key_utf16(crate::strings::units(text), &mut charge)
+        } else {
+            profile.try_sort_key(text, &mut charge)
+        }
+    };
+    let order = key(left)?.cmp(&key(right)?);
+    Ok(Value::Number(match order {
+        Ordering::Less => -1.0,
+        Ordering::Equal => 0.0,
+        Ordering::Greater => 1.0
+    }))
+}
+
+impl Compare {
+    pub(crate) fn start(vm: &mut Vm, left: String, args: &[Value]) -> Result<Value> {
+        let right = vm.string(arg(args, 0))?;
+        let locales = arg(args, 1);
+        let options = arg(args, 2);
+        if *locales == Value::Null || *options == Value::Null {
+            return Err(Fault::type_error(
+                "String.localeCompare cannot take null locales or options; pass undefined for the defaults.",
+            ));
+        }
+        if *locales == Value::Undefined && *options == Value::Undefined {
+            return compare(vm, Collator::default(), &left, &right);
+        }
+        let mut state = Self {
+            left,
+            right,
+            locales: locales.clone(),
+            options: options.clone(),
+            count: 0,
+            tags: Vec::new(),
+            settings: Vec::new(),
+            phase: Phase::Length,
+        };
+        if matches!(locales,Value::Object(_)) {
+            return vm.get_async(locales, "length", Continuation::Compare(state));
+        }
+        if matches!(locales,Value::String(_)) {
+            state.tags.push(locales.clone());
+        }
+        state.advance(vm)
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        if self.tags.len() < self.count {
+            self.phase = Phase::Locale;
+            let key = self.tags.len().to_string();
+            return vm.get_async(&self.locales.clone(), &key, Continuation::Compare(self));
+        }
+        if matches!(self.options,Value::Object(_))
+            && let Some(name) = OPTIONS.get(self.settings.len())
+        {
+            self.phase = Phase::Option;
+            return vm.get_async(&self.options.clone(), name, Continuation::Compare(self));
+        }
+        let profile = self.resolve(vm)?;
+        compare(vm, profile, &self.left, &self.right)
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match self.phase {
+            Phase::Length => {
+                if let Value::Number(n) = value {
+                    self.count = n as usize;
+                    vm.check_array_length(self.count)?;
+                }
+            }
+            Phase::Locale if matches!(value,Value::Object(_)) => {
+                self.phase = Phase::Tag;
+                return to_primitive(
+                    vm,
+                    value,
+                    "string",
+                    Frame::Builtin(Continuation::Compare(self)),
+                );
+            }
+            Phase::Locale | Phase::Tag => {
+                let tag = if matches!(self.phase,Phase::Tag) {
+                    Value::String(vm.string(&value)?)
+                } else {
+                    value
+                };
+                vm.reserve(32 + tag.bytes())?;
+                self.tags.push(tag);
+            }
+            Phase::Option
+                if matches!(value,Value::Object(_)) && !matches!(self.settings.len(),3|6) => {
+                self.phase = Phase::Setting;
+                return to_primitive(
+                    vm,
+                    value,
+                    "string",
+                    Frame::Builtin(Continuation::Compare(self)),
+                );
+            }
+            Phase::Option | Phase::Setting => self.settings.push(value),
+        }
+        self.advance(vm)
+    }
+
+    fn option(&self, vm: &mut Vm, index: usize) -> Result<Option<String>> {
+        match arg(&self.settings, index) {
+            Value::Undefined => Ok(None),
+            value => Ok(Some(vm.string(value)?)),
+        }
+    }
+
+    fn resolve(&self, vm: &mut Vm) -> Result<Collator> {
+        let mut profile = None;
+        for tag in &self.tags {
+            let Value::String(text) = tag else {
+                return Err(Fault::type_error(
+                    "String.localeCompare: locale value must be a string or object",
+                ));
+            };
+            match Collator::new(text) {
+                Ok(value) if profile.is_none() => profile = Some(value),
+                Err(Error::InvalidTag) => return Err(range(
+                    format!("invalid language tag: {text}"),
+                )),
+                Err(Error::UnsupportedCollation) => return Err(range(
+                    format!("unsupported collation: {text}"),
+                )),
+                _ => {}
+            }
+        }
+        if profile.is_none() && !self.tags.is_empty() {
+            return Err(range("unsupported locale"));
+        }
+        let mut profile = profile.unwrap_or_default();
+        let search = match self.option(vm, 0)?.as_deref() {
+            None | Some("sort") => false,
+            Some("search") => true,
+            _ => return Err(range("usage must be either \"sort\" or \"search\"")),
+        };
+        if !matches!(self.option(vm,1)?.as_deref(),None|Some("lookup"|"best fit")) {
+            return Err(range("localeMatcher must be either \"lookup\" or \"best fit\""));
+        }
+        let variant = self.option(vm, 2)?;
+        if let Some(name) = &variant
+            && name.split('-').any(|word| !(3..=8).contains(&word.len())
+                || !word.bytes().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return Err(range("collation is not a well-formed collation value"));
+        }
+        if let Some(name) = if search {
+            Some("search")
+        } else {
+            variant.as_deref()
+        } {
+            profile = profile.collation(name).map_err(range)?;
+        }
+        if let Some(numeric) = self.settings.get(3)
+            && *numeric != Value::Undefined
+        {
+            profile = profile.numeric(numeric.truthy());
+        }
+        if let Some(first) = self.option(vm, 4)? {
+            profile = profile.case_first(match first.as_str() {
+                "upper" => CaseFirst::Upper,
+                "lower" => CaseFirst::Lower,
+                "false" => CaseFirst::Default,
+                _ => return Err(range(
+                    "caseFirst must be either \"upper\", \"lower\", or \"false\"",
+                )),
+            });
+        }
+        let sensitivity = match self.option(vm, 5)?.as_deref() {
+            Some("base") => Sensitivity::Base,
+            Some("accent") => Sensitivity::Accent,
+            Some("case") => Sensitivity::Case,
+            None | Some("variant") => Sensitivity::Variant,
+            _ => return Err(range(
+                "sensitivity must be either \"base\", \"accent\", \"case\", or \"variant\"",
+            )),
+        };
+        Ok(
+            profile
+                .sensitivity(sensitivity)
+                .ignore_punctuation(arg(&self.settings, 6).truthy()),
+        )
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.value(&self.locales)?;
+        check.value(&self.options)?;
+        check.values(&self.tags)?;
+        check.values(&self.settings)?;
+        let limits = check.limits();
+        require(
+            self.left.len() <= limits.max_string_bytes
+                && self.right.len() <= limits.max_string_bytes
+                && self.count <= limits.max_array_length
+                && self.tags.len() <= self.count.max(1)
+                && self.settings.len() < OPTIONS.len(),
+            "locale comparison",
+        )
+    }
+}

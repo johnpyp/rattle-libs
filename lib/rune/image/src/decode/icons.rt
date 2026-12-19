@@ -1,0 +1,207 @@
+#![dialect(Rust)]
+
+//! Embedded icon representations. Only the selected directory entry is
+//! expanded. All decoded pixels go through the ordinary Rune limits.
+
+use super::{Decoded, Target, color, pixels};
+use crate::{ImageError, ImageLimits, Result, RasterFormat};
+use rattle_media::{Pixels, bmp};
+
+const INVALID: ImageError = ImageError::Invalid("icon directory");
+const INVALID_DIB: ImageError = ImageError::Invalid("icon bitmap");
+const MAX_ENTRIES: usize = 1024;
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+pub(super) struct Icon<'a> {
+    pub format: RasterFormat,
+    pub size: [u32; 2],
+    payload: &'a [u8],
+}
+
+impl<'a> Icon<'a> {
+    pub fn decode(self, target: Target, limits: ImageLimits) -> Result<Decoded> {
+        let [w, h] = self.size;
+        let (ow, oh) = target.dimensions(w, h);
+        limits.output(ow, oh, 1)?;
+        let raw = if self.payload.starts_with(PNG) {
+            let info = rattle_media::probe(self.payload, &limits.media())?;
+            if self.size != [info.width, info.height] {
+                return Err(INVALID)
+            }
+            color::still(self.payload, limits)?
+        } else {
+            bitmap(self.payload, w, h, limits)?
+        };
+        if self.size != [raw.width(), raw.height()] {
+            return Err(INVALID)
+        }
+        Ok(Decoded::still(pixels(raw, target, limits)?, target.intrinsic(w, h)))
+    }
+}
+
+pub(super) fn find(bytes: &[u8], limits: ImageLimits) -> Result<Option<Icon<'_>>> {
+    let found = if bytes.starts_with(b"\0\0\x01\0") || bytes.starts_with(b"\0\0\x02\0") {
+        ico(bytes)?
+    } else if bytes.starts_with(b"icns") {
+        icns(bytes)?
+    } else {
+        return Ok(None)
+    };
+    limits.source(found.size[0], found.size[1])?;
+    Ok(Some(found))
+}
+
+fn word(data: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes(data[i..i + 2].try_into().unwrap())
+}
+
+fn dword(data: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(data[i..i + 4].try_into().unwrap())
+}
+
+fn ico(data: &[u8]) -> Result<Icon<'_>> {
+    if data.len() < 6 {
+        return Err(INVALID)
+    }
+    let count = word(data, 4) as usize;
+    if count > MAX_ENTRIES {
+        return Err(ImageError::Limit("icon entries"))
+    }
+    let end = 6 + count * 16;
+    let directory = data.get(6..end).ok_or(INVALID)?;
+    let mut best = None;
+    let mut score = (0, 0);
+    for entry in directory.chunks_exact(16) {
+        let dimension = |v: u8| if v == 0 { 256 } else { u32::from(v) };
+        let (w, h) = (dimension(entry[0]), dimension(entry[1]));
+        let size = dword(entry, 8) as usize;
+        let offset = dword(entry, 12) as usize;
+        if offset < end || size == 0 || entry[3] != 0 {
+            return Err(INVALID)
+        }
+        let payload = data
+            .get(offset..)
+            .and_then(|s| s.get(..size))
+            .ok_or(INVALID)?;
+        // In a CUR directory these fields describe a pointer hotspot.
+        let depth = if data[2] == 1 { word(entry, 6) } else { 0 };
+        if (w * h, depth) > score {
+            score = (w * h, depth);
+            best = Some(Icon {
+                format: RasterFormat::Ico,
+                size: [w, h],
+                payload,
+            });
+        }
+    }
+    best.ok_or(INVALID)
+}
+
+fn icns(data: &[u8]) -> Result<Icon<'_>> {
+    if data.len() < 8 || u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize != data.len() {
+        return Err(INVALID)
+    }
+    let mut rest = &data[8..];
+    let mut best = None;
+    let mut largest = 0;
+    let mut count = 0;
+    while !rest.is_empty() {
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err(ImageError::Limit("icon entries"))
+        }
+        if rest.len() < 8 {
+            return Err(INVALID)
+        }
+        let size = u32::from_be_bytes(rest[4..8].try_into().unwrap()) as usize;
+        let payload = rest.get(8..size).ok_or(INVALID)?;
+        let side = match &rest[..4] {
+            b"icp4" | b"ic04" => 16,
+            b"icp5" | b"ic05" | b"ic11" => 32,
+            b"icp6" | b"ic12" => 64,
+            b"ic07" => 128,
+            b"ic08" | b"ic13" => 256,
+            b"ic09" | b"ic14" => 512,
+            b"ic10" => 1024,
+            _ => 0,
+        };
+        if side > largest && payload.starts_with(PNG) {
+            largest = side;
+            best = Some(Icon {
+                format: RasterFormat::Icns,
+                size: [side; 2],
+                payload,
+            });
+        }
+        rest = &rest[size..];
+    }
+    best.ok_or(ImageError::Unsupported("ICNS representation"))
+}
+
+/// Restore the BMP file header and the XOR-plane height, then reuse the
+/// media codec for palettes, row padding, masks and channel order.
+fn bitmap(data: &[u8], w: u32, h: u32, limits: ImageLimits) -> Result<Pixels> {
+    if data.len() < 40 || dword(data, 4) != w || word(data, 12) != 1 {
+        return Err(INVALID_DIB)
+    }
+    let dib = dword(data, 0) as usize;
+    let height = dword(data, 8) as i32;
+    if !matches!(dib,40|52|56|108|124) || height.unsigned_abs() != h * 2 {
+        return Err(INVALID_DIB)
+    }
+    let bits = word(data, 14) as usize;
+    let compression = dword(data, 16);
+    if !matches!(bits,1|4|8|16|24|32) {
+        return Err(INVALID_DIB)
+    }
+    let colors = dword(data, 32) as usize;
+    if colors > 256 {
+        return Err(INVALID_DIB)
+    }
+    let palette = if bits <= 8 && colors == 0 {
+        1 << bits
+    } else {
+        colors
+    };
+    let header = match compression {
+        0 => dib,
+        3 => dib.max(52),
+        6 => dib.max(56),
+        _ => return Err(ImageError::Unsupported("icon bitmap compression")),
+    };
+    let start = header + palette * 4;
+    let stride = (w as usize * bits).div_ceil(32) * 4;
+    let end = start + stride * h as usize;
+    let mask_stride = (w as usize).div_ceil(32) * 4;
+    if data.len() != end && data.len() != end + mask_stride * h as usize {
+        return Err(INVALID_DIB)
+    }
+    let mut file = vec![0u8;14];
+    file[..2].copy_from_slice(b"BM");
+    file[2..6].copy_from_slice(&((end + 14) as u32).to_le_bytes());
+    file[10..14].copy_from_slice(&((start + 14) as u32).to_le_bytes());
+    file.extend_from_slice(&data[..end]);
+    file[22..26].copy_from_slice(&(height / 2).to_le_bytes());
+    let mut out = bmp::decode(&file, &limits.media())?;
+    // Older 32-bit icons reserve the fourth byte and clear it throughout.
+    let alpha = bits == 32
+        && compression == 0
+        && data[start..end].chunks_exact(4).any(|p| p[3] != 0);
+    for row in 0..h as usize {
+        let y = if height > 0 {
+            h as usize - 1 - row
+        } else {
+            row
+        };
+        let dst = out.row_mut(y as u32).unwrap();
+        for (x, p) in dst.chunks_exact_mut(4).enumerate() {
+            if alpha {
+                p[3] = data[start + row * stride + x * 4 + 3]
+            }
+            if end < data.len() && data[end + row * mask_stride + x / 8] & (128 >> (x % 8)) != 0 {
+                p[3] = 0
+            }
+        }
+    }
+    Ok(out)
+}

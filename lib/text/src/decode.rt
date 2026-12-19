@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+//! The same bounded transition handles whole documents and Read streams.
+//! More leaves a prefix of at most three bytes for the next call.
+
+use crate::{Decoder, DecodeError, Encoding, ErrorKind, legacy, unicode};
+use crate::tables::Index;
+
+pub(crate) enum Step {
+    Scalar(u32, usize),
+    Pair(u32, u32, usize),
+    Skip(usize),
+    Shift(usize),
+    Bad(usize),
+    /// Error followed by lookahead bytes to reprocess.
+    Replay(usize, usize),
+    More,
+}
+
+use Step::*;
+
+pub(crate) fn next(
+    encoding: Option<Encoding>,
+    single: Option<Index>,
+    iso: &mut legacy::Iso,
+    bytes: &[u8],
+    eof: bool,
+) -> Step {
+    match encoding {
+        None => Skip(bytes.len()),
+        Some(Encoding::Utf8) => match std::str::from_utf8(bytes) {
+            Ok(_) => Skip(bytes.len()),
+            Err(e) if e.valid_up_to() > 0 => Skip(e.valid_up_to()),
+            Err(e) => e.error_len().map_or(More, Bad),
+        },
+        Some(Encoding::Utf16Le) => unicode::utf16(bytes, true),
+        Some(Encoding::Utf16Be) => unicode::utf16(bytes, false),
+        Some(Encoding::Utf32Le) => unicode::utf32(bytes, true),
+        Some(Encoding::Utf32Be) => unicode::utf32(bytes, false),
+        Some(Encoding::Iso2022Jp) => iso.next(bytes, eof),
+        Some(encoding) => legacy::next(encoding, single, bytes),
+    }
+}
+
+pub(crate) struct State {
+    config: Decoder,
+    started: bool,
+    single: Option<Index>,
+    iso: legacy::Iso,
+    strict: bool,
+    offset: usize,
+}
+
+impl State {
+    pub(crate) fn new(config: Decoder, strict: bool) -> Self {
+        Self {
+            config,
+            started: false,
+            single: None,
+            iso: legacy::Iso::new(),
+            strict,
+            offset: 0,
+        }
+    }
+
+    fn start(&mut self, input: &[u8], eof: bool) -> Option<usize> {
+        let mut skipped = 0;
+        if self.config.bom {
+            let mut mark = None;
+            if self.config.utf32 {
+                for (bytes, encoding) in [
+                    (b"\xff\xfe\x00\x00", Encoding::Utf32Le),
+                    (b"\x00\x00\xfe\xff", Encoding::Utf32Be),
+                ] {
+                    if input.starts_with(bytes) {
+                        mark = Some((encoding, 4));
+                        break
+                    }
+                    if !eof && bytes.starts_with(input) {
+                        return None
+                    }
+                }
+            }
+            if mark.is_none() {
+                mark = Encoding::for_bom(input);
+                if !eof
+                    && mark.is_none()
+                    && (b"\xEF\xBB\xBF".starts_with(input)
+                        || b"\xFF\xFE".starts_with(input)
+                        || b"\xFE\xFF".starts_with(input))
+                {
+                    return None
+                }
+            }
+            if let Some((encoding, len)) = mark {
+                if encoding != Encoding::Utf8 || !self.config.passthru {
+                    self.config.encoding = Some(encoding)
+                }
+                skipped = len;
+            }
+        }
+        self.started = true;
+        self.single = self.config.encoding.and_then(|e| e.single_byte());
+        Some(skipped)
+    }
+
+    pub(crate) fn process(
+        &mut self,
+        input: &[u8],
+        eof: bool,
+        out: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<usize, DecodeError> {
+        let mut cursor = 0;
+        if !self.started {
+            let Some(skipped) = self.start(input, eof) else {
+                return Ok(0)
+            };
+            cursor = skipped;
+        }
+        while cursor < input.len() {
+            let bytes = &input[cursor..];
+            let step = next(self.config.encoding, self.single, &mut self.iso, bytes, eof);
+            let offset = self.offset.saturating_add(cursor);
+            let available = limit - out.len();
+            let exhausted = DecodeError {
+                offset,
+                kind: ErrorKind::OutputLimit,
+            };
+            let step = match step {
+                More if eof => Bad(bytes.len()),
+                More => break,
+                other => other,
+            };
+            match step {
+                Shift(n) => cursor += n,
+                Skip(n) => {
+                    if n > available {
+                        return Err(DecodeError {
+                            offset: offset.saturating_add(available),
+                            kind: ErrorKind::OutputLimit,
+                        });
+                    }
+                    out.extend_from_slice(&bytes[..n]);
+                    cursor += n;
+                },
+                Scalar(code, n) => {
+                    put(out, code, limit, exhausted)?;
+                    cursor += n;
+                },
+                Pair(a, b, n) => {
+                    put(out, a, limit, exhausted)?;
+                    put(out, b, limit, exhausted)?;
+                    cursor += n;
+                },
+                Bad(n) | Replay(n, _) => {
+                    if self.strict {
+                        return Err(DecodeError {
+                            offset,
+                            kind: ErrorKind::Malformed,
+                        })
+                    }
+                    put(out, 0xfffd, limit, exhausted)?;
+                    cursor += n;
+                },
+                More => unreachable!(),
+            }
+        }
+        self.offset = self.offset.saturating_add(cursor);
+        Ok(cursor)
+    }
+}
+
+fn put(out: &mut Vec<u8>, code: u32, limit: usize, error: DecodeError) -> Result<(), DecodeError> {
+    let mut buf = [0; 4];
+    let bytes = char::from_u32(code)
+        .expect("Invalid scalar in encoding index")
+        .encode_utf8(&mut buf)
+        .as_bytes();
+    if bytes.len() > limit - out.len() {
+        return Err(error)
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+pub(crate) fn collect(
+    config: Decoder,
+    bytes: &[u8],
+    strict: bool,
+    limit: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    let mut out = Vec::with_capacity(bytes.len().min(limit));
+    State::new(config, strict).process(bytes, true, &mut out, limit)?;
+    Ok(out)
+}

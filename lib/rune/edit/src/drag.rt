@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+//! A drag payload is immutable and carries no editor state, history or
+//! authority. Check a full drop before asking a source editor to delete.
+
+use super::{Block, Caret, Edit, InputBudget, MarkRange, TextEdit, floor, normalize};
+use std::borrow::Cow;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct DraggedSlice {
+    plain:String,
+    marks:Vec<MarkRange>,
+    blocks:Vec<Block>,
+    soft:Vec<u32>,
+    rich:bool,
+}
+
+impl DraggedSlice {
+    pub fn plain(&self) -> &str {
+        &self.plain
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plain.is_empty()
+    }
+
+    fn payload(&self, rich: bool, single: bool, secure: bool) -> Cow<'_, str> {
+        if self.rich && rich && single && !secure && self.plain.contains(crate::line_break) {
+            return Cow::Owned(
+                self.plain
+                    .split(crate::line_break)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        normalize(&self.plain, !single, secure)
+    }
+}
+
+impl TextEdit {
+    pub fn extract_drag_slice(&self) -> Option<DraggedSlice> {
+        let (start, end) = self.range();
+        if self.password || start == end {
+            return None;
+        }
+        let rich = self.rich;
+        let mut slice = DraggedSlice {
+            plain: self.selected().into(),
+            marks: Vec::new(),
+            blocks: Vec::new(),
+            soft: Vec::new(),
+            rich,
+        };
+        if rich {
+            let first = self.line_of_byte(start);
+            let last = self.line_of_byte(end);
+            slice.blocks.extend_from_slice(&self.blocks()[first..=last]);
+            slice.soft.extend(
+                self.soft_breaks()
+                    .iter()
+                    .filter(|&&i| i > first as u32 && i <= last as u32)
+                    .map(|&i| i - first as u32),
+            );
+            slice.marks.extend(
+                self.marks().iter().filter_map(|m| {
+                    let lo = m.start.max(start);
+                    let hi = m.end.min(end);
+                    (lo < hi).then(|| MarkRange::new(lo - start..hi - start, m.mark.clone()))
+                }),
+            );
+        }
+        Some(slice)
+    }
+
+    fn drop_offset(&self, dst: usize) -> usize {
+        let mut at = floor(&self.text, dst);
+        if at > 0 && self.text[at..].starts_with('\n') && self.text[..at].ends_with('\r') {
+            at -= 1;
+        }
+        self.snap(Caret::caret(at)).focus
+    }
+
+    pub fn can_insert_full_drag_slice_at(&self, dst: usize, slice: &DraggedSlice) -> bool {
+        self.can_insert_full_drag_slice_with(dst, slice, !self.multiline, self.password, None, None)
+    }
+
+    pub fn can_insert_full_drag_slice_with(
+        &self,
+        dst: usize,
+        slice: &DraggedSlice,
+        single_line: bool,
+        secure: bool,
+        revealed: Option<bool>,
+        budget: Option<InputBudget>,
+    ) -> bool {
+        if self.read_only
+            || slice.is_empty()
+            || secure && !single_line && !revealed.unwrap_or(self.revealed)
+        {
+            return false;
+        }
+        let at = self.drop_offset(dst);
+        let input = slice.payload(self.rich, single_line, secure);
+        !input.is_empty()
+            && budget
+                .or(self.budget)
+                .is_none_or(|b| b.fit(&self.text, at..at, &input).len() == input.len())
+    }
+
+    pub fn insert_drag_slice_at(
+        &mut self,
+        dst: usize,
+        slice: &DraggedSlice,
+    ) -> Option<(usize, usize)> {
+        if self.read_only || self.hidden_multiline() || slice.is_empty() {
+            return None;
+        }
+        let at = self.drop_offset(dst);
+        let input = slice.payload(self.rich, !self.multiline, self.password);
+        let value = match self.budget {
+            Some(b) => b.fit(&self.text, at..at, &input),
+            None => input.as_ref()
+        };
+        if value.is_empty() {
+            self.set_caret(at);
+            return None;
+        }
+        let end = at + value.len();
+        let before = self.state.clone();
+        self.set_caret(at);
+        if self.is_rich()
+            && self.active_block() != Block::Code
+            && slice.rich
+            && value == slice.plain
+        {
+            let fragment = Self::from_parts(
+                value,
+                slice.marks.clone(),
+                slice.blocks.clone(),
+            ).with_soft_breaks(slice.soft.clone());
+            self.paste_fragment(&fragment);
+        } else {
+            self.splice(at..at, value, Edit::Other);
+        }
+        self.set_selection(at, end);
+        if !self.password {
+            self.history.finish_drop(before, &self.state);
+        }
+        Some((at, end))
+    }
+
+    pub fn drag_selection_to(&mut self, dst: usize, copy: bool) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(slice) = self.extract_drag_slice() else {
+            return false;
+        };
+        let (start, end) = self.range();
+        let dst = self.drop_offset(dst);
+        if (start..=end).contains(&dst) {
+            return false;
+        }
+        if copy {
+            return self.insert_drag_slice_at(dst, &slice).is_some();
+        }
+        let input = slice.payload(self.rich, !self.multiline, false);
+        if input.is_empty() || !self.fits(start..end, &input, true) {
+            return false;
+        }
+        let to = if dst < start {
+            dst
+        } else {
+            dst - (end - start)
+        };
+        self.undo_group(|edit| {
+            edit.clear_extra_carets();
+            edit.splice(start..end, "", Edit::Other);
+            edit.insert_drag_slice_at(to, &slice).is_some()
+        })
+    }
+
+    pub fn delete_drag_source(&mut self, expected: (usize, usize)) -> bool {
+        if self.password || self.read_only || expected != self.range() || expected.0 == expected.1 {
+            return false;
+        }
+        self.clear_extra_carets();
+        self.insert("");
+        true
+    }
+
+    pub fn insert_text_at(&mut self, dst: usize, text: &str) -> bool {
+        self.insert_drag_slice_at(
+            dst,
+            &DraggedSlice {
+                plain: text.into(),
+                marks: Vec::new(),
+                blocks: Vec::new(),
+                soft: Vec::new(),
+                rich: false,
+            },
+        )
+        .is_some()
+    }
+}

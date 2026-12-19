@@ -1,0 +1,274 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[test]
+fn independent_streams_and_half_closes() {
+    let list = Method::<Number, Text>::new("/count.Count/List", Kind::ServerStreaming).unwrap();
+    let sum = Method::<Number, Number>::new("/count.Count/Sum", Kind::ClientStreaming).unwrap();
+    let chat = Method::<Number, Text>::new("/count.Count/Chat", Kind::Bidi).unwrap();
+    let mut routes = Router::new();
+    routes
+        .server_streaming(&list, |_, n| Ok((0..n.value).map(|i| Ok(text(i)))))
+        .unwrap();
+    routes
+        .client_streaming(
+            &sum,
+            |_| Ok(0),
+            |_, total, n| {
+                *total += n.value;
+                Ok(())
+            },
+            |_, total| Ok(number(total)),
+        )
+        .unwrap();
+    routes.bidi(&chat, |_, n| Ok(text(n.value + 1))).unwrap();
+    let mut server = routes.server();
+    let mut client = Client::new("test");
+    let responses = client.request(&list, &number(5)).unwrap();
+    let a = client.stream(&sum).unwrap();
+    let b = client.stream(&sum).unwrap();
+    let c = client.stream(&chat).unwrap();
+    assert!(c.can_send(&client));
+    c.send(&mut client, &number(7)).unwrap();
+    a.send(&mut client, &number(100)).unwrap();
+    b.half_close(&mut client).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(b.response(&mut client).unwrap().unwrap().message.value, 0);
+    assert!(a.response(&mut client).unwrap().is_none());
+    assert_eq!(c.next(&mut client).unwrap(), Some(text(8)));
+    assert_eq!(c.status(&client), None);
+    assert_eq!(responses.status(&client), None);
+    for i in 0..5 {
+        assert_eq!(responses.next(&mut client).unwrap(), Some(text(i)));
+        c.send(&mut client, &number(i)).unwrap();
+        a.send(&mut client, &number(i)).unwrap();
+        pump(&mut client, &mut server);
+        assert_eq!(c.next(&mut client).unwrap(), Some(text(i + 1)));
+    }
+    assert!(responses.status(&client).unwrap().is_ok());
+    assert_eq!(responses.next(&mut client).unwrap(), None);
+    c.half_close(&mut client).unwrap();
+    a.half_close(&mut client).unwrap();
+    assert!(!c.can_send(&client));
+    pump(&mut client, &mut server);
+    assert!(c.status(&client).unwrap().is_ok());
+    assert_eq!(a.response(&mut client).unwrap().unwrap().message.value, 110);
+    assert_eq!(server.active_calls(), 0);
+}
+
+#[test]
+fn compressed_metadata_deadline_and_trailers() {
+    let method = Method::<Number, Text>::new("/counter.Counter/Get", Kind::Unary).unwrap();
+    let mut routes = Router::new();
+    routes.intercept(|ctx| {
+        if ctx.request().metadata.get("team") != Some("blue") {
+            return Err(Status::new(Code::PermissionDenied, "Team required"));
+        }
+        ctx.initial_metadata()
+            .unwrap()
+            .append("server", "alpha")
+            .unwrap();
+        Ok(())
+    });
+    routes
+        .unary(&method, |ctx, n| {
+            assert_eq!(ctx.request().scheme, "https");
+            assert!(ctx.deadline().is_some());
+            assert_eq!(ctx.request().encoding, Encoding::Gzip);
+            ctx.trailing_metadata()
+                .append_bin("receipt-bin", &[0, 1, 255])
+                .unwrap();
+            Ok(text(n.value))
+        })
+        .unwrap();
+    let mut server = routes
+        .server_with(Config {
+            response_encoding: Encoding::Gzip,
+            ..Config::default()
+        })
+        .unwrap();
+    let mut client = Client::new("example.test").https();
+    let denied = client.request(&method, &number(0)).unwrap();
+    let mut request = client
+        .prepare(&method)
+        .encoding(Encoding::Gzip)
+        .timeout(std::time::Duration::from_secs(20));
+    request.metadata.append("team", "blue").unwrap();
+    let allowed = client.request_with(&method, &number(9), request).unwrap();
+    assert!(allowed.deadline(&client).is_some());
+    pump(&mut client, &mut server);
+    assert_eq!(denied.status(&client).unwrap().code, Code::PermissionDenied);
+    let response = allowed.response(&mut client).unwrap().unwrap();
+    assert_eq!(response.message, text(9));
+    assert_eq!(response.metadata.get("server"), Some("alpha"));
+    assert_eq!(response.trailers.get_bin("receipt-bin"), Some(&[0, 1, 255][..]));
+}
+
+#[test]
+fn slow_consumer_applies_per_call_backpressure() {
+    let method = Method::<Number, Text>::new("/example.Large/Read", Kind::ServerStreaming).unwrap();
+    let fast = Method::<Number, Number>::new("/example.Small/Read", Kind::Unary).unwrap();
+    let generated = Arc::new(AtomicUsize::new(0));
+    let counter = generated.clone();
+    let mut routes = Router::new();
+    routes
+        .server_streaming(&method, move |_, count| {
+            let emitted = counter.clone();
+            Ok(
+                (0..count.value).map(move |n| {
+                    emitted.fetch_add(1, Ordering::Relaxed);
+                    Ok(Text {
+                        text: format!("{n}{}", "X".repeat(150_000)),
+                    })
+                }),
+            )
+        })
+        .unwrap();
+    routes.unary(&fast, |_, n| Ok(n)).unwrap();
+    let mut server = routes.server();
+    let mut client = Client::new("test");
+    let stream = client.request(&method, &number(32)).unwrap();
+    pump(&mut client, &mut server);
+    let other = client.request(&fast, &number(7)).unwrap();
+    pump(&mut client, &mut server);
+    assert!(generated.load(Ordering::Relaxed) < 32);
+    assert_eq!(other.response(&mut client).unwrap().unwrap().message, number(7));
+    for n in 0..32 {
+        let message = stream.next(&mut client).unwrap().unwrap();
+        assert_eq!(message.text, format!("{n}{}", "X".repeat(150_000)));
+        pump(&mut client, &mut server);
+    }
+    assert_eq!(generated.load(Ordering::Relaxed), 32);
+    assert!(stream.status(&client).unwrap().is_ok());
+}
+
+struct Observe(Arc<AtomicUsize>);
+
+impl Stream<Number, Text> for Observe {
+    fn message(&mut self, _: &mut Context, _: Number) -> RpcResult<()> {
+        Ok(())
+    }
+
+    fn poll(&mut self, _: &mut Context) -> RpcResult<Next<Text>> {
+        Ok(Next::Pending)
+    }
+
+    fn cancelled(&mut self, _: &mut Context, _: &Status) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn cancellation_is_delivered_exactly_once() {
+    let method = Method::<Number, Text>::new(
+        "/counter.Count/Watch",
+        Kind::ServerStreaming,
+    ).unwrap();
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let counter = cancelled.clone();
+    let mut routes = Router::new();
+    routes
+        .stream(&method, move |_| Ok(Observe(counter.clone())))
+        .unwrap();
+    let mut server = routes.server();
+    let mut client = Client::new("test");
+    let a = client.request(&method, &number(1)).unwrap();
+    let b = client.request(&method, &number(2)).unwrap();
+    let c = client.request(&method, &number(3)).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(server.active_calls(), 3);
+    a.cancel(&mut client).unwrap();
+    drop(b);
+    pump(&mut client, &mut server);
+    assert_eq!(cancelled.load(Ordering::Relaxed), 2);
+    assert_eq!(a.status(&client).unwrap().code, Code::Cancelled);
+    server.disconnected();
+    drop(server);
+    assert_eq!(cancelled.load(Ordering::Relaxed), 3);
+    client.disconnected().unwrap();
+    assert_eq!(c.status(&client).unwrap().code, Code::Unavailable);
+
+    let mut server = routes.server();
+    let mut client = Client::new("test");
+    let _handle = client.request(&method, &number(4)).unwrap();
+    pump(&mut client, &mut server);
+    drop(server);
+    assert_eq!(cancelled.load(Ordering::Relaxed), 4);
+}
+
+struct PausingSum {
+    count: Arc<AtomicUsize>,
+    resume: Arc<std::sync::atomic::AtomicBool>,
+    total: u32,
+    closed: bool,
+}
+
+impl Stream<Number, Number> for PausingSum {
+    fn message(&mut self, ctx: &mut Context, sample: Number) -> RpcResult<()> {
+        if self.count.fetch_add(1, Ordering::Relaxed) == 0 {
+            ctx.initial_metadata()
+                .unwrap()
+                .append("state", "waiting")
+                .unwrap();
+            ctx.flush_initial_metadata();
+        } else {
+            assert!(ctx.initial_metadata().is_none());
+        }
+        self.total += sample.value;
+        Ok(())
+    }
+
+    fn half_close(&mut self, _: &mut Context) -> RpcResult<()> {
+        self.closed = true;
+        Ok(())
+    }
+
+    fn poll(&mut self, _: &mut Context) -> RpcResult<Next<Number>> {
+        if self.closed {
+            return Ok(Next::Last(number(self.total)));
+        }
+        if self.total != 0 && !self.resume.load(Ordering::Relaxed) {
+            return Ok(Next::Paused);
+        }
+        Ok(Next::Pending)
+    }
+}
+
+#[test]
+fn handler_can_announce_readiness_and_pause_input_until_woken() {
+    let method = Method::<Number, Number>::new("/demo.Meter/Sum", Kind::ClientStreaming).unwrap();
+    let mut routes = Router::new();
+    let consumed = Arc::new(AtomicUsize::new(0));
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let count = consumed.clone();
+    let resume = ready.clone();
+    routes
+        .stream(
+            &method,
+            move |_| Ok(PausingSum {
+                count: count.clone(),
+                resume: resume.clone(),
+                total: 0,
+                closed: false,
+            }),
+        )
+        .unwrap();
+    let mut client = Client::new("test");
+    let mut server = routes.server();
+    let call = client.stream(&method).unwrap();
+    for i in 1..=8 {
+        call.send(&mut client, &number(i)).unwrap();
+    }
+    call.half_close(&mut client).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(consumed.load(Ordering::Relaxed), 1);
+    assert_eq!(call.metadata(&client).unwrap().get("state"), Some("waiting"));
+    assert!(call.response(&mut client).unwrap().is_none());
+    ready.store(true, Ordering::Relaxed);
+    pump(&mut client, &mut server);
+    assert_eq!(consumed.load(Ordering::Relaxed), 8);
+    assert_eq!(call.response(&mut client).unwrap().unwrap().message.value, 36);
+}

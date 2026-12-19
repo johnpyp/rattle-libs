@@ -1,0 +1,356 @@
+#![dialect(Rust)]
+
+use super::{Closure, Connection, DATA_LIMIT};
+use crate::{Code, Config, Error, Headers, Result, Role, StreamId};
+use crate::frame::{
+    self, CONTINUATION, DATA, END_HEADERS, END_STREAM, HEADERS, MAX_ID, PING, PUSH_PROMISE,
+};
+use crate::stream::{Method, Phase, Stream};
+
+fn capacity(stream: &Stream, connection: i64, queued: usize) -> usize {
+    let Phase::Body(remaining) = stream.send else {
+        return 0;
+    };
+    let credit = connection.min(stream.send_window).max(0) as usize;
+    let frame = remaining
+        .unwrap_or(u64::MAX)
+        .min(frame::DEFAULT_SIZE as u64);
+    credit
+        .min(frame as usize)
+        .min(DATA_LIMIT.saturating_sub(queued + 9))
+}
+
+enum Credit {
+    Both,
+    ConnectionOnly,
+}
+
+impl Connection {
+    fn new_id(&self) -> Result<StreamId> {
+        if self.is_draining() || self.last_local >= MAX_ID - 1 {
+            return Err(Error::Draining);
+        }
+        Ok(if self.last_local == 0 && self.role == Role::Client {
+            1
+        } else {
+            self.last_local + 2
+        })
+    }
+
+    fn check_concurrency(&self) -> Result<()> {
+        if self.count(true, false) >= self.peer.max_concurrent_streams {
+            return Err(Error::TooManyStreams);
+        }
+        Ok(())
+    }
+
+    /// Open a client request. A failed call consumes neither a stream ID
+    /// nor compression state.
+    pub fn open(&mut self, headers: &Headers, end_stream: bool) -> Result<StreamId> {
+        self.writable()?;
+        if self.role != Role::Client {
+            return Err(Error::WrongRole);
+        }
+        let id = self.new_id()?;
+        self.check_concurrency()?;
+        let (method, phase) = headers.request_phase(self.supports_connect_protocol(), end_stream)?;
+        self.write_block(id, headers, end_stream, None)?;
+        self.streams.insert(
+            id,
+            Stream::new(
+                method,
+                phase,
+                Phase::AwaitingHeaders,
+                self.config,
+                self.peer.initial_window_size,
+                headers,
+            ),
+        );
+        self.last_local = id;
+        Ok(id)
+    }
+
+    /// Reserve a same-origin GET or HEAD on an active client request.
+    /// Send the response on the returned ID with send_headers.
+    pub fn push(&mut self, parent: StreamId, headers: &Headers) -> Result<StreamId> {
+        self.writable()?;
+        if self.role != Role::Server {
+            return Err(Error::WrongRole);
+        }
+        let id = self.new_id()?;
+        let stream = self.stream(parent)?;
+        if !self.supports_push()
+            || self.local(parent)
+            || stream.send == Phase::Closed
+            || stream.tunnel
+        {
+            return Err(Error::InvalidState);
+        }
+        if self.count(true, true) >= self.config.max_pending_pushes {
+            return Err(Error::TooManyStreams);
+        }
+        let method = stream.validate_promise(headers)?;
+        self.write_block(parent, headers, false, Some(id))?;
+        let mut pushed = Stream::new(
+            method,
+            Phase::AwaitingHeaders,
+            Phase::Closed,
+            self.config,
+            self.peer.initial_window_size,
+            headers,
+        );
+        pushed.reserved = true;
+        self.streams.insert(id, pushed);
+        self.last_local = id;
+        Ok(id)
+    }
+
+    /// Send a server response, including optional informational responses.
+    pub fn send_headers(
+        &mut self,
+        id: StreamId,
+        headers: &Headers,
+        end_stream: bool,
+    ) -> Result<()> {
+        self.writable()?;
+        if self.role != Role::Server {
+            return Err(Error::WrongRole);
+        }
+        let stream = self.stream(id)?;
+        if stream.send != Phase::AwaitingHeaders {
+            return Err(Error::InvalidState);
+        }
+        if stream.reserved {
+            self.check_concurrency()?;
+        }
+        let phase = headers.response_phase(stream.method, end_stream)?;
+        let tunnel = stream.method == Method::Connect
+            && headers.status().is_some_and(|s| (200..300).contains(&s));
+        self.write_block(id, headers, end_stream, None)?;
+        let stream = self.streams.get_mut(&id).unwrap();
+        stream.reserved = false;
+        stream.tunnel = tunnel;
+        self.sent(id, phase);
+        Ok(())
+    }
+
+    /// Trailers always close this direction.
+    pub fn send_trailers(&mut self, id: StreamId, headers: &Headers) -> Result<()> {
+        self.writable()?;
+        let stream = self.stream(id)?;
+        if stream.tunnel {
+            return Err(Error::InvalidState);
+        }
+        let phase = stream.send.advance(0, true)?;
+        headers.trailers()?;
+        self.write_block(id, headers, true, None)?;
+        self.sent(id, phase);
+        Ok(())
+    }
+
+    fn write_block(
+        &mut self,
+        id: StreamId,
+        headers: &Headers,
+        end: bool,
+        promise: Option<StreamId>,
+    ) -> Result<()> {
+        if headers.size() > self.max_header_list_size() {
+            return Err(Error::HeaderListTooLarge);
+        }
+        let max = self.peer.max_frame_size as usize;
+        let mut flags = if end { END_STREAM } else { 0 };
+        let mut encoded = Vec::new();
+        let mut kind = HEADERS;
+        if let Some(promised) = promise {
+            kind = PUSH_PROMISE;
+            encoded.extend_from_slice(&promised.to_be_bytes());
+        }
+        self.encoder.encode_into(&mut encoded, &headers.0);
+        let mut bytes = encoded.as_slice();
+        // A zero-field trailer still needs a HEADERS frame.
+        loop {
+            let n = bytes.len().min(max);
+            if n == bytes.len() {
+                flags |= END_HEADERS;
+            }
+            frame::write(&mut self.output, kind, flags, id, &bytes[..n]);
+            bytes = &bytes[n..];
+            if bytes.is_empty() {
+                break;
+            }
+            kind = CONTINUATION;
+            flags = 0;
+        }
+        Ok(())
+    }
+
+    /// Maximum bytes accepted by one call to send_data at this instant.
+    /// Limit each turn to a small frame so other streams can make progress.
+    pub fn send_capacity(&self, id: StreamId) -> usize {
+        self.streams.get(&id).map_or(0, |stream| {
+            capacity(stream, self.send_window, self.output.len())
+        })
+    }
+
+    /// Queue one DATA frame and return the prefix accepted. A nonempty
+    /// write returning zero needs peer credit or an output drain. END_STREAM
+    /// is sent only after accepting the entire slice. An empty final frame
+    /// may be sent at zero credit.
+    pub fn send_data(&mut self, id: StreamId, data: &[u8], end_stream: bool) -> Result<usize> {
+        self.writable()?;
+        let stream = self.streams.get_mut(&id).ok_or(Error::StreamClosed)?;
+        let complete = stream.send.advance(data.len(), end_stream)?;
+        let n = data
+            .len()
+            .min(capacity(stream, self.send_window, self.output.len()));
+        let end = end_stream && n == data.len();
+        if n == 0 && !end {
+            return Ok(0);
+        }
+        stream.send = if n == data.len() {
+            complete
+        } else {
+            stream.send.advance(n, false)?
+        };
+        frame::write(
+            &mut self.output,
+            DATA,
+            if end { END_STREAM } else { 0 },
+            id,
+            &data[..n],
+        );
+        self.send_window -= n as i64;
+        stream.send_window -= n as i64;
+        if end && stream.recv == Phase::Closed {
+            self.remove(id, Closure::PeerEnded);
+        }
+        Ok(n)
+    }
+
+    fn sent(&mut self, id: StreamId, phase: Phase) {
+        let stream = self.streams.get_mut(&id).unwrap();
+        stream.send = phase;
+        if phase == Phase::Closed && stream.recv == Phase::Closed {
+            self.remove(id, Closure::PeerEnded);
+        }
+    }
+
+    /// Return accepted DATA bytes to both receive windows. Padding and
+    /// residual credit on a closed receive half are released automatically.
+    pub fn release_capacity(&mut self, id: StreamId, bytes: usize) -> Result<()> {
+        self.release(id, bytes, Credit::Both)
+    }
+
+    /// Return connection credit while keeping stream credit withheld.
+    /// A later release_capacity consumes this prefix first. This lets a
+    /// stalled application stream apply backpressure independently.
+    pub fn release_connection_capacity(&mut self, id: StreamId, bytes: usize) -> Result<()> {
+        self.release(id, bytes, Credit::ConnectionOnly)
+    }
+
+    fn release(&mut self, id: StreamId, bytes: usize, credit: Credit) -> Result<()> {
+        self.writable()?;
+        if id == 0 || self.idle(id) {
+            return Err(Error::StreamClosed);
+        }
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return Ok(());
+        };
+        if stream.recv == Phase::Closed {
+            return Ok(());
+        }
+        let n = u32::try_from(bytes).map_err(|_| Error::InvalidCapacity)?;
+        let connection = match credit {
+            Credit::Both if n <= stream.recv_window.held() => {
+                let early = stream.credited.min(n);
+                stream.credited -= early;
+                stream.recv_window.release(n, id, &mut self.output);
+                n - early
+            }
+            Credit::ConnectionOnly if n <= stream.connection_held() => {
+                stream.credited += n;
+                n
+            }
+            _ => return Err(Error::InvalidCapacity),
+        };
+        self.recv_window.release(connection, 0, &mut self.output);
+        Ok(())
+    }
+
+    /// Queue one change to the advertised limits. The new limits take
+    /// effect when the peer acknowledges them. Connection credit is
+    /// independent of SETTINGS and can be increased with increase_window.
+    pub fn update_settings(&mut self, next: Config) -> Result<()> {
+        self.writable()?;
+        if self.settings_pending() {
+            return Err(Error::SettingsPending);
+        }
+        let delta = next.initial_window_size as i64 - self.config.initial_window_size as i64;
+        if next.connection_window_size != self.config.connection_window_size
+            || self.role == Role::Server
+                && self.config.enable_connect_protocol
+                && !next.enable_connect_protocol
+            || self.streams.values().any(|s| s.recv != Phase::Closed
+                && !s.recv_window.can_resize(delta))
+        {
+            return Err(Error::InvalidConfig);
+        }
+        next.write(self.role, &mut self.output)?;
+        self.pending_settings = Some(next);
+        Ok(())
+    }
+
+    /// Grant extra receive credit, e.g. to admit a request on a connection
+    /// advertising a zero initial window. Use ID zero for connection credit.
+    pub fn increase_window(&mut self, id: StreamId, amount: u32) -> Result<()> {
+        self.writable()?;
+        if id != 0
+            && self.pending_settings.is_some_and(|next| next.initial_window_size
+                != self.config.initial_window_size)
+        {
+            return Err(Error::SettingsPending);
+        }
+        let window = if id == 0 {
+            &mut self.recv_window
+        } else {
+            let stream = self.streams.get_mut(&id).ok_or(Error::StreamClosed)?;
+            if stream.recv == Phase::Closed {
+                return Err(Error::StreamClosed);
+            }
+            &mut stream.recv_window
+        };
+        window
+            .increase(amount, id, &mut self.output)
+            .map_err(|_| Error::InvalidCapacity)
+    }
+
+    pub fn reset(&mut self, id: StreamId, code: Code) -> Result<()> {
+        self.writable()?;
+        self.stream(id)?;
+        self.reset_stream(id, code);
+        Ok(())
+    }
+
+    pub fn ping(&mut self, opaque: [u8; 8]) -> Result<()> {
+        self.writable()?;
+        frame::write(&mut self.output, PING, 0, 0, &opaque);
+        Ok(())
+    }
+
+    /// NO_ERROR stops new streams and allows existing work to finish.
+    /// Other codes close the connection after the caller drains output.
+    pub fn goaway(&mut self, code: Code) -> Result<()> {
+        self.goaway_with_debug(code, &[])
+    }
+
+    /// Attach a bounded diagnostic. Send only public, locally chosen bytes.
+    pub fn goaway_with_debug(&mut self, code: Code, debug: &[u8]) -> Result<()> {
+        self.writable()?;
+        if debug.len() > self.peer.max_frame_size as usize - 8 {
+            return Err(Error::FrameTooLarge);
+        }
+        self.shutdown(code, debug);
+        Ok(())
+    }
+}

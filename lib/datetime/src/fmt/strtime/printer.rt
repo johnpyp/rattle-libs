@@ -1,0 +1,459 @@
+#![dialect(Rust)]
+
+//! Format directly to a text sink. Conversion specifiers are decoded once.
+//! Numeric fields use a bounded stack buffer regardless of requested width.
+use super::{
+    Byte,
+    BrokenDownTime,
+    Config,
+    Custom,
+    Error,
+    Extension,
+    Meridiem,
+    Offset,
+    Weekday,
+    Write,
+    directive::{decode, MONTHS, WEEKDAYS},
+};
+
+// Pack ordinary dates into one sink operation. Long literals bypass the
+// buffer. Every write is complete UTF-8, including around a flush boundary.
+struct Buffer<'w> {
+    sink: &'w mut dyn Write,
+    data: [u8; 100],
+    used: usize,
+    failed: bool,
+}
+
+impl Buffer<'_> {
+    fn flush(&mut self) -> Result<(), Error> {
+        if self.used != 0 {
+            let text = std::str::from_utf8(&self.data[..self.used]).expect("whole UTF-8 strings");
+            self.failed = true;
+            self.sink.write_str(text)?;
+            self.failed = false;
+            self.used = 0;
+        }
+        Ok(())
+    }
+}
+
+impl Write for Buffer<'_> {
+    fn write_str(&mut self, text: &str) -> Result<(), Error> {
+        if text.len() > self.data.len() - self.used {
+            self.flush()?;
+            if text.len() > self.data.len() {
+                self.failed = true;
+                self.sink.write_str(text)?;
+                self.failed = false;
+                return Ok(());
+            }
+        }
+        let end = self.used + text.len();
+        self.data[self.used..end].copy_from_slice(text.as_bytes());
+        self.used = end;
+        Ok(())
+    }
+}
+
+pub(super) fn print<C: Custom>(
+    tm: &BrokenDownTime,
+    config: &Config<C>,
+    pattern: &[u8],
+    sink: &mut dyn Write,
+) -> Result<(), Error> {
+    let mut out = Buffer {
+        sink,
+        data: [0; 100],
+        used: 0,
+        failed: false,
+    };
+    render(tm, config, pattern, &mut out)?;
+    out.flush()
+}
+
+fn render<C: Custom>(
+    tm: &BrokenDownTime,
+    config: &Config<C>,
+    mut pattern: &[u8],
+    out: &mut Buffer<'_>,
+) -> Result<(), Error> {
+    while !pattern.is_empty() {
+        if pattern[0] != b'%' {
+            let len = pattern
+                .iter()
+                .position(|&b| b == b'%')
+                .unwrap_or(pattern.len());
+            let literal = &pattern[..len];
+            match std::str::from_utf8(literal) {
+                Ok(s) => out.write_str(s)?,
+                Err(_) if config.lenient => out.write_str(&String::from_utf8_lossy(literal))?,
+                Err(_) => return Err(Error::new("invalid format string, it must be valid UTF-8")),
+            }
+            pattern = &pattern[len..];
+            continue;
+        }
+        pattern = &pattern[1..];
+        let result = decode(pattern).and_then(|(ext, key, consumed)| {
+            one(tm, config, key, &ext, out).map_err(|e| {
+                // Missing fields use Jiff's canonical directive names.
+                // Unknown specifiers already include their own diagnostic.
+                let field = match key {
+                    b'h' => b'b',
+                    b'I' => b'H',
+                    _ if b"%aAbBCcDdeFfGgHjklmMNnpPQqRrSsTtUuVwWxXyYzZ".contains(&key) => key,
+                    _ => return e,
+                };
+                ext.failure(field, e)
+            })?;
+            Ok(consumed)
+        });
+        match result {
+            Ok(consumed) => pattern = &pattern[consumed..],
+            Err(e) if config.lenient && !out.failed && e.io_error().is_none() => out.write_str(
+                "%",
+            )?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn one<C: Custom>(
+    tm: &BrokenDownTime,
+    config: &Config<C>,
+    key: u8,
+    ext: &Extension,
+    out: &mut Buffer<'_>,
+) -> Result<(), Error> {
+    let numeric = match key {
+        b'%' => return out.write_str("%"),
+        b'n' => return out.write_str("\n"),
+        b't' => return out.write_str("\t"),
+        b'c' => return config.custom.format_datetime(config, ext, tm, out),
+        b'r' => return config.custom.format_12hour_time(config, ext, tm, out),
+        b'x' => return config.custom.format_date(config, ext, tm, out),
+        b'X' => return config.custom.format_time(config, ext, tm, out),
+        b'F' => {
+            // In a compound directive the sign is additional to the width.
+            let year = tm.print_year()?;
+            if year < 0 {
+                out.write_str("-")?;
+            }
+            integer(out, i64::from(year).abs(), b'0', 4)?;
+            out.write_str("-")?;
+            pair(out, tm.print_month()?)?;
+            out.write_str("-")?;
+            return pair(out, tm.print_day()?);
+        }
+        b'D' => {
+            pair(out, tm.print_month()?)?;
+            out.write_str("/")?;
+            pair(out, tm.print_day()?)?;
+            out.write_str("/")?;
+            let year = tm.print_year()? % 100;
+            if year < 0 {
+                out.write_str("-")?;
+            }
+            return pair(out, year.abs() as i8);
+        }
+        b'T' | b'R' => {
+            pair(out, clock(tm.hour)?)?;
+            out.write_str(":")?;
+            pair(out, clock(tm.minute)?)?;
+            if key == b'T' {
+                out.write_str(":")?;
+                pair(out, clock(tm.second)?)?;
+            }
+            return Ok(());
+        }
+        b'A' | b'a' => {
+            let name = WEEKDAYS[tm.print_weekday()?.to_sunday_zero_offset() as usize];
+            return text(out, ext, if key == b'a' { &name[..3] } else { name }, false);
+        }
+        b'B' | b'b' | b'h' => {
+            let name = MONTHS[tm.print_month()? as usize - 1];
+            return text(out, ext, if key == b'B' { name } else { &name[..3] }, false);
+        }
+        b'P' | b'p' => {
+            let period = match tm.meridiem {
+                Some(m) => m,
+                None if clock(tm.hour)? < 12 => Meridiem::AM,
+                None => Meridiem::PM,
+            };
+            let upper = ext.uppercase() || (key == b'p' && !ext.swapcase());
+            return out.write_str(match (period, upper) {
+                (Meridiem::AM, true) => "AM",
+                (Meridiem::PM, true) => "PM",
+                (Meridiem::AM, false) => "am",
+                (Meridiem::PM, false) => "pm",
+            });
+        }
+        b'Z' => {
+            let tz = tm
+                .tz
+                .as_ref()
+                .ok_or_else(|| Error::new("requires IANA time zone identifier"))?;
+            let instant = tm.to_timestamp().map_err(|_| requires_instant())?;
+            let info = tz.to_offset_info(instant);
+            return text(out, ext, info.abbreviation(), true);
+        }
+        b'Q' => {
+            if let Some(name) = tm.iana_time_zone() {
+                return out.write_str(name);
+            }
+            let offset = tm.offset.ok_or_else(|| Error::new(
+                "requires IANA time zone identifier or time zone offset, but neither were present",
+            ))?;
+            return write_offset(out, offset, ext.colons);
+        }
+        b'z' => {
+            let offset = tm
+                .offset
+                .ok_or_else(|| Error::new("requires time zone offset"))?;
+            return write_offset(out, offset, ext.colons);
+        }
+        b'f' | b'N' => return fraction(out, tm, key, ext),
+        b'Y' => (i64::from(tm.print_year()?), b'0', 4),
+        b'y' => (i64::from(tm.print_year()? % 100), b'0', 2),
+        b'C' => (i64::from(tm.print_year()? / 100), b' ', 0),
+        b'G' => (i64::from(tm.print_iso_year()?), b'0', 4),
+        b'g' => (i64::from(tm.print_iso_year()? % 100), b'0', 2),
+        b'm' => (i64::from(tm.print_month()?), b'0', 2),
+        b'q' => (i64::from((tm.print_month()? - 1) / 3 + 1), b'0', 0),
+        b'd' | b'e' => (
+            i64::from(tm.print_day()?),
+            if key == b'e' { b' ' } else { b'0' },
+            2,
+        ),
+        b'j' => (i64::from(tm.print_ordinal()?), b'0', 3),
+        b'u' => (
+            i64::from(tm.print_weekday()?.to_monday_one_offset()),
+            b' ',
+            0,
+        ),
+        b'w' => (
+            i64::from(tm.print_weekday()?.to_sunday_zero_offset()),
+            b' ',
+            0,
+        ),
+        b'U' | b'W' => (i64::from(tm.print_week(key == b'U')?), b'0', 2),
+        b'V' => {
+            let week = tm
+                .iso_week
+                .or_else(|| tm.to_date().ok().map(|d| d.iso_week_date().week()))
+                .ok_or_else(requires_date)?;
+            (i64::from(week), b'0', 2)
+        }
+        b'H' | b'k' | b'I' | b'l' => {
+            let mut hour = clock(tm.hour)?;
+            if key == b'I' || key == b'l' {
+                hour = (hour + 11) % 12 + 1;
+            }
+            let pad = if key == b'k' || key == b'l' {
+                b' '
+            } else {
+                b'0'
+            };
+            (i64::from(hour), pad, 2)
+        }
+        b'M' => (i64::from(clock(tm.minute)?), b'0', 2),
+        b'S' => (i64::from(clock(tm.second)?), b'0', 2),
+        b's' => {
+            let timestamp = tm.to_timestamp().map_err(|_| requires_instant())?;
+            (timestamp.as_second(), b' ', 0)
+        }
+        _ => return Err(Error::new(
+            format!("found unrecognized specifier directive `{}`", Byte(key)),
+        )),
+    };
+    let (value, pad, width) = numeric;
+    let (pad, width) = ext.padding(pad, width);
+    integer(out, value, pad, width)
+}
+
+fn requires_date() -> Error {
+    Error::new("requires date to format")
+}
+
+fn requires_instant() -> Error {
+    Error::new("requires instant (a timestamp or a date, time and offset)")
+}
+
+fn requires_time() -> Error {
+    Error::new("requires time to format")
+}
+
+fn clock(value: Option<i8>) -> Result<i8, Error> {
+    value.ok_or_else(requires_time)
+}
+
+// A partial record can already have the requested field. Construct a
+// complete civil date only if the field has to be derived.
+impl BrokenDownTime {
+    fn print_year(&self) -> Result<i16, Error> {
+        self.year
+            .or_else(|| self.to_date().ok().map(|d| d.year()))
+            .ok_or_else(requires_date)
+    }
+
+    fn print_iso_year(&self) -> Result<i16, Error> {
+        self.iso_week_year
+            .or_else(|| self.to_date().ok().map(|d| d.iso_week_date().year()))
+            .ok_or_else(requires_date)
+    }
+
+    fn print_month(&self) -> Result<i8, Error> {
+        self.month
+            .or_else(|| self.to_date().ok().map(|d| d.month()))
+            .ok_or_else(requires_date)
+    }
+
+    fn print_day(&self) -> Result<i8, Error> {
+        self.day
+            .or_else(|| self.to_date().ok().map(|d| d.day()))
+            .ok_or_else(requires_date)
+    }
+
+    fn print_weekday(&self) -> Result<Weekday, Error> {
+        self.weekday
+            .or_else(|| self.to_date().ok().map(|d| d.weekday()))
+            .ok_or_else(requires_date)
+    }
+
+    fn print_ordinal(&self) -> Result<i16, Error> {
+        self.day_of_year
+            .or_else(|| self.to_date().ok().map(|d| d.day_of_year()))
+            .ok_or_else(requires_date)
+    }
+
+    fn print_week(&self, sunday: bool) -> Result<i16, Error> {
+        if let Some(n) = if sunday { self.week_sun } else { self.week_mon } {
+            return Ok(i16::from(n));
+        }
+        let day = self.print_ordinal()?;
+        let wd = self.print_weekday()?;
+        let offset = if sunday {
+            wd.to_sunday_zero_offset()
+        } else {
+            wd.to_monday_zero_offset()
+        };
+        Ok((day + 6 - i16::from(offset)) / 7)
+    }
+}
+
+fn text(out: &mut Buffer<'_>, ext: &Extension, s: &str, uppercase: bool) -> Result<(), Error> {
+    if !uppercase && !ext.uppercase() {
+        return out.write_str(s);
+    }
+    for c in s.chars() {
+        out.write_char(if ext.swapcase() {
+            c.to_ascii_lowercase()
+        } else {
+            c.to_ascii_uppercase()
+        })?;
+    }
+    Ok(())
+}
+
+fn fraction(
+    out: &mut Buffer<'_>,
+    tm: &BrokenDownTime,
+    key: u8,
+    ext: &Extension,
+) -> Result<(), Error> {
+    let Some(mut n) = tm.subsec else {
+        return if ext.dot {
+            Ok(())
+        } else {
+            Err(requires_time())
+        };
+    };
+    if ext.width == Some(0) {
+        if ext.dot {
+            return Ok(());
+        }
+        return Err(Error::new(format!("zero precision with %{} is not allowed", Byte(key))));
+    }
+    if ext.dot {
+        if n == 0 && ext.width.is_none() {
+            return Ok(());
+        }
+        out.write_str(".")?;
+    }
+    let mut digits = [b'0'; 9];
+    for i in (0..9).rev() {
+        digits[i] += (n % 10) as u8;
+        n /= 10;
+    }
+    let mut width = ext.width.unwrap_or(9).min(9) as usize;
+    if key == b'f' && ext.width.is_none() {
+        while width > 1 && digits[width - 1] == b'0' {
+            width -= 1;
+        }
+    }
+    out.write_str(std::str::from_utf8(&digits[..width]).expect("ASCII"))
+}
+
+fn pair(out: &mut Buffer<'_>, n: i8) -> Result<(), Error> {
+    let bytes = [b'0' + n as u8 / 10, b'0' + n as u8 % 10];
+    out.write_str(std::str::from_utf8(&bytes).expect("ASCII"))
+}
+
+fn integer(out: &mut Buffer<'_>, n: i64, pad: u8, width: u8) -> Result<(), Error> {
+    let mut digits = [pad; 21];
+    let mut i = digits.len();
+    let mut magnitude = n.unsigned_abs();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if n < 0 && pad == b' ' {
+        i -= 1;
+        digits[i] = b'-';
+        let spaces = width as usize;
+        if spaces > digits.len() {
+            for _ in digits.len()..spaces {
+                out.write_str(" ")?;
+            }
+        }
+        i = i.min(digits.len().saturating_sub(spaces));
+    } else {
+        let min = if n < 0 {
+            width.saturating_sub(1)
+        } else {
+            width
+        };
+        i = i.min(digits.len() - min.min(20) as usize);
+        if n < 0 {
+            i -= 1;
+            digits[i] = b'-';
+        }
+    }
+    out.write_str(std::str::from_utf8(&digits[i..]).expect("ASCII"))
+}
+
+fn write_offset(out: &mut Buffer<'_>, offset: Offset, colons: u8) -> Result<(), Error> {
+    let hours = offset.part_hours().abs();
+    let mins = offset.part_minutes().abs();
+    let seconds = offset.part_seconds().abs();
+    out.write_str(if offset.is_negative() { "-" } else { "+" })?;
+    pair(out, hours)?;
+    if colons != 3 || mins != 0 || seconds != 0 {
+        if colons != 0 {
+            out.write_str(":")?;
+        }
+        pair(out, mins)?;
+        if colons == 2 || seconds != 0 {
+            if colons != 0 {
+                out.write_str(":")?;
+            }
+            pair(out, seconds)?;
+        }
+    }
+    Ok(())
+}

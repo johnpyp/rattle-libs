@@ -1,0 +1,322 @@
+#![dialect(Rust)]
+
+//! Read application data before borrowing its editor mutably. A callback
+//! can inspect the live editor, reorder or remove rows, or start another edit.
+
+use super::{
+    CellCoord, Controls, GridCellEdit, GridCommitKind, GridEditKeyAction, GridEditState, GridMove,
+    tsv,
+};
+use crate::table::Surface;
+use rune_runtime::{Event, KeyEvent, Mods, Tx};
+use rune_edit::Ime;
+
+impl<S: 'static> Controls<S> {
+    pub(crate) fn dragged(&self, s: &mut S, coord: CellCoord, tx: &mut Tx) {
+        if let Some(select) = &self.select {
+            select(s, coord, tx);
+        }
+    }
+
+    fn allowed(&self, s: &S, cell: CellCoord, id: &str) -> bool {
+        self.columns.get(id).is_some_and(|col| col.is_editable())
+            && self.editable.as_ref().is_none_or(|f| f(s, cell, id))
+    }
+
+    pub(super) fn current(&self, s: &S, cell: CellCoord, generation: u64) -> bool {
+        let st = (self.read)(s);
+        st.generation == generation && st.editing_cell() == Some(cell)
+    }
+
+    pub(super) fn validate_now(&self, view: &Surface<S>, s: &mut S) -> bool {
+        let st = (self.read)(s);
+        let Some(coord) = st.editing_cell() else {
+            return true
+        };
+        let Some(column) = view.columns().get(coord.col) else {
+            return false
+        };
+        let id = column.id();
+        let message = if coord.row >= view.count(s)
+            || st.source.as_ref().is_some_and(|(row, col)| {
+                col != id || *row != view.row_id(s, coord.row)
+            })
+        {
+            Some("The edited cell moved. Cancel the draft to continue.".to_owned())
+        } else if !self.allowed(s, coord, id) {
+            Some("This cell is now read-only.".to_owned())
+        } else {
+            self.validate
+                .as_ref()
+                .and_then(|f| f(s, coord, id, st.editor().text()))
+        };
+        (self.write)(s).validate_draft(|_, _| message)
+    }
+
+    fn clamp(&self, view: &Surface<S>, s: &mut S) {
+        let rows = view.count(s);
+        let cols = view.columns().len();
+        let cells = (self.write)(s).table_mut().cells_mut();
+        cells.active = cells.active.and_then(|c| c.clamp(rows, cols));
+        cells.anchor = cells.anchor.and_then(|c| c.clamp(rows, cols));
+    }
+
+    fn changes(
+        &self,
+        view: &Surface<S>,
+        s: &mut S,
+        edits: Vec<GridCellEdit>,
+        kind: GridCommitKind,
+        tx: &mut Tx,
+    ) {
+        if edits.is_empty() {
+            return
+        }
+        if let Some(apply) = &self.batch {
+            apply(s, edits, kind, tx);
+        } else if let Some(apply) = &self.commit {
+            for edit in edits {
+                if edit.coord.row < view.count(s) {
+                    apply(s, edit, kind, tx);
+                }
+            }
+        }
+        self.clamp(view, s);
+    }
+
+    /// Commit before changing address or sorting. On failure keep the old
+    /// editor focused. A blur arriving after a successful commit is inert.
+    pub(super) fn finish(
+        &self,
+        view: &Surface<S>,
+        s: &mut S,
+        after: GridMove,
+        focus: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(coord) = (self.read)(s).editing_cell() else {
+            return true
+        };
+        if !self.validate_now(view, s) {
+            (self.read)(s).focus_editor(tx);
+            return false;
+        }
+        let rows = view.count(s);
+        let cols = view.columns().len();
+        let Some(out) = (self.write)(s).commit_edit(rows, cols, after) else {
+            return false
+        };
+        if let Some(edit) = out.edit {
+            if let Some(f) = &self.commit {
+                f(s, edit, GridCommitKind::Edit, tx);
+            } else if let Some(f) = &self.batch {
+                f(s, vec![edit], GridCommitKind::Edit, tx);
+            }
+        }
+        self.clamp(view, s);
+        let st = (self.read)(s);
+        if st.is_editing() {
+            return false
+        }
+        if focus {
+            st.focus_grid(tx);
+            if let Some(cell) = st.active_cell() {
+                view.reveal(s, cell, tx);
+                if cell != coord
+                    && cell == out.moved_to
+                    && let Some(f) = &self.select
+                {
+                    f(s, cell, tx);
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn sorted(&self, view: &Surface<S>, s: &mut S, id: &str, tx: &mut Tx) {
+        if !self.finish(view, s, GridMove::Stay, false, tx) {
+            return
+        }
+        let next = (self.write)(s).table_mut().cycle_sort(id);
+        if let Some(f) = &self.sort {
+            f(s, id, next, tx);
+        }
+        self.clamp(view, s);
+    }
+
+    fn started(&self, view: &Surface<S>, s: &mut S, cell: CellCoord, tx: &mut Tx) {
+        let source = (
+            view.row_id(s, cell.row),
+            view.columns()[cell.col].id().to_owned(),
+        );
+        (self.write)(s).source = Some(source);
+        view.reveal(s, cell, tx);
+        (self.read)(s).focus_editor(tx);
+    }
+
+    pub(super) fn begin(
+        &self,
+        view: &Surface<S>,
+        s: &mut S,
+        cell: CellCoord,
+        replacement: Option<String>,
+        tx: &mut Tx,
+    ) -> bool {
+        if !cell.within(view.count(s), view.columns().len()) {
+            return false
+        }
+        let id = view.columns()[cell.col].id();
+        if !self.allowed(s, cell, id) {
+            return false
+        }
+        let value = (self.text)(s, cell.row, id);
+        (self.write)(s).begin_edit(cell, value, replacement);
+        self.started(view, s, cell, tx);
+        true
+    }
+
+    pub(super) fn press(
+        &self,
+        view: &Surface<S>,
+        s: &mut S,
+        cell: CellCoord,
+        mods: Mods,
+        edit: bool,
+        tx: &mut Tx,
+    ) {
+        if (self.read)(s).editing_cell() == Some(cell) {
+            (self.read)(s).focus_editor(tx);
+            return
+        }
+        if !self.finish(view, s, GridMove::Stay, false, tx)
+            || !cell.within(view.count(s), view.columns().len())
+        {
+            return
+        }
+        (self.write)(s).table_mut().cells_mut().press(cell, mods);
+        if let Some(f) = &self.select {
+            f(s, cell, tx);
+        }
+        self.clamp(view, s);
+        let st = (self.read)(s);
+        if st.active_cell() != Some(cell) || st.is_editing() {
+            return
+        }
+        if !edit || !self.begin(view, s, cell, None, tx) {
+            (self.read)(s).focus_grid(tx);
+            view.reveal(s, cell, tx);
+        }
+    }
+
+    fn navigate(&self, view: &Surface<S>, s: &mut S, key: &KeyEvent, tx: &mut Tx) -> bool {
+        use GridEditKeyAction::*;
+        let rows = view.count(s);
+        let columns = view.columns();
+        let Some(current) = (self.read)(s)
+            .active_cell()
+            .unwrap_or_default()
+            .clamp(rows, columns.len())
+        else {
+            return false
+        };
+        let id = columns[current.col].id();
+        let initial = if matches!(key.key.as_str(),"Enter"|"F2")
+            && !key.mods.shift
+            && self.allowed(s, current, id)
+        {
+            Some((self.text)(s, current.row, id))
+        } else {
+            None
+        };
+        let can_edit = initial.is_some();
+        let action = (self.write)(s).handle_navigation_key(
+            key,
+            self.direction,
+            rows,
+            columns.len(),
+            self.page,
+            |_| can_edit,
+            |_| initial.unwrap_or_default(),
+        );
+        match action {
+            Ignored => return false,
+            Moved(cell) => {
+                view.reveal(s, cell, tx);
+                if let Some(f) = &self.select {
+                    f(s, cell, tx);
+                }
+                self.clamp(view, s);
+            }
+            StartedEdit(cell) => self.started(view, s, cell, tx),
+            PasteAt { origin, range } => {
+                (self.write)(s).paste = Some(range.unwrap_or((origin, origin)));
+                // Returning false asks the host to send a Paste event.
+                return false;
+            }
+            CopyRange(lo, hi) | CutRange(lo, hi) | ClearRange(lo, hi) => {
+                if tsv::area(lo, hi).is_none() {
+                    return true
+                }
+                let text = |c: CellCoord| (self.text)(s, c.row, columns[c.col].id());
+                if !matches!(action,ClearRange(..)) {
+                    let Some(output) = tsv::clipboard_range(lo, hi, text) else {
+                        return true
+                    };
+                    tx.copy(output);
+                }
+                if !matches!(action,CopyRange(..)) {
+                    let edits = GridEditState::plan_clear_edits(
+                        lo,
+                        hi,
+                        rows,
+                        columns.len(),
+                        |c| self.allowed(s, c, columns[c.col].id()),
+                        text,
+                    );
+                    self.changes(view, s, edits, GridCommitKind::Clear, tx);
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn event(&self, view: &Surface<S>, s: &mut S, event: &Event, tx: &mut Tx) -> bool {
+        if (self.read)(s).is_editing() {
+            return false
+        }
+        match event {
+            Event::KeyDown(key) => self.navigate(view, s, key, tx),
+            Event::Text(text) if !text.is_empty() && !text.chars().all(char::is_control) => {
+                let cell = (self.read)(s).active_cell().unwrap_or_default();
+                self.begin(view, s, cell, Some(text.clone()), tx)
+            }
+            Event::Preedit { text, cursor } if !text.is_empty() => {
+                let cell = (self.read)(s).active_cell().unwrap_or_default();
+                if !self.begin(view, s, cell, None, tx) {
+                    return false
+                }
+                (self.write)(s)
+                    .editor_mut()
+                    .ime(&Ime::Preedit(text.clone(), *cursor, Vec::new()));
+                true
+            }
+            Event::Paste(input) => {
+                let saved = (self.write)(s).paste.take();
+                let range = saved.or_else(|| (self.read)(s).selection_range());
+                let columns = view.columns();
+                let edits = GridEditState::plan_paste_edits_at(
+                    CellCoord::default(),
+                    range,
+                    view.count(s),
+                    columns.len(),
+                    input,
+                    |c| self.allowed(s, c, columns[c.col].id()),
+                    |c| (self.text)(s, c.row, columns[c.col].id()),
+                );
+                self.changes(view, s, edits, GridCommitKind::Paste, tx);
+                true
+            }
+            _ => false,
+        }
+    }
+}

@@ -1,0 +1,397 @@
+#![dialect(Rust)]
+
+//! Cursor movement is by extended grapheme. Backspace additionally lets
+//! a typist remove a combining accent without retyping the base letter.
+
+use super::{Caret, Mods, TextEdit, floor};
+use rattle_grapheme::GraphemeCursor;
+use rattle_regex::UnicodeClass;
+use rune_text::{Layout, Flow};
+
+pub(crate) mod keys;
+
+use keys::{CaretMove, KeyPlatform};
+use std::sync::LazyLock;
+
+pub fn prev_char(text: &str, byte: usize) -> usize {
+    let at = floor(text, byte);
+    GraphemeCursor::new(at, text.len(), true)
+        .prev_boundary(text, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+}
+
+pub fn next_char(text: &str, byte: usize) -> usize {
+    let at = floor(text, byte);
+    GraphemeCursor::new(at, text.len(), true)
+        .next_boundary(text, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(text.len())
+}
+
+pub fn prev_backspace(text: &str, byte: usize) -> usize {
+    static PICTOGRAPHIC: LazyLock<UnicodeClass> = LazyLock::new(|| {
+        UnicodeClass::new("Extended_Pictographic").unwrap()
+    });
+    let byte = floor(text, byte);
+    let Some((at, last)) = text[..byte].char_indices().next_back() else {
+        return 0;
+    };
+    if last.is_ascii() && last != '\n' {
+        return at;
+    }
+    let start = prev_char(text, byte);
+    let cluster = &text[start..byte];
+    if cluster == "\r\n"
+        || cluster.chars().any(|c| matches!(c as u32, 0xfe0f | 0x20e3 | 0x1f3fb..=0x1f3ff
+            | 0x1f1e6..=0x1f1ff | 0xe0020..=0xe007f))
+        || cluster.contains('\u{200d}') && cluster.chars().any(|c| PICTOGRAPHIC.contains(c))
+    {
+        return start;
+    }
+    at
+}
+
+#[derive(PartialEq, Eq)]
+enum Class {
+    Word,
+    Punctuation,
+    Space,
+    Break,
+}
+
+fn class(text: &str, at: usize) -> Class {
+    let first = text[at..].chars().next().unwrap();
+    if super::line_break(first) {
+        Class::Break
+    } else if first.is_whitespace() {
+        Class::Space
+    } else if first.is_alphanumeric() || first == '_' {
+        Class::Word
+    } else {
+        Class::Punctuation
+    }
+}
+
+fn previous_word(text: &str, mut at: usize) -> usize {
+    let mut run = None;
+    while at > 0 {
+        let prev = prev_char(text, at);
+        let next = class(text, prev);
+        if next == Class::Break {
+            return if run.is_none() { prev } else { at };
+        }
+        if let Some(active) = &run {
+            if *active != next {
+                break;
+            }
+        } else if next != Class::Space {
+            run = Some(next);
+        }
+        at = prev;
+    }
+    at
+}
+
+fn next_word(text: &str, mut at: usize, skip_spaces: bool) -> usize {
+    if at == text.len() {
+        return at;
+    }
+    let run = class(text, at);
+    if run == Class::Break {
+        return next_char(text, at);
+    }
+    while at < text.len() && class(text, at) == run {
+        at = next_char(text, at);
+    }
+    if skip_spaces {
+        while at < text.len() && class(text, at) == Class::Space {
+            at = next_char(text, at);
+        }
+    }
+    at
+}
+
+impl TextEdit {
+    pub(super) fn horizontal(
+        &self,
+        layout: &Layout,
+        at: usize,
+        right: bool,
+        mods: Mods,
+        deleting: bool,
+    ) -> usize {
+        let command = mods.cmd && !mods.ctrl;
+        if command {
+            return self.edge(layout, at, right, false);
+        }
+        if mods.alt || mods.ctrl {
+            if self.is_masked() {
+                return self.document_edge(right);
+            }
+            return if right {
+                next_word(&self.text, at, !mods.alt)
+            } else {
+                previous_word(&self.text, at)
+            };
+        }
+        if deleting && !right {
+            return prev_backspace(&self.text, at);
+        }
+        if !deleting
+            && !self.is_masked()
+            && !self.byte_order
+            && layout.text() == self.text
+            && layout.floor(at) == at
+        {
+            let visual = layout.visual_move(at, right);
+            let logical = if right {
+                next_char(&self.text, at)
+            } else {
+                prev_char(&self.text, at)
+            };
+            // A shaper can skip a zero-width grapheme. It is still an
+            // editable cluster, including a detached joining character.
+            if visual != logical && logical != at && layout.caret(at) == layout.caret(logical) {
+                return logical;
+            }
+            return visual;
+        }
+        if right {
+            next_char(&self.text, at)
+        } else {
+            prev_char(&self.text, at)
+        }
+    }
+
+    fn document_edge(&self, end: bool) -> usize {
+        if end { self.text.len() } else { 0 }
+    }
+
+    fn edge(&self, layout: &Layout, at: usize, end: bool, document: bool) -> usize {
+        if document || self.is_masked() || !self.multiline {
+            return self.document_edge(end);
+        }
+        if layout.text() == self.text {
+            return layout.line_edge(at, end);
+        }
+        let line = self.line_range(self.line_of_byte(at));
+        if end { line.end } else { line.start }
+    }
+
+    fn paragraph(&self, at: usize, down: bool) -> usize {
+        let text = self.text();
+        if down {
+            text[at..].find('\n').map_or(text.len(), |n| at + n + 1)
+        } else {
+            let before = text[..at].strip_suffix('\n').unwrap_or(&text[..at]);
+            before.rfind('\n').map_or(0, |n| n + 1)
+        }
+    }
+
+    pub(super) fn navigate(
+        &mut self,
+        movement: CaretMove,
+        extend: bool,
+        layout: &Layout,
+        platform: KeyPlatform,
+    ) {
+        if self.hidden_multiline() {
+            self.set_selection(if extend { 0 } else { self.text.len() }, self.text.len());
+            return;
+        }
+        let (primary, goal) = self.destination(
+            self.state.primary,
+            movement,
+            extend,
+            layout,
+            platform,
+            self.column,
+        );
+        if self.has_extra_carets() {
+            let secondary: Vec<_> = self
+                .secondary_carets()
+                .map(|caret| self
+                    .destination(caret, movement, extend, layout, platform, None)
+                    .0)
+                .collect();
+            self.set_carets(primary, secondary);
+        } else {
+            self.set_selection(primary.anchor, primary.focus);
+        }
+        self.column = goal;
+    }
+
+    fn destination(
+        &self,
+        caret: Caret,
+        movement: CaretMove,
+        extend: bool,
+        layout: &Layout,
+        platform: KeyPlatform,
+        column: Option<f32>,
+    ) -> (Caret, Option<f32>) {
+        use CaretMove::*;
+        let mut goal = None;
+        let forward = movement.forward();
+        let at = caret.focus;
+        let to = match movement {
+            DocStart | DocEnd => self.document_edge(forward),
+            LineStart | LineEnd => self.edge(layout, at, forward, false),
+            ParagraphUp | ParagraphDown => if self.is_masked() {
+                self.document_edge(forward)
+            } else {
+                self.paragraph(at, forward)
+            },
+            Up | Down | PageUp | PageDown => {
+                if !self.multiline || self.is_masked() {
+                    self.document_edge(forward)
+                } else {
+                    let mut index = self.display_index(at);
+                    let steps = if matches!(movement,PageUp|PageDown) {
+                        layout.lines().len()
+                    } else {
+                        1
+                    };
+                    goal = column;
+                    for _ in 0..steps {
+                        if let Some((next, x)) = layout.move_line(index, forward, goal) {
+                            index = next;
+                            goal = Some(x);
+                        } else {
+                            index = self.display_index(self.document_edge(forward));
+                            break;
+                        }
+                    }
+                    self.model_index_nearest(index)
+                }
+            }
+            _ if !extend && !caret.is_empty() => {
+                let (a, b) = caret.range();
+                collapse_edge((!self.is_masked()).then_some(layout), a, b, at, forward)
+            }
+            WordLeft | WordRight => {
+                if self.is_masked() {
+                    self.document_edge(forward)
+                } else {
+                    let pills: Vec<_> = self.pills().map(|(r, _)| (r.start, r.end)).collect();
+                    if forward {
+                        next_word_in_on(&self.text, at, &pills, platform)
+                    } else {
+                        prev_word_in(&self.text, at, &pills)
+                    }
+                }
+            }
+            Left | Right => self.horizontal(layout, at, forward, Mods::NONE, false),
+        };
+        let to = self.atomic_edge(to, to > at);
+        (
+            Caret::selection(if extend { caret.anchor } else { to }, to),
+            goal,
+        )
+    }
+}
+
+pub fn prev_word_in(text: &str, at: usize, pills: &[(usize, usize)]) -> usize {
+    let at = floor(text, at);
+    let target = previous_word(text, at);
+    for &(a, b) in pills.iter().rev() {
+        if a < at && target < b {
+            return floor(text, if b < at { b } else { a });
+        }
+    }
+    target
+}
+
+pub fn next_word_in(text: &str, at: usize, pills: &[(usize, usize)]) -> usize {
+    next_word_in_on(text, at, pills, KeyPlatform::Linux)
+}
+
+pub fn next_word_in_on(
+    text: &str,
+    at: usize,
+    pills: &[(usize, usize)],
+    platform: KeyPlatform,
+) -> usize {
+    let at = floor(text, at);
+    let target = next_word(text, at, platform != KeyPlatform::Mac);
+    for &(a, b) in pills {
+        if b > at && a < target {
+            return floor(text, if a > at { a } else { b });
+        }
+    }
+    target
+}
+
+pub fn collapse_edge(
+    layout: Option<&Layout>,
+    a: usize,
+    b: usize,
+    _focus: usize,
+    right: bool,
+) -> usize {
+    let rtl = layout.is_some_and(Layout::is_rtl);
+    if right != rtl { a.max(b) } else { a.min(b) }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Arrow {Left,Right,WordLeft,WordRight}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Landing {At(usize),Edge}
+
+pub fn visual_in(
+    layout: &Layout,
+    at: usize,
+    arrow: Arrow,
+    hidden: bool,
+) -> Option<(Landing, Flow)> {
+    if hidden {
+        return None;
+    }
+    let right = matches!(arrow,Arrow::Right|Arrow::WordRight);
+    let text = layout.text();
+    let at = floor(text, at);
+    let step = layout.visual_move(at, right);
+    let forward = if step == at {
+        right != layout.is_rtl()
+    } else {
+        step > at
+    };
+    let landing = if step == at {
+        Landing::Edge
+    } else if matches!(arrow,Arrow::WordLeft|Arrow::WordRight) {
+        Landing::At(if forward {
+            next_word_in(text, at, &[])
+        } else {
+            prev_word_in(text, at, &[])
+        })
+    } else {
+        Landing::At(step)
+    };
+    Some((
+        landing,
+        if right == forward {
+            Flow::Ltr
+        } else {
+            Flow::Rtl
+        },
+    ))
+}
+
+pub fn space_ahead(layout: &Layout, at: usize, right: bool) -> bool {
+    let Some((Landing::At(next), _)) = visual_in(
+        layout,
+        at,
+        if right { Arrow::Right } else { Arrow::Left },
+        false,
+    ) else {
+        return false;
+    };
+    let at = layout.floor(at);
+    layout.text()[at.min(next)..at.max(next)]
+        .chars()
+        .all(char::is_whitespace)
+}

@@ -1,0 +1,261 @@
+#![dialect(Rust)]
+
+//! A private Fontconfig database. Anonymous descriptors keep bundled fonts
+//! available to FreeType without installing files in the user's directories.
+
+use super::{ffi::*, engine};
+use std::ffi::{CString, CStr, c_char};
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use rattle_encoding::base64;
+
+// Keep each face in one place. The HarfBuzz parity tests use these same
+// files as independent references for the weights and styles Pango selects.
+pub(crate) const INTER: &[(f32, &str)] = &[
+    (400., include_str!("../fonts/Inter-Regular.b64")),
+    (500., include_str!("../fonts/Inter-Medium.b64")),
+    (600., include_str!("../fonts/Inter-SemiBold.b64")),
+];
+
+pub(crate) const PLEX_MONO: &[(f32, &str, &str)] = &[
+    (
+        400.,
+        include_str!("../fonts/IBMPlexMono-Regular.b64"),
+        include_str!("../fonts/IBMPlexMono-Italic.b64"),
+    ),
+    (
+        500.,
+        include_str!("../fonts/IBMPlexMono-Medium.b64"),
+        include_str!("../fonts/IBMPlexMono-MediumItalic.b64"),
+    ),
+    (
+        600.,
+        include_str!("../fonts/IBMPlexMono-SemiBold.b64"),
+        include_str!("../fonts/IBMPlexMono-SemiBoldItalic.b64"),
+    ),
+    (
+        700.,
+        include_str!("../fonts/IBMPlexMono-Bold.b64"),
+        include_str!("../fonts/IBMPlexMono-BoldItalic.b64"),
+    ),
+];
+
+static GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn generation() -> usize {
+    GENERATION.load(Ordering::Acquire)
+}
+
+#[repr(C)]
+struct FontSet {
+    count: i32,
+    allocated: i32,
+    patterns: *mut Handle,
+}
+
+unsafe extern "C" {
+    fn g_quark_from_string(name: *const c_char) -> u32;
+    fn g_object_get_qdata(object: Handle, key: u32) -> Handle;
+    fn g_object_set_qdata(object: Handle, key: u32, data: Handle);
+    fn memfd_create(name: *const c_char, flags: u32) -> i32;
+    fn FcInitLoadConfigAndFonts() -> Handle;
+    fn FcConfigAppFontAddFile(config: Handle, path: *const u8) -> i32;
+    fn FcConfigParseAndLoadFromMemory(config: Handle, xml: *const u8, complain: i32) -> i32;
+    fn FcConfigGetFonts(config: Handle, set: i32) -> *const FontSet;
+    fn FcPatternGetString(
+        pattern: Handle,
+        field: *const c_char,
+        index: i32,
+        out: *mut *const u8,
+    ) -> i32;
+    fn pango_fc_font_get_pattern(font: Handle) -> Handle;
+    fn pango_font_map_list_families(map: Handle, families: *mut *mut Handle, count: *mut i32);
+    fn pango_font_family_get_name(family: Handle) -> *const c_char;
+    fn pango_font_family_is_monospace(family: Handle) -> i32;
+}
+
+pub(super) struct Fonts {
+    pub map: Handle,
+    config: Handle,
+    files: Vec<File>,
+    font_tag: u32,
+    next_id: usize,
+}
+
+// Every access, including shaping and rasterization, requires the engine lock.
+unsafe impl Send for Fonts {}
+
+fn property(pattern: Handle, field: &[u8]) -> Option<String> {
+    let mut value = std::ptr::null();
+    unsafe {
+        if !pattern.is_null()
+            && FcPatternGetString(pattern, field.as_ptr().cast(), 0, &mut value) == 0
+            && !value.is_null()
+        {
+            return Some(CStr::from_ptr(value.cast()).to_string_lossy().into_owned())
+        }
+    }
+    None
+}
+
+pub(super) fn face(font: Handle) -> (String, bool) {
+    let pattern = unsafe { pango_fc_font_get_pattern(font) };
+    let family = property(pattern, b"family\0").unwrap_or_default();
+    let embedded = property(pattern, b"file\0").is_some_and(|file| file.starts_with(
+        "/proc/self/fd/",
+    ));
+    (family, embedded)
+}
+
+impl Fonts {
+    pub fn new() -> Self {
+        unsafe {
+            let map = pango_cairo_font_map_new();
+            let config = FcInitLoadConfigAndFonts();
+            assert!(!map.is_null() && !config.is_null(), "Pango and Fontconfig initialization failed");
+            let mut fonts = Self {
+                map,
+                config,
+                files: Vec::new(),
+                font_tag: g_quark_from_string(b"rune-text-font-id-v1\0".as_ptr().cast()),
+                next_id: 0,
+            };
+            for &(_, face) in INTER {
+                fonts.embed("Rune Inter", face);
+            }
+            for &(_, roman, italic) in PLEX_MONO {
+                fonts.embed("Rune IBM Plex Mono", roman);
+                fonts.embed("Rune IBM Plex Mono", italic);
+            }
+            pango_fc_font_map_set_config(map, config);
+            fonts
+        }
+    }
+
+    /// The private font map may discard a PangoFont and reuse its address.
+    /// Tag the actual font instance while the engine lock is held. GLib
+    /// holds the integer as opaque data and discards it with that instance.
+    /// Never dereference the tag or wrap around and reuse a live identity.
+    pub(super) fn font_id(&mut self, font: Handle) -> Option<usize> {
+        if font.is_null() || self.font_tag == 0 {
+            return None;
+        }
+        let existing = unsafe { g_object_get_qdata(font, self.font_tag) } as usize;
+        if existing != 0 {
+            return Some(existing);
+        }
+        self.next_id = self.next_id.checked_add(1)?;
+        unsafe { g_object_set_qdata(font, self.font_tag, self.next_id as Handle) };
+        Some(self.next_id)
+    }
+
+    fn embed(&mut self, alias: &str, source: &str) {
+        let data = base64::decode(source).expect("invalid embedded Rune font");
+        let _ = self.register(&data, Some(alias));
+    }
+
+    fn count(&self) -> i32 {
+        let fonts = unsafe { FcConfigGetFonts(self.config, 1) };
+        if fonts.is_null() {
+            0
+        } else {
+            unsafe { (*fonts).count }
+        }
+    }
+
+    fn register(&mut self, data: &[u8], alias: Option<&str>) -> Result<Vec<String>, String> {
+        let name = CString::new("rune-font").unwrap();
+        let fd = unsafe { memfd_create(name.as_ptr(), 1) };
+        if fd < 0 {
+            return Err("Cannot allocate an in-memory font file.".into())
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(data).map_err(|e| e.to_string())?;
+        let before = self.count();
+        let path = format!("/proc/self/fd/{}",file.as_raw_fd());
+        if let Some(family) = alias {
+            // Give the pinned file a private selection name so a similarly
+            // named system family cannot change the default metrics.
+            let xml = CString::new(format!(
+                r#"<fontconfig><match target="scan"><test name="file" compare="eq"><string>{path}</string></test><edit name="family" mode="prepend_first"><string>{family}</string></edit></match></fontconfig>"#
+            ))
+            .unwrap();
+            if unsafe { FcConfigParseAndLoadFromMemory(self.config, xml.as_ptr().cast(), 0) } == 0 {
+                return Err("Cannot create the private font alias.".into())
+            }
+        }
+        let path = CString::new(path).unwrap();
+        if unsafe { FcConfigAppFontAddFile(self.config, path.as_ptr().cast()) } == 0
+            || self.count() <= before
+        {
+            return Err("Fontconfig did not recognize this font.".into())
+        }
+        self.files.push(file);
+        let mut names = Vec::new();
+        unsafe {
+            let set = &*FcConfigGetFonts(self.config, 1);
+            for i in before..set.count {
+                if let Some(family) = property(*set.patterns.add(i as usize), b"family\0")
+                    && !names.contains(&family)
+                {
+                    names.push(family);
+                }
+            }
+        }
+        Ok(names)
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct InstalledFamily {
+    pub name:String,
+    pub monospace:bool,
+}
+
+pub fn installed_families() -> Vec<InstalledFamily> {
+    let fonts = engine();
+    let mut values: *mut Handle = std::ptr::null_mut();
+    let mut count = 0;
+    let mut out = Vec::new();
+    unsafe {
+        pango_font_map_list_families(fonts.map, &mut values, &mut count);
+        for i in 0..count {
+            let family = *values.add(i as usize);
+            let name = CStr::from_ptr(pango_font_family_get_name(family))
+                .to_string_lossy()
+                .into_owned();
+            out.push(InstalledFamily {
+                name,
+                monospace: pango_font_family_is_monospace(family) != 0,
+            });
+        }
+        g_free(values.cast());
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Register a trusted application font for future layouts. Existing layouts
+/// keep their original private map through Pango's context reference.
+pub fn add_font_checked(data: &[u8]) -> Result<Vec<String>, String> {
+    let mut fonts = engine();
+    let names = fonts.register(data, None)?;
+    unsafe {
+        let map = pango_cairo_font_map_new();
+        pango_fc_font_map_set_config(map, fonts.config);
+        g_object_unref(fonts.map);
+        fonts.map = map;
+    }
+    GENERATION.fetch_add(1, Ordering::Release);
+    Ok(names)
+}
+
+pub fn add_font(data: impl AsRef<[u8]>) -> Vec<String> {
+    add_font_checked(data.as_ref()).unwrap_or_default()
+}
+
+pub fn add_static_font(data: &'static [u8]) -> Vec<String> {
+    add_font(data)
+}

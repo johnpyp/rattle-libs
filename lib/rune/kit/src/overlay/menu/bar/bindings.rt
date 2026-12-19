@@ -1,0 +1,301 @@
+#![dialect(Rust)]
+
+use super::{Access, Change, Menubar, MenubarState, MenuEntry, Rc, Tx};
+use super::super::command::plain;
+use rune_runtime::{El, KeyEvent, Keybind, Chord, ChordKey, ChordMod};
+
+pub(super) struct Slot {
+    pub key: String,
+    pub trigger: String,
+    mnemonic: Option<char>,
+    first: Option<String>,
+    last: Option<String>,
+}
+
+/// Captured by triggers and panels. Contains no views or snapshot of mutable
+/// menu state, so a key or click always consults the live owner.
+pub(super) struct Bindings<S> {
+    pub enabled: Vec<Slot>,
+    access: Access<S, MenubarState>,
+    change: Option<Change<S>>,
+    focus_return: Option<String>,
+    rtl: bool,
+    compact: bool,
+}
+
+pub(super) fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+impl<S: 'static> Bindings<S> {
+    pub fn new(bar: &Menubar<'_, S>) -> Rc<Self> {
+        let mut enabled = Vec::new();
+        for slot in &bar.slots {
+            if !slot.enabled() {
+                continue
+            }
+            let mut first = None;
+            let mut last = None;
+            for (index, entry) in slot.entries.iter().enumerate() {
+                if let MenuEntry::Item(item) = entry
+                    && !item.disabled
+                {
+                    let id = item.identifier(&slot.key, index);
+                    if first.is_none() {
+                        first = Some(id.clone())
+                    }
+                    last = Some(id);
+                }
+            }
+            let anchor = if bar.compact { &bar.key } else { &slot.key };
+            enabled.push(Slot {
+                key: slot.key.clone(),
+                trigger: format!("{anchor}:trigger"),
+                mnemonic: slot.mnemonic.map(lower),
+                first,
+                last,
+            })
+        }
+        Rc::new(Self {
+            enabled,
+            access: bar.access.clone(),
+            change: bar.change.clone(),
+            focus_return: bar.focus_return.clone(),
+            rtl: bar.direction.is_rtl(),
+            compact: bar.compact,
+        })
+    }
+
+    pub fn find(&self, key: &str) -> Option<usize> {
+        self.enabled.iter().position(|slot| slot.key == key)
+    }
+
+    pub fn current(&self, s: &mut S) -> Option<usize> {
+        (self.access)(s).open_menu().and_then(|key| self.find(key))
+    }
+
+    fn notify(&self, s: &mut S, index: Option<usize>, tx: &mut Tx) {
+        if let Some(f) = &self.change {
+            f(s, index.map(|i| self.enabled[i].key.as_str()), tx)
+        }
+    }
+
+    fn remember(&self, s: &mut S, tx: &Tx) {
+        let owner = (self.access)(s);
+        if !owner.armed && !owner.is_open() {
+            owner.return_to = tx
+                .shortcut_origin()
+                .filter(|key| !self.enabled.iter().any(|item| item.trigger == *key))
+                .map(str::to_owned);
+        }
+        owner.armed = true;
+    }
+
+    fn open(&self, s: &mut S, tx: &mut Tx, index: usize, keyboard: bool, last: bool) {
+        let slot = &self.enabled[index];
+        let owner = (self.access)(s);
+        let changed = owner.open_menu() != Some(slot.key.as_str());
+        owner.set_open_menu(Some(&slot.key));
+        owner.armed = keyboard;
+        if keyboard {
+            owner.hover_time = None;
+            let target = if last { &slot.last } else { &slot.first };
+            tx.focus(target.as_ref().unwrap_or(&slot.trigger));
+        }
+        if changed {
+            self.notify(s, Some(index), tx)
+        }
+    }
+
+    pub fn close(&self, s: &mut S, tx: &mut Tx, keyboard: bool) {
+        let current = self.current(s);
+        let owner = (self.access)(s);
+        let restore = self.focus_return.as_ref().or(owner.return_to.as_ref());
+        if let Some(key) = restore {
+            tx.focus(key);
+        } else if keyboard
+            && let Some(i) = current
+        {
+            tx.focus(&self.enabled[i].trigger);
+        } else {
+            tx.blur();
+        }
+        owner.close();
+        if current.is_some() {
+            self.notify(s, None, tx)
+        }
+    }
+
+    pub fn escape(&self, s: &mut S, tx: &mut Tx) {
+        if let Some(parent) = (self.access)(s).menu.branches.pop() {
+            tx.focus(parent);
+        } else {
+            self.close(s, tx, true);
+        }
+    }
+
+    pub fn pointer(&self, s: &mut S, tx: &mut Tx, index: usize, moved: bool) {
+        let current = self.current(s);
+        if moved {
+            if current.is_some() && current != Some(index) && !self.compact {
+                self.open(s, tx, index, false, false);
+                (self.access)(s).hover_time = Some(tx.time);
+            } else {
+                tx.live_only();
+            }
+        } else if current == Some(index) || (self.compact && current.is_some()) {
+            // A hover change followed by a press in the very same input
+            // batch is a single choice, not an immediate second toggle.
+            if (self.access)(s).hover_time.take() != Some(tx.time) {
+                self.close(s, tx, false);
+            }
+        } else {
+            self.open(s, tx, index, false, false);
+        }
+    }
+
+    fn arm(&self, s: &mut S, tx: &mut Tx) {
+        let owner = (self.access)(s);
+        if owner.is_open()
+            || (owner.armed
+                && tx
+                    .shortcut_origin()
+                    .is_some_and(|key| self.enabled.iter().any(|item| item.trigger == key)))
+        {
+            self.close(s, tx, true);
+        } else {
+            owner.armed = false;
+            self.remember(s, tx);
+            tx.focus(&self.enabled[0].trigger);
+        }
+    }
+
+    fn mnemonic(&self, s: &mut S, tx: &mut Tx, key: char) -> bool {
+        let n = self.enabled.len();
+        let start = self.current(s).map_or(0, |i| i + 1);
+        let Some(i) = (0..n)
+            .map(|i| (i + start) % n)
+            .find(|&i| self.enabled[i].mnemonic == Some(lower(key)))
+        else {
+            return false
+        };
+        self.remember(s, tx);
+        self.open(s, tx, i, true, false);
+        true
+    }
+
+    pub fn activation(self: &Rc<Self>, mut root: El<S>) -> El<S> {
+        if self.enabled.is_empty() {
+            return root
+        }
+        let alt = self.clone();
+        let f10 = self.clone();
+        root = root
+            .on_alt_tap(move |s, tx| alt.arm(s, tx))
+            .on_shortcut(Keybind::new("F10"), move |s, tx| f10.arm(s, tx));
+        for (i, slot) in self.enabled.iter().enumerate() {
+            let Some(key) = slot.mnemonic else { continue };
+            if self.enabled[..i]
+                .iter()
+                .any(|other| other.mnemonic == Some(key))
+            {
+                continue
+            }
+            let handle = self.clone();
+            let chord = Chord::new(ChordKey::Char(key)).with(ChordMod::Alt);
+            root = root.on_shortcut(chord, move |s, tx| {
+                handle.mnemonic(s, tx, key);
+            });
+        }
+        root
+    }
+
+    pub fn actions(self: &Rc<Self>, mut root: El<S>, entries: &[MenuEntry<S>]) -> El<S> {
+        for entry in entries {
+            let MenuEntry::Item(item) = entry else {
+                continue
+            };
+            if item.disabled {
+                continue
+            }
+            if !item.entries.is_empty() {
+                root = self.actions(root, &item.entries);
+            } else if let (Some(binding), Some(action)) = (&item.binding, &item.action) {
+                let handle = self.clone();
+                let action = action.clone();
+                let dismiss = item.close;
+                root = root.on_shortcut(binding.clone(), move |s, tx| {
+                    if dismiss && handle.current(s).is_some() {
+                        handle.close(s, tx, true);
+                    }
+                    action(s, tx);
+                });
+            }
+        }
+        root
+    }
+
+    fn step(&self, s: &mut S, tx: &mut Tx, index: usize, forward: bool) {
+        let n = self.enabled.len();
+        if n <= 1 {
+            return
+        }
+        let next = if forward != self.rtl {
+            (index + 1) % n
+        } else {
+            (index + n - 1) % n
+        };
+        if self.current(s).is_some() {
+            self.open(s, tx, next, true, false)
+        } else {
+            tx.focus(&self.enabled[next].trigger)
+        }
+    }
+
+    /// Panel commands run first. In particular an arrow consumed by a
+    /// submenu must never also cycle the menubar.
+    pub fn key(&self, s: &mut S, tx: &mut Tx, trigger: Option<usize>, key: &KeyEvent) -> bool {
+        if !plain(key) {
+            tx.live_only();
+            return false
+        }
+        let current = self.current(s);
+        let Some(index) = current.or(trigger) else {
+            tx.live_only();
+            return false
+        };
+        match key.key.as_str() {
+            "Escape" if current.is_some() || (self.access)(s).armed => {
+                if !key.repeat {
+                    self.escape(s, tx)
+                }
+            }
+            "ArrowLeft" | "ArrowRight" => self.step(s, tx, index, key.key == "ArrowRight"),
+            "ArrowDown" | "ArrowUp" | "Enter" | " " if trigger.is_some() => {
+                if !key.repeat {
+                    self.open(s, tx, index, true, key.key == "ArrowUp")
+                }
+            }
+            "Home" | "End" if trigger.is_some() && current.is_none() => {
+                let i = if key.key == "Home" {
+                    0
+                } else {
+                    self.enabled.len() - 1
+                };
+                tx.focus(&self.enabled[i].trigger);
+            }
+            "Tab" if current.is_some() => {
+                self.close(s, tx, true);
+                return false
+            }
+            name if current.is_none() && !key.repeat && name.chars().count() == 1 => {
+                return self.mnemonic(s, tx, name.chars().next().unwrap())
+            }
+            _ => {
+                tx.live_only();
+                return false
+            }
+        }
+        true
+    }
+}

@@ -1,0 +1,383 @@
+#![dialect(Rust)]
+
+use super::{
+    CellCoord, CellSelection, GridCellEdit, GridCommitOutcome, GridEditEffect, GridEditEvent,
+    GridEditPhase, GridMove, step_cell_coord, step_grid_edit,
+};
+use crate::table::TableState;
+use rune_runtime::{Direction, KeyEvent, TextEdit, Tx};
+
+type Range = (CellCoord, CellCoord);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridEditKeyAction {
+    Ignored,
+    Moved(CellCoord),
+    StartedEdit(CellCoord),
+    CopyRange(CellCoord, CellCoord),
+    CutRange(CellCoord, CellCoord),
+    PasteAt { origin: CellCoord, range: Option<Range> },
+    ClearRange(CellCoord, CellCoord),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GridEditorKeyOutcome {
+    PassToEditor,
+    Consumed,
+    Committed(GridCommitOutcome),
+}
+
+/// One persistent editor per grid. The source rows and undo policy stay in
+/// the application. Only a changed value is returned on a successful commit.
+#[derive(Clone, Debug)]
+pub struct GridEditState {
+    table: TableState,
+    phase: GridEditPhase,
+    editor: TextEdit,
+    pub(super) generation: u64,
+    pub(super) source: Option<(String, String)>,
+    pub(super) paste: Option<Range>,
+}
+
+pub(super) enum EditorKey {
+    Cancel,
+    Commit(GridMove),
+}
+
+impl Default for GridEditState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GridEditState {
+    pub fn new() -> Self {
+        Self {
+            table: TableState::new().key("editable-grid"),
+            phase: GridEditPhase::Navigating,
+            editor: TextEdit::new(),
+            generation: 0,
+            source: None,
+            paste: None,
+        }
+    }
+
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.table = self.table.key(key);
+        self
+    }
+
+    pub fn grid_key(&self) -> &str {
+        self.table.table_key()
+    }
+
+    pub fn editor_key(&self) -> String {
+        format!("{}-editor", self.grid_key())
+    }
+
+    pub fn cell_key(&self, cell: CellCoord) -> String {
+        self.table.cell_key(cell)
+    }
+
+    pub fn row_key(&self, id: &str) -> String {
+        self.table.row_key(id)
+    }
+
+    pub fn table(&self) -> &TableState {
+        &self.table
+    }
+
+    pub fn table_mut(&mut self) -> &mut TableState {
+        &mut self.table
+    }
+
+    pub fn phase(&self) -> &GridEditPhase {
+        &self.phase
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing_cell().is_some()
+    }
+
+    pub fn editing_cell(&self) -> Option<CellCoord> {
+        match &self.phase {
+            GridEditPhase::Navigating => None,
+            GridEditPhase::Editing { cell, .. } => Some(*cell)
+        }
+    }
+
+    pub fn validation_error(&self) -> Option<&str> {
+        match &self.phase {
+            GridEditPhase::Navigating => None,
+            GridEditPhase::Editing { invalid, .. } => invalid.as_deref()
+        }
+    }
+
+    pub fn editor(&self) -> &TextEdit {
+        &self.editor
+    }
+
+    pub fn editor_mut(&mut self) -> &mut TextEdit {
+        &mut self.editor
+    }
+
+    pub fn active_cell(&self) -> Option<CellCoord> {
+        self.table.active_cell()
+    }
+
+    pub fn active_descendant_key(&self) -> Option<String> {
+        self.active_cell().map(|c| self.cell_key(c))
+    }
+
+    pub fn cells(&self) -> &CellSelection {
+        self.table.cells()
+    }
+
+    pub fn selection_range(&self) -> Option<Range> {
+        self.cells().range()
+    }
+
+    pub fn clamped_selection_range(&self, rows: usize, cols: usize) -> Option<Range> {
+        let (a, b) = self.selection_range()?;
+        a.intersect(b, rows, cols)
+    }
+
+    pub fn select_cell(&mut self, coord: CellCoord) {
+        if self.editing_cell().is_some_and(|cell| cell != coord) {
+            self.cancel_edit();
+        }
+        self.table.cells_mut().select(coord);
+    }
+
+    pub fn reveal_cell(&self, cell: CellCoord, tx: &mut Tx) {
+        tx.reveal_row(self.table.viewport_key(), cell.row);
+    }
+
+    pub fn focus_grid(&self, tx: &mut Tx) {
+        tx.focus(self.grid_key());
+    }
+
+    pub fn focus_editor(&self, tx: &mut Tx) {
+        tx.focus(self.editor_key());
+    }
+
+    pub fn begin_edit(
+        &mut self,
+        cell: CellCoord,
+        initial: impl Into<String>,
+        replace_with: Option<String>,
+    ) {
+        let event = GridEditEvent::Begin {
+            cell,
+            initial: initial.into(),
+            replace_with,
+        };
+        for effect in step_grid_edit(&mut self.phase, event) {
+            if let GridEditEffect::FocusEditor {
+                text,
+                select_all,
+                ..
+            } = effect
+            {
+                self.table.cells_mut().select(cell);
+                self.editor = TextEdit::from(text);
+                if select_all {
+                    self.editor.select_all();
+                } else {
+                    self.editor.set_caret(self.editor.text().len());
+                }
+                self.generation = self.generation.wrapping_add(1);
+                self.source = None;
+                self.paste = None;
+            }
+        }
+    }
+
+    pub fn validate_draft(
+        &mut self,
+        validator: impl FnOnce(CellCoord, &str) -> Option<String>,
+    ) -> bool {
+        let Some(cell) = self.editing_cell() else {
+            return true
+        };
+        let error = validator(cell, self.editor.text());
+        step_grid_edit(&mut self.phase, GridEditEvent::SetValidation(error));
+        self.validation_error().is_none()
+    }
+
+    /// Validate first with validate_draft when the application has a rule.
+    /// The editor remains open on error or while an IME has an active preedit.
+    pub fn commit_edit(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        after: GridMove,
+    ) -> Option<GridCommitOutcome> {
+        if self.editor.is_composing() || !self.editing_cell()?.within(rows, cols) {
+            return None
+        }
+        let event = GridEditEvent::Commit {
+            value: self.editor.text().to_owned(),
+            after,
+        };
+        for effect in step_grid_edit(&mut self.phase, event) {
+            if let GridEditEffect::Commit {
+                cell,
+                previous,
+                value,
+                after,
+            } = effect
+            {
+                let moved_to = step_cell_coord(cell, after, rows, cols).unwrap_or(cell);
+                self.editor = TextEdit::new();
+                self.source = None;
+                self.table.cells_mut().select(moved_to);
+                let edit = (previous != value).then_some(GridCellEdit {
+                    coord: cell,
+                    previous,
+                    value,
+                });
+                return Some(GridCommitOutcome { edit, moved_to });
+            }
+        }
+        None
+    }
+
+    pub fn cancel_edit(&mut self) -> Option<CellCoord> {
+        let cell = self.editing_cell()?;
+        step_grid_edit(&mut self.phase, GridEditEvent::Cancel);
+        self.editor = TextEdit::new();
+        self.source = None;
+        Some(cell)
+    }
+
+    pub fn handle_editor_key_preview(
+        &mut self,
+        key: &KeyEvent,
+        rows: usize,
+        cols: usize,
+    ) -> GridEditorKeyOutcome {
+        use GridEditorKeyOutcome::*;
+        match self.editor_command(key) {
+            None => PassToEditor,
+            Some(EditorKey::Cancel) => {
+                self.cancel_edit();
+                Consumed
+            }
+            Some(EditorKey::Commit(after)) => self
+                .commit_edit(rows, cols, after)
+                .map_or(Consumed, Committed),
+        }
+    }
+
+    pub(super) fn editor_command(&self, key: &KeyEvent) -> Option<EditorKey> {
+        if !self.is_editing() || self.editor.is_composing() || !plain(key) {
+            return None
+        }
+        let shift = key.mods.shift;
+        match key.key.as_str() {
+            "Escape" if !shift => Some(EditorKey::Cancel),
+            "Enter" => Some(EditorKey::Commit(if shift {
+                GridMove::PrevRow
+            } else {
+                GridMove::NextRow
+            })),
+            "Tab" => Some(EditorKey::Commit(if shift {
+                GridMove::PrevCell
+            } else {
+                GridMove::NextCell
+            })),
+            _ => None,
+        }
+    }
+
+    /// Printable input arrives separately as Event::Text. KeyDown alone
+    /// must never insert a character, especially during IME composition.
+    pub fn handle_navigation_key(
+        &mut self,
+        key: &KeyEvent,
+        direction: Direction,
+        rows: usize,
+        cols: usize,
+        page: usize,
+        editable: impl FnOnce(CellCoord) -> bool,
+        value: impl FnOnce(CellCoord) -> String,
+    ) -> GridEditKeyAction {
+        use GridEditKeyAction::*;
+        if self.is_editing() || rows == 0 || cols == 0 {
+            return Ignored
+        }
+        if let Some(cell) = self
+            .table
+            .cells_mut()
+            .handle_key(key, direction, rows, cols, page)
+        {
+            return Moved(cell)
+        }
+        let Some(current) = self.active_cell().unwrap_or_default().clamp(rows, cols) else {
+            return Ignored
+        };
+        let shift = key.mods.shift;
+        let primary = (key.mods.cmd || key.mods.ctrl) && !key.mods.alt && !shift;
+        let plain = plain(key);
+        let action = key.key.as_str();
+        if plain && !shift && matches!(action, "Enter" | "F2") && editable(current) {
+            self.begin_edit(current, value(current), None);
+            return StartedEdit(current)
+        }
+        let next = match action {
+            "Tab" if plain && self.active_cell().is_none() => Some(current),
+            "Tab" if plain => step_cell_coord(
+                current,
+                if shift {
+                    GridMove::PrevCell
+                } else {
+                    GridMove::NextCell
+                },
+                rows,
+                cols,
+            ),
+            "Enter" if plain => step_cell_coord(
+                current,
+                if shift {
+                    GridMove::PrevRow
+                } else {
+                    GridMove::NextRow
+                },
+                rows,
+                cols,
+            ),
+            _ => None,
+        };
+        if let Some(cell) = next {
+            self.select_cell(cell);
+            return Moved(cell)
+        }
+        let (lo, hi) = match self.selection_range() {
+            Some((a, b)) => match a.intersect(b, rows, cols) {
+                Some(bounds) => bounds,
+                None => return Ignored
+            },
+            None => (current, current),
+        };
+        match action {
+            "Delete" | "Backspace" if plain => ClearRange(lo, hi),
+            "c" | "C" if primary => CopyRange(lo, hi),
+            "x" | "X" if primary => CutRange(lo, hi),
+            "v" | "V" if primary => PasteAt {
+                origin: lo,
+                range: Some((lo, hi)),
+            },
+            "Insert" if plain && shift => PasteAt {
+                origin: lo,
+                range: Some((lo, hi)),
+            },
+            _ => Ignored,
+        }
+    }
+}
+
+fn plain(key: &KeyEvent) -> bool {
+    let m = key.mods;
+    !m.alt && !m.logo && !m.ctrl && !m.cmd
+}

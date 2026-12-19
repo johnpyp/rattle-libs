@@ -1,0 +1,248 @@
+#![dialect(Rust)]
+
+//! Object allocation and internal slots. Only the interpreter creates
+//! callable or host-backed objects. Property writes never change their kind.
+
+use super::Vm;
+use crate::builtins::Data;
+use crate::error::{DiagnosticKind, Fault, Result};
+use crate::object::{Array, Callable, Descriptor, Kind, Object};
+use crate::state::Symbol;
+use crate::value::Value;
+use std::mem::size_of;
+
+impl Vm<'_> {
+    pub(crate) fn allocate(&mut self, class: &str, prototype: Value, kind: Kind) -> Result<Value> {
+        let id = self.state.heap.objects.len();
+        if id + self.state.scopes.len() >= self.limits().max_objects {
+            return Err(Fault::limit(
+                DiagnosticKind::ObjectLimitExceeded,
+                "Object budget exceeded.",
+            ));
+        }
+        self.reserve(size_of::<Object>() + class.len())?;
+        self.state
+            .heap
+            .objects
+            .push(Object::new(class, prototype, kind));
+        Ok(Value::Object(id))
+    }
+
+    pub(crate) fn record(&self, value: &Value) -> Result<&Object> {
+        let Value::Object(id) = value else {
+            return Err(Fault::type_error("Expected an object."));
+        };
+        self.state
+            .heap
+            .objects
+            .get(*id)
+            .ok_or_else(|| Fault::type_error("Unknown object."))
+    }
+
+    pub(crate) fn record_mut(&mut self, value: &Value) -> Result<&mut Object> {
+        let Value::Object(id) = value else {
+            return Err(Fault::type_error("Expected an object."));
+        };
+        if *id < self.state.heap.fixed && !self.installing {
+            self.state.heap.changed.insert(*id);
+        }
+        self.state
+            .heap
+            .objects
+            .get_mut(*id)
+            .ok_or_else(|| Fault::type_error("Unknown object."))
+    }
+
+    pub fn create(&mut self, prototype: Value) -> Result<Value> {
+        if !matches!(prototype, Value::Null | Value::Object(_)) {
+            return Err(Fault::type_error("Object prototype may only be an object or null."));
+        }
+        self.allocate("Object", prototype, Kind::Ordinary)
+    }
+
+    pub(super) fn arguments_object(&mut self, args: &[Value]) -> Result<Value> {
+        let object = self.allocate("Arguments", self.class_prototype("Object")?, Kind::Ordinary)?;
+        for (i, value) in args.iter().enumerate() {
+            self.define(&object, &i.to_string(), Descriptor::data(value.clone()))?;
+        }
+        self.define(
+            &object,
+            "length",
+            Descriptor::hidden(Value::Number(args.len() as f64)),
+        )?;
+        let iterator = self
+            .known_key("iterator")
+            .ok_or_else(super::stack::invalid)?;
+        let values = self.get(&self.class_prototype("Array")?, "values")?;
+        self.define(&object, &iterator, Descriptor::hidden(values))?;
+        Ok(object)
+    }
+
+    pub fn object(&mut self, entries: Vec<(String, Value)>) -> Result<Value> {
+        let target = self.create(self.class_prototype("Object")?)?;
+        for (key, value) in entries {
+            self.define(
+                &target,
+                &super::keys::string_key(&key),
+                Descriptor::data(value),
+            )?;
+        }
+        Ok(target)
+    }
+
+    pub fn array(&mut self, items: Vec<Value>) -> Result<Value> {
+        self.check_array_length(items.len())?;
+        self.reserve(
+            items.len() * size_of::<Value>() + items.iter().map(Value::bytes).sum::<usize>(),
+        )?;
+        let proto = self.class_prototype("Array")?;
+        for item in &items {
+            self.mark_stored(item)?;
+        }
+        self.allocate(
+            "Array",
+            proto,
+            Kind::Array(Array {
+                length: items.len(),
+                items,
+                writable_length: true,
+            }),
+        )
+    }
+
+    /// Create an all-hole array without materializing its indices.
+    pub fn holes(&mut self, length: usize) -> Result<Value> {
+        self.check_logical_length(length)?;
+        let proto = self.class_prototype("Array")?;
+        let array = Array {
+            length,
+            items: Vec::new(),
+            writable_length: true,
+        };
+        self.allocate("Array", proto, Kind::Array(array))
+    }
+
+    pub fn array_size(&self, value: &Value) -> Option<usize> {
+        let Kind::Array(array) = &self.record(value).ok()?.kind else {
+            return None;
+        };
+        Some(array.length)
+    }
+
+    pub fn builtin(&mut self, class: &str, data: Data) -> Result<Value> {
+        let proto = self.class_prototype(class)?;
+        self.allocate(class, proto, Kind::Builtin(data))
+    }
+
+    pub fn data(&self, value: &Value) -> Option<&Data> {
+        let Kind::Builtin(data) = &self.record(value).ok()?.kind else {
+            return None;
+        };
+        Some(data)
+    }
+
+    pub fn data_mut(&mut self, value: &Value) -> Option<&mut Data> {
+        let Kind::Builtin(data) = &mut self.record_mut(value).ok()?.kind else {
+            return None;
+        };
+        Some(data)
+    }
+
+    pub fn native_name(&self, value: &Value) -> Option<&str> {
+        let Kind::Function(Callable::Native(name)) = &self.record(value).ok()?.kind else {
+            return None;
+        };
+        Some(name)
+    }
+
+    pub fn is_array(&self, value: &Value) -> bool {
+        matches!(self.record(value).map(|o| &o.kind), Ok(Kind::Array(_)))
+    }
+
+    pub fn is_callable(&self, value: &Value) -> bool {
+        matches!(self.record(value).map(|o| &o.kind), Ok(Kind::Function(_) | Kind::Class(_)))
+            || self
+                .namespace_path(value)
+                .is_some_and(|path| path.contains('.'))
+    }
+
+    pub fn is_promise(&self, value: &Value) -> bool {
+        matches!(self.record(value).map(|o| &o.kind), Ok(Kind::Promise(_)))
+    }
+
+    pub fn typeof_value(&self, value: &Value) -> &'static str {
+        match value {
+            Value::Undefined | Value::Hole => "undefined",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::BigInt(_) => "bigint",
+            Value::Symbol(_) => "symbol",
+            Value::Object(_) if self.is_callable(value) => "function",
+            _ => "object",
+        }
+    }
+
+    pub fn class_name(&self, value: &Value) -> &str {
+        match value {
+            Value::Undefined | Value::Hole => "Undefined",
+            Value::Null => "Null",
+            Value::Bool(_) => "Boolean",
+            Value::Number(_) => "Number",
+            Value::String(_) => "String",
+            Value::BigInt(_) => "BigInt",
+            Value::Symbol(_) => "Symbol",
+            Value::Object(id) => self
+                .state
+                .heap
+                .objects
+                .get(*id)
+                .map_or("Object", |o| o.class.as_str()),
+        }
+    }
+
+    pub fn class_prototype(&self, class: &str) -> Result<Value> {
+        self.state.prototypes.get(class).cloned().ok_or_else(|| Fault::type_error(
+            format!("Missing prototype for {class}."),
+        ))
+    }
+
+    pub fn prototype(&self, value: &Value) -> Result<Value> {
+        match value {
+            Value::Undefined | Value::Null | Value::Hole => Err(Fault::type_error(
+                "Expected an object.",
+            )),
+            Value::Object(_) => Ok(self.record(value)?.prototype.clone()),
+            _ => self.class_prototype(self.class_name(value)),
+        }
+    }
+
+    pub fn prevent_extensions(&mut self, value: &Value) -> Result<()> {
+        self.record_mut(value)?.extensible = false;
+        Ok(())
+    }
+
+    pub fn extensible(&self, value: &Value) -> bool {
+        self.record(value).is_ok_and(|o| o.extensible && !o.locked)
+    }
+
+    pub fn symbol(&mut self, description: Option<String>) -> Result<Value> {
+        let bytes = description.as_ref().map_or(0, String::len);
+        self.check_string_length(bytes)?;
+        self.reserve(size_of::<Symbol>() + bytes)?;
+        let id = self.state.symbols.len();
+        self.state.symbols.push(Symbol { description });
+        Ok(Value::Symbol(id))
+    }
+
+    pub fn well_known(&mut self, name: &str) -> Result<Value> {
+        if let Some(&id) = self.state.well_known.get(name) {
+            return Ok(Value::Symbol(id));
+        }
+        let value = self.symbol(Some(format!("Symbol.{name}")))?;
+        if let Value::Symbol(id) = value {
+            self.state.well_known.insert(name.to_owned(), id);
+        }
+        Ok(value)
+    }
+}

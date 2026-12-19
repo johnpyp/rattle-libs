@@ -1,0 +1,194 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::Work;
+
+#[test]
+fn broken_utf8_and_crlf_positions_survive_all_splits() {
+    let src = b"a\x00b\r\n\r\n\xF0\x9f\x87\xB3\xF0\x9F\x87\xB1 \xe2\x80X\xe2\x99\x84\xC0\x80\r\n\r!\xF0\x9f";
+    let normalized = String::from_utf8_lossy(src).replace('\0', "\u{fffd}");
+    let expected = html::render(&parse(&normalized));
+    for split in 0..=src.len() {
+        let mut stream = Stream::default();
+        stream.push(&src[..split]);
+        stream.push(&[]);
+        stream.push(&src[split..]);
+        stream.finish();
+        assert_eq!(html::render(stream.document()), expected, "split at {split}");
+        assert_eq!(stream.document().blocks()[0].range, 0..5);
+        assert_eq!(stream.document().blocks()[1].range.start, 7);
+        assert_eq!(stream.document().blocks().last().unwrap().range.end, src.len());
+        let before = stream.document().clone();
+        stream.finish();
+        stream.push(b"ignored");
+        assert_eq!(stream.document(), &before);
+        assert_eq!(stream.work().input_bytes, src.len());
+    }
+}
+
+#[test]
+fn ill_formed_byte_streams_match_utf8_lossy() {
+    let mut rng = 39_u32;
+    for i in 1..128 {
+        let mut bytes = Vec::new();
+        for _ in 0..i {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            bytes.push((rng >> 24) as u8);
+        }
+        let text = String::from_utf8_lossy(&bytes).replace('\0', "\u{fffd}");
+        let expected = html::render(&parse(&text));
+        for n in [1, 2, 3, 7, 37, 128] {
+            let mut stream = Stream::default();
+            for part in bytes.chunks(n) {
+                stream.push(part);
+            }
+            assert_eq!(html::render(&stream.into_document()), expected, "{bytes:?} step {n}");
+        }
+    }
+}
+
+#[test]
+fn only_affected_references_are_amended() {
+    let mut stream = Stream::default();
+    let before = "[a]\n\nBefore\n\n- [b]\n- [A]\n\n# Heading\n\n[c]\n\n";
+    stream.push(before.as_bytes());
+    assert_eq!(stream.stable(), 5);
+    let change = stream.push(b"[a]: /first\n\n");
+    assert_eq!(change.unchanged, 5);
+    assert_eq!(change.amended, vec![0, 2]);
+    assert_eq!(stream.work().amendment_bytes, 6);
+    let change = stream.push(b"[a]: /ignored\n\n[b]: /second\n\n");
+    assert_eq!(change.amended, vec![2]);
+    assert_eq!(stream.work().amendment_bytes, 9);
+    let change = stream.push(b"[c]: /third\n");
+    assert!(change.amended.is_empty());
+    assert_eq!(stream.finish().amended, vec![4]);
+    assert_eq!(stream.work().amendment_bytes, 12);
+    let all = format!("{before}[a]: /first\n\n[a]: /ignored\n\n[b]: /second\n\n[c]: /third\n");
+    assert_eq!(stream.document(), &parse(&all));
+}
+
+#[test]
+fn late_references_can_change_which_brackets_pair() {
+    let mut stream = Stream::default();
+    stream.push(b"[foo][bar][baz]\n\n");
+    stream.push(b"[baz]: /first\n\n");
+    assert!(html::render(stream.document()).contains("[foo]<a href=\"/first\">bar</a>"));
+    stream.push(b"[bar]: /second\n\n");
+    assert_eq!(
+        html::render(stream.document()),
+        "<p><a href=\"/second\">foo</a><a href=\"/first\">baz</a></p>\n"
+    );
+    let table = "| label | value |\n|---|---|\n| [x] | [y] |\n| [x] | [z] |\n\n[x]: x\n\n[y]: y\n\n[z]: z";
+    let mut stream = Stream::default();
+    for bytes in table.as_bytes().chunks(3) {
+        verify_patches(&mut stream, bytes, false)
+    }
+    assert_eq!(stream.into_document(), parse(table));
+}
+
+fn profile(source: &str, step: usize) -> Work {
+    let mut stream = Stream::default();
+    for bytes in source.as_bytes().chunks(step) {
+        stream.push(bytes);
+    }
+    stream.finish();
+    assert_eq!(stream.document(), &parse(source));
+    stream.work()
+}
+
+#[test]
+fn unclosed_fences_do_not_rescan_their_body_or_partial_line() {
+    for unit in ["text ", " \ntext\n", "`````", "~~~\n", "語"] {
+        let input = format!("```rust\n{}", unit.repeat(8192));
+        for n in [1, 17, 4096] {
+            let work = profile(&input, n);
+            assert!(work.inline_bytes < 64, "{work:?}");
+            assert!(work.preview_bytes <= input.len() + 64, "{work:?}");
+        }
+    }
+}
+
+#[test]
+fn provisional_close_is_reversible() {
+    let mut stream = Stream::default();
+    stream.push(b"   ~~~~abc\n   x\n  ~~~");
+    assert_eq!(stream.document().blocks()[0].events[1], Event::Text("x\n".to_owned()));
+    stream.push(b"x");
+    assert_eq!(stream.document().blocks()[0].events[1], Event::Text("x\n~~~x".to_owned()));
+    stream.push(b"\n~~~~~  ");
+    stream.finish();
+    assert!(matches!(
+        stream.document().blocks()[0].events[0],
+        Event::Start(Tag::CodeBlock { closed: true, .. })
+    ));
+    let mut stream = Stream::default();
+    stream.push(b"```\na\n``");
+    let update = stream.finish();
+    assert_eq!(update.stable, 1);
+    assert_eq!(stream.document().blocks()[0].events[1], Event::Text("a\n``\n".to_owned()));
+    assert!(matches!(
+        stream.document().blocks()[0].events[0],
+        Event::Start(Tag::CodeBlock { closed: false, .. })
+    ));
+}
+
+#[test]
+fn large_paragraphs_reuse_balanced_prefixes_and_reconcile_on_close() {
+    for unit in [
+        "_em_ **bold** `literal` plain words ",
+        "plain text continues here\n",
+        "β👩\u{200d}🚀☑️[x](url) ",
+        "***a*** + **_b_** ",
+        "字",
+    ] {
+        let source = format!("{}*{}*\n\nDone.", unit.repeat(32), unit.repeat(32));
+        let mut stream = Stream::default();
+        for bytes in source.as_bytes().chunks(13) {
+            verify_patches(&mut stream, bytes, false);
+        }
+        verify_patches(&mut stream, &[], true);
+        assert_eq!(stream.document(), &parse(&source));
+        let long = unit.repeat(2048);
+        let stats = profile(&long, 32);
+        assert!(stats.inline_bytes < long.len() * 55, "{stats:?} {unit}");
+    }
+}
+
+#[test]
+fn list_tightness_and_quote_prefix_changes_retract_locally() {
+    let src = "- first\n- second\n\n- third\n  > q\n  > ```\n  > y\n  > ```\n- last\n\n> a\n>\n> b\n\nend\n";
+    for n in [1, 2, 4, 7, 15, 32, 64] {
+        let mut stream = Stream::default();
+        for bytes in src.as_bytes().chunks(n) {
+            verify_patches(&mut stream, bytes, false);
+        }
+        verify_patches(&mut stream, &[], true);
+        assert_eq!(stream.document(), &parse(src));
+    }
+}
+
+#[test]
+fn only_the_initial_bom_is_skipped() {
+    let s = "\u{feff}# first\n\n\u{feff}# second";
+    let expected = parse(s);
+    assert_eq!(html::render(&expected), "<h1>first</h1>\n<p>\u{feff}# second</p>\n");
+    assert_eq!(expected.blocks()[0].range, 0..11);
+    assert_eq!(crate::parse_bytes(s.as_bytes()), expected);
+    for i in 0..=s.len() {
+        let mut stream = Stream::default();
+        stream.push(&s.as_bytes()[..i]);
+        stream.push(&s.as_bytes()[i..]);
+        assert_eq!(stream.into_document(), expected);
+    }
+}
+
+#[test]
+fn definitions_before_a_setext_candidate_invalidate_old_checkpoints() {
+    let first = format!("[id]: /{}\n", "a".repeat(700));
+    let second = format!("===\n{}", "中文".repeat(200));
+    let mut stream = Stream::default();
+    stream.push(first.as_bytes());
+    stream.push(second.as_bytes());
+    assert_eq!(stream.into_document(), parse(&format!("{first}{second}")));
+}

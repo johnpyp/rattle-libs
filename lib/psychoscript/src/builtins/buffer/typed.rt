@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+
+//! Construct typed arrays, including suspended Array.from-style collection.
+//! Convert the complete source before a set, so overlapping views observe
+//! the original elements and conversion errors do not partially overwrite.
+
+use super::{Kind, element, storage::{self, Data, View, data, view}};
+use crate::builtins::{Data as Builtin, arg, callback, consume, describe, length};
+use crate::object::Kind as ObjectKind;
+use crate::error::{Fault, Result};
+use crate::snapshot::Check;
+use crate::value::Value;
+use crate::vm::{Vm, convert::number_string};
+use crate::Diagnostic;
+use rattle_serde::Serde;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Continuation {
+    kind: Kind,
+    target: Option<Value>,
+    offset: usize,
+}
+
+impl Continuation {
+    pub(crate) fn resume(self, vm: &mut Vm, source: Value) -> Result<Value> {
+        self.finish(vm, &source)
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> std::result::Result<(), Diagnostic> {
+        if !self.kind.typed() || self.offset > check.limits().max_array_length {
+            return Err(Diagnostic::snapshot("Invalid typed array collection."));
+        }
+        if let Some(target) = &self.target {
+            let object = check.object(target)?;
+            let ObjectKind::Builtin(Builtin::Buffer(Data::View(view))) = &object.kind else {
+                return Err(Diagnostic::snapshot("Expected a typed array destination."));
+            };
+            if view.kind != self.kind || self.offset > view.len() {
+                return Err(Diagnostic::snapshot("Invalid typed array destination."));
+            }
+        } else if self.offset != 0 {
+            return Err(Diagnostic::snapshot("Invalid typed array allocation offset."));
+        }
+        Ok(())
+    }
+
+    fn finish(self, vm: &mut Vm, source: &Value) -> Result<Value> {
+        let bytes = convert(vm, self.kind, source)?;
+        if let Some(target) = self.target {
+            let dest = view(vm, &target).cloned().ok_or_else(storage::invalid)?;
+            let offset = self.offset.saturating_mul(dest.kind.size());
+            if offset.saturating_add(bytes.len()) > dest.size {
+                return Err(outside(dest.kind));
+            }
+            dest.bytes_mut(vm)?[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            return Ok(Value::Undefined);
+        }
+        storage::owned(vm, self.kind, bytes)
+    }
+}
+
+fn outside(kind: Kind) -> Fault {
+    Fault::range(format!("{}.set: the source does not fit at that offset.", kind.array().name()))
+}
+
+pub(crate) fn allocate_like(vm: &mut Vm, source: &Value, length: usize) -> Result<Value> {
+    let kind = view(vm, source).ok_or_else(storage::invalid)?.kind;
+    storage::allocate(vm, kind, length)
+}
+
+pub(crate) fn from_like(vm: &mut Vm, source: &Value, values: &Value) -> Result<Value> {
+    let kind = view(vm, source).ok_or_else(storage::invalid)?.kind;
+    let bytes = convert(vm, kind, values)?;
+    storage::owned(vm, kind, bytes)
+}
+
+pub(super) fn values(vm: &mut Vm, kind: Kind, items: &[Value]) -> Result<Value> {
+    let size = items.len().saturating_mul(kind.size());
+    storage::check_size(vm, size)?;
+    vm.charge(items.len())?;
+    let mut bytes = vec![0; size];
+    for (value, chunk) in items.iter().zip(bytes.chunks_exact_mut(kind.size())) {
+        element::write(chunk, kind.encode(vm, value)?, true);
+    }
+    storage::owned(vm, kind, bytes)
+}
+
+fn convert(vm: &mut Vm, kind: Kind, source: &Value) -> Result<Vec<u8>> {
+    let input = view(vm, source).filter(|v| v.kind.typed()).cloned();
+    if let Some(src) = &input {
+        if kind.bigint() != src.kind.bigint() {
+            return Err(Fault::type_error(
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        }
+        if src.kind.array() == kind.array() {
+            vm.charge(1 + src.size / 64)?;
+            return Ok(src.bytes(vm)?.to_vec());
+        }
+    }
+    let count = if let Some(src) = &input {
+        src.len()
+    } else {
+        length(vm, source)?
+    };
+    let size = count.saturating_mul(kind.size());
+    storage::check_size(vm, size)?;
+    vm.charge(count)?;
+    let mut bytes = vec![0; size];
+    for (i, chunk) in bytes.chunks_exact_mut(kind.size()).enumerate() {
+        let value = match &input {
+            Some(src) => src.get(vm, i)?,
+            None => vm.get(source, &i.to_string())?,
+        };
+        element::write(chunk, kind.encode(vm, &value)?, true);
+    }
+    Ok(bytes)
+}
+
+pub(super) fn collect(
+    vm: &mut Vm,
+    kind: Kind,
+    source: &Value,
+    target: Option<Value>,
+    offset: usize,
+    map: &[Value],
+) -> Result<Value> {
+    let op = if target.is_some() { "set" } else { "from" };
+    let label = format!("{}.{op}", kind.array().name());
+    let mapper = arg(map, 0);
+    if *mapper != Value::Undefined {
+        callback(vm, mapper, &label)?;
+    }
+    if source.is_nullish() {
+        return Err(Fault::type_error(format!(
+            "{label} expects a Uint8Array, an array, an iterable, or an array-like of numbers, received {}.",
+            describe(vm, source)
+        )));
+    }
+    let next = Continuation {
+        kind,
+        target,
+        offset,
+    };
+    if !matches!(source, Value::Object(_) | Value::String(_)) {
+        if next.target.is_some() {
+            return Ok(Value::Undefined);
+        }
+        return storage::allocate(vm, kind, 0);
+    }
+    if *mapper == Value::Undefined && vm.indexed_length(source).is_some() {
+        return next.finish(vm, source);
+    }
+    // An array can override its own iterator, its prototype's iterator
+    // or the next method. Use the resumable intrinsic rather than calling
+    // a user-replaceable Array.from through the global object.
+    if *mapper == Value::Undefined && vm.is_array(source) {
+        let iterator = crate::builtins::symbol_key(vm, "iterator")?;
+        let proto = vm.class_prototype("Iterator")?;
+        let values = vm.lookup(source, &iterator)?;
+        let step = vm.lookup(&proto, "next")?;
+        if values.is_some_and(|d| vm.native_name(&d.value) == Some("Array.prototype.values"))
+            && step.is_some_and(|d| vm.native_name(&d.value) == Some("Iterator.prototype.next"))
+            && !vm
+                .record(source)?
+                .props
+                .values()
+                .any(|desc| desc.accessor())
+        {
+            return next.finish(vm, source);
+        }
+    }
+    consume::typed(
+        vm,
+        source.clone(),
+        mapper.clone(),
+        arg(map, 1).clone(),
+        next,
+    )
+}
+
+pub(super) fn set(vm: &mut Vm, target: Value, kind: Kind, args: &[Value]) -> Result<Value> {
+    let offset = integer(vm, arg(args, 1))?;
+    if offset < 0.0 || offset > vm.indexed_length(&target).unwrap_or(0) as f64 {
+        return Err(outside(kind));
+    }
+    collect(vm, kind, arg(args, 0), Some(target), offset as usize, &[])
+}
+
+pub(super) fn integer(vm: &mut Vm, input: &Value) -> Result<f64> {
+    let n = vm.number(input)?;
+    Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+}
+
+pub(super) fn construct(vm: &mut Vm, kind: Kind, args: &[Value]) -> Result<Value> {
+    let first = arg(args, 0);
+    if let Some(Data::Storage(bytes)) = data(vm, first) {
+        let available = bytes.0.len();
+        return over_buffer(vm, kind, first, available, args);
+    }
+    if kind == Kind::DataView {
+        return Err(Fault::type_error(
+            "First argument to DataView constructor must be an ArrayBuffer",
+        ));
+    }
+    if matches!(first, Value::Object(_)) {
+        return collect(vm, kind, first, None, 0, &[]);
+    }
+    let count = integer(vm, first)?;
+    if count < 0.0 || !count.is_finite() {
+        return Err(Fault::range(format!("Invalid typed array length: {}", vm.string(first)?)));
+    }
+    storage::allocate(vm, kind, count as usize)
+}
+
+fn over_buffer(
+    vm: &mut Vm,
+    kind: Kind,
+    buffer: &Value,
+    available: usize,
+    args: &[Value],
+) -> Result<Value> {
+    let raw = integer(vm, arg(args, 1))?;
+    let name = kind.name();
+    let width = kind.size();
+    if raw < 0.0 || !raw.is_finite() || kind == Kind::DataView && raw > available as f64 {
+        return Err(Fault::range(
+            format!("Start offset {} is outside the bounds of the buffer", number_string(raw)),
+        ));
+    }
+    let offset = raw as usize;
+    if offset % width != 0 {
+        return Err(Fault::range(format!("start offset of {name} should be a multiple of {width}")));
+    }
+    let size = if matches!(arg(args, 2), Value::Undefined) {
+        if available % width != 0 {
+            return Err(Fault::range(
+                format!("byte length of {name} should be a multiple of {width}"),
+            ));
+        }
+        available.checked_sub(offset).ok_or_else(|| Fault::range(
+            format!("Start offset {offset} is outside the bounds of the buffer"),
+        ))?
+    } else {
+        let length = integer(vm, arg(args, 2))?;
+        let size = (length as usize).saturating_mul(width);
+        if length < 0.0 || offset.saturating_add(size) > available {
+            let n = number_string(length);
+            return Err(Fault::range(if kind == Kind::DataView {
+                format!("Invalid DataView length {n}")
+            } else {
+                format!("Invalid typed array length: {n}")
+            }));
+        }
+        size
+    };
+    View {
+        kind,
+        buffer: buffer.clone(),
+        offset,
+        size,
+    }
+    .create(vm)
+}

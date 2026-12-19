@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+//! Each operation has its own cancellation gate and result slot. Never invoke
+//! application code with either lock held.
+
+use crate::{
+    FileDialogBackend, FileDialogRequest, FileDialogError, FileDialogOutcome, FileDialogResult,
+};
+use crate::linux::Native;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+
+const ACTIVE: u8 = 0;
+const CANCELLED: u8 = 1;
+const ABANDONED: u8 = 2;
+const COMPLETED: u8 = 3;
+
+pub struct Cancellation {
+    phase: AtomicU8,
+    wake: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Cancellation {
+    fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(ACTIVE),
+            wake: Mutex::new(None),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self.phase.load(Ordering::Acquire),CANCELLED|ABANDONED)
+    }
+    /// Install a wakeup for a blocking backend. Handles cancellation that
+    /// raced ahead of registration without leaving the worker asleep.
+    pub fn on_cancel(&self, wake: impl FnOnce() + Send + 'static) {
+        let mut lock = self.wake.lock().unwrap();
+        if self.is_cancelled() {
+            drop(lock);
+            wake();
+        } else {
+            let prior = lock.replace(Box::new(wake));
+            drop(lock);
+            drop(prior);
+        }
+    }
+
+    fn stop(&self, next: u8) {
+        let mut observed = self.phase.load(Ordering::Acquire);
+        while observed < next {
+            match self
+                .phase
+                .compare_exchange(observed, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    let wake = self.wake.lock().unwrap().take();
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                    break
+                }
+                Err(phase) => observed = phase,
+            }
+        }
+    }
+}
+
+/// Keep this handle with the owning window. Dropping it cancels a pending
+/// operation and discards any result that has not yet begun delivery.
+pub struct DialogHandle(Arc<Cancellation>);
+
+impl DialogHandle {
+    pub fn cancel(&self) {
+        self.0.stop(CANCELLED);
+    }
+}
+
+impl Drop for DialogHandle {
+    fn drop(&mut self) {
+        self.0.stop(ABANDONED);
+    }
+}
+
+#[derive(Default)]
+struct Slot{
+    result:Option<FileDialogResult>,
+    waker:Option<Waker>,
+}
+
+pub struct DialogFuture {
+    handle: DialogHandle,
+    slot: Arc<Mutex<Slot>>,
+}
+
+impl DialogFuture {
+    pub fn cancel(&self) {
+        self.handle.cancel();
+    }
+    /// Retrieve the result at most once without waiting for the picker.
+    pub fn try_take(&mut self) -> Option<FileDialogResult> {
+        self.slot.lock().unwrap().result.take()
+    }
+}
+
+impl Future for DialogFuture {
+    type Output = FileDialogResult;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self.slot.lock().unwrap();
+        if let Some(result) = slot.result.take() {
+            return Poll::Ready(result)
+        }
+        let prior = slot.waker.replace(cx.waker().clone());
+        drop(slot);
+        drop(prior);
+        Poll::Pending
+    }
+}
+
+impl FileDialogRequest {
+    pub fn show(self) -> Result<DialogFuture, FileDialogError> {
+        self.show_with(Native)
+    }
+
+    pub fn show_with(
+        self,
+        backend: impl FileDialogBackend,
+    ) -> Result<DialogFuture, FileDialogError> {
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        let output = slot.clone();
+        let handle = self.start_with(backend, move |result| {
+            let mut pending = output.lock().unwrap();
+            pending.result = Some(result);
+            let waker = pending.waker.take();
+            drop(pending);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        })?;
+        Ok(DialogFuture { handle, slot })
+    }
+    /// The callback runs on the dialog worker. Hand the value to an event
+    /// loop or a Rune window handle before mutating UI state.
+    pub fn start(
+        self,
+        callback: impl FnOnce(FileDialogResult) + Send + 'static,
+    ) -> Result<DialogHandle, FileDialogError> {
+        self.start_with(Native, callback)
+    }
+
+    pub fn start_with(
+        self,
+        backend: impl FileDialogBackend,
+        callback: impl FnOnce(FileDialogResult) + Send + 'static,
+    ) -> Result<DialogHandle, FileDialogError> {
+        self.validate()?;
+        let cancel = Arc::new(Cancellation::new());
+        let worker = cancel.clone();
+        thread::Builder::new()
+            .name("rune-file-dialog".to_owned())
+            .spawn(move || {
+                let result = if worker.is_cancelled() {
+                    Ok(FileDialogOutcome::Cancelled)
+                } else {
+                    backend.choose(&self, &worker)
+                };
+                let phase = worker.phase.swap(COMPLETED, Ordering::AcqRel);
+                let signal = worker.wake.lock().unwrap().take();
+                drop(signal);
+                match phase {
+                    ACTIVE => callback(result),
+                    CANCELLED => callback(Ok(FileDialogOutcome::Cancelled)),
+                    _ => {},
+                }
+            })
+            .map_err(|_| FileDialogError::Worker)?;
+        Ok(DialogHandle(cancel))
+    }
+}

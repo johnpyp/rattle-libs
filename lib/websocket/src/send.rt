@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+
+use rattle_compression::deflate::MessageEncoder;
+use crate::frame::{self, Code};
+use crate::{Compression, Config, Deflate, Error, Result, Role};
+
+pub(crate) struct Sender {
+    role: Role,
+    config: Config,
+    queue: Vec<u8>,
+    offset: usize,
+    fragments: usize,
+    sent: usize,
+    active: Option<Code>,
+    encoder: Option<(MessageEncoder, bool)>,
+}
+
+impl Sender {
+    pub fn new(role: Role, config: Config, extension: Option<Deflate>) -> Result<Self> {
+        let encoder = if let Some(deflate) = extension {
+            let (bits, reset) = deflate.sender(role);
+            let codec = MessageEncoder::new(bits).map_err(|_| Error::InvalidConfig)?;
+            Some((codec, reset))
+        } else {
+            None
+        };
+        Ok(Self {
+            role,
+            config,
+            queue: Vec::new(),
+            offset: 0,
+            fragments: 0,
+            sent: 0,
+            active: None,
+            encoder,
+        })
+    }
+
+    pub fn output(&self) -> &[u8] {
+        &self.queue[self.offset..]
+    }
+
+    pub fn advance(&mut self, count: usize) -> Result<()> {
+        if count > self.output().len() {
+            return Err(Error::InvalidConfig);
+        }
+        self.offset += count;
+        if self.offset == self.queue.len() {
+            self.queue.clear();
+            self.offset = 0;
+        }
+        Ok(())
+    }
+
+    pub fn take(&mut self) -> Vec<u8> {
+        if self.offset > 0 {
+            self.queue.drain(..self.offset);
+            self.offset = 0;
+        }
+        std::mem::take(&mut self.queue)
+    }
+
+    fn room(&mut self, bytes: usize, reserve: usize) -> Result<()> {
+        let limit = self.config.max_pending_bytes + reserve;
+        if bytes > limit.saturating_sub(self.output().len()) {
+            return Err(Error::OutputFull);
+        }
+        if self.offset > 0 && self.queue.len() + bytes > self.queue.capacity() {
+            self.queue.drain(..self.offset);
+            self.offset = 0;
+        }
+        Ok(())
+    }
+
+    pub fn control(&mut self, code: Code, data: &[u8], automatic: bool) -> Result<()> {
+        if data.len() > 125 {
+            return Err(Error::Protocol("control payload exceeds 125 bytes"));
+        }
+        // Even at the normal queue limit, leave room for a masked Pong
+        // and a masked Close. A peer cannot force unbounded buffering.
+        let reserve = if code == Code::Close {
+            262
+        } else if automatic {
+            131
+        } else {
+            0
+        };
+        self.room(frame::size(self.role, data.len()), reserve)?;
+        frame::write(&mut self.queue, self.role, code, true, false, data)
+    }
+
+    pub fn message(&mut self, code: Code, data: &[u8], mode: Compression) -> Result<()> {
+        if self.active.is_some() {
+            return Err(Error::Protocol("finish sending the fragmented message first"));
+        }
+        if data.len() > self.config.max_message_bytes {
+            return Err(Error::MessageTooLarge);
+        }
+        if mode == Compression::Always && self.encoder.is_none() {
+            return Err(Error::CompressionUnavailable);
+        }
+        if let Some((encoder, reset)) = &self.encoder
+            && (mode == Compression::Always || mode == Compression::Auto && !data.is_empty())
+        {
+            // Commit history only after the complete send fits. A failed
+            // write or uncompressed message must not advance the dictionary.
+            let mut candidate = encoder.clone();
+            let reset = *reset;
+            let compressed = candidate.compress(data).map_err(|_| Error::Compression)?;
+            if mode == Compression::Always || compressed.len() < data.len() {
+                if compressed.len() > self.config.max_message_bytes {
+                    return Err(Error::MessageTooLarge);
+                }
+                self.frames(code, &compressed, true, true)?;
+                if !reset {
+                    self.encoder = Some((candidate, false));
+                }
+                return Ok(());
+            }
+        }
+        self.frames(code, data, true, false)
+    }
+
+    /// Explicitly streamed messages are sent uncompressed. They do not
+    /// require retaining the message or touching the compression context.
+    pub fn fragment(&mut self, code: Code, data: &[u8], last: bool) -> Result<()> {
+        if self.active.is_some_and(|kind| kind != code) {
+            return Err(Error::Protocol("changed message type between fragments"));
+        }
+        if data.len() > self.config.max_message_bytes - self.sent {
+            return Err(Error::MessageTooLarge);
+        }
+        self.frames(code, data, last, false)
+    }
+
+    fn frames(&mut self, code: Code, data: &[u8], last: bool, compressed: bool) -> Result<()> {
+        let chunk = self.config.max_frame_bytes;
+        let full = data.len().saturating_sub(1) / chunk;
+        let count = full + 1;
+        let remaining = self.config.max_fragments - self.fragments;
+        if count > remaining || count == remaining && !last {
+            return Err(Error::TooManyFragments);
+        }
+        let size = frame::size(self.role, chunk)
+            .saturating_mul(full)
+            .saturating_add(frame::size(self.role, data.len() - full * chunk));
+        self.room(size, 0)?;
+        let original = self.queue.len();
+        for index in 0..count {
+            let start = index * chunk;
+            let end = start.saturating_add(chunk).min(data.len());
+            let first = index == 0 && self.fragments == 0;
+            let kind = if first { code } else { Code::Continue };
+            let fin = last && index == full;
+            if let Err(error) = frame::write(
+                &mut self.queue,
+                self.role,
+                kind,
+                fin,
+                first && compressed,
+                &data[start..end],
+            ) {
+                self.queue.truncate(original);
+                return Err(error);
+            }
+        }
+        if last {
+            self.fragments = 0;
+            self.sent = 0;
+            self.active = None;
+        } else {
+            self.fragments += count;
+            self.sent += data.len();
+            self.active = Some(code);
+        }
+        Ok(())
+    }
+}

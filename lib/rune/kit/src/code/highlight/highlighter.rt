@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+
+//! Bounded widget highlighting. A clone shares the caller's cached result
+//! and active stream. The ordinary path only retains one exact result.
+//! Streaming keeps the lexer's live line state so appends re-tokenize the
+//! changed suffix, even across multiline strings or a split CRLF.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::ops::Range;
+use rune_runtime::Span;
+use rattle_highlights::{Highlighter as Engine, HighlightSession, Lang, SessionConfig, Token};
+use super::{Highlight, MAX_SOURCE, MAX_TOKENS, SyntaxTheme, lexer::{language, map_runs}};
+
+type Callback = dyn Fn(Option<&str>, &str) -> Vec<Highlight>;
+
+#[derive(Clone)]
+pub struct Highlighter {
+    callback: Option<Rc<Callback>>,
+    cache: Rc<RefCell<Cache>>,
+}
+
+#[derive(Default)]
+struct Cache {
+    last: Option<Entry>,
+    stream: Option<HighlightSession>,
+    engine: Engine,
+    provisional: bool,
+}
+
+struct Entry {
+    lang: Option<String>,
+    source: String,
+    colors: Rc<Vec<Highlight>>,
+}
+
+impl Default for Highlighter {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+impl Highlighter {
+    pub fn builtin() -> Self {
+        Self {
+            callback: None,
+            cache: Default::default(),
+        }
+    }
+
+    pub fn new(f: impl Fn(Option<&str>, &str) -> Vec<Highlight> + 'static) -> Self {
+        Self {
+            callback: Some(Rc::new(f)),
+            ..Self::builtin()
+        }
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.callback.is_none()
+    }
+
+    pub fn clear(&self) {
+        *self.cache.borrow_mut() = Cache::default();
+    }
+
+    pub fn provisional(&self) -> bool {
+        self.cache.borrow().provisional
+    }
+
+    pub fn highlight(&self, lang: Option<&str>, code: &str) -> Rc<Vec<Highlight>> {
+        self.collect(lang, code, false)
+    }
+
+    pub fn highlight_streaming(&self, lang: Option<&str>, code: &str) -> Rc<Vec<Highlight>> {
+        self.collect(lang, code, true)
+    }
+
+    fn collect(&self, lang: Option<&str>, code: &str, streaming: bool) -> Rc<Vec<Highlight>> {
+        let source = prefix(code);
+        if let Some(entry) = &self.cache.borrow().last
+            && entry.lang.as_deref() == lang
+            && entry.source == source
+        {
+            return entry.colors.clone();
+        }
+        // Custom code runs outside the mutable borrow of the cache.
+        let custom = self
+            .callback
+            .as_ref()
+            .map(|f| tidy(f(lang, source), source));
+        let mut cache = self.cache.borrow_mut();
+        cache.provisional = false;
+        let colors = if let Some(colors) = custom {
+            colors
+        } else {
+            let language = language(lang);
+            if streaming && language != Lang::PLAIN {
+                cache.append(language, source)
+            } else {
+                cache.stream = None;
+                cache.lex(language, source)
+            }
+        };
+        let colors = Rc::new(colors);
+        if cache.provisional {
+            cache.last = None;
+        } else {
+            cache.last = Some(Entry {
+                lang: lang.map(str::to_owned),
+                source: source.to_owned(),
+                colors: colors.clone(),
+            });
+        }
+        colors
+    }
+
+    pub fn shared_spans(
+        &self,
+        lang: Option<&str>,
+        source: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+    ) -> Rc<Vec<Span>> {
+        Rc::new(theme.spans(&self.highlight(lang, source), offset))
+    }
+}
+
+impl Cache {
+    fn lex(&mut self, lang: Lang, source: &str) -> Vec<Highlight> {
+        let (tokens, provisional) = self.engine.highlight_checked(lang, source);
+        self.provisional = provisional;
+        let mut mapped = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
+        map_runs(&mut mapped, &tokens, 0, MAX_TOKENS);
+        mapped
+    }
+
+    fn append(&mut self, lang: Lang, source: &str) -> Vec<Highlight> {
+        let mut mapped = Vec::new();
+        let mut start = 0;
+        let resume = self.stream.take().and_then(|mut live| {
+            let prior = self.last.as_ref()?;
+            if live.lang() != lang || !source.starts_with(&prior.source) {
+                return None;
+            }
+            let offset = prior.source.len();
+            live.apply_byte_edit(offset..offset, &source[offset..])
+                .ok()?;
+            start = live.next_pending_line().unwrap_or(live.line_count());
+            let byte = live.line_byte_offset(start).unwrap_or(offset);
+            let count = prior.colors.partition_point(|(r, _)| r.end <= byte);
+            mapped.extend_from_slice(&prior.colors[..count]);
+            Some(live)
+        });
+        let mut live = resume.unwrap_or_else(|| HighlightSession::with_config(
+            lang,
+            source,
+            SessionConfig::new().with_max_line_bytes(None),
+        ));
+        live.flush();
+        if live.is_faulted() {
+            return self.lex(lang, source);
+        }
+        let mut scratch: Vec<(Range<usize>, Token)> = Vec::new();
+        for line in start..live.line_count() {
+            if mapped.len() >= MAX_TOKENS {
+                break;
+            }
+            let Some(base) = live.line_byte_offset(line) else {
+                return self.lex(lang, source)
+            };
+            if live.line_tokens_into(line, &mut scratch).is_none() {
+                return self.lex(lang, source);
+            }
+            map_runs(&mut mapped, &scratch, base, MAX_TOKENS);
+        }
+        self.stream = Some(live);
+        mapped
+    }
+}
+
+fn prefix(source: &str) -> &str {
+    if source.len() <= MAX_SOURCE {
+        return source;
+    }
+    let end = source.as_bytes()[..MAX_SOURCE]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .unwrap_or(0);
+    &source[..end]
+}
+
+fn tidy(mut spans: Vec<Highlight>, source: &str) -> Vec<Highlight> {
+    spans.retain(|(range, _)| range.start < range.end && source.get(range.clone()).is_some());
+    spans.sort_by_key(|(range, _)| range.start);
+    let mut prior = 0;
+    spans.retain(|(range, _)| {
+        if range.start < prior {
+            return false;
+        }
+        prior = range.end;
+        true
+    });
+    spans.truncate(MAX_TOKENS);
+    spans
+}

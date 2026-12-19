@@ -1,0 +1,321 @@
+#![dialect(Rust)]
+
+use super::{Check, mismatch, require};
+use crate::object::Kind;
+use crate::promise::{Listener, Outcome};
+use crate::runtime::Host;
+use crate::state::{Target, Terminal, Timer};
+use crate::task::{Action, Control, Finish, Frame, Script, Task};
+use crate::value::Value;
+use crate::Diagnostic;
+use rattle_json::Json;
+use std::collections::BTreeSet;
+
+impl Check<'_> {
+    pub(super) fn tasks(&self) -> Result<(), Diagnostic> {
+        let state = &self.run.state;
+        let limits = self.limits();
+        require(state.steps <= limits.max_steps && state.stack_slots <= limits.max_stack)?;
+        require(state.tasks.len() <= limits.max_tasks && state.jobs.len() <= limits.max_tasks)?;
+        require(
+            state.host_calls <= limits.max_host_calls
+                && state.pending.len() <= limits.max_pending_calls,
+        )?;
+        require(
+            state.log_bytes <= limits.max_output_bytes && state.pending.len() <= state.host_calls,
+        )?;
+        require(state.logs.iter().map(|line| line.len() + 1).sum::<usize>() == state.log_bytes)?;
+        if state.terminal.is_some() {
+            require(
+                state.tasks.is_empty()
+                    && state.jobs.len() == 0
+                    && state.pending.is_empty()
+                    && state.groups.is_empty(),
+            )?;
+            if let Some(Terminal::Done(result)) = &state.terminal {
+                require(result.encoded_len() <= limits.max_result_bytes)?;
+            }
+        }
+        let mut free = BTreeSet::new();
+        for &index in &state.free_tasks {
+            require(free.insert(index) && state.tasks.get(index).is_some_and(Option::is_none))?;
+        }
+        require(free.len() == state.tasks.iter().filter(|t| t.is_none()).count())?;
+        let mut active = BTreeSet::new();
+        for &id in &state.active {
+            require(active.insert(id))?;
+            self.task(id)?;
+        }
+        let mut sync = None;
+        require(state.next_id > state.host_calls as u64)?;
+        let mut last = 0;
+        for pending in &state.pending {
+            let call = &pending.call;
+            require(crate::strings::canonical(&pending.trace))?;
+            require(call.id > last && call.id < state.next_id)?;
+            last = call.id;
+            require(call.undefined.windows(2).all(|pair| pair[0] < pair[1]))?;
+            for &i in &call.undefined {
+                require(matches!(call.args.get(i), Some(Json::Null)))?;
+            }
+            if matches!(pending.target, Target::Timer(_) | Target::Random(_)) {
+                require(call.undefined.is_empty() && call.binary.is_empty())?;
+            }
+            if let Some(id) = pending.target.blocking() {
+                require(sync.is_none() && state.active.last() == Some(&id))?;
+                require(matches!(self.task(id)?.action, Action::Parked))?;
+                sync = Some(id);
+            }
+            require(call.random_bytes.is_some() == matches!(pending.target, Target::Random(_)))?;
+            match &pending.target {
+                Target::Sync(_) => self.arguments(call, false)?,
+                Target::Random(request) => {
+                    require(
+                        self.run.profile.web_crypto
+                            && call.delay_ms.is_none()
+                            && call.args.is_empty(),
+                    )?;
+                    request.validate(self, call)?;
+                }
+                Target::Promise(id) => {
+                    self.arguments(call, true)?;
+                    self.promise(*id)?;
+                }
+                Target::Timer(timer) => {
+                    require(call.name == "setTimeout" && call.args.is_empty())?;
+                    require(call.delay_ms.is_some_and(|delay| delay <= i32::MAX as u64))?;
+                    self.timer(timer)?;
+                }
+            }
+        }
+        let mut slots = 0;
+        for generator in &state.generators {
+            if let Some(script) = generator.validate(self)? {
+                self.script(script)?;
+                slots += script.stack.len();
+            }
+        }
+        for (id, task) in state.tasks.iter().enumerate() {
+            let Some(task) = task else {
+                continue;
+            };
+            require(task.parent_calls <= 10_000)?;
+            require(task.frames.len().saturating_add(task.parent_calls) <= limits.max_call_depth)?;
+            require(
+                task.calls <= 10_000
+                    && task.calls
+                        == task
+                            .frames
+                            .iter()
+                            .filter(|frame| frame.is_call(&self.run.programs))
+                            .count(),
+            )?;
+            require(
+                matches!(task.action, Action::Parked)
+                    == (!active.contains(&id) || sync == Some(id)),
+            )?;
+            match &task.finish {
+                Finish::Top | Finish::Ignore => (),
+                Finish::Resolve(id) => self.promise(*id)?,
+                Finish::Finally(next) => {
+                    self.promise(next.promise)?;
+                    self.outcome(&next.outcome)?;
+                }
+            }
+            match &task.action {
+                Action::Call(call) => {
+                    self.value(&call.callee)?;
+                    self.value(&call.receiver)?;
+                    self.value(&call.new_target)?;
+                    self.values(&call.args)?;
+                }
+                Action::Resume(request) => request.validate(self)?,
+                Action::Await(value) | Action::Return(value) | Action::Throw(value) => self.value(
+                    value,
+                )?,
+                Action::Execute => require(matches!(task.frames.last(), Some(Frame::Script(_))))?,
+                Action::Parked => (),
+            }
+            for frame in &task.frames {
+                match frame {
+                    Frame::Script(script) => {
+                        self.script(script)?;
+                        slots += script.stack.len();
+                    }
+                    Frame::Set(value) => self.value(value)?,
+                    Frame::Export(export) => export.validate(self)?,
+                    Frame::GeneratorReturn(id) => self.generator(*id)?,
+                    Frame::GeneratorDone => (),
+                    Frame::ThenGetter(state) => {
+                        self.promise(state.promise)?;
+                        self.object(&state.receiver)?;
+                    }
+                    Frame::Try(id) | Frame::Executor(id) => self.promise(*id)?,
+                    Frame::Class(next) => next.validate(self)?,
+                    Frame::Generator(id) => self.generator(*id)?,
+                    Frame::Apply(state) => state.validate(self)?,
+                    Frame::Bind(state) => state.validate(self)?,
+                    Frame::Copy(state) => state.validate(self)?,
+                    Frame::Group(_) | Frame::Yield | Frame::Coerce(_) => (),
+                    Frame::Iteration(next) => next.validate(self)?,
+                    Frame::Builtin(next) => next.validate(self)?,
+                }
+            }
+        }
+        require(slots == state.stack_slots)?;
+        for job in state.jobs.iter() {
+            self.listener(&job.listener)?;
+            self.outcome(&job.outcome)?;
+        }
+        for group in state.groups.iter().flatten() {
+            self.promise(group.promise)?;
+            require(
+                group.remaining > 0
+                    && group.remaining
+                        == group.values.iter().filter(|v| **v == Value::Hole).count(),
+            )?;
+            self.values(&group.values)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn arguments(
+        &self,
+        call: &crate::Call,
+        asynchronous: bool,
+    ) -> Result<(), Diagnostic> {
+        match self.run.profile.globals.get(&call.name) {
+            Some(Host::Sync(_)) => require(!asynchronous)?,
+            Some(Host::Async(_)) => require(asynchronous)?,
+            _ => return Err(mismatch()),
+        }
+        require(call.random_bytes.is_none() && call.delay_ms.is_none())?;
+        let mut bytes = 2
+            + call.args.len().saturating_sub(1)
+            + call.args.iter().map(Json::encoded_len).sum::<usize>();
+        for (path, binary) in &call.binary {
+            bytes += path.len() + binary.as_bytes().len();
+            require(self.run.profile.translate.binary && path.starts_with('/'))?;
+            require(crate::builtins::buffer::valid_bytes(&binary.kind, binary.as_bytes().len()))?;
+            if call.id != 0 {
+                // A dispatched sidecar must address an actual null slot. An
+                // unfinished projection has no materialized argument list yet.
+                let token = path[1..].split('/').next().ok_or_else(mismatch)?;
+                let index = token.parse::<usize>().map_err(|_| mismatch())?;
+                require(
+                    index.to_string() == token && call.undefined.binary_search(&index).is_err(),
+                )?;
+                let value = call
+                    .args
+                    .get(index)
+                    .and_then(|arg| arg.pointer(&path[token.len() + 1..]));
+                require(matches!(value, Some(Json::Null)))?;
+            }
+        }
+        require(bytes <= self.limits().max_result_bytes)
+    }
+
+    fn task(&self, id: usize) -> Result<&Task, Diagnostic> {
+        self.run
+            .state
+            .tasks
+            .get(id)
+            .and_then(Option::as_ref)
+            .ok_or_else(mismatch)
+    }
+
+    fn script(&self, script: &Script) -> Result<(), Diagnostic> {
+        let body = self.function(script.program, script.function)?;
+        let length = body.ops.len();
+        require(script.pc < length)?;
+        self.scope(script.scope)?;
+        self.scope(script.root)?;
+        if script.function == 0 {
+            use crate::compiler::Goal;
+            let state = &self.run.state;
+            match self.run.programs[script.program].goal {
+                Goal::Cell => require(script.root == state.cell)?,
+                Goal::Eval(_) => require(
+                    script.root != state.cell && script.root != 0
+                        && state.scopes[script.root].variables == body.strict,
+                )?,
+                // Function constructors instantiate the sole declaration
+                // without ever executing the generated outer program.
+                Goal::Function(_) => return Err(mismatch()),
+            }
+        }
+        self.value(&script.receiver)?;
+        self.value(&script.callee)?;
+        self.value(&script.home)?;
+        self.value(&script.new_target)?;
+        self.values(&script.args)?;
+        self.values(&script.stack)?;
+        for (index, handler) in script.handlers.iter().enumerate() {
+            require(
+                handler.end < length
+                    && handler.catch.is_none_or(|pc| pc < length)
+                    && handler.finally.is_none_or(|pc| pc < length),
+            )?;
+            self.scope(handler.scope)?;
+            match &handler.pending {
+                Some(Control::Return(value) | Control::Throw(value)) => self.value(value)?,
+                Some(Control::Break(target)) => {
+                    require(target.target < length && target.depth <= index)?;
+                    self.scope(target.scope)?;
+                }
+                None | Some(Control::Normal) => (),
+            }
+        }
+        Ok(())
+    }
+
+    fn timer(&self, timer: &Timer) -> Result<(), Diagnostic> {
+        require(self.run.profile.timers)?;
+        self.value(&timer.callback)?;
+        self.values(&timer.args)
+    }
+
+    pub(crate) fn generator(&self, id: usize) -> Result<(), Diagnostic> {
+        require(id < self.run.state.generators.len())
+    }
+
+    pub(crate) fn promise(&self, id: usize) -> Result<(), Diagnostic> {
+        require(matches!(self.object(&Value::Object(id))?.kind, Kind::Promise(_)))
+    }
+
+    pub(super) fn outcome(&self, outcome: &Outcome) -> Result<(), Diagnostic> {
+        match outcome {
+            Outcome::Fulfilled(value) | Outcome::Rejected(value) => self.value(value),
+        }
+    }
+
+    pub(super) fn listener(&self, listener: &Listener) -> Result<(), Diagnostic> {
+        match listener {
+            Listener::Wake(id) => require(matches!(self.task(*id)?.action, Action::Parked)),
+            Listener::Forward(id) => self.promise(*id),
+            Listener::Finally(next) => {
+                self.promise(next.promise)?;
+                self.outcome(&next.outcome)
+            }
+            Listener::Then(next) => {
+                self.promise(next.promise)?;
+                self.value(&next.fulfilled)?;
+                self.value(&next.rejected)
+            }
+            Listener::Gather(input) => {
+                let slot = self.run.state.groups.get(input.group).ok_or_else(mismatch)?;
+                require(
+                    slot.as_ref()
+                        .is_none_or(|group| input.index < group.values.len()),
+                )
+            }
+            Listener::Resume(request) => request.validate(self),
+            Listener::Timer(timer) => self.timer(timer),
+            Listener::Assimilate(state) => {
+                self.promise(state.promise)?;
+                self.value(&state.method)
+            }
+            Listener::Top => Ok(()),
+        }
+    }
+}

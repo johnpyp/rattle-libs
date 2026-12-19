@@ -1,0 +1,529 @@
+#![dialect(Rust)]
+
+//! A call block changes the implicit sender of subsequent messages, a
+//! control-flow block does not. Preserve both on an explicit stack.
+use super::*;
+
+struct Statement {
+    line: usize,
+    text: String,
+    block: bool,
+}
+
+fn statements(doc: &Source) -> Result<Vec<Statement>, Error> {
+    let mut out: Vec<Statement> = Vec::new();
+    let header = Line {
+        number: doc.line,
+        text: doc.header.clone(),
+    };
+    for line in std::iter::once(&header).chain(doc.lines.iter()) {
+        let s = document::without_comment(&line.text).trim();
+        let mut start = 0;
+        let mut quote = None;
+        let mut escaped = false;
+        let mut depth = 0usize;
+        let mut prev = ' ';
+        for (i, c) in s.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else if text::is_quote(c, prev) {
+                quote = Some(c);
+            } else if c == '/' && s[i..].starts_with("//") && prev.is_whitespace() {
+                let before = s[start..i].trim();
+                if before.is_empty() {
+                    out.push(Statement {
+                        line: line.number,
+                        text: s[i..].to_string(),
+                        block: false,
+                    });
+                } else {
+                    out.push(Statement {
+                        line: line.number,
+                        text: before.to_string(),
+                        block: false,
+                    });
+                }
+                start = s.len();
+                break;
+            } else if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && matches!(c, '{' | '}' | ';') {
+                let before = s[start..i].trim();
+                if !before.is_empty() {
+                    out.push(Statement {
+                        line: line.number,
+                        text: before.to_string(),
+                        block: c == '{',
+                    });
+                } else if c == '{' {
+                    let Some(last) = out.last_mut() else {
+                        return Err(Error::new(line.number, "unexpected '{'"));
+                    };
+                    if last.block || last.text == "}" {
+                        return Err(Error::new(line.number, "unexpected '{'"));
+                    }
+                    last.block = true;
+                }
+                if c == '}' {
+                    out.push(Statement {
+                        line: line.number,
+                        text: "}".to_string(),
+                        block: false,
+                    });
+                }
+                start = i + 1;
+            }
+            prev = c;
+        }
+        let tail = s[start..].trim();
+        if !tail.is_empty() {
+            out.push(Statement {
+                line: line.number,
+                text: tail.to_string(),
+                block: false,
+            });
+        }
+        limits::check(
+            line.number,
+            "ZenUML statements",
+            Limits::HARD.max_edges * 4,
+            out.len(),
+        )?;
+    }
+    Ok(out)
+}
+
+struct Call {
+    from: usize,
+    to: usize,
+    assign: String,
+    returned: bool,
+}
+
+enum Block {
+    Call,
+    Fragment(&'static [&'static str]),
+    Group,
+}
+
+#[derive(Default)]
+struct Zen {
+    seq: Sequence,
+    blocks: Vec<(Block, usize)>,
+    calls: Vec<Call>,
+    starter: Option<usize>,
+    implicit: Option<usize>,
+    reply: bool,
+    branch: bool,
+    comment: String,
+    group: Option<usize>,
+}
+
+// A prefix such as [rocket] decorates the visible name, never the ID.
+fn name(s: &str) -> (&str, &str) {
+    let s = s.trim();
+    if s.starts_with('[') {
+        if let Some(i) = s.find(']') {
+            return (s[i + 1..].trim(), &s[..=i]);
+        }
+    }
+    (s, "")
+}
+
+fn control(s: &str) -> (&str, &str) {
+    let i = s
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(s.len());
+    (&s[..i], s[i..].trim())
+}
+
+fn unparen(s: &str) -> &str {
+    s.strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .unwrap_or(s)
+        .trim()
+}
+
+impl Zen {
+    fn who(&mut self, s: &str, line: usize) -> Result<usize, Error> {
+        let (id, badge) = name(s);
+        let i = self.seq.actor(id, line)?;
+        let participant = &mut self.seq.actors[i];
+        if !badge.is_empty() && participant.name == id {
+            participant.name = format!("{badge} {id}");
+        }
+        Ok(i)
+    }
+
+    fn sender(&mut self, line: usize) -> Result<usize, Error> {
+        if let Some(call) = self.calls.last() {
+            return Ok(call.to);
+        }
+        if let Some(id) = self.starter {
+            return Ok(id);
+        }
+        let id = self.seq.actor("●", line)?;
+        self.implicit = Some(id);
+        self.starter = Some(id);
+        Ok(id)
+    }
+
+    // An implicit sender represents the external caller to the left of
+    // the declared participants. Its first call may follow other messages.
+    fn finish(mut self) -> Sequence {
+        if let Some(origin) = self.implicit {
+            let shift = |id: &mut usize| {
+                if *id <= origin {
+                    *id = if *id == origin { 0 } else { *id + 1 };
+                }
+            };
+            self.seq.actors[..=origin].rotate_right(1);
+            for id in self.seq.ids.values_mut() {
+                shift(id);
+            }
+            for step in &mut self.seq.steps {
+                match step {
+                    Step::Message(from, to, _, _) | Step::Note(from, to, _, _) => {
+                        shift(from);
+                        shift(to);
+                    }
+                    Step::Live(id, _) | Step::Activate(id, _) => shift(id),
+                    _ => (),
+                }
+            }
+        }
+        self.seq
+    }
+
+    fn declare(&mut self, s: &str, line: usize) -> Result<(), Error> {
+        self.comment.clear();
+        let mut role = String::new();
+        let (mut tail, ink) = match s.rsplit_once(' ') {
+            Some((before, color)) if color.starts_with('#') => (before.trim(), Ink::parse(color)),
+            _ => (s.trim(), None),
+        };
+        while !tail.is_empty() {
+            let (id, rest) = word(tail);
+            tail = rest;
+            if id.starts_with('@') || id.starts_with("<<") {
+                role = id
+                    .trim_start_matches('@')
+                    .trim_start_matches("<<")
+                    .trim_end_matches(">>")
+                    .to_ascii_lowercase();
+                if rest.is_empty() {
+                    return Err(Error::new(line, "missing participant after annotator"));
+                }
+                continue;
+            }
+            if id.starts_with('#') {
+                continue;
+            }
+            let who = if id.starts_with('[') && id.ends_with(']') {
+                let (next, after) = word(rest);
+                tail = after;
+                self.who(&format!("{id} {next}"), line)?
+            } else {
+                self.who(id, line)?
+            };
+            let p = &mut self.seq.actors[who];
+            p.role = std::mem::take(&mut role);
+            p.group = self.group;
+            p.ink = ink;
+            let (keyword, alias) = word(tail);
+            if keyword == "as" {
+                if alias.is_empty() {
+                    return Err(Error::new(line, "missing participant alias"));
+                }
+                p.name = label(alias);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn comment(&mut self) {
+        if !self.comment.is_empty() {
+            self.seq
+                .steps
+                .push(Step::Caption(std::mem::take(&mut self.comment)));
+        }
+    }
+
+    fn finish_call(&mut self, line: usize) -> Result<(), Error> {
+        let Some(call) = self.calls.pop() else {
+            return Err(Error::new(line, "unexpected end of call"));
+        };
+        if !call.assign.is_empty() && !call.returned {
+            self.seq.steps.push(Step::Message(
+                call.to,
+                call.from,
+                Arrow::new(Tip::Head, true),
+                call.assign,
+            ));
+        }
+        self.seq.activate(call.to, false, line)
+    }
+
+    fn close(&mut self, line: usize, next: &str) -> Result<(), Error> {
+        self.comment.clear();
+        let Some((block, _)) = self.blocks.pop() else {
+            return Err(Error::new(line, "unexpected '}' in ZenUML"));
+        };
+        match block {
+            Block::Call => self.finish_call(line)?,
+            Block::Group => self.group = None,
+            Block::Fragment(allowed) => {
+                self.branch = allowed.contains(&control(next).0);
+                if !self.branch {
+                    self.seq.steps.push(Step::Close);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reference(&mut self, rest: &str, line: usize) -> Result<(), Error> {
+        let args = rest
+            .strip_prefix('(')
+            .and_then(|s| s.split_once(')'))
+            .ok_or_else(|| Error::new(line, "expected ref(title, first, last)"))?;
+        let parts = split_quoted(args.0, ',');
+        self.comment();
+        let title = heading("ref", parts[0]);
+        if parts.len() >= 2 {
+            let a = self.who(parts[1], line)?;
+            let b = self.who(parts.last().unwrap(), line)?;
+            self.seq.steps.push(Step::Note(a, b, Place::Over, title));
+        } else {
+            self.seq.steps.push(Step::Divider(title));
+        }
+        Ok(())
+    }
+
+    fn interaction(&mut self, s: &str, block: bool, line: usize) -> Result<(), Error> {
+        let reply = std::mem::take(&mut self.reply);
+        let (assign, s) = match s.split_once('=') {
+            Some((lhs, rhs)) if !lhs.contains(|c: char| matches!(c, '(' | ':' | '>')) => (
+                lhs.trim(),
+                rhs.trim(),
+            ),
+            _ => ("", s),
+        };
+        let (src, target) = s.split_once("->").unwrap_or(("", s));
+        let dotted = reply || src.ends_with('-');
+        let src = src.trim_end_matches('-').trim();
+        let from = if src.is_empty() {
+            self.sender(line)?
+        } else {
+            self.who(src, line)?
+        };
+        let target = target.trim();
+        let mut creation = false;
+        let mut async_message = false;
+        let (to, mut message) = if let Some(new) = target.strip_prefix("new ") {
+            let class = control(new.trim()).0;
+            let var = assign.split_whitespace().last().unwrap_or(class);
+            let count = self.seq.actors.len();
+            let id = self.who(var, line)?;
+            if class != var {
+                self.seq.actors[id].name = format!("{var}: {class}");
+            }
+            creation = true;
+            if id == count {
+                self.seq.actors[id].created = true;
+                self.seq.steps.push(Step::Live(id, true));
+            }
+            (id, label(target))
+        } else {
+            // The first separator chooses a call, a free-text message, or
+            // a self-call. Colons and periods in argument lists are text.
+            let at = target
+                .find(|c: char| matches!(c, '(' | '.' | ':'))
+                .unwrap_or(target.len());
+            let (name, tail) = target.split_at(at);
+            if let Some(text) = tail.strip_prefix(':') {
+                async_message = true;
+                (self.who(name, line)?, label(text))
+            } else if let Some(method) = tail.strip_prefix('.') {
+                (self.who(name, line)?, label(method))
+            } else if !src.is_empty() {
+                async_message = true;
+                (self.who(target, line)?, String::new())
+            } else {
+                (from, label(target))
+            }
+        };
+        let nested = block || !async_message;
+        if nested {
+            self.seq.activate(to, true, line)?;
+        }
+        let tip = if async_message && !dotted {
+            Tip::Open
+        } else {
+            Tip::Head
+        };
+        if !assign.is_empty() && creation {
+            message = format!("{assign} = {message}");
+        }
+        self.seq
+            .steps
+            .push(Step::Message(from, to, Arrow::new(tip, dotted), message));
+        if nested {
+            self.calls.push(Call {
+                from,
+                to,
+                assign: if creation {
+                    String::new()
+                } else {
+                    assign.to_string()
+                },
+                returned: false,
+            });
+            if block {
+                self.blocks.push((Block::Call, line));
+            } else {
+                self.finish_call(line)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn statement(
+        &mut self,
+        line: usize,
+        mut s: &str,
+        block: bool,
+        next: &str,
+    ) -> Result<(), Error> {
+        if s == "}" {
+            return self.close(line, next);
+        }
+        if let Some(comment) = s.strip_prefix("//") {
+            if !self.comment.is_empty() {
+                self.comment.push('\n');
+            }
+            self.comment.push_str(&label(comment));
+            return Ok(());
+        }
+        if block {
+            limits::check(
+                line,
+                "group depth",
+                self.seq.limits.max_group_depth,
+                self.blocks.len() + 1,
+            )?;
+        }
+        while control(s).0 == "ref" {
+            self.reference(control(s).1, line)?;
+            s = s.split_once(')').map(|(_, rest)| rest.trim()).unwrap_or("");
+            if s.is_empty() {
+                return Ok(());
+            }
+        }
+        let (key, rest) = control(s);
+        if matches!(key, "@return" | "@reply") {
+            self.reply = true;
+            s = rest;
+            if s.is_empty() {
+                return Ok(());
+            }
+        }
+        let prefix = s.split_once(" as ").map(|(head, _)| head).unwrap_or(s);
+        let message = !prefix.starts_with("<<")
+            && (prefix.contains("->")
+                || prefix.contains(|c: char| matches!(c, '.' | '(' | '=' | ':')));
+        if key == "title" {
+            self.seq.title = label(rest);
+        } else if key.eq_ignore_ascii_case("@starter") {
+            self.starter = Some(self.who(unparen(rest), line)?);
+        } else if key == "group" && block {
+            if self.group.is_some() {
+                return Err(Error::new(line, "nested participant group"));
+            }
+            let (title, ink) = match rest.rsplit_once(' ') {
+                Some((title, color)) if color.starts_with('#') => (
+                    title,
+                    Ink::parse(color).unwrap_or(Ink::Border),
+                ),
+                _ => (rest, Ink::Border),
+            };
+            self.group = Some(self.seq.groups.len());
+            self.seq.groups.push(Group {
+                name: label(title),
+                ink,
+            });
+            self.blocks.push((Block::Group, line));
+        } else if key == "return" {
+            self.comment();
+            let Some(call) = self.calls.last_mut() else {
+                return Err(Error::new(line, "return outside a call"));
+            };
+            call.returned = true;
+            self.seq.steps.push(Step::Message(
+                call.to,
+                call.from,
+                Arrow::new(Tip::Head, true),
+                label(rest),
+            ));
+        } else if s.starts_with("==") && s.ends_with("==") {
+            self.seq
+                .steps
+                .push(Step::Divider(label(s.trim_matches('='))));
+        } else if matches!(key, "while" | "for" | "forEach" | "foreach" | "loop" | "if" | "else" |
+            "par" | "opt" | "try" | "catch" | "finally" | "section" | "break" | "critical" | "alt")
+        {
+            if !block {
+                return Err(Error::new(line, format!("expected '{{' after {key}")));
+            }
+            self.comment();
+            let title = heading(key, unparen(rest));
+            if matches!(key, "else" | "catch" | "finally") {
+                if !std::mem::take(&mut self.branch) {
+                    return Err(Error::new(line, format!("unexpected '{key}'")));
+                }
+                self.seq.steps.push(Step::Branch(title));
+            } else {
+                self.seq.steps.push(Step::Open(title, Ink::Accent));
+            }
+            let allowed: &'static [&'static str] = match key {
+                "if" | "alt" => &["else"],
+                "else" if control(rest).0 == "if" => &["else"],
+                "try" | "catch" => &["catch", "finally"],
+                _ => &[],
+            };
+            self.blocks.push((Block::Fragment(allowed), line));
+        } else if block || key == "new" || message {
+            self.comment();
+            self.interaction(s, block, line)?;
+        } else {
+            self.declare(s, line)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn parse(doc: &Source, budget: Limits) -> Result<Sequence, Error> {
+    let items = statements(doc)?;
+    let mut parser = Zen::default();
+    parser.seq.limits = budget;
+    for (i, item) in items.iter().enumerate() {
+        let next = items.get(i + 1).map(|t| t.text.as_str()).unwrap_or("");
+        parser.statement(item.line, &item.text, item.block, next)?;
+    }
+    if let Some((_, line)) = parser.blocks.last() {
+        return Err(Error::new(*line, "unclosed ZenUML block"));
+    }
+    if parser.reply {
+        return Err(Error::new(doc.line, "missing reply message"));
+    }
+    Ok(parser.finish())
+}

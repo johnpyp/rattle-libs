@@ -1,0 +1,285 @@
+#![dialect(Rust)]
+
+//! Structured control flow is compiled to local PC targets. Break records
+//! how far to unwind, letting the VM run finally blocks before transferring.
+
+mod loops;
+
+use super::*;
+use rattle_psychoscript_flow::unwind;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Loop,
+    Iterator,
+    Switch,
+    Label,
+}
+
+pub(super) struct Control {
+    target: Target,
+    labels: Vec<String>,
+    scopes: usize,
+    handlers: usize,
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+}
+
+impl Control {
+    fn is_loop(&self) -> bool {
+        matches!(self.target, Target::Loop | Target::Iterator)
+    }
+}
+
+impl Compiler<'_> {
+    fn begin(&mut self, target: Target, labels: Vec<String>) {
+        self.frame.controls.push(Control {
+            target,
+            labels,
+            scopes: self.frame.scopes,
+            handlers: self.frame.handlers,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+    }
+
+    fn end(&mut self, next: usize) {
+        let control = self.frame.controls.pop().unwrap();
+        for pc in control.continues {
+            self.redirect(pc, next)
+        }
+        for pc in control.breaks {
+            self.patch(pc)
+        }
+    }
+
+    fn transfer(&mut self, label: Option<&str>, skip: bool) -> Compile<()> {
+        let invalid = if skip {
+            "Unsyntactic continue"
+        } else {
+            "Unsyntactic break"
+        };
+        let index = self
+            .frame
+            .controls
+            .iter()
+            .rposition(|control| {
+                if let Some(name) = label {
+                    control.labels.iter().any(|label| label == name)
+                } else if skip {
+                    control.is_loop()
+                } else {
+                    control.target != Target::Label
+                }
+            })
+            .ok_or_else(|| self.error(self.at, invalid))?;
+        let destination = &self.frame.controls[index];
+        if skip && !destination.is_loop() {
+            return Err(self.error(self.at, invalid))
+        }
+        let keep = if !skip && destination.target == Target::Iterator {
+            destination.handlers - 1
+        } else {
+            destination.handlers
+        };
+        let (scopes, handlers) = unwind(
+            self.frame.scopes,
+            self.frame.handlers,
+            destination.scopes,
+            keep,
+        )
+        .ok_or_else(|| self.error(self.at, invalid))?;
+        let pc = if scopes == 0 && handlers == 0 {
+            self.emit(Op::Jump(0))?
+        } else {
+            self.emit(Op::Break(0, scopes, handlers))?
+        };
+        let destination = &mut self.frame.controls[index];
+        if skip {
+            destination.continues.push(pc)
+        } else {
+            destination.breaks.push(pc)
+        }
+        Ok(())
+    }
+
+    pub(super) fn statement(&mut self, mut id: Stmt) -> Compile<()> {
+        let tree = self.tree;
+        let previous = self.at;
+        self.at = tree.stmt(id).start;
+        self.enter()?;
+        let mut labels = Vec::new();
+        while let Statement::Label(name, body) = &tree.stmt(id).kind {
+            if labels.contains(name)
+                || self.frame.controls.iter().any(|c| c.labels.contains(name))
+            {
+                return Err(self.error(
+                    tree.stmt(id).start,
+                    format!("Label '{name}' is already declared"),
+                ))
+            }
+            labels.push(name.clone());
+            id = *body;
+        }
+        self.at = tree.stmt(id).start;
+        if self.frame.eval && matches!(tree.stmt(id).kind,
+            Statement::If(..) | Statement::While(..) | Statement::DoWhile(..)
+            | Statement::For { .. } | Statement::Each { .. } | Statement::Switch(..)
+            | Statement::Try { .. })
+        {
+            self.clear_completion()?;
+        }
+        match &tree.stmt(id).kind {
+            Statement::While(test, body) => self.while_loop(*test, *body, false, labels)?,
+            Statement::DoWhile(body, test) => self.while_loop(*test, *body, true, labels)?,
+            Statement::For {
+                init,
+                test,
+                update,
+                body,
+            } => self.for_loop(*init, *test, *update, *body, labels)?,
+            Statement::Each {
+                kind,
+                declaration,
+                target,
+                iterable,
+                body,
+            } => {
+                self.each(*kind, *declaration, *target, *iterable, *body, labels)?;
+            }
+            Statement::Switch(value, cases) => self.switch(*value, cases, labels)?,
+            other => {
+                let labeled = !labels.is_empty();
+                if labeled {
+                    self.begin(Target::Label, labels)
+                }
+                self.simple_statement(other)?;
+                if labeled {
+                    self.end(0)
+                }
+            }
+        }
+        self.depth -= 1;
+        self.at = previous;
+        Ok(())
+    }
+
+    // Declarations and empty statements preserve the previous value.
+    // Control statements start with an explicit undefined completion.
+    fn clear_completion(&mut self) -> Compile<()> {
+        self.emit(Op::Undef)?;
+        self.emit(Op::Set(COMPLETION.into()))?;
+        self.emit(Op::Pop)?;
+        Ok(())
+    }
+
+    fn simple_statement(&mut self, statement: &Statement) -> Compile<()> {
+        match statement {
+            Statement::Empty | Statement::Function(_, _) | Statement::Import(_, _) => {}
+            Statement::Variables(kind, list) => self.variables(*kind, list)?,
+            Statement::Class(name, index) => {
+                self.class(*index, Some(name))?;
+                self.emit(Op::Initialize(name.clone()))?;
+            }
+            Statement::Expr(expr) => {
+                self.expression(*expr)?;
+                if self.frame.eval {
+                    self.emit(Op::Set(COMPLETION.into()))?;
+                }
+                self.emit(Op::Pop)?;
+            }
+            Statement::Block(items) => {
+                self.open_scope()?;
+                self.declarations(items, false, &BTreeSet::new())?;
+                for &item in items {
+                    self.statement(item)?;
+                }
+                self.close_scope()?;
+            }
+            Statement::If(test, yes, no) => {
+                self.expression(*test)?;
+                let other = self.emit(Op::JumpIfFalse(0))?;
+                self.statement(*yes)?;
+                if let Some(no) = no {
+                    let end = self.emit(Op::Jump(0))?;
+                    self.patch(other);
+                    self.statement(*no)?;
+                    self.patch(end);
+                } else {
+                    self.patch(other)
+                }
+            }
+            Statement::Break(label) => self.transfer(label.as_deref(), false)?,
+            Statement::Continue(label) => self.transfer(label.as_deref(), true)?,
+            Statement::Try {
+                body,
+                handler,
+                finalizer,
+            } => self.try_block(*body, handler.as_ref(), *finalizer)?,
+            Statement::Return(value) => {
+                if let Some(value) = value {
+                    self.expression(*value)?;
+                } else {
+                    self.emit(Op::Undef)?;
+                }
+                self.emit(Op::Return)?;
+            }
+            Statement::Throw(value) => {
+                self.expression(*value)?;
+                self.emit(Op::Throw)?;
+            }
+            Statement::Unsupported(name) => {
+                self.emit(Op::Unsupported((*name).into()))?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn try_block(
+        &mut self,
+        body: Stmt,
+        handler: Option<&Catch>,
+        finalizer: Option<Stmt>,
+    ) -> Compile<()> {
+        let start = self.emit(Op::Try(None, None, 0))?;
+        self.frame.handlers += 1;
+        self.statement(body)?;
+        self.emit(Op::EndTry)?;
+        let catch = if let Some(handler) = handler {
+            let pc = self.here();
+            if let Some(param) = handler.param {
+                self.open_scope()?;
+                self.lexical(param, VarKind::Let, &mut BTreeSet::new())?;
+                self.pattern(param, Mode::Initialize)?;
+            } else {
+                self.emit(Op::Pop)?;
+            }
+            if self.frame.eval {
+                self.clear_completion()?;
+            }
+            self.statement(handler.body)?;
+            if handler.param.is_some() {
+                self.close_scope()?
+            }
+            self.emit(Op::EndTry)?;
+            Some(pc)
+        } else {
+            None
+        };
+        let finally = if let Some(block) = finalizer {
+            let pc = self.here();
+            // A normally completing finally preserves the try/catch value.
+            let eval = std::mem::take(&mut self.frame.eval);
+            self.statement(block)?;
+            self.frame.eval = eval;
+            self.emit(Op::EndFinally)?;
+            Some(pc)
+        } else {
+            None
+        };
+        self.frame.handlers -= 1;
+        self.frame.function.ops[start] = Op::Try(catch, finally, self.here());
+        Ok(())
+    }
+}

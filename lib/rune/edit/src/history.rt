@@ -1,0 +1,299 @@
+#![dialect(Rust)]
+
+//! Record replacements rather than document copies. Typing extends the
+//! last insertion. Disjoint changes in an explicit group replay in order.
+
+mod persistence;
+
+use super::{Caret, Styles, TextEdit, erase};
+use std::{collections::VecDeque, mem::size_of, sync::Arc};
+
+pub const MAX_HISTORY_STEPS: usize = 128;
+const MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Edit {
+    Text,
+    Newline,
+    SoftBreak,
+    Delete,
+    Other,
+    Amend,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Run {
+    #[default]
+    Closed,
+    Inserting,
+    Deleting,
+}
+
+impl Run {
+    fn record(&mut self, kind: Edit) -> bool {
+        let join = match kind {
+            Edit::Other | Edit::Amend => false,
+            Edit::Delete => *self == Self::Deleting,
+            Edit::Text | Edit::Newline | Edit::SoftBreak => *self != Self::Closed,
+        };
+        *self = match kind {
+            Edit::Other | Edit::Amend => Self::Closed,
+            Edit::Delete => Self::Deleting,
+            Edit::Text | Edit::Newline | Edit::SoftBreak => Self::Inserting,
+        };
+        join
+    }
+}
+
+/// Non-text state snapshots share the immutable formatting. Plain keystrokes
+/// only store deltas and caret coordinates, independent of document length.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct State {
+    pub primary: Caret,
+    pub secondary: Vec<Caret>,
+    pub styles: Arc<Styles>,
+}
+
+impl State {
+    pub fn at(byte: usize) -> Self {
+        Self {
+            primary: Caret::caret(byte),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Change {
+    at: usize,
+    removed: String,
+    inserted: String,
+}
+
+impl Change {
+    pub fn new(at: usize, removed: &str, inserted: &str) -> Self {
+        Self {
+            at,
+            removed: removed.into(),
+            inserted: inserted.into(),
+        }
+    }
+}
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        erase(&mut self.removed);
+        erase(&mut self.inserted);
+    }
+}
+
+#[derive(Clone)]
+struct Step {
+    before: State,
+    after: State,
+    edits: Vec<Change>,
+    bytes: usize,
+}
+
+impl Step {
+    fn stored_bytes(&self) -> usize {
+        let carets = self.before.secondary.len() + self.after.secondary.len();
+        let formatting = if Arc::ptr_eq(&self.before.styles, &self.after.styles) {
+            0
+        } else {
+            self.before.styles.stored_bytes() + self.after.styles.stored_bytes()
+        };
+        self.bytes + carets * size_of::<Caret>() + formatting
+    }
+
+    fn append(&mut self, change: Change) {
+        self.bytes += change.removed.len() + change.inserted.len();
+        if let Some(last) = self.edits.last_mut() {
+            if change.removed.is_empty() && change.at == last.at + last.inserted.len() {
+                last.inserted.push_str(&change.inserted);
+                return;
+            }
+            if change.inserted.is_empty() && last.inserted.is_empty() && last.at == change.at {
+                last.removed.push_str(&change.removed);
+                return;
+            }
+        }
+        self.bytes += size_of::<Change>();
+        self.edits.push(change);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    undo: VecDeque<Arc<Step>>,
+    redo: Vec<Arc<Step>>,
+    bytes: usize,
+    run: Run,
+    group: Option<bool>,
+}
+
+impl Clone for History {
+    fn clone(&self) -> Self {
+        Self {
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+            bytes: self.bytes,
+            run: self.run,
+            group: None,
+        }
+    }
+}
+
+impl History {
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.bytes = 0;
+        self.group = self.group.map(|_| false);
+        self.close();
+    }
+
+    pub fn close(&mut self) {
+        self.run = Run::Closed;
+    }
+
+    pub fn finish_drop(&mut self, before: State, after: &State) {
+        if let Some(step) = self.undo.back_mut() {
+            let step = Arc::make_mut(step);
+            self.bytes -= step.stored_bytes();
+            if self.group.is_none() {
+                step.before = before;
+            }
+            step.after = after.clone();
+            self.bytes += step.stored_bytes();
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        kind: Edit,
+        before: State,
+        after: &State,
+        changes: impl IntoIterator<Item = Change>,
+    ) {
+        let amend = kind == Edit::Amend && !self.undo.is_empty() && self.redo.is_empty();
+        for step in self.redo.drain(..) {
+            self.bytes -= step.stored_bytes();
+        }
+        let join = if let Some(open) = &mut self.group {
+            std::mem::replace(open, true)
+        } else {
+            self.run.record(kind) && self.undo.back().is_some_and(|s| s.after == before) || amend
+        };
+        if !join {
+            self.undo.push_back(Arc::new(Step {
+                before,
+                after: after.clone(),
+                edits: Vec::new(),
+                bytes: 0,
+            }));
+        }
+        let step = Arc::make_mut(self.undo.back_mut().unwrap());
+        if join {
+            self.bytes -= step.stored_bytes();
+            step.after = after.clone();
+        }
+        for change in changes {
+            step.append(change);
+        }
+        self.bytes += step.stored_bytes();
+        // A whole-document paste must remain undoable, even above the cap.
+        while self.undo.len() > 1
+            && (self.undo.len() > MAX_HISTORY_STEPS || self.bytes > MAX_BYTES)
+        {
+            self.bytes -= self.undo.pop_front().unwrap().stored_bytes();
+        }
+    }
+}
+
+impl TextEdit {
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    pub fn has_history(&self) -> bool {
+        !self.history.undo.is_empty() || !self.history.redo.is_empty()
+    }
+
+    pub const fn history_capacity(&self) -> usize {
+        MAX_HISTORY_STEPS
+    }
+
+    pub fn history_len(&self) -> (usize, usize) {
+        (self.history.undo.len(), self.history.redo.len())
+    }
+
+    pub fn break_history_group(&mut self) {
+        self.history.close();
+    }
+
+    /// Treat several edits as one undo step. Nested groups join the outer one.
+    pub fn undo_group<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.history.group.is_some() {
+            return f(self);
+        }
+        self.history.close();
+        self.history.group = Some(false);
+        let result = f(self);
+        self.history.group = None;
+        self.history.close();
+        result
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.replay(false)
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.replay(true)
+    }
+
+    fn replay(&mut self, redo: bool) -> bool {
+        if self.password || self.history.group.is_some() {
+            return false;
+        }
+        self.history.close();
+        self.cancel_composition();
+        let text_changed;
+        if redo {
+            let Some(step) = self.history.redo.pop() else {
+                return false;
+            };
+            for change in &step.edits {
+                let end = change.at + change.removed.len();
+                self.cache.touch(self.text.len(), change.at..end);
+                self.transforms.shift(change.at..end, change.inserted.len());
+                self.text.replace_range(change.at..end, &change.inserted);
+            }
+            self.state = step.after.clone();
+            text_changed = !step.edits.is_empty();
+            self.history.undo.push_back(step);
+        } else {
+            let Some(step) = self.history.undo.pop_back() else {
+                return false;
+            };
+            for change in step.edits.iter().rev() {
+                let end = change.at + change.inserted.len();
+                self.cache.touch(self.text.len(), change.at..end);
+                self.transforms.shift(change.at..end, change.removed.len());
+                self.text.replace_range(change.at..end, &change.removed);
+            }
+            self.state = step.before.clone();
+            text_changed = !step.edits.is_empty();
+            self.history.redo.push(step);
+        }
+        self.column = None;
+        self.typing = None;
+        self.sync_invariants();
+        if text_changed {
+            self.changed();
+        }
+        self.edited = true;
+        true
+    }
+}

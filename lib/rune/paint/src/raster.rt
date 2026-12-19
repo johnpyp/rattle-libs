@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+//! Device-space execution. The canvas is self-contained per frame, so an
+//! invalid list never invalidates a previously presented frame.
+
+mod buffer;
+mod painter;
+
+pub use painter::{CpuPainter, Damage};
+
+mod effects;
+mod retained;
+
+pub use retained::{PaintStats, Repaint, RetainedScene};
+
+mod shape;
+mod texture;
+pub mod tiles;
+mod vector;
+
+use crate::{
+    Color, Command, DisplayList, Error, FillRule, FrameRgba, Layer, Point, Rect, Transform,
+    image::area,
+};
+use buffer::{Bounds, Mask, Surface, center};
+
+struct Canvas {
+    surface: Surface,
+    transform: Transform,
+    inverse: Transform,
+    scale: f32,
+    clip: Mask,
+}
+
+enum Scope {
+    Clip(Mask),
+    Transform(Transform),
+    Layer(Surface, Mask, Layer),
+}
+
+impl Canvas {
+    fn local(&self, x: i32, y: i32) -> Point {
+        self.inverse.apply(center(x, y))
+    }
+
+    fn region(&self, rect: Rect) -> Bounds {
+        if rect.is_empty() {
+            return Bounds::default()
+        }
+        Bounds::from(self.transform.bounds(rect)).intersect(self.clip.bounds)
+    }
+
+    fn transform(&mut self, m: Transform) -> Result<(), Error> {
+        self.inverse = m.inverse().ok_or(Error::InvalidGeometry)?;
+        self.transform = m;
+        self.scale = m.scale_factor();
+        if !self.scale.is_finite() || self.scale == 0. {
+            return Err(Error::InvalidGeometry)
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, list: &DisplayList, plan: Option<&RetainedScene>) -> Result<(), Error> {
+        let mut stack = Vec::new();
+        let mut bytes = self.surface.pixels.len() * 4;
+        let budget = 256 * 1024 * 1024;
+        let region = self.surface.bounds;
+        for (i, command) in list.commands.iter().enumerate() {
+            if plan.is_some_and(|p| !p.visits(i, region)) {
+                continue
+            }
+            if stack.len() > 256 || bytes > budget {
+                return Err(Error::Limit)
+            }
+            match command {
+                Command::Rect { rect, radii, fill } => self.rect(*rect, *radii, fill),
+                Command::Border {
+                    rect,
+                    radii,
+                    width,
+                    color,
+                } => self.border(*rect, *radii, *width, *color),
+                Command::Ellipse { rect, fill } => self.ellipse(*rect, fill),
+                Command::Line {
+                    from,
+                    to,
+                    width,
+                    color,
+                } => self.line(*from, *to, *width, *color),
+                Command::Shadow {
+                    rect,
+                    radii,
+                    dx,
+                    dy,
+                    blur,
+                    spread,
+                    color,
+                } => self.shadow(*rect, *radii, *dx, *dy, *blur, *spread, *color)?,
+                Command::BackdropBlur { rect, radii, blur } => self.backdrop(*rect, *radii, *blur)?,
+                Command::Image {
+                    rect,
+                    radii,
+                    image,
+                    style,
+                } => self.image(*rect, *radii, image, *style),
+                Command::Text {
+                    origin,
+                    layout,
+                    color,
+                } => self.text(*origin, layout, *color)?,
+                Command::Path { path, rule, fill } => self.path(path, *rule, fill, None)?,
+                Command::Stroke { path, style, fill } => self.path(
+                    path,
+                    FillRule::NonZero,
+                    fill,
+                    Some(*style),
+                )?,
+                Command::PushClip { .. } | Command::PushPathClip { .. } => {
+                    let clip = match command {
+                        Command::PushClip { rect, radii } => self.rect_mask(*rect, *radii),
+                        Command::PushPathClip { path, rule } => self.path_mask(path, *rule)?,
+                        _ => unreachable!(),
+                    }
+                    .clipped(&self.clip);
+                    bytes += clip.alpha.len();
+                    stack.push(Scope::Clip(std::mem::replace(&mut self.clip, clip)));
+                }
+                Command::PopClip => {
+                    let Some(Scope::Clip(clip)) = stack.pop() else {
+                        return Err(Error::Unbalanced)
+                    };
+                    bytes -= self.clip.alpha.len();
+                    self.clip = clip;
+                }
+                Command::PushTransform(tr) => {
+                    stack.push(Scope::Transform(self.transform));
+                    self.transform(tr.then(self.transform))?;
+                }
+                Command::PopTransform => {
+                    let Some(Scope::Transform(m)) = stack.pop() else {
+                        return Err(Error::Unbalanced)
+                    };
+                    self.transform(m)?;
+                }
+                Command::PushLayer(layer) => {
+                    let bounds = self.surface.bounds;
+                    bytes += bounds.len() * 4;
+                    if bytes > budget {
+                        return Err(Error::Limit)
+                    }
+                    let surface = std::mem::replace(
+                        &mut self.surface,
+                        Surface::new(bounds, [0; 4])?,
+                    );
+                    let clip = std::mem::replace(&mut self.clip, Mask::solid(bounds));
+                    stack.push(Scope::Layer(surface, clip, *layer));
+                }
+                Command::PopLayer => {
+                    let Some(Scope::Layer(surface, clip, layer)) = stack.pop() else {
+                        return Err(Error::Unbalanced)
+                    };
+                    self.clip = clip;
+                    let source = std::mem::replace(&mut self.surface, surface);
+                    bytes -= source.pixels.len() * 4;
+                    self.layer(source, layer)?;
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Err(Error::Unbalanced)
+        }
+        Ok(())
+    }
+}
+
+impl DisplayList {
+    /// Width and height are physical screen dimensions. The display scale
+    /// converts the list's logical coordinates to this physical pixel grid.
+    pub fn render(
+        &self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+    ) -> Result<FrameRgba, Error> {
+        area(width, height)?;
+        if !scale.is_finite() || scale <= 0. || !(1. / scale).is_finite() {
+            return Err(Error::InvalidScale)
+        }
+        let bounds = Bounds {
+            x0: 0,
+            y0: 0,
+            x1: width as i32,
+            y1: height as i32,
+        };
+        self.render_region(bounds, scale, background, None)
+    }
+
+    fn render_region(
+        &self,
+        bounds: Bounds,
+        scale: f32,
+        background: Color,
+        plan: Option<&RetainedScene>,
+    ) -> Result<FrameRgba, Error> {
+        let mut canvas = Canvas {
+            surface: Surface::new(bounds, shape::solid(background))?,
+            transform: Transform::scale(scale, scale),
+            inverse: Transform::scale(1. / scale, 1. / scale),
+            scale,
+            clip: Mask::solid(bounds),
+        };
+        canvas.run(self, plan)?;
+        Ok(canvas.surface.readback())
+    }
+}

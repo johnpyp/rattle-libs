@@ -1,0 +1,282 @@
+#![dialect(Rust)]
+
+//! Four notations with a shared tree of terminals, references, decisions,
+//! repetition and lookahead. No rules are evaluated or recursively expanded.
+
+mod lex;
+mod track;
+
+use crate::*;
+use lex::{Kind, Token};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Notation {
+    Constructors,
+    Ebnf,
+    Peg,
+    Abnf,
+}
+
+enum Expr {
+    Literal(String),
+    Reference(String),
+    Special(String),
+    Sequence(Vec<Expr>),
+    Choice(Vec<Expr>),
+    Repeat(Box<Expr>, String),
+    Lookahead(Box<Expr>, String),
+}
+
+impl Expr {
+    fn repeat(self, times: &str) -> Self {
+        Self::Repeat(Box::new(self), times.to_string())
+    }
+
+    fn list(mut entries: Vec<Self>, alternatives: bool) -> Self {
+        if entries.len() == 1 {
+            entries.pop().unwrap()
+        } else if alternatives {
+            Self::Choice(entries)
+        } else {
+            Self::Sequence(entries)
+        }
+    }
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    at: usize,
+    last_line: usize,
+    grammar: Notation,
+}
+
+impl Parser {
+    fn peek(&self) -> &str {
+        match self.tokens.get(self.at) {
+            Some(t) if t.kind == Kind::Symbol => &t.text,
+            _ => "",
+        }
+    }
+
+    fn take(&mut self, value: &str) -> bool {
+        if self.peek() == value {
+            self.at += 1;
+            return true;
+        }
+        false
+    }
+
+    fn line(&self) -> usize {
+        self.tokens
+            .get(self.at)
+            .map(|t| t.line)
+            .unwrap_or(self.last_line)
+    }
+
+    fn expect(&mut self, value: &str) -> Result<(), Error> {
+        if self.take(value) {
+            return Ok(());
+        }
+        Err(Error::new(self.line(), format!("expected '{value}' in grammar")))
+    }
+
+    fn read(&mut self, kind: Kind, description: &str) -> Result<String, Error> {
+        if let Some(t) = self.tokens.get(self.at) {
+            if t.kind == kind {
+                self.at += 1;
+                return Ok(t.text.clone());
+            }
+        }
+        Err(Error::new(self.line(), format!("expected {description} in grammar")))
+    }
+
+    fn constructor(&mut self, depth: usize) -> Result<Expr, Error> {
+        limits::check(self.line(), "grammar depth", 32, depth)?;
+        let function = self.read(Kind::Name, "a constructor name")?;
+        self.expect("(")?;
+        let expr = match function.as_str() {
+            "terminal" => Expr::Literal(self.read(Kind::Literal, "a quoted terminal")?),
+            "nonterminal" => Expr::Reference(self.read(Kind::Literal, "a quoted rule name")?),
+            "special" => Expr::Special(self.read(Kind::Literal, "a special description")?),
+            "optional" => self.constructor(depth + 1)?.repeat("?"),
+            "zeroOrMore" => self.constructor(depth + 1)?.repeat("*"),
+            "oneOrMore" => self.constructor(depth + 1)?.repeat("+"),
+            "choice" | "sequence" => {
+                let mut list = vec![self.constructor(depth + 1)?];
+                while self.take(",") {
+                    list.push(self.constructor(depth + 1)?)
+                }
+                Expr::list(list, function == "choice")
+            }
+            _ => return Err(Error::new(self.line(), "unknown railroad constructor")),
+        };
+        self.expect(")")?;
+        Ok(expr)
+    }
+
+    fn expression(&mut self, depth: usize) -> Result<Expr, Error> {
+        limits::check(self.line(), "grammar depth", 32, depth)?;
+        let alternative = if self.grammar == Notation::Ebnf {
+            "|"
+        } else {
+            "/"
+        };
+        let mut choices = Vec::new();
+        loop {
+            let mut sequence = Vec::new();
+            while self.at < self.tokens.len()
+                && !matches!(self.peek(), ")" | "]" | "}" | ";" | "|" | "/")
+            {
+                if self.grammar == Notation::Ebnf && !sequence.is_empty() {
+                    self.take(",");
+                }
+                sequence.push(self.term(depth)?);
+            }
+            if sequence.is_empty() {
+                return Err(Error::new(self.line(), "expected a term in grammar"));
+            }
+            choices.push(Expr::list(sequence, false));
+            if !self.take(alternative) {
+                break;
+            }
+        }
+        Ok(Expr::list(choices, true))
+    }
+
+    fn primary(&mut self, depth: usize) -> Result<Expr, Error> {
+        let Some(t) = self.tokens.get(self.at) else {
+            return Err(Error::new(self.line(), "expected a grammar term"));
+        };
+        let kind = t.kind;
+        let text = t.text.clone();
+        self.at += 1;
+        match kind {
+            Kind::Literal => Ok(Expr::Literal(text)),
+            Kind::Name => Ok(Expr::Reference(text)),
+            Kind::Special => Ok(Expr::Special(text)),
+            _ => match text.as_str() {
+                "." if self.grammar == Notation::Peg => Ok(Expr::Special("any".to_string())),
+                "(" | "[" | "{" => {
+                    let inner = self.expression(depth + 1)?;
+                    let close = match text.as_str() {
+                        "(" => ")",
+                        "[" => "]",
+                        _ => "}",
+                    };
+                    self.expect(close)?;
+                    Ok(match text.as_str() {
+                        "[" => inner.repeat("?"),
+                        "{" => inner.repeat("*"),
+                        _ => inner,
+                    })
+                }
+                _ => Err(Error::new(t.line, "unexpected grammar symbol")),
+            },
+        }
+    }
+
+    fn term(&mut self, depth: usize) -> Result<Expr, Error> {
+        let mut prefix = None;
+        if self.grammar == Notation::Peg && matches!(self.peek(), "!" | "&") {
+            prefix = Some(self.peek().to_string());
+            self.at += 1;
+        }
+        if self.grammar == Notation::Abnf {
+            if self
+                .tokens
+                .get(self.at)
+                .is_some_and(|t| t.kind == Kind::Repeat)
+            {
+                let times = self.read(Kind::Repeat, "repetition count")?;
+                return Ok(self.primary(depth)?.repeat(&times));
+            }
+            return self.primary(depth);
+        }
+        let mut expr = self.primary(depth)?;
+        let mut suffixes = 0;
+        while matches!(self.peek(), "*" | "+" | "?" | "-") {
+            let suffix = self.peek().to_string();
+            self.at += 1;
+            suffixes += 1;
+            limits::check(self.line(), "grammar suffixes", 8, suffixes)?;
+            expr = if suffix == "-" {
+                Expr::Sequence(vec![
+                    expr,
+                    Expr::Special("-".to_string()),
+                    self.primary(depth)?,
+                ])
+            } else {
+                expr.repeat(&suffix)
+            };
+            if self.grammar == Notation::Peg {
+                break;
+            }
+        }
+        if let Some(op) = prefix {
+            expr = Expr::Lookahead(Box::new(expr), op);
+        }
+        Ok(expr)
+    }
+}
+
+pub struct Grammar {
+    pub title: String,
+    rules: Vec<(String, Expr)>,
+}
+
+pub(crate) fn parse(doc: &Source) -> Result<Grammar, Error> {
+    let grammar = match doc.kind.as_str() {
+        "railroad-abnf" => Notation::Abnf,
+        "railroad-ebnf" => Notation::Ebnf,
+        "railroad-peg" => Notation::Peg,
+        _ => Notation::Constructors,
+    };
+    let (title, tokens) = lex::lex(doc, grammar)?;
+    let mut parser = Parser {
+        last_line: tokens.last().map(|t| t.line).unwrap_or(doc.line),
+        tokens,
+        at: 0,
+        grammar,
+    };
+    let mut rules = Vec::new();
+    while parser.at < parser.tokens.len() {
+        let name = parser.read(Kind::Name, "a grammar rule name")?;
+        if grammar == Notation::Peg {
+            parser.expect("<-")?
+        } else if !parser.take("::=") {
+            parser.expect("=")?
+        }
+        let expr = if grammar == Notation::Constructors {
+            parser.constructor(1)?
+        } else {
+            parser.expression(1)?
+        };
+        parser.expect(";")?;
+        rules.push((name, expr));
+    }
+    Ok(Grammar { title, rules })
+}
+
+impl Grammar {
+    pub fn rule_names(&self) -> impl Iterator<Item = &str> {
+        self.rules.iter().map(|(name, _)| name.as_str())
+    }
+
+    pub(crate) fn draw(&self, options: &Options) -> Result<Canvas, Error> {
+        let mut out = Canvas::new();
+        if !self.title.is_empty() {
+            out.line(&self.title, Ink::Title);
+        }
+        for (name, expr) in &self.rules {
+            if out.height() > 0 {
+                out.line("", Ink::Text)
+            }
+            track::draw(&mut out, name, expr, options);
+            out.check(options)?;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests;

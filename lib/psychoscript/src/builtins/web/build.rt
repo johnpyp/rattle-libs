@@ -1,0 +1,286 @@
+#![dialect(Rust)]
+
+//! Convert every part before pulling the next pair. Pair width is checked
+//! only after iteration has finished. A later throw takes precedence.
+
+use super::{
+    Check, Checked, Continuation, Fault, List, Outcome, Result, Serde, Step, Value, Vm, require,
+};
+use crate::builtins::{iterators, symbol_key, to_primitive};
+use crate::strings::{canonical, to_unicode_lossy, to_well_formed};
+use crate::task::Frame;
+
+#[derive(Clone, Debug, Serde)]
+struct Cursor {
+    iterator: Value,
+    next: Value,
+}
+
+#[derive(Clone, Copy, Debug, Serde)]
+enum Phase {
+    Method,
+    Open,
+    Next,
+    Step,
+    Done,
+    Item,
+    Field,
+    Text,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Reader {
+    headers: bool,
+    rows: List,
+    invalid_width: bool,
+    cursors: Vec<Cursor>,
+    source: Value,
+    phase: Phase,
+    fields: Vec<String>,
+    parts: Vec<String>,
+}
+
+enum Action {
+    Get(Value, String),
+    Call(Value, Value),
+    Convert(Value),
+    Finish,
+}
+
+fn invalid(headers: bool) -> Fault {
+    Fault::type_error(if headers {
+        "new Headers(...) expects a record of names to values, iterable [name, value] pairs, or Headers."
+    } else {
+        "new URLSearchParams(...) expects a query string, data object, or synchronous iterable pairs."
+    })
+}
+
+pub(super) fn start(vm: &mut Vm, headers: bool, source: Value) -> Result<Value> {
+    if matches!(source,Value::Undefined) {
+        return List::empty(headers).finish(vm);
+    }
+    if !headers
+        && matches!(source,Value::String(_) | Value::Null | Value::Number(_) | Value::Bool(_))
+    {
+        let text = vm.string(&source)?;
+        let text = to_unicode_lossy(&text);
+        let list = List::query(vm, text.strip_prefix('?').unwrap_or(&text))?;
+        return list.finish(vm);
+    }
+    if !headers && matches!(source, Value::Symbol(_)) {
+        return Err(Fault::type_error(
+            "new URLSearchParams(...) expects a query string, data object, iterable pairs, or URLSearchParams.",
+        ));
+    }
+    if !matches!(source,Value::Object(_))
+        || vm.is_callable(&source)
+        || vm.is_promise(&source)
+        || vm.class_name(&source) == "AsyncGenerator"
+        || vm.namespace_path(&source).is_some()
+    {
+        return Err(invalid(headers));
+    }
+    let state = Reader {
+        headers,
+        rows: List::empty(false),
+        invalid_width: false,
+        cursors: Vec::new(),
+        source: source.clone(),
+        phase: Phase::Method,
+        fields: Vec::new(),
+        parts: Vec::new(),
+    };
+    let key = symbol_key(vm, "iterator")?;
+    vm.get_async(&source, &key, Continuation::Web(Step::Build(state)))
+}
+
+impl Reader {
+    fn invalid_pair(&self) -> Fault {
+        let class = if self.headers {
+            "Headers"
+        } else {
+            "URLSearchParams"
+        };
+        Fault::type_error(format!("new {class}(...) expects iterable [name, value] pairs."))
+    }
+
+    fn next(&mut self, vm: &mut Vm) -> Result<Action> {
+        if let Some(cursor) = self.cursors.last() {
+            self.phase = Phase::Step;
+            return Ok(Action::Call(cursor.next.clone(), cursor.iterator.clone()));
+        }
+        let Some(key) = self.fields.pop() else {
+            return Ok(Action::Finish);
+        };
+        let Value::String(name) = vm.key_value(&key) else {
+            return Err(invalid(self.headers));
+        };
+        self.parts.push(name);
+        self.phase = Phase::Field;
+        Ok(Action::Get(self.source.clone(), key))
+    }
+
+    fn pair(&mut self, vm: &mut Vm) -> Result<Action> {
+        let mut parts = std::mem::take(&mut self.parts).into_iter();
+        // Header diagnostics need the original input after iteration has
+        // completed. URLSearchParams stores only well-formed Unicode fields.
+        match (parts.next(), parts.next()) {
+            (Some(name), Some(value)) if !self.invalid_width => {
+                if self.headers {
+                    self.rows.append(vm, name, value)?;
+                } else {
+                    self.rows
+                        .append(vm, to_well_formed(name), to_well_formed(value))?;
+                }
+            }
+            _ => self.invalid_width = true,
+        }
+        self.next(vm)
+    }
+
+    fn accept(&mut self, vm: &mut Vm, value: Value) -> Result<Action> {
+        match self.phase {
+            Phase::Method => {
+                if value.is_nullish() && self.cursors.is_empty() {
+                    self.fields = vm.keys(&self.source)?;
+                    vm.reserve(
+                        self.fields
+                            .iter()
+                            .map(|s| s.len() + std::mem::size_of::<String>())
+                            .sum(),
+                    )?;
+                    self.fields.reverse();
+                    return self.next(vm);
+                }
+                if !vm.is_callable(&value) {
+                    return Err(self.invalid_pair());
+                }
+                self.phase = Phase::Open;
+                Ok(Action::Call(value, self.source.clone()))
+            }
+            Phase::Open => {
+                if !matches!(value,Value::Object(_)) || self.cursors.len() >= 2 {
+                    return Err(self.invalid_pair());
+                }
+                self.cursors.push(Cursor {
+                    iterator: value.clone(),
+                    next: Value::Undefined,
+                });
+                self.phase = Phase::Next;
+                Ok(Action::Get(value, String::from("next")))
+            }
+            Phase::Next => {
+                if !vm.is_callable(&value) {
+                    return Err(self.invalid_pair());
+                }
+                let Some(cursor) = self.cursors.last_mut() else {
+                    return Err(self.invalid_pair());
+                };
+                cursor.next = value;
+                self.next(vm)
+            }
+            Phase::Step => {
+                if !matches!(value,Value::Object(_)) {
+                    return Err(self.invalid_pair());
+                }
+                self.source = value.clone();
+                self.phase = Phase::Done;
+                Ok(Action::Get(value, String::from("done")))
+            }
+            Phase::Done if value.truthy() => {
+                self.cursors.pop();
+                if self.cursors.is_empty() {
+                    return Ok(Action::Finish);
+                }
+                self.pair(vm)
+            }
+            Phase::Done => {
+                self.phase = Phase::Item;
+                Ok(Action::Get(self.source.clone(), String::from("value")))
+            }
+            Phase::Item if self.cursors.len() == 1 => {
+                if !matches!(value,Value::Object(_)) {
+                    return Err(self.invalid_pair());
+                }
+                self.source = value.clone();
+                self.phase = Phase::Method;
+                Ok(Action::Get(value, symbol_key(vm, "iterator")?))
+            }
+            Phase::Item | Phase::Field => {
+                self.phase = Phase::Text;
+                Ok(Action::Convert(value))
+            }
+            Phase::Text => {
+                let text = vm.string(&value)?;
+                if self.parts.len() < 2 {
+                    vm.reserve(text.len())?;
+                    self.parts.push(text);
+                } else {
+                    self.invalid_width = true;
+                }
+                if self.cursors.is_empty() {
+                    self.pair(vm)
+                } else {
+                    self.next(vm)
+                }
+            }
+        }
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, outcome: Outcome) -> Result<Value> {
+        vm.charge(1)?;
+        let action = outcome
+            .map_err(Fault::Throw)
+            .and_then(|value| self.accept(vm, value));
+        match action {
+            Ok(Action::Get(source, key)) => vm.get_async(
+                &source,
+                &key,
+                Continuation::Web(Step::Build(self)),
+            ),
+            Ok(Action::Call(method, receiver)) => vm.invoke(
+                method,
+                receiver,
+                vec![],
+                Continuation::Web(Step::Build(self)),
+            ),
+            Ok(Action::Convert(value)) => to_primitive(
+                vm,
+                value,
+                "string",
+                Frame::Builtin(Continuation::Web(Step::Build(self))),
+            ),
+            Ok(Action::Finish) if self.invalid_width => Err(self.invalid_pair()),
+            Ok(Action::Finish) if self.headers => self.rows.into_headers(vm)?.finish(vm),
+            Ok(Action::Finish) => self.rows.finish(vm),
+            Err(fault) => {
+                let error = vm.exception(fault)?;
+                let cursors = self.cursors.into_iter().map(|c| c.iterator).collect();
+                iterators::close(vm, cursors, Err(error))
+            }
+        }
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        self.rows.validate_rows(check, self.headers)?;
+        check.value(&self.source)?;
+        require(
+            self.cursors.len() <= 2
+                && self.parts.len() <= 2
+                && self.rows.owner.is_none()
+                && !self.rows.is_headers(),
+            "pair constructor",
+        )?;
+        for cursor in &self.cursors {
+            check.object(&cursor.iterator)?;
+            check.value(&cursor.next)?;
+        }
+        for name in self.fields.iter().chain(self.parts.iter()) {
+            require(
+                name.len() <= check.limits().max_string_bytes && canonical(name),
+                "pair component",
+            )?;
+        }
+        Ok(())
+    }
+}

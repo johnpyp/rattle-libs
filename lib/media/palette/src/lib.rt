@@ -1,0 +1,326 @@
+#![dialect(Rust)]
+
+//! Deterministic, population-weighted median cut with optional
+//! Floyd–Steinberg error diffusion. Bound training data independently
+//! from the number of pixels in the final index plane.
+
+mod search;
+
+use search::Search;
+use rattle_media_codec::binary::allocate;
+pub use rattle_media_codec::{Error, Limits, Pixels, Result};
+use std::mem::size_of;
+
+const SAMPLES: usize = 262144;
+type Color = [u8; 4];
+type Residue = [i32; 4];
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Quantize {
+    /// Maximum palette size, from 2 through 256 inclusive.
+    pub colors: u16,
+    /// Diffuse quantization errors into neighboring pixels.
+    pub dither: bool,
+}
+
+impl Default for Quantize {
+    fn default() -> Self {
+        Self {
+            colors: 256,
+            dither: false,
+        }
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Indexed {
+    pub width:u32,
+    pub height:u32,
+    pub palette:Vec<Color>,
+    pub indices:Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    color: Color,
+    weight: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Bucket {
+    first: usize,
+    end: usize,
+    channel: usize,
+    weight: u32,
+    priority: u64,
+}
+
+impl Bucket {
+    fn new(data: &[Sample], first: usize, end: usize) -> Self {
+        let mut lo = [255u8; 4];
+        let mut hi = [0u8; 4];
+        let mut weight = 0;
+        for sample in &data[first..end] {
+            weight += sample.weight;
+            for c in 0..4 {
+                lo[c] = lo[c].min(sample.color[c]);
+                hi[c] = hi[c].max(sample.color[c]);
+            }
+        }
+        let mut channel = 0;
+        let mut range = 0;
+        for c in 0..4 {
+            if hi[c] - lo[c] > range {
+                channel = c;
+                range = hi[c] - lo[c];
+            }
+        }
+        let priority = u64::from(weight) * u64::from(range) * u64::from(range);
+        Self {
+            first,
+            end,
+            channel,
+            weight,
+            priority,
+        }
+    }
+
+    fn split(self, data: &mut [Sample]) -> (Self, Self) {
+        let Self {
+            first,
+            end,
+            channel,
+            weight,
+            ..
+        } = self;
+        data[first..end].sort_unstable_by_key(|s| s.color[channel]);
+        let mut cut = first;
+        let mut count = 0;
+        while cut < end - 1 && count < weight.div_ceil(2) {
+            count += data[cut].weight;
+            cut += 1;
+        }
+        (Self::new(data, first, cut), Self::new(data, cut, end))
+    }
+
+    fn average(self, data: &[Sample]) -> Color {
+        let mut sum = [0u32; 4];
+        for sample in &data[self.first..self.end] {
+            for c in 0..4 {
+                sum[c] += sample.weight * u32::from(sample.color[c]);
+            }
+        }
+        sum.map(|n| ((n + self.weight / 2) / self.weight) as u8)
+    }
+}
+
+fn train(data: &[Color], binary: bool, colors: usize, transparent: bool) -> Result<Vec<Color>> {
+    let mut samples = Vec::new();
+    let count = data.len().min(SAMPLES);
+    samples
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Allocation)?;
+    for i in 0..count {
+        let mut color = data[(i as u64 * data.len() as u64 / count as u64) as usize];
+        if binary {
+            if color[3] < 128 {
+                continue
+            }
+            color[3] = 255;
+        }
+        samples.push(Sample { color, weight: 1 });
+    }
+    let mut palette = Vec::with_capacity(colors);
+    if transparent {
+        palette.push([0; 4]);
+    }
+    if samples.is_empty() {
+        // An opaque detail may have fallen between training samples.
+        if let Some(pixel) = data.iter().find(|p| p[3] >= 128) {
+            palette.push([pixel[0], pixel[1], pixel[2], 255]);
+        }
+        return Ok(palette);
+    }
+    samples.sort_unstable_by_key(|s| u32::from_le_bytes(s.color));
+    let mut n = 0;
+    for i in 0..samples.len() {
+        let sample = samples[i];
+        if n > 0 && samples[n - 1].color == sample.color {
+            samples[n - 1].weight += 1;
+        } else {
+            samples[n] = sample;
+            n += 1;
+        }
+    }
+    samples.truncate(n);
+    if n + palette.len() <= colors {
+        palette.extend(samples.iter().map(|s| s.color));
+        return Ok(palette);
+    }
+    let mut buckets = vec![Bucket::new(&samples,0,n)];
+    while buckets.len() + palette.len() < colors {
+        let (index, next) = buckets
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, bucket)| bucket.priority)
+            .unwrap();
+        if next.priority == 0 {
+            break
+        }
+        let (left, right) = next.split(&mut samples);
+        buckets[index] = left;
+        buckets.push(right);
+    }
+    palette.extend(buckets.iter().map(|bucket| bucket.average(&samples)));
+    Ok(palette)
+}
+
+/// How alpha participates in palette training and index selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Alpha {
+    /// Quantize all four channels, including partial transparency.
+    #[default]
+    Full,
+    /// Reserve transparent index zero only when some alpha is below 128.
+    Binary,
+    /// Always reserve index zero, including for an opaque animation patch.
+    ReserveTransparent,
+}
+
+impl Quantize {
+    pub fn apply(self, frame: &Pixels, limits: &Limits) -> Result<Indexed> {
+        self.apply_with(frame, Alpha::Full, limits)
+    }
+
+    pub fn apply_with(self, frame: &Pixels, alpha: Alpha, limits: &Limits) -> Result<Indexed> {
+        let binary = alpha != Alpha::Full;
+        if !(2..=256).contains(&self.colors) {
+            return Err(Error::BadOptions("request between 2 and 256 palette colors"));
+        }
+        limits.rgba_len(frame.width(), frame.height())?;
+        let data = frame.rgba().as_chunks::<4>().0;
+        let width = frame.width() as usize;
+        let count = data.len().min(SAMPLES);
+        let columns = if self.dither { width + 2 } else { 0 };
+        limits.check_scratch(
+            (count * size_of::<Sample>()).max(data.len() + 2 * columns * size_of::<Residue>()),
+        )?;
+        let transparent = alpha == Alpha::ReserveTransparent
+            || binary && data.iter().any(|p| p[3] < 128);
+        let palette = train(data, binary, self.colors as usize, transparent)?;
+        let search = Search::new(&palette, usize::from(transparent));
+        let mut indices = allocate(data.len())?;
+        let mut current = vec![[0i32;4];columns];
+        let mut next = vec![[0i32;4];columns];
+        let mut cache = [([0u8; 4], 256u16); 4096];
+        for row in data.chunks_exact(width) {
+            for (x, &input) in row.iter().enumerate() {
+                if transparent && input[3] < 128 {
+                    indices.push(0);
+                    continue;
+                }
+                let mut color = input;
+                if self.dither {
+                    for c in 0..4 {
+                        let corrected = color[c] as i32 + current[x + 1][c] / 16;
+                        color[c] = corrected.clamp(0, 255) as u8;
+                    }
+                }
+                if binary {
+                    color[3] = 255;
+                }
+                let key = u32::from_le_bytes(color).wrapping_mul(0x9e3779b9) >> 20;
+                let entry = &mut cache[key as usize];
+                if entry.0 != color || entry.1 == 256 {
+                    *entry = (color, search.nearest(color) as u16);
+                }
+                indices.push(entry.1 as u8);
+                if self.dither {
+                    let match_color = palette[entry.1 as usize];
+                    for c in 0..4 {
+                        let error = color[c] as i32 - match_color[c] as i32;
+                        current[x + 2][c] += 7 * error;
+                        next[x][c] += 3 * error;
+                        next[x + 1][c] += 5 * error;
+                        next[x + 2][c] += error;
+                    }
+                }
+            }
+            std::mem::swap(&mut current, &mut next);
+            next.fill([0; 4]);
+        }
+        Ok(Indexed {
+            width: frame.width(),
+            height: frame.height(),
+            indices,
+            palette,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_alpha_bounds_and_opaque_clear_index() -> Result<()> {
+        let limits = Limits::default();
+        let frame = Pixels::from_rgba(2, 1, vec![8, 12, 16, 127, 4, 6, 8, 128], &limits)?;
+        let options = Quantize::default();
+        let mask = options.apply_with(&frame, Alpha::Binary, &limits)?;
+        assert_eq!(mask.indices, vec![0, 1]);
+        assert_eq!(mask.palette, vec![[0; 4], [4, 6, 8, 255]]);
+        let solid = Pixels::from_rgba(1, 1, vec![4, 6, 8, 255], &limits)?;
+        assert_eq!(options.apply_with(&solid, Alpha::Binary, &limits)?.indices, vec![0]);
+        let reserved = options.apply_with(&solid, Alpha::ReserveTransparent, &limits)?;
+        assert_eq!(reserved.indices, vec![1]);
+        assert_eq!(reserved.palette, mask.palette);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_palettes_include_translucent_colors() {
+        let limits = Limits::default();
+        let frame = Pixels::from_rgba(
+            4,
+            2,
+            [0, 32, 64, 200, 1, 2, 3, 255].repeat(4),
+            &limits,
+        ).unwrap();
+        for dither in [false, true] {
+            let packed = Quantize { colors: 2, dither }
+                .apply(&frame, &limits)
+                .unwrap();
+            assert_eq!(packed.palette.len(),2);
+            for (&index, &original) in packed.indices.iter().zip(frame.rgba().as_chunks::<4>().0) {
+                assert_eq!(packed.palette[index as usize],original);
+            }
+        }
+    }
+
+    #[test]
+    fn two_color_gradient_diffuses_across_rows_and_stays_bounded() {
+        let limits = Limits::default();
+        let mut image = Pixels::new(256, 4, &limits).unwrap();
+        for (i, pixel) in image
+            .rgba_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *pixel = [i as u8, i as u8, i as u8, 255];
+        }
+        let mut options = Quantize {
+            colors: 2,
+            dither: false,
+        };
+        let flat = options.apply(&image, &limits).unwrap();
+        assert_eq!(flat.palette,vec![[64,64,64,255],[192,192,192,255]]);
+        options.dither = true;
+        let dithered = options.apply(&image, &limits).unwrap();
+        assert_ne!(dithered.indices,flat.indices);
+        assert_eq!(dithered,options.apply(&image,&limits).unwrap());
+        assert!(options.apply(&image,&Limits{max_scratch_bytes:2,..limits}).is_err());
+    }
+}

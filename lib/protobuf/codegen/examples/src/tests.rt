@@ -1,0 +1,154 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_grpc_services::{Kind, Server};
+use rattle_protobuf::{decode, encode};
+use rattle_protobuf_descriptor::FileDescriptorSet;
+use rattle_serde::{Bytes, Value};
+use weather_pb::sensors::v1::station::Probe;
+use crate::server::Forecast;
+use weather_pb::weather::v1::reading::{Quality, Result as Outcome};
+
+#[test]
+fn readme_example() {
+    forecast().unwrap();
+}
+
+#[test]
+fn reflection_preserves_schema_and_imports() {
+    let set: FileDescriptorSet = decode(weather_pb::FILE_DESCRIPTOR_SET).unwrap();
+    let registry = rattle_grpc_services::reflection::Reflection::from_descriptor_set(
+        weather_pb::FILE_DESCRIPTOR_SET,
+    ).unwrap();
+    let watch = registry.method("/weather.v1.Weather/Watch").unwrap();
+    assert_eq!(watch.kind, Kind::ServerStreaming);
+    assert_eq!(registry.file_containing_symbol("sensors.v1.Station.Probe"), registry.file("station.proto"));
+    assert_eq!(set.files.len(), 2);
+    assert_eq!(set.files[0].name, "station.proto");
+    assert_eq!(set.files[1].dependencies, vec!["station.proto".to_owned()]);
+    let service = &set.files[1].services[0];
+    assert_eq!(service.name, "Weather");
+    assert_eq!(service.methods[3].output, ".weather.v1.Reading");
+    assert!(service.methods[3].client_streaming && service.methods[3].server_streaming);
+}
+
+#[test]
+fn enum_aliases_negative_and_unknown_numbers() {
+    assert_eq!(Quality::Ok, Quality::Good);
+    assert_eq!(rattle_serde::from_value::<Quality>(&Value::String("QUALITY_OK".into())).unwrap(), Quality::Good);
+    assert_eq!(rattle_serde::to_value(&Quality::Ok).unwrap(), Value::String("QUALITY_GOOD".into()));
+    assert_eq!(Quality::from_str_name("QUALITY_OK"), Some(Quality::Good));
+    assert_eq!(Quality::Ok.as_str_name(), Some("QUALITY_GOOD"));
+    assert_eq!(Quality::from_number(-1), Quality::Bad);
+    assert_eq!(Quality::Bad.as_str_name(), Some("QUALITY_BAD"));
+    assert_eq!(Quality::Other(23).as_str_name(), None);
+    assert_eq!(Quality::from_number(i32::MIN).number(), i32::MIN);
+    let reading = Reading {
+        quality: Quality::Bad,
+        previous: Some(Quality::Unspecified),
+        history: vec![Quality::Good, Quality::Other(-17), Quality::Bad, Quality::Other(88)],
+        ..Reading::default()
+    };
+    assert_eq!(decode::<Reading>(&encode(&reading).unwrap()).unwrap(), reading);
+}
+
+#[test]
+fn presence_maps_recursion_and_wire_shape() {
+    let reading = Reading {
+        station: Some(Station::default()),
+        estimated: Some(false),
+        samples: vec![-1, 0, 1],
+        result: Some(Outcome::Raw(Bytes::default())),
+        ..Reading::default()
+    };
+    let bytes = encode(&reading).unwrap();
+    assert_eq!(bytes, vec![10,0,16,0,24,1,24,0,24,2,66,0]);
+    assert_eq!(decode::<Reading>(&bytes).unwrap(), reading);
+    let mut nested = Reading {
+        result: Some(Outcome::Corrected(Box::new(reading))),
+        ..Reading::default()
+    };
+    nested.counts.insert("-8".into(), u32::MAX);
+    nested.notes.insert("false".into(), "".into());
+    nested.neighbors.insert(
+        "east".into(),
+        Station {
+            name: "Bend".into(),
+            probes: vec![Probe { type_: "UV".into(), corrections: vec![0, -3] }],
+            ..Station::default()
+        },
+    );
+    assert_eq!(decode::<Reading>(&encode(&nested).unwrap()).unwrap(), nested);
+}
+
+#[test]
+fn spellings_survive_serde_and_unknown_fields_survive_a_relay() {
+    let probe = Probe {
+        type_: "UV".into(),
+        corrections: vec![],
+    };
+    let Value::Object(fields) = rattle_serde::to_value(&probe).unwrap() else {
+        panic!()
+    };
+    assert_eq!(fields.get("type"), Some(&Value::String("UV".into())));
+    let value = rattle_serde::to_value(&Outcome::Failed(probe)).unwrap();
+    let Value::Object(tagged) = value else {
+        panic!()
+    };
+    assert!(tagged.contains_key("failed"));
+    let bytes = [10, 3, 152, 6, 7, 160, 6, 1];
+    let mut decoded = rattle_protobuf::decode_preserving::<Reading>(&bytes).unwrap();
+    assert_eq!(decoded.unknown().count(), 2);
+    decoded.value.estimated = Some(false);
+    assert_eq!(rattle_protobuf::encode_preserving(&decoded).unwrap(), vec![10, 3, 152, 6, 7, 16, 0, 160, 6, 1]);
+}
+
+fn pump(client: &mut Client, server: &mut Server) {
+    for _ in 0..32 {
+        let outgoing = client.take_output();
+        server.receive(&mut &outgoing[..]).unwrap();
+        let incoming = server.take_output();
+        client.receive(&mut &incoming[..]).unwrap();
+        if incoming.is_empty() && outgoing.is_empty() {
+            return;
+        }
+    }
+    panic!("Loopback transport did not drain.");
+}
+
+#[test]
+fn streaming_rpc_modes_share_one_transport() {
+    let methods = WeatherMethods::new().unwrap();
+    assert_eq!(methods.watch.path(), "/weather.v1.Weather/Watch");
+    assert_eq!(methods.watch.kind(), Kind::ServerStreaming);
+    assert_eq!(methods.record.kind(), Kind::ClientStreaming);
+    assert_eq!(methods.follow.kind(), Kind::Bidi);
+    let routes = methods.router(Forecast).unwrap();
+    assert_eq!(routes.methods().count(), 4);
+    let mut client = Client::new("weather.test");
+    let mut server = routes.server();
+    let mut query = Query {
+        station: "Portland".into(),
+        limit: Some(3),
+    };
+    let watch = methods.watch(&mut client, &query).unwrap();
+    let record = methods.record(&mut client).unwrap();
+    let follow = methods.follow(&mut client).unwrap();
+    for i in 0..3 {
+        query.station = format!("site {i}");
+        follow.send(&mut client, &query).unwrap();
+        pump(&mut client, &mut server);
+        assert_eq!(watch.next(&mut client).unwrap().unwrap().wind, i);
+        let reply = follow.next(&mut client).unwrap().unwrap();
+        assert_eq!(reply.station.as_ref().unwrap().name, query.station);
+        record.send(&mut client, &reply).unwrap();
+    }
+    follow.half_close(&mut client).unwrap();
+    record.half_close(&mut client).unwrap();
+    pump(&mut client, &mut server);
+    assert!(watch.status(&client).unwrap().is_ok());
+    assert!(follow.status(&client).unwrap().is_ok());
+    let summary = record.response(&mut client).unwrap().unwrap().message;
+    assert_eq!(summary.count, 3);
+    assert_eq!(summary.last.unwrap().name, "site 2");
+}

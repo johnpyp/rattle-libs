@@ -1,0 +1,203 @@
+#![dialect(Rust)]
+
+//! Estimate the exact bits for each representation, including dynamic tree
+//! headers and the byte alignment required by stored blocks.
+
+use super::bits::Bits;
+use super::lz::Tokens;
+use super::trees;
+use super::Level;
+use crate::codes::{
+    Code, DISTANCE_BITS, FIXED, FIXED_CODES, FIXED_DISTANCES, FIXED_DISTANCE_CODES, LENGTH_BITS,
+    ORDER,
+};
+
+struct Run {
+    code: usize,
+    value: u16,
+    width: u8,
+}
+
+fn runs(lengths: &[u8]) -> Vec<Run> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < lengths.len() {
+        let width = lengths[i];
+        let mut count = 1;
+        while i + count < lengths.len() && lengths[i + count] == width {
+            count += 1;
+        }
+        i += count;
+        let literal = width as usize;
+        if width != 0 {
+            result.push(Run {
+                code: literal,
+                value: 0,
+                width: 0,
+            });
+            count -= 1;
+        }
+        while count >= 3 {
+            let (code, bits, min, max) = match width {
+                0 if count >= 11 => (18, 7, 11, 138),
+                0 => (17, 3, 3, 10),
+                _ => (16, 2, 3, 6),
+            };
+            let take = count.min(max);
+            result.push(Run {
+                code,
+                value: (take - min) as u16,
+                width: bits,
+            });
+            count -= take;
+        }
+        for _ in 0..count {
+            result.push(Run {
+                code: literal,
+                value: 0,
+                width: 0,
+            });
+        }
+    }
+    result
+}
+
+struct Dynamic {
+    lengths: Vec<u8>,
+    split: usize,
+    runs: Vec<Run>,
+    tree: Vec<u8>,
+    count: usize,
+}
+
+impl Dynamic {
+    fn new(tokens: &Tokens) -> Self {
+        let mut lengths = trees::widths(&tokens.literals, 15);
+        while lengths.last() == Some(&0) {
+            lengths.pop();
+        }
+        let split = lengths.len();
+        lengths.extend_from_bytes(&trees::widths(&tokens.distances, 15));
+        while lengths.last() == Some(&0) {
+            lengths.pop();
+        }
+        let runs = runs(&lengths);
+        let mut counts = [0u32; 19];
+        for run in &runs {
+            counts[run.code] += 1;
+        }
+        // Unlike a literal or distance alphabet, the code-length alphabet
+        // must be complete even when it only needs one symbol.
+        if counts.iter().filter(|&&n| n != 0).count() == 1 {
+            let other = if counts[0] == 0 { 0 } else { 16 };
+            counts[other] = 1;
+        }
+        let tree = trees::widths(&counts, 7);
+        let mut count = ORDER.len();
+        while count > 4 && tree[ORDER[count - 1]] == 0 {
+            count -= 1;
+        }
+        Self {
+            lengths,
+            split,
+            runs,
+            tree,
+            count,
+        }
+    }
+
+    fn header_bits(&self) -> usize {
+        let mut size = 14 + 3 * self.count;
+        for run in &self.runs {
+            size += (self.tree[run.code] + run.width) as usize;
+        }
+        size
+    }
+
+    fn header(&self, bits: &mut Bits) {
+        bits.put((self.split - 257) as u16, 5);
+        bits.put((self.lengths.len() - self.split - 1) as u16, 5);
+        bits.put((self.count - 4) as u16, 4);
+        for &code in &ORDER[..self.count] {
+            bits.put(self.tree[code] as u16, 3);
+        }
+        let codes = trees::assign(&self.tree);
+        for run in &self.runs {
+            emit(bits, &codes[run.code]);
+            bits.put(run.value, run.width);
+        }
+    }
+}
+
+fn cost(frequencies: &[u32], widths: &[u8]) -> usize {
+    frequencies
+        .iter()
+        .zip(widths)
+        .map(|(&n, &w)| n as usize * w as usize)
+        .sum()
+}
+
+fn payload_bits(tokens: &Tokens, literals: &[u8], distances: &[u8]) -> usize {
+    3 + tokens.extra_bits + cost(&tokens.literals, literals) + cost(&tokens.distances, distances)
+}
+
+fn emit(bits: &mut Bits, code: &Code) {
+    bits.put(code.bits, code.width);
+}
+
+fn payload(bits: &mut Bits, tokens: &Tokens, literals: &[Code], distances: &[Code]) {
+    for token in &tokens.items {
+        let symbol = token.symbol as usize;
+        emit(bits, &literals[symbol]);
+        if symbol > 256 {
+            let distance = token.distance as usize;
+            bits.put(token.length_extra as u16, LENGTH_BITS[symbol - 257]);
+            emit(bits, &distances[distance]);
+            bits.put(token.distance_extra, DISTANCE_BITS[distance]);
+        }
+    }
+    emit(bits, &literals[256]);
+}
+
+pub(super) fn write(
+    bits: &mut Bits,
+    bytes: &[u8],
+    start: usize,
+    window: usize,
+    level: Level,
+    last: bool,
+) {
+    let input = &bytes[start..];
+    if level == Level::Stored {
+        bits.stored(input, last);
+        return;
+    }
+    let padding = (8 - (bits.used as usize + 3) % 8) % 8;
+    let stored = 3 + padding + 32 + input.len() * 8;
+    let tokens = Tokens::parse(bytes, start, window, level);
+    let fixed = payload_bits(&tokens, &FIXED, &FIXED_DISTANCES);
+    // For tiny blocks the dynamic header alone usually costs more than
+    // any savings. Fast mode avoids building a second set of trees.
+    if level != Level::Fast && input.len() >= 64 && fixed > 3 + 14 + 4 * 3 {
+        let dynamic = Dynamic::new(&tokens);
+        let (literals, distances) = dynamic.lengths.split_at(dynamic.split);
+        let cost = dynamic.header_bits() + payload_bits(&tokens, literals, distances);
+        if cost < fixed.min(stored) {
+            bits.put(4 | last as u16, 3);
+            dynamic.header(bits);
+            payload(
+                bits,
+                &tokens,
+                &trees::assign(literals),
+                &trees::assign(distances),
+            );
+            return;
+        }
+    }
+    if fixed <= stored {
+        bits.put(2 | last as u16, 3);
+        payload(bits, &tokens, &FIXED_CODES, &FIXED_DISTANCE_CODES);
+    } else {
+        bits.stored(input, last);
+    }
+}

@@ -1,0 +1,387 @@
+#![dialect(Rust)]
+
+use super::{Bind, Db, DbResult, JournalMode, OpenMode, OpenOptions, Synchronous, TransactionMode};
+use std::fs;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn in_temp_dir(test: impl FnOnce(&str) -> DbResult<()>) -> DbResult<()> {
+    let base = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = format!("{base}/rattle-sqlite-{stamp}");
+    fs::create_dir(&dir).unwrap();
+    let result = test(&format!("{dir}/notes.db"));
+    fs::remove_dir_all(&dir).unwrap();
+    result
+}
+
+#[test]
+fn second_connection_sees_only_committed_rows_and_reopen_keeps_them() -> DbResult<()> {
+    in_temp_dir(|path| {
+        let select = "SELECT value FROM notes";
+        {
+            let writer = Db::open(path)?;
+            assert_eq!(writer.query_one("PRAGMA synchronous", &[], |row| row.int(0))?, Some(2));
+            writer.exec("CREATE TABLE notes(value INTEGER)", &[])?;
+            let reader = Db::open(path)?;
+            let during = writer.transaction(|tx| {
+                tx.exec("INSERT INTO notes VALUES (42)", &[])?;
+                reader.query_one(select, &[], |row| row.int(0))
+            })?;
+            assert_eq!(during, None);
+            assert_eq!(reader.query_one(select, &[], |row| row.int(0))?, Some(42));
+        }
+        assert_eq!(Db::open(path)?.query_one(select, &[], |row| row.int(0))?, Some(42));
+        Ok(())
+    })
+}
+
+#[test]
+fn rejected_header_preserves_file_and_journal_mode() -> DbResult<()> {
+    in_temp_dir(|path| {
+        {
+            let db = Db::open(path)?;
+            db.query_one("PRAGMA journal_mode=DELETE", &[], |r| r.text(0))?;
+            db.exec("PRAGMA application_id=42", &[])?;
+        }
+        let before = fs::read(path).unwrap();
+        let result = Db::open_checked(path, |db| {
+            assert_eq!(db.query_one("PRAGMA application_id", &[], |r| r.int(0))?, Some(42));
+            assert_eq!(db.query_one("PRAGMA journal_mode", &[], |r| r.text(0))?.as_deref(), Some("delete"));
+            assert!(db.exec("CREATE TABLE accidental(id)", &[]).is_err());
+            Err("Wrong database.".to_string())
+        });
+        assert_eq!(result.err(), Some("Wrong database.".to_string()));
+        assert_eq!(fs::read(path).unwrap(), before);
+        Ok(())
+    })
+}
+
+#[test]
+fn visit_stops_before_evaluating_the_rest_and_releases_its_cursor() -> DbResult<()> {
+    let db = Db::open(":memory:")?;
+    db.exec("CREATE TABLE entries(value INTEGER)", &[])?;
+    db.exec(
+        "INSERT INTO entries VALUES (1), (2), (-9223372036854775808)",
+        &[],
+    )?;
+    let mut seen = Vec::new();
+    db.visit(
+        "SELECT abs(value) FROM entries WHERE rowid>=? ORDER BY rowid",
+        &[Bind::Int(1)],
+        |row| {
+            seen.push(row.int(0)?);
+            Ok(seen.len() < 2)
+        },
+    )?;
+    assert_eq!(seen, vec![1, 2]);
+    let failed = db.visit("SELECT value FROM entries", &[], |_| Err("stop".into()));
+    assert_eq!(failed, Err("stop".to_string()));
+    db.exec("DROP TABLE entries", &[])?;
+    Ok(())
+}
+
+#[test]
+fn visit_rejects_writes_before_the_first_step() -> DbResult<()> {
+    let db = Db::open(":memory:")?;
+    db.exec("CREATE TABLE entries(value INTEGER)", &[])?;
+    assert!(db.visit("INSERT INTO entries VALUES (7) RETURNING value", &[], |_| Ok(false)).is_err());
+    assert_eq!(db.query_one("SELECT value FROM entries", &[], |row| row.int(0))?, None);
+    Ok(())
+}
+
+#[test]
+fn keeps_empty_blobs_distinct_from_null_and_checks_column_types() -> Result<(), String> {
+    let db = Db::open(":memory:")?;
+    let args = [
+        Bind::Blob(&[]),
+        Bind::Null,
+        Bind::Blob(b"a\0b"),
+        Bind::Text("🔎"),
+        Bind::Int(-9),
+    ];
+    let value = db.query_one("SELECT ?, ?, ?, ?, ?", &args, |row| {
+        assert!(row.blob(0)?.is_empty());
+        assert!(row.is_null(1)?);
+        assert!(row.text(1).is_err());
+        assert_eq!(row.blob(2)?, b"a\0b");
+        assert_eq!(row.text(3)?, "🔎");
+        assert!(row.int(5).is_err());
+        row.int(4)
+    })?;
+    assert_eq!(value, Some(-9));
+    Ok(())
+}
+
+#[test]
+fn failed_commit_releases_writer_and_rolls_back_all_rows() -> Result<(), String> {
+    let db = Db::open(":memory:")?;
+    db.exec("CREATE TABLE parent(id INTEGER PRIMARY KEY)", &[])?;
+    db.exec(
+        "CREATE TABLE child(id REFERENCES parent DEFERRABLE INITIALLY DEFERRED)",
+        &[],
+    )?;
+    let failed = db.transaction(|db| db.exec("INSERT INTO child VALUES (1)", &[]));
+    assert!(failed.is_err());
+    db.transaction(|db| {
+        db.exec("INSERT INTO parent VALUES (1)", &[])?;
+        db.exec("INSERT INTO child VALUES (1)", &[])
+    })?;
+    assert_eq!(db.query("SELECT id FROM child", &[], |row| row.int(0))?, vec![1]);
+    Ok(())
+}
+
+#[test]
+fn callback_failure_rolls_back_and_preserves_the_original_error() -> Result<(), String> {
+    let db = Db::open(":memory:")?;
+    db.exec("CREATE TABLE notes(value TEXT)", &[])?;
+    let failed: Result<(), String> = db.transaction(|tx| {
+        tx.exec("INSERT INTO notes VALUES (?)", &[Bind::Text("provisional")])?;
+        Err("rejected".into())
+    });
+    assert_eq!(failed, Err("rejected".to_string()));
+    assert_eq!(db.query_one("SELECT value FROM notes", &[], |row| row.text(0))?, None);
+    Ok(())
+}
+
+#[test]
+fn bind_treats_sql_as_data_and_ddl_never_returns_a_stale_count() -> Result<(), String> {
+    let db = Db::open(":memory:")?;
+    db.exec("CREATE TABLE names(value TEXT)", &[])?;
+    let value = "'); DROP TABLE names; --";
+    assert_eq!(db.exec("INSERT INTO names VALUES (?)", &[Bind::Text(value)])?, 1);
+    assert_eq!(db.exec("CREATE INDEX lookup ON names(value)", &[])?, 0);
+    assert_eq!(db.query_one("SELECT value FROM names", &[], |r| r.text(0))?, Some(value.to_string()));
+    assert_eq!(db.exec("DELETE FROM names WHERE value='missing'", &[])?, 0);
+    Ok(())
+}
+
+#[test]
+fn wrong_result_shape_rejects_a_write_before_it_runs() -> Result<(), String> {
+    let db = Db::open(":memory:")?;
+    db.exec("CREATE TABLE entries(id INTEGER)", &[])?;
+    assert!(db.query("INSERT INTO entries VALUES(1)", &[], |r| r.int(0)).is_err());
+    assert!(db.exec("INSERT INTO entries VALUES(2) RETURNING id", &[]).is_err());
+    assert_eq!(db.query_one("SELECT id FROM entries", &[], |r| r.int(0))?, None);
+    Ok(())
+}
+
+#[test]
+fn rejects_ignored_sql_parameters_and_rows() -> Result<(), String> {
+    let db = Db::open(":memory:")?;
+    assert!(db.exec("", &[]).is_err());
+    assert!(db.exec("SELECT 1\0", &[]).is_err());
+    assert!(db.exec("SELECT ?1", &[]).is_err());
+    assert!(db.exec("SELECT 1; SELECT 2", &[]).is_err());
+    assert!(db.query_one("SELECT CAST(x'80' AS TEXT)", &[], |row| row.text(0)).is_err());
+    assert!(db.query("SELECT 1; SELECT 2", &[], |row| row.int(0)).is_err());
+    assert!(db.query_one("SELECT 1 UNION ALL SELECT 2", &[], |row| row.int(0)).is_err());
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    Database,
+    Item(i64),
+}
+
+impl From<String> for Stop {
+    fn from(_: String) -> Self {
+        Self::Database
+    }
+}
+
+#[test]
+fn a_visitor_can_preserve_a_domain_error_and_reuse_the_connection() -> Result<(), String> {
+    let db = Db::open(":memory:")?;
+    let seen = db.try_visit(
+        "SELECT 3 UNION ALL SELECT 4",
+        &[],
+        |row| Err(Stop::Item(row.int(0)?)),
+    );
+    assert_eq!(seen, Err(Stop::Item(3)));
+    let bad = db.try_visit("SELECT invalid", &[], |_| Ok::<bool, Stop>(true));
+    assert_eq!(bad, Err(Stop::Database));
+    db.exec("CREATE TABLE ok(x)", &[])?;
+    Ok(())
+}
+
+#[test]
+fn read_only_and_existing_file_modes_never_create_a_missing_file() -> DbResult<()> {
+    in_temp_dir(|path| {
+        let existing = OpenOptions {
+            mode: OpenMode::ReadWrite,
+            ..OpenOptions::default()
+        };
+        assert!(Db::open_read_only(path).is_err());
+        assert!(existing.open(path).is_err());
+        assert!(fs::metadata(path).is_err());
+        assert!(Db::open_read_only(":memory:").is_err());
+        {
+            let db = Db::open(path)?;
+            db.exec("CREATE TABLE items(value INTEGER)", &[])?;
+        }
+        existing
+            .open(path)?
+            .exec("INSERT INTO items VALUES(42)", &[])?;
+        let before = fs::read(path).unwrap();
+        let reader = Db::open_read_only(path)?;
+        assert!(reader.is_read_only());
+        let value = reader.transaction(|tx| tx.query_one(
+            "SELECT value FROM items",
+            &[],
+            |r| r.int(0),
+        ))?;
+        assert_eq!(value, Some(42));
+        assert_eq!(reader.query_one("PRAGMA query_only", &[], |r| r.int(0))?, Some(1));
+        assert!(reader.exec("DELETE FROM items", &[]).is_err());
+        // The read-only file handle also enforces access after a PRAGMA change.
+        reader.exec("PRAGMA query_only=OFF", &[])?;
+        assert!(reader.exec("DELETE FROM items", &[]).is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+        Ok(())
+    })
+}
+
+#[test]
+fn journal_sync_timeout_and_foreign_keys_are_connection_choices() -> DbResult<()> {
+    in_temp_dir(|path| {
+        let mut options = OpenOptions {
+            busy_timeout: Duration::from_millis(23),
+            journal_mode: JournalMode::Delete,
+            synchronous: Synchronous::Normal,
+            foreign_keys: false,
+            ..OpenOptions::default()
+        };
+        {
+            let db = options.open_checked(path, |db| {
+                assert!(db.exec("CREATE TABLE accidental(id)", &[]).is_err());
+                Ok(())
+            })?;
+            db.exec("CREATE TABLE items(id INTEGER)", &[])?;
+            assert_eq!(db.query_one("PRAGMA journal_mode", &[], |r| r.text(0))?.as_deref(), Some("delete"));
+            assert_eq!(db.query_one("PRAGMA synchronous", &[], |r| r.int(0))?, Some(1));
+            assert_eq!(db.query_one("PRAGMA busy_timeout", &[], |r| r.int(0))?, Some(23));
+            assert_eq!(db.query_one("PRAGMA foreign_keys", &[], |r| r.int(0))?, Some(0));
+            assert_eq!(db.query_one("PRAGMA trusted_schema", &[], |r| r.int(0))?, Some(0));
+        }
+        options.journal_mode = JournalMode::Preserve;
+        options.synchronous = Synchronous::Extra;
+        {
+            let read_only = Db::open_read_only(path)?;
+            assert_eq!(
+                read_only.query_one("PRAGMA journal_mode", &[], |r| r.text(0))?.as_deref(),
+                Some("delete")
+            );
+            let db = options.open(path)?;
+            assert_eq!(db.query_one("PRAGMA journal_mode", &[], |r| r.text(0))?.as_deref(), Some("delete"));
+            assert_eq!(db.query_one("PRAGMA synchronous", &[], |r| r.int(0))?, Some(3));
+        }
+        let db = Db::open(path)?;
+        assert_eq!(db.query_one("PRAGMA journal_mode", &[], |r| r.text(0))?.as_deref(), Some("wal"));
+        assert_eq!(db.query_one("PRAGMA synchronous", &[], |r| r.int(0))?, Some(2));
+        assert_eq!(db.query_one("PRAGMA busy_timeout", &[], |r| r.int(0))?, Some(5000));
+        assert_eq!(db.query_one("PRAGMA foreign_keys", &[], |r| r.int(0))?, Some(1));
+        Ok(())
+    })
+}
+
+#[test]
+fn invalid_timeout_fails_before_creating_the_database() -> DbResult<()> {
+    in_temp_dir(|path| {
+        let options = OpenOptions {
+            busy_timeout: Duration::from_millis(2_147_483_648),
+            ..OpenOptions::default()
+        };
+        assert!(options.open(path).is_err());
+        assert!(fs::metadata(path).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn deferred_reads_can_share_a_writer_while_immediate_transactions_wait() -> DbResult<()> {
+    in_temp_dir(|path| {
+        let writer = Db::open(path)?;
+        assert!(!writer.is_read_only());
+        writer.exec("CREATE TABLE items(id INTEGER)", &[])?;
+        let other = OpenOptions {
+            busy_timeout: Duration::from_millis(0),
+            ..OpenOptions::default()
+        }
+        .open(path)?;
+        writer.transaction(|tx| {
+            tx.exec("INSERT INTO items VALUES(1)", &[])?;
+            let count = other.transaction_with(TransactionMode::Deferred, |reader| {
+                reader.query_one("SELECT count(*) FROM items", &[], |r| r.int(0))
+            })?;
+            assert_eq!(count, Some(0));
+            assert!(other.transaction(|_| Ok::<_, String>(())).is_err());
+            assert!(other.transaction_with(TransactionMode::Exclusive, |_| Ok::<_, String>(())).is_err());
+            Ok::<_, String>(())
+        })?;
+        let result: Result<(), Stop> = other.transaction_with(TransactionMode::Exclusive, |tx| {
+            tx.exec("INSERT INTO items VALUES(2)", &[])?;
+            Err(Stop::Item(2))
+        });
+        assert_eq!(result, Err(Stop::Item(2)));
+        assert_eq!(writer.query("SELECT id FROM items", &[], |r| r.int(0))?, vec![1]);
+        Ok(())
+    })
+}
+
+#[test]
+fn mixed_parameters_and_named_columns_keep_types_and_aliases() -> DbResult<()> {
+    let db = Db::open(":memory:")?;
+    let params = [
+        Bind::Bool(true),
+        Bind::Float(-2.25),
+        Bind::Bool(false),
+        Bind::Int(2),
+    ];
+    let result = db.query_one(
+        "SELECT ? AS active, ? AS \"Unit Price\", ? AS duplicate, ? AS duplicate, NULL",
+        &params,
+        |r| {
+            assert_eq!(r.column_count(), 5);
+            assert_eq!(r.column_name(1)?, "Unit Price");
+            assert!(r.column_name(5).is_err());
+            assert!(r.column_index("duplicate").is_err());
+            assert!(r.column_index("unit price").is_err());
+            assert!(r.column_index("missing").is_err());
+            assert!(r.boolean(r.column_index("active")?)?);
+            assert_eq!(r.int(0)?, 1);
+            assert!(!r.boolean(2)?);
+            assert!(r.boolean(3).is_err());
+            assert!(r.boolean(4).is_err());
+            assert!(r.float(0).is_err());
+            assert!(r.float(4).is_err());
+            r.float(r.column_index("Unit Price")?)
+        },
+    )?;
+    assert_eq!(result, Some(-2.25));
+    assert!(db.query_one("SELECT ?", &[Bind::Float(f64::NAN)], |r| r.is_null(0)).is_err());
+    Ok(())
+}
+
+#[test]
+fn compose_a_search_with_bound_text_booleans_and_lists() -> DbResult<()> {
+    use rattle_sql::sql;
+    let db = Db::open(":memory:")?;
+    db.exec(
+        "CREATE TABLE catalog(id INTEGER, title TEXT, active INTEGER)",
+        &[],
+    )?;
+    let title = "What's new?";
+    db.exec(
+        "INSERT INTO catalog VALUES (1, ?1, 1), (2, ?1, 0), (3, 'other', 1), (4, ?1, 1)",
+        &[Bind::Text(title)],
+    )?;
+    let mut q = sql!("SELECT id FROM catalog WHERE title = " {title} " AND active = " {true});
+    q.push(" AND id IN ").bind_list([1, 2, 3])?;
+    let ids = db.bind(&q).query(|r| r.int(0))?;
+    assert_eq!(ids, vec![1]);
+    Ok(())
+}

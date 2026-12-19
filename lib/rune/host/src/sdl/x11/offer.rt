@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+//! XDND copy offers. The native selection contains only the data supplied
+//! by the app. File contents never enter the transport.
+
+use super::wire::{self, Wire};
+use rune_core::{DragItem, transfer::file_uri};
+use std::sync::Arc;
+
+const PAYLOAD_LIMIT: usize = 16 * 1024 * 1024;
+const CHUNK: usize = 64 * 1024;
+
+pub struct Offer {
+    formats: Vec<(u32, Arc<[u8]>)>,
+    targets: u32,
+    incr: u32,
+    streams: Vec<Stream>,
+}
+
+struct Stream {
+    receiver: u32,
+    property: u32,
+    typ: u32,
+    offset: usize,
+    data: Arc<[u8]>,
+}
+
+fn atom_list(atoms: impl Iterator<Item = u32>) -> Vec<u8> {
+    atoms.flat_map(|atom| atom.to_ne_bytes()).collect()
+}
+
+impl Offer {
+    pub fn new(x: &Wire, item: &DragItem, uri_list: u32) -> Option<Self> {
+        let mut formats = Vec::new();
+        let mut uris = String::new();
+        for path in item.paths() {
+            if path.as_os_str().len() > PAYLOAD_LIMIT {
+                return None
+            }
+            uris.push_str(&file_uri(path)?);
+            uris.push_str("\r\n");
+            if uris.len() > PAYLOAD_LIMIT {
+                return None
+            }
+        }
+        if let Some(url) = item.url_str() {
+            uris.push_str(url);
+            uris.push_str("\r\n");
+        }
+        let mut size = uris.len();
+        if !uris.is_empty() {
+            formats.push((uri_list, Arc::from(uris.into_bytes())));
+        }
+        if let Some(text) = item.plain_text().or(item.url_str()) {
+            size = size.checked_add(text.len())?;
+            if text.contains('\0') || size > PAYLOAD_LIMIT {
+                return None
+            }
+            let bytes = Arc::<[u8]>::from(text.as_bytes());
+            for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+                formats.push((x.atom(mime)?, bytes.clone()));
+            }
+        }
+        if let Some(png) = item.png_data() {
+            size = size.checked_add(png.len())?;
+            if !png.starts_with(b"\x89PNG\r\n\x1a\n") || size > PAYLOAD_LIMIT {
+                return None
+            }
+            formats.push((x.atom("image/png")?, Arc::from(png)));
+        }
+        if size == 0 || size > PAYLOAD_LIMIT {
+            return None
+        }
+        Some(Self {
+            formats,
+            targets: x.atom("TARGETS")?,
+            incr: x.atom("INCR")?,
+            streams: Vec::new(),
+        })
+    }
+
+    pub fn enter(&self, x: &Wire, version: u32, type_list: u32) -> Option<[u32; 5]> {
+        let mut offer = [x.window, version << 24, 0, 0, 0];
+        for (index, &(atom, _)) in self.formats.iter().take(3).enumerate() {
+            offer[2 + index] = atom;
+        }
+        if self.formats.len() > 3 {
+            let types = atom_list(self.formats.iter().map(|entry| entry.0));
+            if !x.change(x.window, type_list, wire::ATOM, 32, &types) {
+                return None
+            }
+            offer[1] |= 1;
+        }
+        Some(offer)
+    }
+
+    pub fn send(&mut self, x: &Wire, receiver: u32, property: u32, typ: u32) -> bool {
+        if typ == self.targets {
+            let targets = atom_list(std::iter::once(self.targets).chain(
+                self.formats.iter().map(|f| f.0),
+            ));
+            return x.change(receiver, property, wire::ATOM, 32, &targets)
+        }
+        let Some((_, data)) = self.formats.iter().find(|f| f.0 == typ) else {
+            return false
+        };
+        if data.len() <= wire::MAX_BYTES {
+            return x.change(receiver, property, typ, 8, data)
+        }
+        if self.streams.len() >= 4
+            || self
+                .streams
+                .iter()
+                .any(|s| s.receiver == receiver && s.property == property)
+            || !x.observe_property(receiver)
+            || !x.change(
+                receiver,
+                property,
+                self.incr,
+                32,
+                &(data.len() as u32).to_ne_bytes(),
+            )
+        {
+            return false
+        }
+        self.streams.push(Stream {
+            receiver,
+            property,
+            typ,
+            data: data.clone(),
+            offset: 0,
+        });
+        true
+    }
+
+    /// ICCCM INCR sends another bounded chunk only after the receiver has
+    /// deleted the previous property. A final zero-length chunk ends it.
+    pub fn next(&mut self, x: &Wire, receiver: u32, property: u32) -> bool {
+        let Some(index) = self
+            .streams
+            .iter()
+            .position(|s| s.receiver == receiver && s.property == property)
+        else {
+            return false
+        };
+        let stream = &mut self.streams[index];
+        let end = (stream.offset + CHUNK).min(stream.data.len());
+        let bytes = &stream.data[stream.offset..end];
+        let sent = x.change(receiver, property, stream.typ, 8, bytes);
+        if !sent || bytes.is_empty() {
+            self.streams.swap_remove(index);
+        } else {
+            stream.offset = end;
+        }
+        sent
+    }
+}

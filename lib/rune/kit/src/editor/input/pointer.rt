@@ -1,0 +1,563 @@
+#![dialect(Rust)]
+
+use super::{Handlers, Kind, View, handled};
+use crate::editor::{
+    GutterEvent, GutterPhase, InputPress, MultiCaretClick, CodeLayoutSnapshot, view::Frame,
+};
+use rune_runtime::{Caret, Drag, Event, Mods, MouseButton, Phase, Point, Tx};
+use std::{ops::Range, sync::Arc, time::Duration};
+
+#[derive(Clone, Copy)]
+enum Unit {
+    Character,
+    Word,
+    Line,
+}
+
+enum Tracking {
+    Numbers {
+        event: GutterEvent,
+        anchor: Option<usize>,
+    },
+    Select {
+        start: Range<usize>,
+        unit: Unit,
+        additional: bool,
+    },
+    Move { press: usize },
+    Scroll,
+}
+
+pub(crate) struct Gesture {
+    action: Tracking,
+    source: Arc<str>,
+    model: Option<u64>,
+    revision: u64,
+    primary: Caret,
+    extra: Vec<Caret>,
+}
+
+fn handle_scroll(view: &View, frame: &Frame, d: &mut Drag) -> bool {
+    let mut port = view.surface.handle.0.borrow_mut();
+    if d.phase == Phase::Down && !port.indicators.hit(frame, Point::new(d.x, d.y)) {
+        return false;
+    }
+    if let Some(next) = port.indicators.drag(frame, d) {
+        port.move_to(next.x, next.y);
+    }
+    true
+}
+
+fn line_anchor(snap: &CodeLayoutSnapshot, c: Caret) -> usize {
+    let mut at = c.anchor;
+    if c.anchor > c.focus && at > 0 && snap.source().as_bytes()[at - 1] == b'\n' {
+        at -= 1;
+    }
+    snap.byte_to_line_col(at).0
+}
+
+fn line_selection(snap: &CodeLayoutSnapshot, first: usize, last: usize) -> Caret {
+    let end = |line| {
+        let last = snap
+            .folds()
+            .fold_at(line)
+            .filter(|f| f.collapsed)
+            .map_or(line, |f| f.end_line);
+        snap.full_line(last).end
+    };
+    if first <= last {
+        Caret::selection(snap.full_line(first).start, end(last))
+    } else {
+        Caret::selection(end(first), snap.full_line(last).start)
+    }
+}
+
+fn range(snap: &CodeLayoutSnapshot, byte: usize, unit: Unit, trailing: bool) -> Range<usize> {
+    let (line, col) = snap.byte_to_line_col(byte);
+    match unit {
+        Unit::Character => byte..byte,
+        Unit::Line => {
+            let c = line_selection(snap, line, line);
+            c.anchor..c.focus
+        }
+        Unit::Word => {
+            let layout = snap.layout(line, &[]);
+            let mut word = layout.word_at(col);
+            if trailing {
+                word.end += layout.text()[word.end..]
+                    .bytes()
+                    .take_while(|&ch| matches!(ch,b' '|b'\t'))
+                    .count();
+            }
+            let base = snap.full_line(line).start;
+            base + word.start..base + word.end
+        }
+    }
+}
+
+fn press(frame: &Frame, p: Point, mods: Mods, clicks: u32) -> InputPress {
+    InputPress {
+        local: p,
+        offset: frame.byte_at(p),
+        line: frame.row_at(p).map_or(0, |r| r.source_line),
+        clicks,
+        mods,
+    }
+}
+
+fn at_glyph(frame: &Frame, p: Point) -> Option<usize> {
+    if !frame.text.contains(p.x, p.y) {
+        return None;
+    }
+    let row = frame.row_at(p)?;
+    let snap = &frame.snapshot;
+    let range = snap.line_range(row.source_line);
+    let layout = snap.layout(row.source_line, &[]);
+    let x = p.x - frame.text.x + frame.offset[0];
+    let y = p.y - frame.text.y + frame.offset[1] - row.y + row.sub_row as f32 * row.height;
+    let nearest = layout.hit_test(Point::new(x, y));
+    for byte in [nearest, layout.previous_grapheme(nearest)] {
+        if byte >= range.len() {
+            continue;
+        }
+        let cell = byte..layout.next_grapheme(byte);
+        if layout.selection(cell).iter().any(|r| r.contains(x, y)) {
+            return Some(range.start + byte);
+        }
+    }
+    None
+}
+
+impl<S: 'static> Handlers<S> {
+    // Keep callbacks in model coordinates even when a displayed replacement
+    // has a different byte length. The drag itself remains in layout space.
+    pub(super) fn authored_press(
+        &self,
+        view: &View,
+        s: &mut S,
+        mut press: InputPress,
+    ) -> Option<InputPress> {
+        if self.edit.is_some() {
+            let edit = self.live(view, s)?;
+            if edit.content_revision() != view.surface.doc.revision {
+                return None;
+            }
+            if !edit.is_direct_display() {
+                press.offset = edit.model_index_nearest(press.offset);
+                press.line = edit.line_of_byte(press.offset);
+            }
+        }
+        Some(press)
+    }
+
+    pub(in crate::editor) fn clear_hover(&self, view: &View, s: &mut S, tx: &mut Tx) {
+        view.surface.handle.0.borrow_mut().indicators.pointer(None);
+        self.report_hover(view, s, tx, None);
+    }
+
+    fn report_hover(&self, view: &View, s: &mut S, tx: &mut Tx, at: Option<usize>) {
+        if let Some(f) = &self.hover {
+            let at = if self.edit.is_some() {
+                at.and_then(|pos| self
+                    .live(view, s)
+                    .filter(|edit| edit.content_revision() == view.surface.doc.revision)
+                    .map(|edit| edit.model_index(pos)))
+            } else {
+                at
+            };
+            let mut v = view.surface.handle.0.borrow_mut();
+            if v.hover != Some(at) {
+                v.hover = Some(at);
+                drop(v);
+                f(s, at, tx);
+            }
+        }
+    }
+
+    pub(super) fn pointer(&self, view: &View, s: &mut S, tx: &mut Tx, event: &Event) -> bool {
+        let surface = &view.surface;
+        let p = tx.local();
+        match event {
+            Event::Scroll { dx, dy, .. }
+                if surface.style.internal && dx.is_finite() && dy.is_finite() => {
+                let mut v = surface.handle.0.borrow_mut();
+                v.stop_glide();
+                let [x, y] = v.scroll;
+                let changed = v.move_to(x + dx, y + dy);
+                drop(v);
+                if changed {
+                    self.clear_hover(view, s, tx);
+                }
+                changed
+            }
+            Event::PointerMove { .. } if self.hover.is_some() || surface.style.bar => {
+                surface.handle.0.borrow_mut().indicators.pointer(Some(p));
+                if self.hover.is_none() {
+                    return false;
+                }
+                let frame = view.frame(tx.rect.size());
+                let hit = if surface.handle.0.borrow().indicators.hit(&frame, p) {
+                    None
+                } else {
+                    at_glyph(&frame, p)
+                };
+                self.report_hover(view, s, tx, hit);
+                false
+            }
+            Event::PointerLeave => {
+                self.clear_hover(view, s, tx);
+                false
+            }
+            Event::PointerDown {
+                button: MouseButton::Right,
+                mods,
+                ..
+            } => {
+                if let Some(f) = &self.secondary {
+                    let frame = view.frame(tx.rect.size());
+                    if let Some(hit) = self.authored_press(view, s, press(&frame, p, *mods, 1)) {
+                        f(s, hit, tx);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Event::DropText { text, .. }
+                if surface.behavior.drop_text
+                    && !surface.behavior.read_only
+                    && self.current(view, s) => {
+                let frame = view.frame(tx.rect.size());
+                if !frame.text.contains(p.x, p.y) {
+                    return false;
+                }
+                let byte = frame.byte_at(p);
+                self.apply(view, s, tx, true, |edit| {
+                    if !edit.is_read_only() {
+                        edit.insert_text_at(edit.model_index(byte), text);
+                    }
+                    handled()
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn drag_start(
+        &self,
+        view: &View,
+        frame: &Frame,
+        s: &mut S,
+        d: &mut Drag,
+        tx: &mut Tx,
+    ) -> Option<Tracking> {
+        let surface = &view.surface;
+        let b = &surface.behavior;
+        let doc = &surface.doc;
+        let p = Point::new(d.x, d.y);
+        if handle_scroll(view, frame, d) {
+            return Some(Tracking::Scroll);
+        }
+        if view.hits_control(frame, p) {
+            return None;
+        }
+        let mods = d.press_mods();
+        let clicks = d.clicks;
+        let snap = &frame.snapshot;
+        let selected = surface.handle.selection();
+        if p.x < frame.gutter {
+            let line = frame.row_at(p)?.source_line;
+            let event = GutterEvent {
+                phase: GutterPhase::Down,
+                anchor_line: line,
+                line,
+                first_line: snap.first_line(),
+                clicks,
+                mods,
+            };
+            let claimed = self.gutter.as_ref().is_some_and(|f| f(s, event, tx));
+            let mut anchor = None;
+            if !claimed && b.gutter_select && b.selectable && self.current(view, s) {
+                let first = if mods.shift {
+                    line_anchor(snap, selected)
+                } else {
+                    line
+                };
+                anchor = Some(first);
+                self.select(
+                    view,
+                    s,
+                    tx,
+                    line_selection(snap, first, line),
+                    vec![],
+                    false,
+                );
+                if !surface.key.is_empty() {
+                    tx.focus(surface.key.clone());
+                }
+            }
+            return Some(Tracking::Numbers { event, anchor });
+        }
+        if !b.selectable {
+            return None;
+        }
+        let info = press(frame, p, mods, clicks);
+        if let Some(f) = &self.press {
+            let authored = self.authored_press(view, s, info)?;
+            if f(s, &authored, tx) || !self.current(view, s) {
+                return None;
+            }
+        }
+        if !surface.key.is_empty() {
+            tx.focus(surface.key.clone());
+        }
+        let at = info.offset;
+        let multiple = match b.multiple {
+            MultiCaretClick::Off => false,
+            MultiCaretClick::Alt => mods.alt,
+            MultiCaretClick::Primary => mods.cmd || mods.ctrl,
+        };
+        if multiple
+            && clicks == 1
+            && self.live(view, s).is_some_and(|e| e.has_extra_carets()
+                && e.carets().contains(&Caret::caret(e.model_index(at))))
+        {
+            self.apply(view, s, tx, false, |e| {
+                e.remove_collapsed_caret_at(e.model_index(at));
+                handled()
+            });
+            return None;
+        }
+        let (a, end) = selected.range();
+        if b.drag
+            && !multiple
+            && !mods.shift
+            && !b.read_only
+            && clicks == 1
+            && a <= at
+            && at < end
+            && doc.extra.is_empty()
+        {
+            return Some(Tracking::Move { press: at });
+        }
+        let unit = if clicks >= 3 {
+            Unit::Line
+        } else if clicks == 2 {
+            Unit::Word
+        } else {
+            Unit::Character
+        };
+        let start = if mods.shift && !multiple {
+            selected.anchor..selected.anchor
+        } else {
+            range(snap, at, unit, b.trailing_space)
+        };
+        let tracking = Tracking::Select {
+            start,
+            unit,
+            additional: multiple,
+        };
+        self.drag_select(view, frame, s, tx, &tracking, at, selected, &doc.extra);
+        Some(tracking)
+    }
+
+    fn drag_select(
+        &self,
+        view: &View,
+        frame: &Frame,
+        s: &mut S,
+        tx: &mut Tx,
+        action: &Tracking,
+        at: usize,
+        previous: Caret,
+        extra: &[Caret],
+    ) {
+        let Tracking::Select {
+            start,
+            unit,
+            additional,
+        } = action
+        else {
+            return;
+        };
+        let r = range(
+            &frame.snapshot,
+            at,
+            *unit,
+            view.surface.behavior.trailing_space,
+        );
+        let new = if r.start < start.start {
+            Caret::selection(start.end, r.start)
+        } else {
+            Caret::selection(start.start, start.end.max(r.end))
+        };
+        if *additional {
+            let mut more = extra.to_vec();
+            more.push(new);
+            self.select(view, s, tx, previous, more, false);
+        } else {
+            self.select(view, s, tx, new, vec![], false);
+        }
+    }
+
+    pub(in crate::editor) fn drag(&self, view: &View, s: &mut S, d: &mut Drag, tx: &mut Tx) {
+        let surface = &view.surface;
+        let doc = &surface.doc;
+        let handle = &surface.handle;
+        let mut frame = view.frame(tx.rect.size());
+        if d.phase == Phase::Down {
+            handle.0.borrow_mut().stop_glide();
+            handle.0.borrow_mut().column = None;
+            if !self.current(view, s) {
+                return;
+            }
+            let primary = handle.selection();
+            let action = self.drag_start(view, &frame, s, d, tx);
+            handle.0.borrow_mut().gesture = action.map(|action| Gesture {
+                action,
+                source: doc.source.clone(),
+                model: doc.model,
+                revision: doc.revision,
+                primary,
+                extra: doc.extra.clone(),
+            });
+            return;
+        }
+        let Some(mut gesture) = handle.0.borrow_mut().gesture.take() else {
+            return;
+        };
+        // Capture can outlive a rebuild. Never restore a selection into a
+        // replacement file or reuse offsets after an unrelated edit.
+        if matches!(gesture.action,Tracking::Scroll) {
+            handle_scroll(view, &frame, d);
+            if d.phase != Phase::Up {
+                handle.0.borrow_mut().gesture = Some(gesture);
+            }
+            return;
+        }
+        if gesture.model != doc.model
+            || gesture.revision != doc.revision
+            || gesture.source != doc.source
+            || !self.current(view, s)
+        {
+            return;
+        }
+        let p = Point::new(d.x, d.y);
+        if surface.style.internal && d.phase == Phase::Move {
+            let edge = |value: f32, len: f32| {
+                let pad = (len * 0.1).min(10.);
+                if value < pad {
+                    (value - pad).max(-32.)
+                } else if value > len - pad {
+                    (value + pad - len).min(32.)
+                } else {
+                    0.
+                }
+            };
+            let dx = if matches!(gesture.action,Tracking::Numbers{..}) {
+                0.
+            } else {
+                edge(p.x - frame.gutter, frame.size.w - frame.gutter)
+            };
+            let dy = edge(p.y, frame.size.h);
+            if handle
+                .0
+                .borrow_mut()
+                .move_to(frame.offset[0] + dx, frame.offset[1] + dy)
+            {
+                frame = view.frame(tx.rect.size());
+                d.repeat_after(Duration::from_millis(16));
+            }
+        }
+
+        if d.cancelled() {
+            match gesture.action {
+                Tracking::Numbers { event, anchor } => {
+                    if anchor.is_some() {
+                        self.select(view, s, tx, gesture.primary, gesture.extra, false);
+                    }
+                    if let Some(f) = &self.gutter {
+                        f(
+                            s,
+                            GutterEvent {
+                                phase: GutterPhase::Cancel,
+                                ..event
+                            },
+                            tx,
+                        );
+                    }
+                }
+                Tracking::Select { .. } => self.select(
+                    view,
+                    s,
+                    tx,
+                    gesture.primary,
+                    gesture.extra,
+                    false,
+                ),
+                _ => {}
+            }
+            return;
+        }
+        match &mut gesture.action {
+            Tracking::Numbers { event, anchor } => {
+                let line = frame.row_at(p).map_or(event.line, |r| r.source_line);
+                let changed = line != event.line;
+                event.phase = if d.phase == Phase::Up {
+                    GutterPhase::Up
+                } else {
+                    GutterPhase::Move
+                };
+                event.line = line;
+                if changed
+                    && let Some(first) = *anchor
+                {
+                    self.select(
+                        view,
+                        s,
+                        tx,
+                        line_selection(&frame.snapshot, first, line),
+                        vec![],
+                        false,
+                    );
+                }
+                if (changed || d.phase == Phase::Up)
+                    && let Some(f) = &self.gutter
+                {
+                    f(s, *event, tx);
+                }
+            }
+            Tracking::Scroll => {},
+            Tracking::Move { press } => {
+                if d.phase == Phase::Up {
+                    if d.dx.abs() + d.dy.abs() <= 3. {
+                        self.select(view, s, tx, Caret::caret(*press), vec![], false);
+                    } else if !surface.behavior.read_only {
+                        let copy = tx.mods.ctrl;
+                        self.apply(view, s, tx, true, |e| {
+                            if !e.is_read_only() {
+                                e.drag_selection_to(e.model_index(frame.byte_at(p)), copy);
+                            }
+                            handled()
+                        });
+                    }
+                }
+            }
+            action @ Tracking::Select { .. } => {
+                self.drag_select(
+                    view,
+                    &frame,
+                    s,
+                    tx,
+                    action,
+                    frame.byte_at(p),
+                    gesture.primary,
+                    &gesture.extra,
+                );
+            }
+        }
+        if d.phase != Phase::Up {
+            handle.0.borrow_mut().gesture = Some(gesture);
+        }
+    }
+}

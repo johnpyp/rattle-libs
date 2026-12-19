@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+//! Stream decoder. A partial sequence survives a short poll. Only the paste
+//! body can grow without a fixed bound, and each byte is examined once.
+
+use super::{Event, KeyCode, KeyModifiers, KeyboardEnhancementFlags, keyboard, mouse};
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Report {
+    Input(Event),
+    Cursor(u16, u16),
+    Keyboard(KeyboardEnhancementFlags),
+    DeviceAttributes { sixel: bool },
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Mode {
+    #[default]
+    Ground,
+    Escape,
+    Text(bool),
+    Ss3,
+    Csi,
+    Function,
+    Mouse,
+    Paste,
+    Ignore,
+}
+
+#[derive(Default)]
+pub(super) struct Decoder {
+    mode: Mode,
+    bytes: Vec<u8>,
+}
+
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+fn key(code: KeyCode) -> Report {
+    Report::Input(Event::Key(code.into()))
+}
+
+impl Decoder {
+    pub(super) fn pending_escape(&self) -> bool {
+        self.mode == Mode::Escape
+    }
+
+    pub(super) fn finish_escape(&mut self) -> Event {
+        self.mode = Mode::Ground;
+        Event::Key(KeyCode::Esc.into())
+    }
+
+    pub(super) fn push(&mut self, byte: u8, raw: bool, query_cursor: bool) -> Option<Report> {
+        match self.mode {
+            Mode::Ground => self.start(byte, raw),
+            Mode::Escape => match byte {
+                b'[' => self.enter(Mode::Csi),
+                b'O' => self.enter(Mode::Ss3),
+                0x1b => Some(key(KeyCode::Esc)),
+                _ => self.text(byte, true, raw),
+            },
+            Mode::Text(alt) => {
+                if byte & 0xc0 != 0x80 {
+                    // Invalid continuation. Preserve the next key or sequence.
+                    self.reset();
+                    self.start(byte, raw)
+                } else {
+                    self.text(byte, alt, raw)
+                }
+            }
+            Mode::Csi | Mode::Ss3 | Mode::Ignore => self.control(byte, raw, query_cursor),
+            Mode::Function => {
+                self.reset();
+                if (b'A'..=b'E').contains(&byte) {
+                    Some(key(KeyCode::F(1 + byte - b'A')))
+                } else {
+                    None
+                }
+            }
+            Mode::Mouse => {
+                self.bytes.push(byte);
+                if self.bytes.len() != 3 {
+                    return None;
+                }
+                let mouse = mouse::x10(&self.bytes);
+                self.reset();
+                Some(Report::Input(Event::Mouse(mouse?)))
+            }
+            Mode::Paste => {
+                self.bytes.push(byte);
+                if !self.bytes.ends_with(PASTE_END) {
+                    return None;
+                }
+                self.bytes.truncate(self.bytes.len() - PASTE_END.len());
+                self.mode = Mode::Ground;
+                let bytes = std::mem::take(&mut self.bytes);
+                let text = String::from_utf8(bytes).unwrap_or_else(|error| {
+                    String::from_utf8_lossy(error.as_bytes()).into_owned()
+                });
+                Some(Report::Input(Event::Paste(text)))
+            }
+        }
+    }
+
+    fn enter(&mut self, mode: Mode) -> Option<Report> {
+        self.bytes.clear();
+        self.mode = mode;
+        None
+    }
+
+    fn reset(&mut self) {
+        self.bytes.clear();
+        self.mode = Mode::Ground;
+    }
+
+    fn start(&mut self, byte: u8, raw: bool) -> Option<Report> {
+        if byte == 0x1b {
+            self.enter(Mode::Escape)
+        } else {
+            self.text(byte, false, raw)
+        }
+    }
+
+    fn text(&mut self, byte: u8, alt: bool, raw: bool) -> Option<Report> {
+        let c = if byte.is_ascii() {
+            byte as char
+        } else {
+            self.bytes.push(byte);
+            match std::str::from_utf8(&self.bytes) {
+                Ok(s) => s.chars().next()?,
+                Err(e) if e.error_len().is_none() => {
+                    self.mode = Mode::Text(alt);
+                    return None;
+                }
+                Err(_) => {
+                    self.reset();
+                    return None;
+                }
+            }
+        };
+        self.reset();
+        let mut event = keyboard::plain(c, raw);
+        if alt {
+            event.modifiers.insert(KeyModifiers::ALT);
+        }
+        Some(Report::Input(Event::Key(event)))
+    }
+
+    fn control(&mut self, byte: u8, raw: bool, query_cursor: bool) -> Option<Report> {
+        if byte == 0x1b {
+            return self.enter(Mode::Escape);
+        }
+        if !(0x40..=0x7e).contains(&byte) {
+            if self.bytes.len() < 256 && (0x20..=0x3f).contains(&byte) {
+                self.bytes.push(byte);
+            } else {
+                self.mode = Mode::Ignore;
+            }
+            return None;
+        }
+        if self.mode == Mode::Ignore {
+            self.reset();
+            return None;
+        }
+        if self.mode == Mode::Csi {
+            if self.bytes.is_empty() {
+                match byte {
+                    b'[' => return self.enter(Mode::Function),
+                    b'M' => return self.enter(Mode::Mouse),
+                    _ => {},
+                }
+            }
+            if byte == b'~' && self.bytes.as_slice() == b"200" {
+                return self.enter(Mode::Paste);
+            }
+        }
+        let params = std::str::from_utf8(&self.bytes).ok()?;
+        let report = control_report(params, byte, raw, query_cursor);
+        self.reset();
+        report
+    }
+}
+
+fn control_report(params: &str, byte: u8, raw: bool, query_cursor: bool) -> Option<Report> {
+    if let Some(private) = params.strip_prefix('?') {
+        return match byte {
+            b'u' => Some(Report::Keyboard(KeyboardEnhancementFlags::from_bits_truncate(
+                private.parse::<u8>().ok()?,
+            ))),
+            b'c' => {
+                // DA1 lists options after the model number on VT200 and later.
+                // The VT100's second field is a bitmask, not an option list.
+                let mut attrs = private.split(';');
+                let model = attrs.next()?.parse::<u16>().ok()?;
+                let sixel = model >= 62 && attrs.any(|attr| attr == "4");
+                Some(Report::DeviceAttributes { sixel })
+            },
+            _ => None,
+        };
+    }
+    Some(Report::Input(match byte {
+        b'I' if params.is_empty() => Event::FocusGained,
+        b'O' if params.is_empty() => Event::FocusLost,
+        b'M' | b'm' => Event::Mouse(mouse::decimal(params, byte == b'm')?),
+        b'R' if query_cursor && params.contains(';') => {
+            let (row, col) = params.split_once(';')?;
+            return Some(Report::Cursor(
+                col.parse::<u16>().ok()?.checked_sub(1)?,
+                row.parse::<u16>().ok()?.checked_sub(1)?,
+            ));
+        }
+        _ => Event::Key(keyboard::sequence(params, byte, raw)?),
+    }))
+}

@@ -1,0 +1,436 @@
+#![dialect(Rust)]
+
+//! One camera for a single fitted image, adapted from Anomaly Rune (MIT).
+//! Geometry and gesture state never own a host or a decoder.
+
+pub mod gesture;
+pub mod math;
+pub mod stage;
+mod glide;
+mod surface;
+mod input;
+
+pub use surface::{ImagePane, Stage, Preview, PreviewFrame};
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod interaction;
+
+pub use stage::StageZoom;
+pub use math::{ZoomBounds, ZoomView};
+use gesture::{State, Event, Effect};
+use glide::Glide;
+use std::cell::Cell;
+use math::{STEP, FIT_VIEW};
+
+const PAD: f32 = 12.0;
+
+/// Relative magnification and pan of a decoded image. Keep one per open pane.
+/// Measurements and frame interpolation update while rendering; input is exclusive.
+#[derive(Default,Debug)]
+pub struct ImageZoom {
+    state: Cell<State>,
+    glide: Cell<Glide>,
+    bounds: Cell<ZoomBounds>,
+    fit_ratio: Cell<f32>,
+    reduced_motion: Cell<bool>,
+    runtime_reduced: Cell<bool>,
+    start_clock: Cell<bool>,
+    press: Option<ZoomView>,
+}
+
+impl ImageZoom {
+    pub fn new() -> ImageZoom {
+        ImageZoom::default()
+    }
+
+    /// The view as it shows now.
+    pub fn view(&self) -> ZoomView {
+        self.glide.get().shown()
+    }
+
+    /// The zoom as a percentage of the image's natural size, as the zoom bar shows it.
+    pub fn level(&self) -> u32 {
+        math::level_percent(self.view().scale, self.fit_ratio.get())
+    }
+
+    /// Whether the image shows above fit.
+    pub fn zoomed(&self) -> bool {
+        self.view().scale > 1.0
+    }
+
+    /// Zoomed in (or on its way there), the first Escape zooms back out instead of closing.
+    pub fn owns_escape(&self) -> bool {
+        self.glide.get().goal().scale > 1.0
+    }
+
+    /// Whether a pan holds the pointer.
+    pub fn dragging(&self) -> bool {
+        gesture::dragging(&self.state.get())
+    }
+
+    /// Whether a glide runs: `poll` does nothing otherwise, so a caller that polls every frame
+    /// can skip it (and the write it takes).
+    pub fn gliding(&self) -> bool {
+        matches!(self.state.get(), State::Gliding { .. })
+    }
+
+    /// Integrate to the next frame clock, in seconds. Request another frame only
+    /// while this returns true. A new glide starts at its first rendered frame.
+    pub fn poll(&self, now: f64) -> bool {
+        let State::Gliding { gesture, last } = self.state.get() else {
+            return false
+        };
+        if !now.is_finite() {
+            return false
+        }
+        let dt = if self.start_clock.replace(false) || !last.is_finite() {
+            0.0
+        } else {
+            (now - last).clamp(0.0, 0.1)
+        };
+        let mut glide = self.glide.get();
+        let moving = glide.step(dt);
+        glide.clamp(&self.bounds.get());
+        self.glide.set(glide);
+        self.state.set(State::Gliding { gesture, last: now });
+        if !moving {
+            self.transition(Event::GlideSettled {
+                zoomed: self.zoomed(),
+            });
+        }
+        moving
+    }
+
+    /// Current displayed scale relative to fit (`1.0` at fit).
+    pub fn scale(&self) -> f32 {
+        self.view().scale
+    }
+
+    /// Current clamped pan offset `[x, y]` in points from the viewport centre.
+    pub fn offset(&self) -> [f32; 2] {
+        let v = math::clamp_view(self.view(), &self.bounds.get());
+        [v.x, v.y]
+    }
+
+    /// Smallest allowed fit-relative scale (`1.0`).
+    pub fn min_scale(&self) -> f32 {
+        1.0
+    }
+
+    /// Largest allowed fit-relative scale from the last [`Self::measure`] (at least `1.0`).
+    pub fn max_scale(&self) -> f32 {
+        self.bounds.get().max_scale.max(1.0)
+    }
+
+    /// Whether the target scale is below [`Self::max_scale`].
+    pub fn can_zoom_in(&self) -> bool {
+        self.glide.get().goal().scale < self.max_scale()
+    }
+
+    /// Whether the target scale is above [`Self::min_scale`].
+    pub fn can_zoom_out(&self) -> bool {
+        self.glide.get().goal().scale > 1.0
+    }
+
+    pub fn measured_size(&self) -> Option<[f32; 2]> {
+        let b = self.bounds.get();
+        (b.viewport_width > 0.0 && b.viewport_height > 0.0).then_some([
+            b.viewport_width,
+            b.viewport_height,
+        ])
+    }
+
+    /// Snap both new steps and any current glide to their destination.
+    pub fn set_reduced_motion(&self, yes: bool) {
+        self.reduced_motion.set(yes);
+        if yes && self.gliding() {
+            self.follow(self.glide.get().goal());
+        }
+    }
+
+    fn set_runtime_motion(&self, yes: bool) {
+        self.runtime_reduced.set(yes);
+        if yes && self.gliding() {
+            self.follow(self.glide.get().goal());
+        }
+    }
+
+    /// Return to fit immediately, preserving the viewport and motion preference.
+    pub fn reset(&mut self) {
+        self.press = None;
+        self.state.set(State::default());
+        self.follow(math::clamp_view(FIT_VIEW, &self.bounds.get()));
+    }
+
+    /// Zoom in by √2 times the destination, about the middle.
+    pub fn zoom_in(&mut self) {
+        self.step_by(STEP)
+    }
+
+    /// Zoom out one step.
+    pub fn zoom_out(&mut self) {
+        self.step_by(1.0 / STEP)
+    }
+
+    /// Zoom to fit the pane.
+    pub fn fit(&mut self) {
+        let target = math::clamp_view(FIT_VIEW, &self.bounds.get());
+        self.ease(target)
+    }
+
+    /// Zooms to 100% of the image's natural pixel size (1:1) about the viewport centre, clamped
+    /// to `[min_scale, max_scale]`. Eases unless reduced motion is active.
+    pub fn actual_size(&mut self) {
+        let fit = self.fit_ratio.get();
+        let target = if fit > 0.0 {
+            (1.0 / fit).min(self.max_scale())
+        } else {
+            1.0
+        };
+        let b = self.bounds.get();
+        let goal = math::clamp_view(self.glide.get().goal(), &b);
+        self.ease(math::zoom_at(goal, target, [0.0, 0.0], &b));
+    }
+
+    /// Zooms directly to `scale` (relative to fit, clamped to `[min_scale, max_scale]`) keeping
+    /// body-local point `at` pinned under the pointer. Ignores `NaN` scale or non-finite `at`.
+    pub fn zoom_at(&mut self, scale: f32, at: [f32; 2]) {
+        if scale.is_nan() || !at[0].is_finite() || !at[1].is_finite() {
+            return;
+        }
+        let b = self.bounds.get();
+        let v = math::clamp_view(self.view(), &b);
+        let to = math::zoom_at(v, scale, self.centred(at), &b);
+        self.follow(to);
+    }
+
+    /// Pan in logical points. A drag takes over from any running glide.
+    pub fn pan_by(&mut self, delta: [f32; 2]) {
+        if math::finite_point(delta) {
+            self.follow(math::pan_by(self.view(), delta, &self.bounds.get()));
+        }
+    }
+
+    fn step_by(&mut self, factor: f32) {
+        let b = self.bounds.get();
+        let goal = math::clamp_view(self.glide.get().goal(), &b);
+        self.ease(math::zoom_at(goal, goal.scale * factor, [0.0, 0.0], &b));
+    }
+
+    /// A double-click at `at` (viewport-centre points): 100% about the pointer, or back to fit.
+    fn detail(&mut self, at: [f32; 2]) {
+        let b = self.bounds.get();
+        let goal = math::clamp_view(self.glide.get().goal(), &b);
+        if goal.scale > 1.0 {
+            return self.fit();
+        }
+        let to = math::zoom_at(goal, math::detail_scale(self.fit_ratio.get()), at, &b);
+        self.ease(to);
+    }
+
+    fn follow(&self, to: ZoomView) {
+        self.transition(Event::Follow {
+            zoomed: to.scale > 1.0,
+        });
+        self.glide.set(Glide::snap(to));
+    }
+
+    fn ease(&mut self, to: ZoomView) {
+        if self.reduced_motion.get() || self.runtime_reduced.get() {
+            return self.follow(to)
+        }
+        self.glide.get_mut().set(to);
+        self.transition(Event::GlideStart { now: 0.0 });
+    }
+
+    fn transition(&self, event: Event) -> bool {
+        let mut state = self.state.get();
+        let effects = gesture::step(&mut state, event);
+        self.state.set(state);
+        for effect in effects {
+            match effect {
+                Effect::Pan(delta) => self.follow(math::pan_by(
+                    self.view(),
+                    delta,
+                    &self.bounds.get(),
+                )),
+                Effect::Frames => self.start_clock.set(true),
+                Effect::Close => return true
+            }
+        }
+        false
+    }
+
+    fn press(&mut self, d: &rune_runtime::Drag, modal: bool) -> bool {
+        use rune_runtime::Phase;
+        let at = [d.x, d.y];
+        let backdrop = modal && !self.hits_image(at);
+        if d.phase == Phase::Down {
+            if !math::finite_point(at) {
+                return false
+            }
+            self.press = Some(self.view());
+            self.transition(Event::PointerDown {
+                on_body: true,
+                on_backdrop: backdrop,
+                zoomed: self.zoomed(),
+                at,
+            });
+            return false
+        }
+        let Some(before) = self.press else {
+            return false
+        };
+        if d.cancelled() || d.escaped() {
+            self.press = None;
+            self.transition(Event::PointerCancel);
+            let restore = ZoomView {
+                scale: before.scale.min(self.max_scale()),
+                ..before
+            };
+            self.follow(math::clamp_view(restore, &self.bounds.get()));
+            return false
+        }
+        self.transition(Event::PointerMoved { at });
+        if d.phase != Phase::Up {
+            return false
+        }
+        self.press = None;
+        self.transition(Event::PointerUp);
+        let click = math::finite_point(at) && d.data < crate::zoom_pan::DRAG_THRESHOLD;
+        if self.transition(Event::Click {
+            on_backdrop: click && backdrop,
+        }) {
+            return true
+        }
+        if click && d.clicks == 2 && self.hits_image(at) {
+            self.detail(self.centred(at));
+        }
+        false
+    }
+
+    /// Measures the preview for a `window` of points showing an image of `natural` pixels
+    /// (a pixel a point, shrunk to fit and never grown) and holds the view inside the new
+    /// bounds. Returns the body's rect and the fitted size.
+    pub fn measure(&self, window: [f32; 2], natural: [f32; 2], band: f32) -> ([f32; 4], [f32; 2]) {
+        let ww = if window[0].is_finite() {
+            window[0].max(0.0)
+        } else {
+            0.0
+        };
+        let wh = if window[1].is_finite() {
+            window[1].max(0.0)
+        } else {
+            0.0
+        };
+        let band = if band.is_finite() { band.max(0.0) } else { 0.0 };
+        let side = (ww * 0.03).clamp(8.0, 36.0);
+        let body = [
+            side,
+            band,
+            (ww - 2.0 * side).max(1.0),
+            (wh - 2.0 * band).max(1.0),
+        ];
+        let [nw, nh] = natural.map(|v| if v.is_finite() { v.max(1.0) } else { 1.0 });
+        let k = ((body[2] - 2.0 * PAD).max(1.0) / nw)
+            .min((body[3] - 2.0 * PAD).max(1.0) / nh)
+            .min(1.0);
+        let fitted = [nw * k, nh * k];
+        let bounds = ZoomBounds {
+            width: fitted[0],
+            height: fitted[1],
+            viewport_width: body[2],
+            viewport_height: body[3],
+            max_scale: math::max_scale(k),
+            fit_bias: [0.0, 0.0],
+        };
+        self.apply_measure(k, bounds);
+        (body, fitted)
+    }
+
+    /// Measures an image of `natural` pixels inside a `pane` of points with fit-only
+    /// `[top, right, bottom, left]` `inset` margins (a pixel a point, shrunk to fit and never
+    /// grown). Fitted images centre inside the inset rect; zoomed images pan edge-to-edge across
+    /// the full pane (`0..pw`, `0..ph`). Returns `([0.0, 0.0, pw, ph], fitted)`.
+    pub fn measure_in(
+        &self,
+        pane: [f32; 2],
+        inset: [f32; 4],
+        natural: [f32; 2],
+    ) -> ([f32; 4], [f32; 2]) {
+        let pw = if pane[0].is_finite() {
+            pane[0].max(1.0)
+        } else {
+            1.0
+        };
+        let ph = if pane[1].is_finite() {
+            pane[1].max(1.0)
+        } else {
+            1.0
+        };
+        let [top, right, bottom, left] = inset.map(|v| if v.is_finite() {
+            v.max(0.0)
+        } else {
+            0.0
+        });
+        let [nw, nh] = natural.map(|v| if v.is_finite() { v.max(1.0) } else { 1.0 });
+        let avail_w = (pw - left - right).max(1.0);
+        let avail_h = (ph - top - bottom).max(1.0);
+        let k = (avail_w / nw).min(avail_h / nh).min(1.0);
+        let fitted = [nw * k, nh * k];
+        let bounds = ZoomBounds {
+            width: fitted[0],
+            height: fitted[1],
+            viewport_width: pw,
+            viewport_height: ph,
+            max_scale: math::max_scale(k),
+            fit_bias: [(left - right) * 0.5, (top - bottom) * 0.5],
+        };
+        self.apply_measure(k, bounds);
+        ([0.0, 0.0, pw, ph], fitted)
+    }
+
+    fn apply_measure(&self, fit_ratio: f32, bounds: ZoomBounds) {
+        self.fit_ratio.set(fit_ratio);
+        self.bounds.set(bounds);
+        let mut glide = self.glide.get();
+        glide.clamp(&bounds);
+        self.glide.set(glide);
+    }
+
+    /// Where the image shows in the body at pan zero, `[x, y, w, h]` from the body's top-left.
+    pub fn image_base_rect(&self, body: [f32; 4], fitted: [f32; 2]) -> [f32; 4] {
+        let v = self.view();
+        let scale = math::sanitize_scale(v.scale);
+        let w = math::clamp_f32(math::non_neg_f64(fitted[0]) * scale);
+        let h = math::clamp_f32(math::non_neg_f64(fitted[1]) * scale);
+        let x = math::clamp_f32((math::non_neg_f64(body[2]) - f64::from(w)) * 0.5);
+        let y = math::clamp_f32((math::non_neg_f64(body[3]) - f64::from(h)) * 0.5);
+        [x, y, w, h]
+    }
+
+    /// Whether body-local point `at` lands on the displayed image rather than the backdrop.
+    pub fn hits_image(&self, at: [f32; 2]) -> bool {
+        if !math::finite_point(at) {
+            return false;
+        }
+        let b = self.bounds.get();
+        let v = math::clamp_view(self.view(), &b);
+        let scale = math::sanitize_scale(v.scale);
+        let x = f64::from(at[0]) - math::non_neg_f64(b.viewport_width) * 0.5 - f64::from(v.x);
+        let y = f64::from(at[1]) - math::non_neg_f64(b.viewport_height) * 0.5 - f64::from(v.y);
+        let hw = f64::from(math::clamp_f32(math::non_neg_f64(b.width) * scale)) * 0.5;
+        let hh = f64::from(math::clamp_f32(math::non_neg_f64(b.height) * scale)) * 0.5;
+        x.abs() <= hw && y.abs() <= hh
+    }
+
+    fn centred(&self, at: [f32; 2]) -> [f32; 2] {
+        let b = self.bounds.get();
+        [
+            at[0] - b.viewport_width / 2.0,
+            at[1] - b.viewport_height / 2.0,
+        ]
+    }
+}

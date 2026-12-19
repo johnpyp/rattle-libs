@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+//! String literals and template chunks share escape decoding. A malformed
+//! template escape invalidates only the cooked value, so a tag can still
+//! see the exact raw text and every subsequent substitution.
+
+use super::{Cursor, Parse, line, syntax};
+use crate::strings::{external_text, push_char, push_unit};
+
+type Escape<T> = Result<T, (usize, &'static str)>;
+
+struct Chunk {
+    text: String,
+    legacy: bool,
+    valid: bool,
+    last: bool,
+}
+
+impl Cursor<'_> {
+    fn hexadecimal(&mut self, count: usize) -> Escape<u32> {
+        let start = self.pos;
+        let mut code = 0;
+        for _ in 0..count {
+            let digit = self
+                .peek()
+                .and_then(|ch| ch.to_digit(16))
+                .ok_or((start, "Bad character escape sequence"))?;
+            self.pos += 1;
+            code = code * 16 + digit;
+        }
+        Ok(code)
+    }
+
+    /// The introducer has already been consumed. Braced escapes allow
+    /// leading zeroes of arbitrary length, but no value beyond U+10FFFF.
+    pub(super) fn unicode(&mut self) -> Escape<u32> {
+        if !self.eat("{") {
+            return self.hexadecimal(4);
+        }
+        let start = self.pos;
+        let mut code = 0;
+        while let Some(digit) = self.peek().and_then(|ch| ch.to_digit(16)) {
+            self.pos += 1;
+            code = code * 16 + digit;
+            if code > 0x10ffff {
+                return Err((start, "Code point out of bounds"));
+            }
+        }
+        if self.pos == start || !self.eat("}") {
+            return Err((start, "Bad character escape sequence"));
+        }
+        Ok(code)
+    }
+
+    fn escape(&mut self, legacy: &mut bool) -> Escape<Option<u32>> {
+        let ch = self
+            .bump()
+            .ok_or((self.pos, "Unterminated string constant"))?;
+        let value = match ch {
+            'x' => self.hexadecimal(2)?,
+            'u' => self.unicode()?,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            'v' => 11,
+            'b' => 8,
+            'f' => 12,
+            '0' if !self.peek().is_some_and(|next| next.is_ascii_digit()) => 0,
+            '0'..='7' => {
+                *legacy = true;
+                let mut code = ch as u32 - '0' as u32;
+                for _ in 0..2 {
+                    let Some(next) = self.peek().and_then(|c| c.to_digit(8)) else {
+                        break;
+                    };
+                    if code * 8 + next > 255 {
+                        break;
+                    }
+                    code = code * 8 + next;
+                    self.pos += 1;
+                }
+                code
+            }
+            '8' | '9' => {
+                *legacy = true;
+                ch as u32
+            }
+            c if line(c) => {
+                if c == '\r' {
+                    self.eat("\n");
+                }
+                return Ok(None);
+            }
+            c => c as u32,
+        };
+        Ok(Some(value))
+    }
+
+    pub(super) fn string(&mut self, legacy: &mut bool) -> Parse<String> {
+        let quote = self.bump().unwrap();
+        let chunk = self.chunk(quote)?;
+        *legacy = chunk.legacy;
+        Ok(chunk.text)
+    }
+
+    pub(super) fn template(&mut self) -> Parse<(String, Option<String>, bool, usize)> {
+        let start = self.pos;
+        let chunk = self.chunk('`')?;
+        let end = self.pos - if chunk.last { 1 } else { 2 };
+        let text = &self.source[start..end];
+        let raw = if text.contains('\r') {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.to_owned()
+        };
+        Ok((
+            external_text(raw),
+            chunk.valid.then_some(chunk.text),
+            chunk.last,
+            self.pos,
+        ))
+    }
+
+    fn chunk(&mut self, quote: char) -> Parse<Chunk> {
+        let template = quote == '`';
+        let start = self.pos;
+        let mut text = String::new();
+        let mut valid = true;
+        let mut legacy = false;
+        while let Some(ch) = self.bump() {
+            if ch == quote || template && ch == '$' && self.eat("{") {
+                return Ok(Chunk {
+                    text,
+                    legacy,
+                    valid,
+                    last: ch == quote,
+                });
+            }
+            let code = match ch {
+                '\\' => match self.escape(&mut legacy) {
+                    Ok(Some(code)) if !(template && legacy) => code,
+                    Ok(None) => continue,
+                    Err((offset, reason)) if !template => return Err(syntax(
+                        self.source,
+                        offset,
+                        reason,
+                    )),
+                    _ => {
+                        valid = false;
+                        continue;
+                    }
+                },
+                '\n' | '\r' if !template => break,
+                '\r' => {
+                    self.eat("\n");
+                    10
+                }
+                _ => ch as u32,
+            };
+            if valid {
+                // An escape can denote any UTF-16 unit. A second escaped
+                // unit may complete the scalar even across a continuation.
+                // Source characters can include the carrier's own marker.
+                if let Some(ch) = char::from_u32(code) {
+                    push_char(&mut text, ch);
+                } else {
+                    push_unit(&mut text, code as u16);
+                }
+            }
+        }
+        Err(if template {
+            syntax(self.source, start, "Unterminated template")
+        } else {
+            syntax(self.source, start - 1, "Unterminated string constant")
+        })
+    }
+}

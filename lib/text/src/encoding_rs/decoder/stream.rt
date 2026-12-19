@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+
+//! The file reader and buffer decoder share the same scalar transitions.
+//! The latter owns only a partial signature, scalar or escape sequence.
+
+use super::{Bom, Codec, Decoder, DecoderResult, Encoding};
+use super::output::{Output, Target};
+use crate::decode::{self, Step::*};
+
+impl Decoder {
+    /// Return None while the caller can still complete a signature.
+    fn start(&mut self, bytes: &[u8], last: bool) -> Option<usize> {
+        let sniff = self.bom == Bom::Sniff;
+        if !last {
+            let codec = self.encoding.codec();
+            if ((sniff || codec == Some(Codec::Utf8))
+                && bytes.len() < 3
+                && b"\xef\xbb\xbf".starts_with(bytes))
+                || ((sniff || codec == Some(Codec::Utf16Le)) && bytes == b"\xff")
+                || ((sniff || codec == Some(Codec::Utf16Be)) && bytes == b"\xfe")
+            {
+                return None
+            }
+        }
+        self.bom = Bom::Ignore;
+        if let Some((enc, len)) = Encoding::for_bom(bytes) {
+            if sniff || self.encoding == enc {
+                self.encoding = enc;
+                self.single = None;
+                return Some(len)
+            }
+        }
+        Some(0)
+    }
+
+    /// Reserve a whole possible character before starting a transition,
+    /// including an escape that can turn out to be malformed. ASCII and
+    /// validated UTF-8 runs can use the target right up to its boundary.
+    fn required(&self, step: &decode::Step, words: bool, after_scalar: bool, eof: bool) -> usize {
+        let bmp = if words { 1 } else { 3 };
+        let astral = if words { 2 } else { 4 };
+        if eof && matches!(step, More) {
+            return bmp
+        }
+        match self.encoding.codec() {
+            Some(Codec::Utf8) if self.buffered == 0 && matches!(step, Skip(_)) => 0,
+            Some(Codec::Utf8) => astral,
+            Some(Codec::Utf16Be | Codec::Utf16Le) => {
+                if words && self.buffered == 0 && !matches!(step, More) {
+                    1
+                } else {
+                    astral
+                }
+            }
+            Some(Codec::Iso2022Jp | Codec::XUserDefined) => bmp,
+            _ if matches!(step, Skip(_)) && !after_scalar => 0,
+            Some(Codec::Big5 | Codec::Gb18030 | Codec::Gbk) => astral,
+            _ => bmp,
+        }
+    }
+
+    /// The window starts with buffered bytes followed by the unread
+    /// source. Account only newly read bytes against this call.
+    fn advance(&mut self, bytes: &[u8], n: usize, after: usize) -> usize {
+        let old = self.buffered;
+        let end = old.max(n + after);
+        self.buffered = end - n;
+        if self.buffered > 0 {
+            self.pending[..self.buffered].copy_from_slice(&bytes[n..end]);
+        }
+        end - old
+    }
+
+    pub(super) fn run(
+        &mut self,
+        src: &[u8],
+        target: Target<'_>,
+        last: bool,
+        strict: bool,
+    ) -> (DecoderResult, usize, usize, bool) {
+        use DecoderResult::*;
+        assert!(!self.finished, "Decoder already finished");
+        let mut out = Output::new(target);
+        let mut read = 0;
+        let mut errors = false;
+        let mut after_scalar = false;
+        let status = loop {
+            let rest = &src[read..];
+            if rest.is_empty() && self.buffered == 0 {
+                break InputEmpty
+            }
+            let mut window = self.pending;
+            let bytes = if self.buffered == 0 {
+                // Limit scanning of ASCII/UTF-8 runs to a linear amount
+                // of work even when a large input is read a byte at a time.
+                let max = out.space().saturating_mul(4).saturating_add(4);
+                &rest[..rest.len().min(max)]
+            } else {
+                let copy = rest.len().min(window.len() - self.buffered);
+                let end = self.buffered + copy;
+                window[self.buffered..end].copy_from_slice(&rest[..copy]);
+                &window[..end]
+            };
+            if self.bom != Bom::Ignore {
+                match self.start(bytes, last) {
+                    None => {
+                        read += self.advance(bytes, 0, bytes.len());
+                        break InputEmpty
+                    }
+                    Some(0) => {}
+                    Some(n) => {
+                        read += self.advance(bytes, n, 0);
+                        continue
+                    }
+                }
+            }
+            let codec = self.encoding.codec();
+            if codec.is_none() && self.emitted {
+                self.buffered = 0;
+                read = src.len();
+                break InputEmpty
+            }
+            let mut iso = self.iso;
+            let step = if codec.is_none() {
+                Bad(1)
+            } else if bytes[0].is_ascii() && (after_scalar || codec == Some(Codec::XUserDefined)) {
+                Skip(1)
+            } else {
+                decode::next(codec, self.single, &mut iso, bytes, last)
+            };
+            if rest.is_empty() && !last && matches!(step, More) {
+                break InputEmpty
+            }
+            if out.space() < self.required(&step, out.utf16(), after_scalar, rest.is_empty()) {
+                break OutputFull
+            }
+            let mut after = 0;
+            let step = match step {
+                Replay(n, count) => {
+                    // A contiguous UTF-16 pair can be inspected in place.
+                    // Only a split pair needs the second unit buffered.
+                    if self.buffered > 0
+                        || !matches!(codec, Some(Codec::Utf16Le | Codec::Utf16Be))
+                    {
+                        after = count;
+                    }
+                    Bad(n)
+                }
+                More if last => Bad(bytes.len()),
+                More => {
+                    // Accepting a JIS lead clears the consecutive-escape flag.
+                    self.iso = iso;
+                    read += self.advance(bytes, 0, bytes.len());
+                    break InputEmpty
+                }
+                other => other,
+            };
+            let mut error = false;
+            // Match encoding_rs's short-buffer stops. A multibyte run
+            // checks room for the next full character before resuming
+            // ASCII copying. EUC-KR and single-byte tables also keep
+            // punctuation below '<' in that run.
+            after_scalar = match step {
+                Scalar(_, n) | Pair(_, _, n) => self.buffered == 0
+                    && self.encoding.is_ascii_compatible()
+                    && (n > 1 || self.single.is_some()),
+                Skip(_) => after_scalar
+                    && (self.single.is_some() || codec == Some(Codec::EucKr))
+                    && bytes[0] < b'<',
+                _ => false,
+            };
+            let consumed = match step {
+                Shift(n) => n,
+                Skip(n) => {
+                    let valid = std::str::from_utf8(&bytes[..n]).unwrap();
+                    let count = out.text(valid);
+                    if count < n {
+                        read += self.advance(bytes, count, 0);
+                        break OutputFull
+                    }
+                    n
+                }
+                Scalar(code, n) => {
+                    let ch = char::from_u32(code).unwrap();
+                    if out.space() < out.width(ch) {
+                        break OutputFull
+                    }
+                    out.put(ch);
+                    n
+                }
+                Pair(a, b, n) => {
+                    let a = char::from_u32(a).unwrap();
+                    let b = char::from_u32(b).unwrap();
+                    if out.space() < out.width(a) + out.width(b) {
+                        break OutputFull
+                    }
+                    out.put(a);
+                    out.put(b);
+                    n
+                }
+                Bad(n) => {
+                    if out.space() < out.width('\u{fffd}') {
+                        break OutputFull
+                    }
+                    self.emitted = true;
+                    error = true;
+                    if !strict {
+                        errors = true;
+                        out.put('\u{fffd}');
+                    }
+                    n
+                }
+                More | Replay(_, _) => unreachable!(),
+            };
+            self.iso = iso;
+            read += self.advance(bytes, consumed, after);
+            if strict && error {
+                // Two consecutive ISO escapes make the first one useless.
+                // The second has already changed the active set.
+                let trailing = if consumed == 3 && codec == Some(Codec::Iso2022Jp) {
+                    3
+                } else {
+                    after as u8
+                };
+                break Malformed(consumed as u8, trailing)
+            }
+        };
+        self.finished = last && status == InputEmpty;
+        (status, read, out.written, errors)
+    }
+}

@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+use super::Module;
+use crate::descriptor::{Field, Kind, Label, Message};
+use crate::names::{camel, check, relative, snake};
+use crate::symbols::Symbols;
+use crate::{Error, Result};
+use std::collections::BTreeSet;
+use std::fmt::Write;
+
+fn key_type(kind: Kind) -> Result<&'static str> {
+    Ok(match kind {
+        Kind::Bool => "bool",
+        Kind::String => "string",
+        Kind::Int32 => "int32",
+        Kind::Int64 => "int64",
+        Kind::Uint32 => "uint32",
+        Kind::Uint64 => "uint64",
+        Kind::Fixed32 => "fixed32",
+        Kind::Fixed64 => "fixed64",
+        Kind::Sfixed32 => "sfixed32",
+        Kind::Sfixed64 => "sfixed64",
+        Kind::Sint32 => "sint32",
+        Kind::Sint64 => "sint64",
+        _ => return Err(Error("Expected a string, boolean or integral map key.".to_owned())),
+    })
+}
+
+fn scalar(
+    symbols: &Symbols<'_>,
+    module: &[String],
+    field: &Field,
+    attrs: &mut String,
+) -> Result<String> {
+    let kind = field.kind;
+    if matches!(kind, Kind::Fixed32 | Kind::Fixed64 | Kind::Sfixed32 | Kind::Sfixed64 | Kind::Sint32 | Kind::Sint64)
+    {
+        write!(attrs, ", hint = \"protobuf:{}\"", key_type(kind)?).unwrap();
+    }
+    Ok(match kind {
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => "i32",
+        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => "i64",
+        Kind::Uint32 | Kind::Fixed32 => "u32",
+        Kind::Uint64 | Kind::Fixed64 => "u64",
+        Kind::Float => "f32",
+        Kind::Double => "f64",
+        Kind::Bool => "bool",
+        Kind::String => "std::string::String",
+        Kind::Bytes => "rattle_serde::Bytes",
+        Kind::Message | Kind::Enum => {
+            let symbol = symbols.find(&field.type_name, kind)?;
+            if symbol.map().is_some() {
+                return Err(Error(format!("{}: expected a repeated map entry.", field.name)));
+            }
+            return Ok(symbol.path(module));
+        }
+        _ => return Err(Error(format!("{}: unsupported field type.", field.name))),
+    }
+    .to_owned())
+}
+
+fn field_type(
+    symbols: &Symbols<'_>,
+    module: &[String],
+    source: &str,
+    field: &Field,
+    attrs: &mut String,
+    oneof: bool,
+) -> Result<String> {
+    if field.label == Label::Repeated {
+        if field.kind == Kind::Message {
+            if let Some(entry) = symbols.find(&field.type_name, field.kind)?.map() {
+                let [key, value] = entry.fields.as_slice() else {
+                    return Err(Error(format!("{}: invalid map entry.", field.name)));
+                };
+                if key.number != 1
+                    || value.number != 2
+                    || key.label != Label::Optional
+                    || value.label != Label::Optional
+                {
+                    return Err(Error(
+                        format!("{}: invalid map entry labels or numbers.", field.name),
+                    ));
+                }
+                if key.kind != Kind::String {
+                    write!(attrs, ", hint = \"protobuf:key={}\"", key_type(key.kind)?).unwrap();
+                }
+                let item = scalar(symbols, module, value, attrs)?;
+                return Ok(format!("std::collections::BTreeMap<std::string::String, {item}>"));
+            }
+        }
+        if field.options.packed == Some(false)
+            && !matches!(field.kind, Kind::Message | Kind::String | Kind::Bytes)
+        {
+            attrs.push_str(", hint = \"protobuf:unpacked\"");
+        }
+        return Ok(format!("std::vec::Vec<{}>", scalar(symbols, module, field, attrs)?));
+    }
+    if field.label != Label::Optional {
+        return Err(Error(
+            format!("{}: expected an optional or repeated proto3 field.", field.name),
+        ));
+    }
+    let mut ty = scalar(symbols, module, field, attrs)?;
+    if field.kind == Kind::Message && symbols.recursive(source, &field.type_name) {
+        ty = format!("std::boxed::Box<{ty}>");
+    }
+    if !oneof && (field.proto3_optional || field.kind == Kind::Message) {
+        ty = format!("std::option::Option<{ty}>");
+    }
+    Ok(ty)
+}
+
+fn attribute(field: &Field, name: &str) -> String {
+    let mut attr = format!("id = {}", field.number);
+    if name != field.name {
+        write!(attr, ", rename = \"{}\"", field.name).unwrap();
+    }
+    attr
+}
+
+fn oneof_type(
+    symbols: &Symbols<'_>,
+    child: &[String],
+    source: &str,
+    name: &str,
+    fields: &[&Field],
+) -> Result<String> {
+    let mut out =
+        format!("#[derive(rattle_serde::Serde, rattle_serde::Describe, Clone, Debug, PartialEq)]\npub enum {name} {{\n");
+    let mut variants = BTreeSet::new();
+    for field in fields {
+        let variant = camel(&field.name);
+        if !variants.insert(variant.clone()) {
+            return Err(Error(format!("{source}: oneof variants collide on {variant}.")));
+        }
+        let mut attr = attribute(field, &variant);
+        let ty = field_type(symbols, child, source, field, &mut attr, true)?;
+        writeln!(out, "    #[serde({attr})]\n    {variant}({ty}),").unwrap();
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
+pub fn emit(
+    root: &mut Module,
+    symbols: &Symbols<'_>,
+    module: &[String],
+    child: &[String],
+    full: &str,
+    message: &Message,
+) -> Result<()> {
+    crate::symbols::check_extensions(full, &message.extensions)?;
+    let name = camel(&message.name);
+    let source = format!(".{full}");
+    let mut out =
+        format!("#[derive(rattle_serde::Serde, rattle_serde::Describe, Clone, Debug, PartialEq, Default)]\npub struct {name} {{\n");
+    let mut groups = vec![Vec::new(); message.oneofs.len()];
+    let mut tags = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for field in &message.fields {
+        check(&field.name)?;
+        if field.number == 0
+            || field.number > rattle_protobuf::wire::MAX_FIELD_NUMBER
+            || (19000..=19999).contains(&field.number)
+            || !tags.insert(field.number)
+        {
+            return Err(Error(
+                format!("{full}.{}: invalid or duplicate field number {}.", field.name, field.number),
+            ));
+        }
+        if let Some(index) = field.oneof_index {
+            let Some(group) = groups.get_mut(index as usize) else {
+                return Err(Error(format!("{full}.{}: invalid oneof index {index}.", field.name)));
+            };
+            if field.label != Label::Optional {
+                return Err(Error(
+                    format!("{full}.{}: oneof members must be singular.", field.name),
+                ));
+            }
+            group.push(field);
+            if !field.proto3_optional {
+                continue;
+            }
+        } else if field.proto3_optional {
+            return Err(Error(format!("{full}.{}: missing synthetic oneof.", field.name)));
+        }
+        let member = snake(&field.name);
+        if !names.insert(member.clone()) {
+            return Err(Error(format!("{full}: fields collide on {member}.")));
+        }
+        let mut attr = attribute(field, &member);
+        let ty = field_type(symbols, module, &source, field, &mut attr, false)?;
+        writeln!(out, "    #[serde({attr})]\n    pub {member}: {ty},").unwrap();
+    }
+    for (group, fields) in message.oneofs.iter().zip(&groups) {
+        check(&group.name)?;
+        if fields.len() == 1 && fields[0].proto3_optional {
+            continue;
+        }
+        if fields.is_empty() || fields.iter().any(|f| f.proto3_optional) {
+            return Err(Error(format!("{full}: invalid oneof {}.", group.name)));
+        }
+        let member = snake(&group.name);
+        if !names.insert(member.clone()) {
+            return Err(Error(format!("{full}: fields collide on {member}.")));
+        }
+        let ty = camel(&group.name);
+        root.at(child)
+            .add(&ty, &oneof_type(symbols, child, &source, &ty, fields)?)?;
+        let path = relative(module, child, &ty);
+        writeln!(out, "    #[serde(hint = \"protobuf:oneof\", rename = \"{}\")]\n    pub {member}: std::option::Option<{path}>,",group.name).unwrap();
+    }
+    out.push_str("}\n");
+    root.at(module).add(&name, &out)
+}

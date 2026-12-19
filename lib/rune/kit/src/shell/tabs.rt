@@ -1,0 +1,452 @@
+#![dialect(Rust)]
+
+//! Indexed layout, identity-based interactions. The same strip can move
+//! between a horizontal titlebar and a vertical list without reissuing IDs.
+
+mod drag;
+pub mod geometry;
+mod group;
+mod input;
+mod item;
+mod layout;
+mod types;
+mod widths;
+mod pill;
+mod view;
+
+pub use drag::{TabDragMode, TabDragPhase, TabDragState, TabGroupDragMode, TabGroupDragPhase};
+pub use item::{TabBreak, TabGroup, TabItem};
+pub use types::*;
+use super::{nonblank, nonnegative};
+use crate::{Access, Icon, Kit, ScrollBarStyle};
+use rune_runtime::{Color, Cx, Direction, El, Spring, Tx, tok};
+use std::borrow::Borrow;
+use std::rc::Rc;
+use std::time::Duration;
+
+/// Larger lazy strips build a visible band, active and focused tabs, and
+/// items that explicitly request retention.
+pub const BAND_PAST: usize = 40;
+
+type Each<S> = Box<dyn Fn(&mut S, &str, &mut Tx)>;
+type Hover<S> = Box<dyn Fn(&mut S, &str, bool, &mut Tx)>;
+type Commit<S, T> = Box<dyn Fn(&mut S, T, &mut Tx)>;
+
+struct Handlers<S> {
+    access: Option<Access<S, TabDragState>>,
+    select: Option<Each<S>>,
+    close: Option<Each<S>>,
+    double: Option<Each<S>>,
+    hover: Option<Hover<S>>,
+    reorder: Option<Commit<S, TabReorder>>,
+    drop_onto: Option<Commit<S, TabDropOnto>>,
+    tear_out: Option<Commit<S, TabTearOut>>,
+    tear_move: Option<Commit<S, TabTearMove>>,
+    group_press: Option<Each<S>>,
+    group_reorder: Option<Commit<S, TabGroupReorder>>,
+    group_tear_out: Option<Commit<S, TabGroupTearOut>>,
+    group_tear_move: Option<Commit<S, TabGroupTearMove>>,
+}
+
+impl<S> Default for Handlers<S> {
+    fn default() -> Self {
+        Self {
+            access: None,
+            select: None,
+            close: None,
+            double: None,
+            hover: None,
+            reorder: None,
+            drop_onto: None,
+            tear_out: None,
+            tear_move: None,
+            group_press: None,
+            group_reorder: None,
+            group_tear_out: None,
+            group_tear_move: None,
+        }
+    }
+}
+
+type Build<'a, S> = Box<dyn FnMut(usize) -> TabItem<'a, S> + 'a>;
+
+struct Theme<S> {
+    radius: Option<f32>,
+    fill: Option<Color>,
+    close_icon: Icon,
+    close_tab_stop: bool,
+    hover_none: bool,
+    help_when_truncated: bool,
+    busy: Option<fn(&Kit) -> El<S>>,
+    busy_essential: bool,
+    words: TabWords,
+    spring: Spring,
+}
+
+enum Bar {
+    Hidden,
+    Kit,
+    Styled(ScrollBarStyle),
+}
+
+pub struct TabStrip<'a, S> {
+    key: String,
+    orientation: TabOrientation,
+    direction: Direction,
+    items: Vec<TabItem<'a, S>>,
+    lazy: Option<(Vec<TabSlot<'a>>, Build<'a, S>)>,
+    breaks: Vec<TabBreak<S>>,
+    groups: Vec<TabGroup<S>>,
+    active: Option<&'a str>,
+    cx: Option<&'a mut Cx<S>>,
+    width: Option<f32>,
+    height: Option<f32>,
+    origin: Option<([i32; 2], f32)>,
+    overflow: Option<TabOverflow>,
+    title_floor: Option<f32>,
+    chevrons: bool,
+    intrinsic: bool,
+    threshold: f32,
+    min: Option<f32>,
+    max: Option<f32>,
+    pinned: Option<f32>,
+    gap: Option<f32>,
+    row_height: Option<f32>,
+    keyboard_reorder: bool,
+    select_early: Option<bool>,
+    tear: Option<TearOutSpec>,
+    drop_onto: bool,
+    dwell: Duration,
+    matched: Option<&'a str>,
+    trailing: Option<El<S>>,
+    trailing_width: f32,
+    drag: TabDragState,
+    wheel: bool,
+    reduced: bool,
+    scrollbar: Bar,
+    label: String,
+    theme: Theme<S>,
+    handlers: Handlers<S>,
+}
+
+macro_rules! callback {
+    ($method:ident, $name:ident, $event:ty) => {
+        pub fn $method(mut self, f:impl Fn(&mut S, $event, &mut Tx)+'static)->Self {
+            self.handlers.$name=Some(Box::new(f));
+            self
+        }
+    };
+}
+
+impl<'a, S: 'static> TabStrip<'a, S> {
+    pub fn new(key: impl Into<String>, orientation: TabOrientation) -> Self {
+        Self {
+            key: key.into(),
+            orientation,
+            direction: Direction::Ltr,
+            items: Vec::new(),
+            lazy: None,
+            breaks: Vec::new(),
+            groups: Vec::new(),
+            active: None,
+            cx: None,
+            width: None,
+            height: None,
+            origin: None,
+            overflow: None,
+            title_floor: Some(TabOverflow::TITLE_FLOOR),
+            chevrons: true,
+            intrinsic: false,
+            threshold: drag::SLOP,
+            min: None,
+            max: None,
+            pinned: None,
+            gap: None,
+            row_height: None,
+            keyboard_reorder: true,
+            select_early: None,
+            tear: None,
+            drop_onto: false,
+            dwell: Duration::from_millis(300),
+            matched: None,
+            trailing: None,
+            trailing_width: 32.,
+            drag: TabDragState::new(),
+            wheel: true,
+            reduced: false,
+            scrollbar: Bar::Hidden,
+            label: "Tabs".into(),
+            theme: Theme {
+                radius: None,
+                fill: None,
+                close_icon: Icon::Close,
+                close_tab_stop: false,
+                hover_none: false,
+                help_when_truncated: true,
+                busy: None,
+                busy_essential: false,
+                words: TabWords::default(),
+                spring: tok::motion::SNAP,
+            },
+            handlers: Handlers::default(),
+        }
+    }
+
+    pub fn tabs(mut self, tabs: impl IntoIterator<Item = TabItem<'a, S>>) -> Self {
+        self.items.extend(tabs);
+        self
+    }
+
+    pub fn lazy_tabs(
+        mut self,
+        slots: Vec<TabSlot<'a>>,
+        build: impl FnMut(usize) -> TabItem<'a, S> + 'a,
+    ) -> Self {
+        self.lazy = Some((slots, Box::new(build)));
+        self
+    }
+
+    pub fn breaks(mut self, breaks: impl IntoIterator<Item = TabBreak<S>>) -> Self {
+        self.breaks.extend(breaks);
+        self
+    }
+
+    pub fn groups(mut self, groups: impl IntoIterator<Item = TabGroup<S>>) -> Self {
+        self.groups.extend(groups);
+        self
+    }
+
+    pub fn direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
+    }
+    /// Supply the live viewport, scroll offsets, interaction and clock for
+    /// virtualization, drag dwell and hover-only details.
+    pub fn with_cx(mut self, cx: &'a mut Cx<S>) -> Self {
+        self.cx = Some(cx);
+        self
+    }
+    /// Optional desktop origin and pixel scale. Leave unset on compositors
+    /// that do not expose global window positions.
+    pub fn screen_origin(mut self, origin: Option<[i32; 2]>, scale: f32) -> Self {
+        self.origin = origin
+            .filter(|_| scale.is_finite() && scale > 0.)
+            .map(|p| (p, scale));
+        self
+    }
+
+    pub fn active(mut self, id: Option<&'a str>) -> Self {
+        self.active = id;
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        if let Some(t) = nonblank(label) {
+            self.label = t;
+        }
+        self
+    }
+
+    pub fn viewport_width(mut self, width: Option<f32>) -> Self {
+        self.width = width.map(nonnegative);
+        self
+    }
+
+    pub fn viewport_height(mut self, height: Option<f32>) -> Self {
+        self.height = height.map(nonnegative);
+        self
+    }
+
+    pub fn row_height(mut self, points: f32) -> Self {
+        self.row_height = Some(nonnegative(points).max(1.));
+        self
+    }
+
+    pub fn tab_radius(mut self, points: f32) -> Self {
+        self.theme.radius = Some(nonnegative(points));
+        self
+    }
+
+    pub fn overflow(mut self, policy: TabOverflow) -> Self {
+        self.overflow = Some(policy);
+        self
+    }
+
+    pub fn intrinsic_widths(mut self, enabled: bool) -> Self {
+        self.intrinsic = enabled;
+        self
+    }
+
+    pub fn title_floor(mut self, points: Option<f32>) -> Self {
+        self.title_floor = points;
+        self
+    }
+
+    pub fn overflow_chevrons(mut self, enabled: bool) -> Self {
+        self.chevrons = enabled;
+        self
+    }
+
+    pub fn scroll_x_wheel(mut self, enabled: bool) -> Self {
+        self.wheel = enabled;
+        self
+    }
+
+    pub fn scroll_bar(mut self, yes: bool) -> Self {
+        self.scrollbar = if yes { Bar::Kit } else { Bar::Hidden };
+        self
+    }
+
+    pub fn scroll_bar_styled(mut self, style: ScrollBarStyle) -> Self {
+        self.scrollbar = Bar::Styled(style);
+        self
+    }
+
+    pub fn reduced_motion(mut self, reduced: bool) -> Self {
+        self.reduced = reduced;
+        self
+    }
+
+    pub fn keyboard_reorder(mut self, enabled: bool) -> Self {
+        self.keyboard_reorder = enabled;
+        self
+    }
+
+    pub fn tab_min_width(mut self, points: f32) -> Self {
+        self.min = Some(points);
+        self
+    }
+
+    pub fn tab_max_width(mut self, points: f32) -> Self {
+        self.max = Some(points);
+        self
+    }
+
+    pub fn pinned_tab_width(mut self, points: f32) -> Self {
+        self.pinned = Some(points);
+        self
+    }
+
+    pub fn gap(mut self, points: f32) -> Self {
+        self.gap = Some(nonnegative(points));
+        self
+    }
+
+    pub fn drag_threshold(mut self, points: f32) -> Self {
+        self.threshold = nonnegative(points);
+        self
+    }
+
+    pub fn drag_state(
+        mut self,
+        drag: &TabDragState,
+        access: impl Fn(&mut S) -> &mut TabDragState + 'static,
+    ) -> Self {
+        self.drag = drag.clone();
+        self.handlers.access = Some(Rc::new(access));
+        self
+    }
+
+    pub fn select_on_drag_start(mut self, yes: bool) -> Self {
+        self.select_early = Some(yes);
+        self
+    }
+
+    pub fn tear_out(mut self, spec: Option<TearOutSpec>) -> Self {
+        self.tear = spec;
+        self
+    }
+
+    pub fn allow_drop_onto(mut self, yes: bool) -> Self {
+        self.drop_onto = yes;
+        self
+    }
+
+    pub fn drop_onto_dwell(mut self, dwell: Duration) -> Self {
+        self.dwell = dwell;
+        self
+    }
+
+    pub fn matched_prefix(mut self, prefix: Option<&'a str>) -> Self {
+        self.matched = prefix;
+        self
+    }
+
+    pub fn reorder_spring(mut self, spring: Spring) -> Self {
+        self.theme.spring = spring;
+        self
+    }
+
+    pub fn trailing_action(mut self, action: El<S>) -> Self {
+        self.trailing = Some(action);
+        self
+    }
+
+    pub fn trailing_width(mut self, width: f32) -> Self {
+        self.trailing_width = nonnegative(width);
+        self
+    }
+
+    pub fn fill(mut self, color: Color) -> Self {
+        self.theme.fill = Some(color);
+        self
+    }
+
+    pub fn close_icon(mut self, icon: impl Borrow<Icon>) -> Self {
+        self.theme.close_icon = *icon.borrow();
+        self
+    }
+
+    pub fn hover_none(mut self, yes: bool) -> Self {
+        self.theme.hover_none = yes;
+        self
+    }
+
+    pub fn close_tab_stop(mut self, yes: bool) -> Self {
+        self.theme.close_tab_stop = yes;
+        self
+    }
+
+    pub fn help_when_truncated(mut self, yes: bool) -> Self {
+        self.theme.help_when_truncated = yes;
+        self
+    }
+
+    pub fn busy_indicator(mut self, f: fn(&Kit) -> El<S>) -> Self {
+        self.theme.busy = Some(f);
+        self
+    }
+
+    pub fn busy_essential(mut self, yes: bool) -> Self {
+        self.theme.busy_essential = yes;
+        self
+    }
+
+    pub fn words(mut self, words: TabWords) -> Self {
+        self.theme.words = words;
+        self
+    }
+
+    pub fn on_drop_onto(self, f: impl Fn(&mut S, TabDropOnto) + 'static) -> Self {
+        self.on_drop_onto_tx(move |s, e, _| f(s, e))
+    }
+
+    pub fn on_hover(mut self, f: impl Fn(&mut S, &str, bool, &mut Tx) + 'static) -> Self {
+        self.handlers.hover = Some(Box::new(f));
+        self
+    }
+    callback!(on_select,select,&str);
+    callback!(on_close,close,&str);
+    callback!(on_double_click,double,&str);
+    callback!(on_reorder,reorder,TabReorder);
+    callback!(on_drop_onto_tx,drop_onto,TabDropOnto);
+    callback!(on_tear_out,tear_out,TabTearOut);
+    callback!(on_tear_move,tear_move,TabTearMove);
+    callback!(on_group_press,group_press,&str);
+    callback!(on_group_reorder,group_reorder,TabGroupReorder);
+    callback!(on_group_tear_out,group_tear_out,TabGroupTearOut);
+    callback!(on_group_tear_move,group_tear_move,TabGroupTearMove);
+}
+
+#[cfg(test)]
+mod tests;

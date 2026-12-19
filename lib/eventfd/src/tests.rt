@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::task::Waker;
+use std::thread;
+
+const POLLIN: i16 = 1;
+const POLLOUT: i16 = 4;
+
+fn readiness(event: impl AsFd, events: i16, timeout_ms: u32) -> i16 {
+    // One Linux pollfd, with fd (int), events (short), revents (short).
+    let mut record = [0u8; 8];
+    record[..4].copy_from_slice(&event.as_fd().as_raw_fd().to_ne_bytes());
+    record[4..6].copy_from_slice(&events.to_ne_bytes());
+    let ready = retry(|| linux::poll(&mut record, 1, timeout_ms)).unwrap();
+    let observed = i16::from_ne_bytes([record[6], record[7]]);
+    assert_eq!(ready != 0, observed != 0);
+    observed
+}
+
+#[test]
+fn notifications_coalesce_and_a_read_rearms_the_descriptor() {
+    let bell = EventFd::new().unwrap();
+    assert_eq!(bell.take().unwrap(), 0);
+    bell.add(0).unwrap();
+    assert_eq!(readiness(&bell, POLLIN | POLLOUT, 0), POLLOUT);
+    bell.notify().unwrap();
+    bell.notify().unwrap();
+    assert_eq!(readiness(&bell, POLLIN | POLLOUT, 0), POLLIN | POLLOUT);
+    assert_eq!(bell.take().unwrap(), 2);
+    assert_eq!(readiness(&bell, POLLIN, 0), 0);
+    assert_eq!(bell.take().unwrap(), 0);
+}
+
+#[test]
+fn only_a_wakeup_may_coalesce_at_saturation() {
+    let counter = EventFd::counter(u32::MAX).unwrap();
+    counter.add(EventFd::MAX - 1 - u32::MAX as u64).unwrap();
+    assert_eq!(counter.add(2).unwrap_err().kind(), ErrorKind::WouldBlock);
+    counter.add(1).unwrap();
+    assert_eq!(readiness(&counter, POLLIN | POLLOUT, 0), POLLIN);
+    assert_eq!(counter.add(1).unwrap_err().kind(), ErrorKind::WouldBlock);
+    counter.notify().unwrap();
+    assert_eq!(counter.take().unwrap(), EventFd::MAX);
+    assert_eq!(counter.add(u64::MAX).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(counter.take().unwrap(), 0);
+}
+
+#[test]
+fn semaphore_stays_readable_until_the_last_permit_is_taken() {
+    let permits = EventFd::semaphore(2).unwrap();
+    assert_eq!(permits.take().unwrap(), 1);
+    permits.add(3).unwrap();
+    for _ in 0..4 {
+        assert_eq!(readiness(permits.as_fd(), POLLIN, 0), POLLIN);
+        assert_eq!(permits.take().unwrap(), 1);
+    }
+    assert_eq!(readiness(&permits, POLLIN, 0), 0);
+    assert_eq!(permits.take().unwrap(), 0);
+}
+
+fn check_flags(event: &EventFd) {
+    let fd = event.as_raw_fd() as u32;
+    let fd_flags = retry(|| linux::fcntl_getfd(fd, 1)).unwrap();
+    let status = retry(|| linux::fcntl_getfl(fd, 3)).unwrap();
+    assert_ne!(fd_flags & 1, 0); // FD_CLOEXEC
+    assert_ne!(status & 0x800, 0); // O_NONBLOCK
+}
+
+#[test]
+fn cloning_shares_counts_with_independent_descriptor_lifetimes() {
+    let first = EventFd::new().unwrap();
+    let second = first.try_clone().unwrap();
+    assert_ne!(first.as_raw_fd(), second.as_raw_fd());
+    check_flags(&first);
+    check_flags(&second);
+    check_flags(&EventFd::semaphore(0).unwrap());
+    first.notify().unwrap();
+    assert_eq!(second.take().unwrap(), 1);
+    assert_eq!(first.take().unwrap(), 0);
+    drop(first);
+    second.notify().unwrap();
+    assert_eq!(second.take().unwrap(), 1);
+}
+
+#[test]
+fn ownership_transfer_and_native_word_io_interoperate_with_linux() {
+    let bell = EventFd::new().unwrap();
+    let other: OwnedFd = bell.try_clone().unwrap().into();
+    let value = 0x0102_0304_0506_0708u64;
+    assert_eq!(linux::write(other.as_raw_fd() as u32, &value.to_ne_bytes()), 8);
+    assert_eq!(bell.take().unwrap(), value);
+    bell.add(value).unwrap();
+    let fd = bell.into_raw_fd();
+    // Consuming bell handed us ownership, so we must close this descriptor.
+    let owner = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut bytes = [0u8; 8];
+    assert_eq!(linux::read(owner.as_raw_fd() as u32, &mut bytes), 8);
+    assert_eq!(u64::from_ne_bytes(bytes), value);
+    assert_eq!(readiness(&other, POLLIN, 0), 0);
+}
+
+#[test]
+fn a_polling_thread_observes_all_concurrent_senders() {
+    let bell = Arc::new(EventFd::new().unwrap());
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let sender = bell.clone();
+        workers.push(thread::spawn(move || {
+            for _ in 0..512 {
+                sender.notify().unwrap();
+            }
+        }));
+    }
+    assert_eq!(readiness(bell.as_ref(), POLLIN, 5000), POLLIN);
+    let early = bell.take().unwrap();
+    assert!(early > 0);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(early + bell.take().unwrap(), 4 * 512);
+}
+
+#[test]
+fn standard_wakers_hold_the_counter_until_the_last_wake() {
+    let owner = Arc::new(EventFd::new().unwrap());
+    let counter = owner.try_clone().unwrap();
+    let alive = Arc::downgrade(&owner);
+    let waker = Waker::from(owner);
+    waker.wake_by_ref();
+    waker.clone().wake();
+    assert_eq!(counter.take().unwrap(), 2);
+    assert!(alive.upgrade().is_some());
+    waker.wake();
+    assert_eq!(counter.take().unwrap(), 1);
+    assert!(alive.upgrade().is_none());
+}
+
+#[test]
+fn interruptions_retry_but_other_errors_are_preserved() {
+    let mut calls = 0;
+    let result = retry(|| {
+        calls += 1;
+        match calls {
+            1 | 2 => -4, // EINTR
+            _ => 8,
+        }
+    });
+    assert_eq!(result.unwrap(), 8);
+    assert_eq!(calls, 3);
+    assert_eq!(retry(|| -9).unwrap_err().raw_os_error(), Some(9));
+}

@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+
+//! Reuse immutable command ranges in physical preorder. This follows
+//! Rune's paint-keep scan, with exact comparisons in place of fingerprints.
+//! Upstream MIT notice in lib/rune/LICENSE.
+
+use super::Interaction;
+use crate::tree::Node;
+use crate::{Color, DisplayList, Point, Rect, TextLayout, Transform};
+use rune_paint::Command;
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
+
+const MAX_NODES: usize = 16_384;
+const MAX_COMMANDS: usize = 32_768;
+const MAX_BRANCH: usize = 256;
+
+/// Counts for the last display-list recording. Dynamic callbacks always run.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct PaintReuse {
+    pub branches: usize,
+    pub nodes: usize,
+    pub commands: usize,
+}
+
+#[derive(PartialEq)]
+struct Key {
+    id: u64,
+    epoch: u64,
+    span: usize,
+    rect: Rect,
+    clip: bool,
+    visible: bool,
+    fill: Option<Color>,
+    radius: f32,
+    text: Option<(Point, Color)>,
+    overlay: Option<Color>,
+    focus: Option<Color>,
+}
+
+impl Key {
+    fn read<S>(n: &Node<S>, i: usize, input: &Interaction) -> Option<Self> {
+        let el = &n.el;
+        // No callback, mutable presentation or transient mask is allowed
+        // inside a recording. A dynamic parent may have static descendants.
+        if el.canvas.is_some()
+            || el.chrome.is_some()
+            || el.render_text.is_some()
+            || el.field.is_some()
+            || el.bindings.is_some()
+            || el.overlay.is_some()
+            || el.sticky.is_some()
+            || el.reveal.is_some()
+            || n.retained.reveal.is_some()
+            || n.feather() > 0.0
+            || n.pose.opacity <= 0.0
+            || n.pose.transform != Transform::IDENTITY
+            || n.pose.layer != el.style.layer
+            || n.pose.world != Transform::IDENTITY && n.pose.world.inverse().is_none()
+            || el
+                .style
+                .gradient
+                .as_ref()
+                .is_some_and(|g| g.stops().len() > 64)
+        {
+            return None;
+        }
+        Some(Self {
+            id: n.id,
+            epoch: n.retained.paint_epoch,
+            span: n.paint_span,
+            rect: n.rect,
+            fill: n.pose.fill,
+            radius: n.pose.radius,
+            clip: n.clips(),
+            visible: n.bounds().intersection(n.clip).is_some(),
+            text: n.display_text().map(|_| (n.text_origin(), n.color)),
+            overlay: input.overlay(n, i),
+            focus: input.ring.filter(|_| input.focused == Some(i)),
+        })
+    }
+}
+
+struct Chunk {
+    commands: Vec<Command>,
+    resident: Rc<Cell<usize>>,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        self.resident.set(self.resident.get() - self.commands.len());
+    }
+}
+
+#[derive(Default)]
+struct Entry {
+    key: Option<Key>,
+    text: Option<TextLayout>,
+    eligible: bool,
+    source: Option<Rc<Chunk>>,
+    range: Range<usize>,
+}
+
+impl Entry {
+    fn unchanged<S>(&mut self, n: &Node<S>, key: Option<Key>) -> bool {
+        let same = self.key == key
+            && match (&self.text, n.display_text()) {
+                (Some(old), Some(next)) => old.same_shape(next),
+                (None, None) => true,
+                _ => false,
+            };
+        if !same {
+            self.text = if key.is_some() {
+                n.display_text().cloned()
+            } else {
+                None
+            };
+            self.key = key;
+        }
+        same
+    }
+}
+
+#[derive(PartialEq)]
+struct Inputs {
+    revision: u64,
+    hover: Option<usize>,
+    press: Option<usize>,
+    focus: Option<usize>,
+    ring: Option<Color>,
+}
+
+/// Record each maximal static branch once. Ranges within a chunk share its storage
+/// so a changed row can still reuse unaffected siblings. Keep the snapshot
+/// private because custom paint callbacks can modify the output list.
+#[derive(Default)]
+pub(in crate::runtime) struct Keep {
+    // Placement changes after every layout solve, scroll and scene tick.
+    // A canvas-only revision or clock deadline can bypass the reverse scan.
+    previous: Option<Inputs>,
+    entries: Vec<Entry>,
+    recording: Option<usize>,
+    resident: Rc<Cell<usize>>,
+    stats: PaintReuse,
+    disabled: bool,
+}
+
+impl Keep {
+    pub(super) fn stats(&self) -> PaintReuse {
+        self.stats
+    }
+
+    pub(super) fn set_enabled(&mut self, enabled: bool) -> bool {
+        if self.disabled == !enabled {
+            return false;
+        }
+        *self = Self {
+            disabled: !enabled,
+            ..Self::default()
+        };
+        true
+    }
+
+    pub(super) fn prepare<S>(
+        &mut self,
+        nodes: &[Node<S>],
+        order: &[usize],
+        input: &Interaction,
+        revision: u64,
+    ) {
+        self.stats = PaintReuse::default();
+        self.recording = None;
+        if self.disabled || order.len() > MAX_NODES {
+            self.previous = None;
+            self.entries.clear();
+            return;
+        }
+        let frame = Inputs {
+            revision,
+            hover: input.hover,
+            press: input.press,
+            focus: input.focused,
+            ring: input.ring,
+        };
+        if self.previous.as_ref() == Some(&frame) {
+            return;
+        }
+        self.previous = Some(frame);
+        self.entries.resize_with(order.len(), Entry::default);
+        let mut dirty = order.len();
+        let mut dynamic = order.len();
+        for (position, &i) in order.iter().enumerate().rev() {
+            let n = &nodes[i];
+            let entry = &mut self.entries[position];
+            let key = Key::read(n, i, input);
+            if key.is_none() {
+                dynamic = position;
+            }
+            if dynamic == position || !entry.unchanged(n, key) {
+                dirty = position;
+            }
+            let end = position + n.paint_span;
+            entry.eligible = end <= dynamic && n.paint_span <= MAX_BRANCH;
+            if !entry.eligible || end > dirty {
+                entry.source = None;
+            }
+            if dynamic == position {
+                entry.key = None;
+                entry.text = None;
+            }
+        }
+    }
+
+    pub(super) fn replay(&mut self, position: usize, list: &mut DisplayList) -> bool {
+        let Some(entry) = self.entries.get_mut(position) else {
+            return false
+        };
+        if !entry.eligible {
+            return false;
+        }
+        let Some(source) = &entry.source else {
+            self.recording.get_or_insert(position);
+            entry.range.start = list.len();
+            return false;
+        };
+        let span = entry.key.as_ref().unwrap().span;
+        let cursor = list.len();
+        let start = entry.range.start;
+        list.commands
+            .extend_from_slice(&source.commands[entry.range.clone()]);
+        self.stats.branches += 1;
+        self.stats.nodes += span;
+        self.stats.commands += list.len() - cursor;
+        if self.recording.is_some() {
+            // A larger changed ancestor is gathering a new snapshot.
+            // Translate offsets to the current output until finish().
+            for entry in &mut self.entries[position..position + span] {
+                entry.range = (cursor + entry.range.start - start)..(cursor + entry.range.end
+                    - start);
+                entry.source = None;
+            }
+        }
+        true
+    }
+
+    pub(super) fn finish(&mut self, position: usize, list: &DisplayList) {
+        let Some(root) = self.recording else { return };
+        let entry = &mut self.entries[position];
+        entry.range.end = list.len();
+        if root != position {
+            return;
+        }
+        self.recording = None;
+        let start = entry.range.start;
+        let span = entry.key.as_ref().unwrap().span;
+        let commands = &list.commands[start..];
+        if commands.len() > MAX_COMMANDS - self.resident.get() {
+            return;
+        }
+        self.resident.set(self.resident.get() + commands.len());
+        let chunk = Rc::new(Chunk {
+            commands: commands.to_vec(),
+            resident: self.resident.clone(),
+        });
+        for child in &mut self.entries[root..root + span] {
+            child.range = (child.range.start - start)..(child.range.end - start);
+            child.source = Some(chunk.clone());
+        }
+    }
+}

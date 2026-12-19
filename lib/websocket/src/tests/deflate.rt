@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_http::{Headers, Response};
+
+const EXT: &str = "sec-websocket-extensions";
+
+fn takeover() -> Deflate {
+    Deflate {
+        client_no_context_takeover: false,
+        server_no_context_takeover: false,
+        ..Deflate::default()
+    }
+}
+
+fn pair(client: Deflate, server: Deflate) -> (Connection, Connection) {
+    let opening = Client::new().deflate(client).request("local", "/").unwrap();
+    let (fields, peer) = Server::new()
+        .deflate(server)
+        .negotiate(opening.request())
+        .unwrap();
+    let mut response = Response::new(101);
+    response.headers = fields;
+    (opening.finish(&response).unwrap(), peer)
+}
+
+#[test]
+fn directional_windows_and_takeover_settings() {
+    for bits in 8..=15 {
+        let offer = Deflate {
+            client_max_window_bits: bits,
+            server_max_window_bits: bits,
+            ..takeover()
+        };
+        let policy = Deflate {
+            client_max_window_bits: 12,
+            server_max_window_bits: 13,
+            ..Deflate::default()
+        };
+        let (mut c, mut s) = pair(offer, policy);
+        let agreed = Deflate {
+            client_max_window_bits: bits.min(12),
+            server_max_window_bits: bits.min(13),
+            ..Deflate::default()
+        };
+        assert_eq!(c.deflate(),Some(agreed));
+        assert_eq!(s.deflate(),Some(agreed));
+        for _ in 0..2 {
+            let text = "a€😀 hello".repeat(256);
+            c.send_text(&text).unwrap();
+            assert_eq!(c.output()[0],193);
+            assert!(c.output().len() < text.len());
+            assert_eq!(receive(&mut s,&c.take_output()), [Message::Text(text.clone())]);
+            s.send_binary(text.as_bytes()).unwrap();
+            assert_eq!(s.output()[0],194);
+            assert_eq!(receive(&mut c,&s.take_output()), [Message::Binary(text.into_bytes())]);
+        }
+    }
+}
+
+#[test]
+fn unknown_or_unsupported_offers_decline_and_fall_back() {
+    let server = Server::new().deflate(takeover());
+    for offer in [
+        "unrelated; a=5",
+        "permessage-deflate; unknown",
+        "permessage-deflate; client_max_window_bits=16",
+        "permessage-deflate; server_max_window_bits=09",
+        "permessage-deflate; server_max_window_bits",
+        "permessage-deflate; client_no_context_takeover; client_no_context_takeover",
+        "permessage-deflate; server_no_context_takeover=true",
+    ] {
+        let mut fields = Headers::new();
+        fields.append("sec-websocket-version", "13");
+        fields.append(EXT, offer);
+        let (response, ws) = server.accept_connect(&fields).unwrap();
+        assert_eq!(ws.deflate(),None);
+        assert!(response.get(EXT).is_none());
+        fields.append(
+            EXT,
+            "permessage-deflate; server_max_window_bits=\"10\"; client_max_window_bits",
+        );
+        let (response, ws) = server.accept_connect(&fields).unwrap();
+        assert_eq!(ws.deflate().unwrap().server_max_window_bits,10);
+        assert_eq!(response.get(EXT),Some("permessage-deflate; server_max_window_bits=10"));
+    }
+}
+
+#[test]
+fn unsolicited_or_invalid_answers_fail() {
+    let client = Client::new().deflate(Deflate {
+        server_max_window_bits: 10,
+        ..takeover()
+    });
+    for answer in [
+        "unknown",
+        "permessage-deflate",
+        "permessage-deflate; server_max_window_bits=11",
+        "permessage-deflate; server_max_window_bits=9; client_max_window_bits",
+        "permessage-deflate; server_max_window_bits=9; server_max_window_bits=8",
+        "permessage-deflate; server_max_window_bits=9, permessage-deflate",
+        "permessage-deflate; server_max_window_bits=9; unknown",
+    ] {
+        let mut fields = Headers::new();
+        fields.append(EXT, answer);
+        assert!(client.finish_connect(&fields).is_err());
+    }
+    let mut fields = Headers::new();
+    fields.append(EXT, "permessage-deflate");
+    assert!(Client::new().deflate(Deflate::default()).finish_connect(&fields).is_err());
+    assert!(Client::new().finish_connect(&fields).is_err());
+    fields.append(EXT, "permessage-deflate");
+    assert!(Client::new().deflate(takeover()).finish_connect(&fields).is_err());
+}
+
+#[test]
+fn rfc7692_fragmented_hello_with_ping_and_context_reuse() {
+    let mut client = Connection::negotiated(
+        Role::Client,
+        Config::default(),
+        Some(takeover()),
+    ).unwrap();
+    let wire =
+        b"\x41\x03\xf2\x48\xcd\x89\x01!\x80\x04\xc9\xc9\x07\x00\x81\x01?\xc1\x05\xf2\x00\x11\x00\x00";
+    let mut events = Vec::new();
+    for chunk in wire.chunks(1) {
+        events.extend(receive(&mut client, chunk));
+    }
+    assert_eq!(events, [
+        Message::Ping(vec![33]),Message::Text("Hello".into()),
+        Message::Text("?".into()), Message::Text("Hello".into()),
+    ]);
+    assert_eq!(receive(&mut connection(Role::Server),client.output()),[Message::Pong(vec![33])]);
+}
+
+#[test]
+fn fragmentation_enforces_rsv1_and_expansion_limit() {
+    let config = Config {
+        max_frame_bytes: 3,
+        ..Config::default()
+    };
+    let mut server = Connection::negotiated(Role::Server, config, Some(takeover())).unwrap();
+    let data = vec![42;10000];
+    server.send_binary(&data).unwrap();
+    assert_eq!(server.output()[0],66);
+    assert_eq!(server.output()[5] & 64,0);
+    let mut client = Connection::negotiated(Role::Client, config, Some(takeover())).unwrap();
+    assert_eq!(receive(&mut client, server.output()),[Message::Binary(data)]);
+    let limits = Config {
+        max_message_bytes: 128,
+        ..config
+    };
+    let mut limited = Connection::negotiated(Role::Client, limits, Some(takeover())).unwrap();
+    assert!(matches!(limited.next_message(&mut server.output()),Err(Error::MessageTooLarge)));
+    for data in [&b"\xc9\0"[..], &b"\x41\0\xc0\0"[..], &b"\xc2\x01\xff"[..]] {
+        let mut ws = Connection::negotiated(Role::Client, config, Some(takeover())).unwrap();
+        assert_eq!(ws.next_message(&mut &data[..]).unwrap_err().close_code(),Some(1002));
+    }
+}
+
+#[test]
+fn failed_queue_write_does_not_commit_compression_history() {
+    let settings = Config {
+        max_pending_bytes: 64,
+        ..Config::default()
+    };
+    let mut tx = Connection::negotiated(Role::Server, settings, Some(takeover())).unwrap();
+    tx.ping(&[1; 62]).unwrap();
+    let data = b"abcdefghijk".repeat(200);
+    assert!(matches!(tx.send_binary(&data), Err(Error::OutputFull)));
+    tx.take_output();
+    tx.send_binary(&data).unwrap();
+    let mut rx = Connection::negotiated(Role::Client, settings, Some(takeover())).unwrap();
+    assert_eq!(receive(&mut rx,tx.output()),[Message::Binary(data)]);
+}
+
+#[test]
+fn message_policy_can_force_or_skip_compression() {
+    let mut plain = connection(Role::Server);
+    assert!(matches!(plain.send_with(Message::Text("demo".into()),Compression::Always), Err(Error::CompressionUnavailable)));
+    assert!(plain.output().is_empty());
+    let (mut rx, mut tx) = pair(takeover(), takeover());
+    for (bytes, mode) in [
+        (vec![], Compression::Always),
+        (vec![42], Compression::Always),
+        (vec![100;2048], Compression::Never),
+        (vec![100;2048], Compression::Always),
+    ] {
+        tx.send_with(Message::Binary(bytes.clone()), mode).unwrap();
+        assert_eq!(tx.output()[0] & 64 != 0,mode == Compression::Always);
+        assert_eq!(receive(&mut rx,&tx.take_output()),[Message::Binary(bytes)]);
+    }
+    tx.send_with(Message::Ping(vec![1]), Compression::Always)
+        .unwrap();
+    assert_eq!(tx.output(),b"\x89\x01\x01");
+}

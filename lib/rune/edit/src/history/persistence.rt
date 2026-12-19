@@ -1,0 +1,515 @@
+#![dialect(Rust)]
+
+//! Rune's version 2 history document. Persist a single splice per step,
+//! including steps that changed metadata alone. Accept disjoint upstream
+//! hunks too. Verify and replay both chains before installing anything.
+
+use super::{Change, History, MAX_HISTORY_STEPS, State, Step};
+use crate::{Block, Caret, Mark, MarkRange, Styles, TextEdit, amend};
+use rattle_json::{Json, Limits, Serde, json};
+use std::{mem::size_of, sync::Arc};
+
+const VERSION: u32 = 2;
+const LIMITS: Limits = Limits {
+    max_bytes: 16 * 1024 * 1024,
+    max_depth: 16,
+    max_values: 1 << 20,
+};
+
+#[derive(Serde)]
+struct Saved {
+    #[serde(rename="v")]
+    version:u32,
+    #[serde(rename="d")]
+    document:String,
+    undo:Vec<Record>,
+    redo:Vec<Record>,
+}
+
+#[derive(Serde)]
+struct Record {
+    at:Option<usize>,
+    #[serde(rename="r")]
+    removed:Option<String>,
+    #[serde(rename="i")]
+    inserted:Option<String>,
+    #[serde(rename="h")]
+    hunks:Option<Vec<[Json;3]>>,
+    #[serde(rename="bl")]
+    before_length:usize,
+    #[serde(rename="al")]
+    after_length:usize,
+    #[serde(rename="b")]
+    before:Metadata,
+    #[serde(rename="a")]
+    after:Metadata,
+}
+
+#[derive(Serde)]
+struct Metadata {
+    #[serde(rename="a")]
+    anchor:usize,
+    #[serde(rename="f")]
+    focus:usize,
+    #[serde(rename="sc")]
+    secondary:Option<Vec<[usize;2]>>,
+    #[serde(rename="m")]
+    marks:Vec<[Json;3]>,
+    #[serde(rename="k")]
+    blocks:Vec<Json>,
+    #[serde(rename="s")]
+    soft:Vec<u32>,
+}
+
+fn mark_tag(mark: &Mark) -> Json {
+    match mark {
+        Mark::Bold => json!("b"),
+        Mark::Italic => json!("i"),
+        Mark::Underline => json!("u"),
+        Mark::Strike => json!("s"),
+        Mark::Code => json!("c"),
+        Mark::Link(url) => json!(["l",url]),
+        Mark::Pill(id) => json!(["p",id]),
+        Mark::Color(hex) => json!(["fg",hex]),
+    }
+}
+
+fn read_mark(value: &Json) -> Option<Mark> {
+    Some(match value.as_str() {
+        Some("b") => Mark::Bold,
+        Some("i") => Mark::Italic,
+        Some("u") => Mark::Underline,
+        Some("s") => Mark::Strike,
+        Some("c") => Mark::Code,
+        None => {
+            let [name, raw] = value.as_array()? else {
+                return None;
+            };
+            let argument = raw.as_str()?.to_owned();
+            match name.as_str()? {
+                "l" => Mark::Link(argument),
+                "p" => Mark::Pill(argument),
+                "fg" => Mark::Color(argument),
+                _ => return None,
+            }
+        }
+        _ => return None
+    })
+}
+
+fn block_tag(block: &Block) -> Json {
+    match block {
+        Block::Paragraph => json!("p"),
+        Block::Quote => json!("q"),
+        Block::Code => json!("c"),
+        Block::Rule => json!("r"),
+        Block::Heading(n) => json!(["h",n]),
+        Block::Numbered(n) => json!(["n",n]),
+        Block::Bullet(n) => json!(["b",n]),
+    }
+}
+
+fn read_block(value: &Json) -> Option<Block> {
+    Some(match value.as_str() {
+        Some("p") => Block::Paragraph,
+        Some("q") => Block::Quote,
+        Some("c") => Block::Code,
+        Some("r") => Block::Rule,
+        None => {
+            let [tag, n] = value.as_array()? else {
+                return None;
+            };
+            let level = n.as_u64()?.min(255) as u8;
+            match tag.as_str()? {
+                "h" => Block::Heading(level),
+                "n" => Block::Numbered(level),
+                "b" => Block::Bullet(level),
+                _ => return None
+            }
+            .normalize()
+        }
+        _ => return None
+    })
+}
+
+impl Metadata {
+    fn encode(state: &State) -> Self {
+        let secondary = (!state.secondary.is_empty()).then(|| state
+            .secondary
+            .iter()
+            .map(|c| [c.anchor, c.focus])
+            .collect());
+        let marks = state
+            .styles
+            .marks
+            .iter()
+            .map(|m| [json!(m.start), json!(m.end), mark_tag(&m.mark)])
+            .collect();
+        let blocks = if state.styles.blocks.iter().any(|b| *b != Block::Paragraph) {
+            state.styles.blocks.iter().map(block_tag).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            anchor: state.primary.anchor,
+            focus: state.primary.focus,
+            secondary,
+            marks,
+            blocks,
+            soft: state.styles.soft.clone(),
+        }
+    }
+
+    fn decode(self, doc: &str, metadata_room: &mut usize) -> Option<State> {
+        let valid = |i| doc.is_char_boundary(i);
+        if !valid(self.anchor) || !valid(self.focus) {
+            return None;
+        }
+        let secondary = self
+            .secondary
+            .unwrap_or_default()
+            .into_iter()
+            .map(|[a, b]| (valid(a) && valid(b)).then_some(Caret::selection(a, b)))
+            .collect::<Option<Vec<_>>>()?;
+        let marks = self
+            .marks
+            .into_iter()
+            .map(|[a, b, m]| {
+                let (start, end) = (a.as_u64()? as usize, b.as_u64()? as usize);
+                let mark = read_mark(&m)?;
+                (start < end && valid(start) && valid(end)).then_some(MarkRange {
+                    start,
+                    end,
+                    mark,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let lines = doc.matches('\n').count() + 1;
+        *metadata_room = metadata_room.checked_sub(lines.checked_mul(size_of::<Block>())?)?;
+        let mut blocks = self
+            .blocks
+            .iter()
+            .map(read_block)
+            .collect::<Option<Vec<_>>>()?;
+        if blocks.is_empty() && lines > 1 {
+            blocks.resize(lines, Block::Paragraph);
+        }
+        if !blocks.is_empty() && blocks.len() != lines {
+            return None;
+        }
+        if self.soft.iter().any(|&i| i == 0 || i as usize >= lines) {
+            return None;
+        }
+        let styles = Arc::new(Styles {
+            marks,
+            blocks,
+            soft: self.soft,
+        });
+        Some(State {
+            primary: Caret::selection(self.anchor, self.focus),
+            secondary,
+            styles,
+        })
+    }
+}
+
+fn apply(doc: &mut String, change: &Change, back: bool) -> Option<()> {
+    let (before, after) = if back {
+        (&change.inserted, &change.removed)
+    } else {
+        (&change.removed, &change.inserted)
+    };
+    let range = change.at..change.at.checked_add(before.len())?;
+    if doc.get(range.clone())? != before
+        || (doc.len() - range.len()).checked_add(after.len())? > LIMITS.max_bytes
+    {
+        return None;
+    }
+    doc.replace_range(range, after);
+    Some(())
+}
+
+impl Record {
+    fn capture(step: &Step, doc: &mut String, back: bool) -> Option<Self> {
+        let old = doc.clone();
+        if back {
+            for change in step.edits.iter().rev() {
+                apply(doc, change, true)?;
+            }
+        } else {
+            for change in &step.edits {
+                apply(doc, change, false)?;
+            }
+        }
+        let (before, after) = if back {
+            (doc.as_str(), old.as_str())
+        } else {
+            (old.as_str(), doc.as_str())
+        };
+        let (at, old_end, new_end) = amend::diff(before, after);
+        Some(Self {
+            at: Some(at),
+            removed: Some(before[at..old_end].into()),
+            inserted: Some(after[at..new_end].into()),
+            hunks: None,
+            before_length: before.len(),
+            after_length: after.len(),
+            before: Metadata::encode(&step.before),
+            after: Metadata::encode(&step.after),
+        })
+    }
+
+    fn replay(self, doc: &mut String, back: bool, metadata_room: &mut usize) -> Option<Arc<Step>> {
+        let mut edits = Vec::new();
+        match (self.at, self.removed, self.inserted, self.hunks) {
+            (Some(at), Some(removed), Some(inserted), None) => {
+                if at > self.before_length || at > self.after_length || !doc.is_char_boundary(at) {
+                    return None;
+                }
+                if removed != inserted {
+                    edits.push(Change {
+                        at,
+                        removed,
+                        inserted,
+                    });
+                } else if !removed.is_empty() {
+                    return None;
+                }
+            }
+            (None, None, None, Some(hunks)) if !hunks.is_empty() => {
+                let mut previous = None;
+                for [pos, value, replacement] in hunks {
+                    let at = usize::try_from(pos.as_u64()?).ok()?;
+                    let (old, new) = (value.as_str()?, replacement.as_str()?);
+                    let end = at.checked_add(old.len())?;
+                    if old == new || end > self.before_length || previous.is_some_and(|i| i >= at) {
+                        return None;
+                    }
+                    edits.push(Change::new(at, old, new));
+                    previous = Some(end);
+                }
+                edits.reverse();
+            }
+            _ => return None
+        }
+        let (first, last) = if back {
+            (self.after_length, self.before_length)
+        } else {
+            (self.before_length, self.after_length)
+        };
+        if first != doc.len() || last > LIMITS.max_bytes {
+            return None;
+        }
+        let before;
+        let after;
+        if back {
+            after = self.after.decode(doc, metadata_room)?;
+            for change in edits.iter().rev() {
+                apply(doc, change, true)?;
+            }
+            before = self.before.decode(doc, metadata_room)?;
+        } else {
+            before = self.before.decode(doc, metadata_room)?;
+            for change in &edits {
+                apply(doc, change, false)?;
+            }
+            after = self.after.decode(doc, metadata_room)?;
+        }
+        if last != doc.len() {
+            return None;
+        }
+        let bytes = edits
+            .iter()
+            .map(|c| size_of::<Change>() + c.removed.len() + c.inserted.len())
+            .sum();
+        Some(Arc::new(Step {
+            before,
+            after,
+            edits,
+            bytes,
+        }))
+    }
+}
+
+impl TextEdit {
+    /// Keep the newest undo entry even if it exceeds the requested history
+    /// budget, then include contiguous redo and older undo steps that fit.
+    pub fn history_json(&self, max_steps: usize, max_bytes: usize) -> Option<Json> {
+        if self.password || !self.has_history() || self.text.len() > LIMITS.max_bytes {
+            return None;
+        }
+        let mut saved = Saved {
+            version: VERSION,
+            document: self.text.clone(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
+        let mut bytes = 0usize;
+        let mut steps = 0;
+        let mut undo = self.history.undo.iter().rev();
+        let mut at = self.text.clone();
+        if let Some(step) = undo.next() {
+            saved.undo.push(Record::capture(step, &mut at, true)?);
+            bytes = step.stored_bytes();
+            steps = 1;
+        }
+        let mut future = self.text.clone();
+        for step in self.history.redo.iter().rev() {
+            if steps >= max_steps || bytes.saturating_add(step.stored_bytes()) > max_bytes {
+                break;
+            }
+            saved.redo.push(Record::capture(step, &mut future, false)?);
+            steps += 1;
+            bytes += step.stored_bytes();
+        }
+        for step in undo {
+            if steps >= max_steps || bytes.saturating_add(step.stored_bytes()) > max_bytes {
+                break;
+            }
+            saved.undo.push(Record::capture(step, &mut at, true)?);
+            steps += 1;
+            bytes += step.stored_bytes();
+        }
+        saved.redo.reverse();
+        saved.undo.reverse();
+        let value = rattle_json::to_value(&saved).ok()?;
+        LIMITS.encode(&value).ok()?;
+        Some(value)
+    }
+
+    pub fn restore_history_json(&mut self, value: &Json) -> bool {
+        if self.password || self.history.group.is_some() {
+            return false;
+        }
+        LIMITS
+            .encode(value)
+            .is_ok_and(|data| self.restore_history_json_str(&data))
+    }
+
+    pub fn restore_history_json_str(&mut self, data: &str) -> bool {
+        if self.password || self.history.group.is_some() {
+            return false;
+        }
+        let Ok(saved) = LIMITS.from_str::<Saved>(data) else {
+            return false;
+        };
+        let Some(history) = self.validate_history(saved) else {
+            return false;
+        };
+        self.history = history;
+        true
+    }
+
+    fn validate_history(&self, saved: Saved) -> Option<History> {
+        if saved.version != VERSION || saved.undo.len() + saved.redo.len() > MAX_HISTORY_STEPS {
+            return None;
+        }
+        let mut history = History::default();
+        // A plain paragraph array is compressed to [] on the wire. Bound
+        // its expansion across the complete chain, including redo-only data.
+        let mut metadata_room = 64 * 1024 * 1024usize;
+        let mut past = saved.document.clone();
+        for record in saved.undo.into_iter().rev() {
+            let step = record.replay(&mut past, true, &mut metadata_room)?;
+            if !self.multiline && past.contains(crate::line_break) {
+                return None;
+            }
+            history.bytes += step.stored_bytes();
+            history.undo.push_front(step);
+        }
+        let mut future = saved.document.clone();
+        for record in saved.redo.into_iter().rev() {
+            let step = record.replay(&mut future, false, &mut metadata_room)?;
+            if !self.multiline && future.contains(crate::line_break) {
+                return None;
+            }
+            history.bytes += step.stored_bytes();
+            history.redo.push(step);
+        }
+        history.redo.reverse();
+        let active = history
+            .undo
+            .back()
+            .map(|s| &s.after)
+            .or_else(|| history.redo.last().map(|s| &s.before))?;
+        if saved.document == self.text {
+            if active.styles.marks != self.marks() || active.styles.soft != self.soft_breaks() {
+                return None;
+            }
+            let blocks = if active.styles.blocks.is_empty() {
+                &[Block::Paragraph][..]
+            } else {
+                active.styles.blocks.as_slice()
+            };
+            if blocks != self.blocks() {
+                return None;
+            }
+        } else {
+            if history.undo.is_empty()
+                || !self.multiline && saved.document.contains(crate::line_break)
+            {
+                return None;
+            }
+            let before = active.clone();
+            let (at, a, b) = amend::diff(&saved.document, &self.text);
+            let change = Change::new(at, &saved.document[at..a], &self.text[at..b]);
+            history.record(super::Edit::Other, before, &self.state, [change]);
+        }
+        Some(history)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Generated by Rune 95bb1eb0 with a styled heading, two carets,
+    // a shared insertion and a pending redo of an atomic mention.
+    const DOCUMENT: &str =
+        r#"{"v":2,"d":"left!\nright!","undo":[{"at":10,"r":"","i":"","bl":10,"al":10,"b":{"a":0,"f":4,"m":[],"k":[],"s":[]},"a":{"a":0,"f":4,"m":[[0,4,"b"]],"k":[],"s":[]}},{"at":10,"r":"","i":"","bl":10,"al":10,"b":{"a":0,"f":4,"m":[[0,4,"b"]],"k":[],"s":[]},"a":{"a":0,"f":4,"m":[],"k":[["h",2],"p"],"s":[]}},{"at":4,"r":"\nright","i":"!\nright!","bl":10,"al":12,"b":{"a":4,"f":4,"m":[],"k":[["h",2],"p"],"s":[],"sc":[[10,10]]},"a":{"a":5,"f":5,"m":[],"k":[["h",2],"p"],"s":[],"sc":[[12,12]]}}],"redo":[{"at":5,"r":"","i":"@J","bl":12,"al":14,"b":{"a":5,"f":5,"m":[],"k":[["h",2],"p"],"s":[]},"a":{"a":7,"f":7,"m":[[5,7,["p","id"]]],"k":[["h",2],"p"],"s":[]}}]}"#;
+
+    fn document() -> TextEdit {
+        TextEdit::from_parts(
+            "left!\nright!",
+            Vec::new(),
+            vec![Block::Heading(2),Block::Paragraph],
+        )
+    }
+
+    #[test]
+    fn upstream_history_roundtrips_through_typed_records() {
+        let mut edit = document();
+        assert!(edit.restore_history_json_str(DOCUMENT));
+        assert_eq!(edit.history_len(),(3,1));
+        assert_eq!(edit.history_json(32,4096).unwrap(),DOCUMENT.parse::<Json>().unwrap());
+        assert!(edit.redo());
+        assert_eq!(edit.text(),"left!@J\nright!");
+        assert_eq!(edit.pills().next().unwrap().1,"id");
+        assert!(edit.undo());
+        assert!(edit.undo());
+        assert_eq!(edit.text(),"left\nright");
+        assert_eq!(edit.carets(),vec![Caret::caret(4),Caret::caret(10)]);
+        assert!(edit.undo());
+        assert_eq!(edit.marks(),&[MarkRange::new(0..4,Mark::Bold)]);
+        assert!(edit.undo());
+        assert!(edit.is_plain());
+    }
+
+    #[test]
+    fn restoration_is_atomic_and_excludes_secrets() {
+        let mut edit = document();
+        assert!(edit.restore_history_json_str(DOCUMENT));
+        let invalid = DOCUMENT.replace("\"at\":4", "\"at\":7");
+        assert!(!edit.restore_history_json_str(&invalid));
+        assert!(!edit.restore_history_json_str("{"));
+        assert_eq!(edit.history_len(),(3,1));
+        assert_eq!(edit.text(),"left!\nright!");
+        let mut copy = document();
+        assert!(copy.restore_history_json(&edit.history_json(1,8).unwrap()));
+        assert_eq!(copy.history_len(),(1,0));
+        copy.set_password(true);
+        assert!(copy.history_json(32,4096).is_none());
+        assert!(!copy.restore_history_json_str(DOCUMENT));
+        assert!(!copy.has_history());
+    }
+}

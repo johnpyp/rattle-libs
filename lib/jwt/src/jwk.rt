@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+
+//! Public JWKs from a trusted, application-provided source. A key set is a
+//! snapshot for one issuer and one locally chosen signature algorithm.
+
+use std::collections::BTreeMap;
+use super::{Algorithm, Error, HEADER, Json, Key, Validation, VerificationKey, base64, unix_time, verify_with};
+
+const MAX_KEYS: usize = 128;
+
+fn key_id(value: &Json) -> Option<&str> {
+    value.get("kid").as_str().filter(|s| !s.is_empty() && s.len() <= HEADER.max_bytes)
+}
+
+// A published set can include separate encryption keys and signing keys for
+// other algorithms. They are outside the recipient's configured policy.
+fn eligible(algorithm: Algorithm, key: &Json) -> Result<bool, Error> {
+    let kind = key.get("kty").as_str().ok_or(Error::InvalidKey)?;
+    if let Some(curve) = algorithm.curve() {
+        if kind != "EC" || key.get("crv").as_str().ok_or(Error::InvalidKey)? != curve.name {
+            return Ok(false);
+        }
+    } else if kind != "RSA" {
+        return Ok(false);
+    }
+    for (name, expected) in [("alg", algorithm.as_str()), ("use", "sig")] {
+        if let Some(value) = key.field(name) {
+            if value.as_str().ok_or(Error::InvalidKey)? != expected {
+                return Ok(false);
+            }
+        }
+    }
+    if let Some(ops) = key.field("key_ops") {
+        let ops = ops.as_array().ok_or(Error::InvalidKey)?;
+        if !ops.iter().any(|op| op.as_str() == Some("verify")) {
+            return Ok(false);
+        }
+        if ops.len() != 1 {
+            return Err(Error::InvalidKey);
+        }
+    }
+    Ok(true)
+}
+
+fn octets(key: &Json, name: &str, max: usize) -> Result<Vec<u8>, Error> {
+    let raw = key.get(name).as_str().ok_or(Error::InvalidKey)?;
+    if raw.is_empty() || raw.len() > (max * 8 + 5) / 6 {
+        return Err(Error::InvalidKey);
+    }
+    base64::unurl(raw).map_err(|_| Error::InvalidKey)
+}
+
+fn import(algorithm: Algorithm, key: &Json) -> Result<Key, Error> {
+    if ["d", "p", "q", "dp", "dq", "qi", "oth", "k"].iter().any(|name| key.field(name).is_some()) {
+        return Err(Error::InvalidKey);
+    }
+    if let Some(curve) = algorithm.curve() {
+        // An uncompressed SEC 1 point has a 04 prefix and two full-width
+        // coordinates, including leading zero octets (notably for P-521).
+        let mut point = vec![4];
+        for name in ["x", "y"] {
+            let coordinate = octets(key, name, curve.width)?;
+            if coordinate.len() != curve.width {
+                return Err(Error::InvalidKey);
+            }
+            point.extend_from_slice(&coordinate);
+        }
+        Key::ec(algorithm, &point)
+    } else {
+        // RSA uses shortest unsigned big-endian integers per RFC 7518.
+        let n = octets(key, "n", 1024)?;
+        let e = octets(key, "e", 1024)?;
+        if n.first() == Some(&0) || e.first() == Some(&0) {
+            return Err(Error::InvalidKey);
+        }
+        Key::rsa(algorithm, &n, &e)
+    }
+}
+
+impl VerificationKey {
+    /// Import one trusted public JWK. The caller pins the algorithm even
+    /// when the optional JWK alg member is absent. Token kid is ignored.
+    pub fn from_jwk(algorithm: Algorithm, jwk: &Json) -> Result<Self, Error> {
+        if !eligible(algorithm, jwk)? || jwk.field("kid").is_some_and(|id| id.as_str().is_none()) {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self(import(algorithm, jwk)?))
+    }
+}
+
+/// Public verification keys for a single trusted issuer. No network or
+/// filesystem lookup takes place during construction or verification.
+pub struct VerificationKeySet {
+    algorithm: Algorithm,
+    keys: BTreeMap<String, Key>,
+}
+
+impl VerificationKeySet {
+    /// Load a trusted JWK Set. Eligible keys must have unique nonempty IDs.
+    pub fn from_jwks(algorithm: Algorithm, jwks: &Json) -> Result<Self, Error> {
+        let entries = jwks.get("keys").as_array().ok_or(Error::InvalidKey)?;
+        if entries.len() > MAX_KEYS {
+            return Err(Error::InvalidKey);
+        }
+        let mut keys = BTreeMap::new();
+        for entry in entries {
+            if !eligible(algorithm, entry)? {
+                continue;
+            }
+            let id = key_id(entry).ok_or(Error::InvalidKey)?;
+            if keys.contains_key(id) {
+                return Err(Error::InvalidKey);
+            }
+            keys.insert(id.to_owned(), import(algorithm, entry)?);
+        }
+        if keys.is_empty() {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self { algorithm, keys })
+    }
+
+    /// Select a preloaded key by exact protected kid and authenticate the token.
+    pub fn verify(&self, token: &str, policy: &Validation<'_>) -> Result<Json, Error> {
+        self.verify_at(token, policy, unix_time()?)
+    }
+
+    /// Use a trusted application clock, in whole Unix seconds.
+    pub fn verify_at(&self, token: &str, policy: &Validation<'_>, now: u64) -> Result<Json, Error> {
+        verify_with(token, policy, now, self.algorithm, |header| {
+            let id = key_id(header).ok_or(Error::InvalidHeader)?;
+            self.keys.get(id).ok_or(Error::InvalidKey)
+        })
+    }
+}

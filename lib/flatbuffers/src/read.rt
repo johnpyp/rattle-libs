@@ -1,0 +1,483 @@
+#![dialect(Rust)]
+
+//! Every offset is relative to the original slice. No pointer casts, unsafe
+//! loads, pointer alignment assumptions, or borrowed data outside that slice.
+
+use crate::{layout, Error, ErrorKind, Options, Result, MAX_BUFFER_SIZE};
+use std::marker::PhantomData;
+
+fn truncated(at: usize) -> Error {
+    Error::new(
+        ErrorKind::Truncated,
+        "Read would cross the end of the buffer.",
+    )
+    .at(at)
+}
+
+fn range(data: &[u8], at: usize, size: usize, align: usize) -> Result<&[u8]> {
+    if at % align != 0 {
+        return Err(Error::new(ErrorKind::Alignment, "Misaligned FlatBuffers value.").at(at));
+    }
+    data.get(at..)
+        .and_then(|s| s.get(..size))
+        .ok_or_else(|| truncated(at))
+}
+
+fn word(data: &[u8], at: usize, width: usize) -> Result<u64> {
+    let bytes = range(data, at, width, width)?;
+    let mut le = [0; 8];
+    le[..width].copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(le))
+}
+
+/// Return one complete frame (including the prefix) and the untouched tail.
+/// Keeping the prefix preserves the alignment of 64-bit fields.
+pub fn split_size_prefixed(input: &[u8]) -> Result<(&[u8], &[u8])> {
+    let size = word(input, 0, 4)? as usize;
+    if size > MAX_BUFFER_SIZE - 4 {
+        return Err(Error::limit().at(0));
+    }
+    if size < 4 || size > input.len() - 4 {
+        return Err(Error::new(
+            ErrorKind::SizePrefix,
+            "Invalid or incomplete size-prefixed frame.",
+        )
+        .at(0));
+    }
+    Ok(input.split_at(4 + size))
+}
+
+pub fn root(input: &[u8]) -> Result<Table<'_>> {
+    Options::default().root(input)
+}
+
+pub fn size_prefixed_root(input: &[u8]) -> Result<Table<'_>> {
+    Options {
+        size_prefixed: true,
+        ..Options::default()
+    }
+    .root(input)
+}
+
+impl Options {
+    /// Validate framing and the root table's extent. Lazy accessors check each
+    /// field as it is read. Use Codec::verify for a schema-aware traversal.
+    pub fn root<'a>(&self, input: &'a [u8]) -> Result<Table<'a>> {
+        if input.len() > MAX_BUFFER_SIZE {
+            return Err(Error::limit());
+        }
+        let at = if self.size_prefixed {
+            if !split_size_prefixed(input)?.1.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::SizePrefix,
+                    "Trailing data after a size-prefixed frame.",
+                )
+                .at(0));
+            }
+            4
+        } else {
+            0
+        };
+        let header = if let Some(id) = self.file_identifier {
+            if range(input, at + 4, 4, 1)? != id {
+                return Err(
+                    Error::new(ErrorKind::Identifier, "Incorrect file identifier.").at(at + 4),
+                );
+            }
+            at + 8
+        } else {
+            at + 4
+        };
+        Location {
+            data: input,
+            at,
+            header,
+            after: header,
+        }
+        .table()
+    }
+}
+
+// 'after' is the first byte beyond the enclosing object or vector. Offsets
+// must point forward, outside that inline storage. Only a vtable offset is signed.
+#[derive(Clone, Copy, Debug)]
+pub struct Location<'a> {
+    data: &'a [u8],
+    pub(crate) at: usize,
+    header: usize,
+    after: usize,
+}
+
+impl<'a> Location<'a> {
+    pub(crate) fn bits(self, width: usize) -> Result<u64> {
+        word(self.data, self.at, width)
+    }
+
+    pub(crate) fn inline(self, len: usize, align: usize) -> Result<&'a [u8]> {
+        range(self.data, self.at, len, align)
+    }
+
+    pub(crate) fn child(self, relative: usize) -> Self {
+        Self {
+            at: self.at + relative,
+            ..self
+        }
+    }
+
+    fn target(self) -> Result<usize> {
+        let delta = self.bits(4)? as usize;
+        if delta < 4 || delta > self.data.len() - self.at || self.at + delta < self.after {
+            return Err(Error::new(ErrorKind::Offset, "Invalid forward offset.").at(self.at));
+        }
+        Ok(self.at + delta)
+    }
+
+    pub(crate) fn table(self) -> Result<Table<'a>> {
+        let start = self.target()?;
+        let distance = word(self.data, start, 4)? as i32;
+        let vtable = start as i64 - distance as i64;
+        if vtable < self.header as i64 || vtable >= self.data.len() as i64 {
+            return Err(
+                Error::new(ErrorKind::VTable, "Vtable offset outside the buffer.").at(start),
+            );
+        }
+        let vt = vtable as usize;
+        let size = word(self.data, vt, 2)? as usize;
+        if size < 4 || size % 2 != 0 {
+            return Err(Error::new(ErrorKind::VTable, "Invalid vtable size.").at(vt));
+        }
+        range(self.data, vt, size, 2)?;
+        let body = word(self.data, vt + 2, 2)? as usize;
+        if body < 4 || (vt < start + body && start < vt + size) {
+            return Err(Error::new(
+                ErrorKind::VTable,
+                "Invalid table size or overlapping vtable.",
+            )
+            .at(vt + 2));
+        }
+        range(self.data, start, body, 4)?;
+        Ok(Table {
+            base: Self {
+                at: start,
+                after: start + body,
+                ..self
+            },
+            vt,
+            slots: (size - 4) / 2,
+        })
+    }
+
+    pub(crate) fn vector(self, width: usize, align: usize) -> Result<Span<'a>> {
+        let start = self.target()?;
+        let len = word(self.data, start, 4)? as usize;
+        let bytes = len.checked_mul(width).ok_or_else(|| truncated(start))?;
+        let at = start + 4;
+        range(self.data, at, bytes, if len == 0 { 1 } else { align })?;
+        Ok(Span {
+            first: Self {
+                at,
+                after: at + bytes,
+                ..self
+            },
+            len,
+            width,
+        })
+    }
+
+    pub(crate) fn string(self) -> Result<&'a str> {
+        self.vector(1, 1)?.text()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Span<'a> {
+    pub(crate) first: Location<'a>,
+    pub(crate) len: usize,
+    width: usize,
+}
+
+impl<'a> Span<'a> {
+    pub(crate) fn data(self) -> &'a [u8] {
+        &self.first.data[self.first.at..self.first.after]
+    }
+
+    pub(crate) fn text(self) -> Result<&'a str> {
+        if self.first.data.get(self.first.after) != Some(&0) {
+            return Err(
+                Error::new(ErrorKind::Terminator, "Missing string terminator.")
+                    .at(self.first.after),
+            );
+        }
+        std::str::from_utf8(self.data()).map_err(|e| {
+            Error::new(ErrorKind::Utf8, "Invalid UTF-8 string.").at(self.first.at + e.valid_up_to())
+        })
+    }
+
+    pub(crate) fn element(self, index: usize) -> Result<Location<'a>> {
+        if index >= self.len {
+            return Err(
+                Error::new(ErrorKind::Index, "Vector index out of bounds.").at(self.first.at)
+            );
+        }
+        Ok(self.first.child(index * self.width))
+    }
+}
+
+/// Checked, borrowed table. All public slot arguments use zero-based FlatBuffers indices.
+#[derive(Debug, Clone, Copy)]
+pub struct Table<'a> {
+    base: Location<'a>,
+    vt: usize,
+    slots: usize,
+}
+
+impl<'a> Table<'a> {
+    pub fn position(&self) -> usize {
+        self.base.at
+    }
+    pub fn vtable_position(&self) -> usize {
+        self.vt
+    }
+    /// Trailing absent fields can be omitted from the vtable.
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
+
+    pub(crate) fn field(
+        &self,
+        slot: usize,
+        width: usize,
+        align: usize,
+    ) -> Result<Option<Location<'a>>> {
+        if slot >= self.slots {
+            return Ok(None);
+        }
+        let at = self.vt + 4 + slot * 2;
+        let offset = word(self.base.data, at, 2)? as usize;
+        if offset == 0 {
+            return Ok(None);
+        }
+        let body = self.base.after - self.base.at;
+        if offset < 4 || offset >= body || width > body - offset {
+            return Err(
+                Error::new(ErrorKind::Field, "Field lies outside the table body.")
+                    .at(at)
+                    .slot(slot),
+            );
+        }
+        let location = self.base.child(offset);
+        location.inline(width, align).map_err(|e| e.slot(slot))?;
+        Ok(Some(location))
+    }
+
+    pub fn has(&self, slot: usize) -> Result<bool> {
+        Ok(self.field(slot, 1, 1)?.is_some())
+    }
+
+    pub fn scalar<T: Scalar>(&self, slot: usize) -> Result<Option<T>> {
+        let n = std::mem::size_of::<T>();
+        self.field(slot, n, n)?
+            .map(|loc| T::from_word(loc.bits(n)?, loc.at))
+            .transpose()
+            .map_err(|e| e.slot(slot))
+    }
+
+    pub fn get<T: Scalar>(&self, slot: usize, default: T) -> Result<T> {
+        Ok(self.scalar(slot)?.unwrap_or(default))
+    }
+
+    pub fn table(&self, slot: usize) -> Result<Option<Self>> {
+        self.field(slot, 4, 4)?
+            .map(Location::table)
+            .transpose()
+            .map_err(|e| e.slot(slot))
+    }
+
+    pub fn string(&self, slot: usize) -> Result<Option<&'a str>> {
+        self.field(slot, 4, 4)?
+            .map(Location::string)
+            .transpose()
+            .map_err(|e| e.slot(slot))
+    }
+
+    pub fn bytes(&self, slot: usize) -> Result<Option<&'a [u8]>> {
+        self.struct_vector(slot, 1, 1)
+    }
+
+    /// Read a vector of scalars, borrowed strings (`&str`), or tables (`Table`).
+    pub fn vector<T: Element<'a>>(&self, slot: usize) -> Result<Option<Vector<'a, T>>> {
+        let width = T::width();
+        self.field(slot, 4, 4)?
+            .map(|loc| {
+                loc.vector(width, width).map(|span| Vector {
+                    span,
+                    marker: PhantomData,
+                })
+            })
+            .transpose()
+            .map_err(|e| e.slot(slot))
+    }
+
+    /// Borrow a fixed-layout struct, including its padding.
+    pub fn inline(&self, slot: usize, size: usize, align: usize) -> Result<Option<&'a [u8]>> {
+        layout(size, align)?;
+        self.field(slot, size, align)?
+            .map(|loc| loc.inline(size, align))
+            .transpose()
+    }
+
+    /// Borrow contiguous struct bytes. Iterate with `.chunks_exact(stride)`.
+    pub fn struct_vector(
+        &self,
+        slot: usize,
+        stride: usize,
+        align: usize,
+    ) -> Result<Option<&'a [u8]>> {
+        layout(stride, align)?;
+        self.field(slot, 4, 4)?
+            .map(|loc| loc.vector(stride, align).map(Span::data))
+            .transpose()
+            .map_err(|e| e.slot(slot))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Vector<'a, T> {
+    span: Span<'a>,
+    marker: PhantomData<T>,
+}
+
+impl<'a, T: Element<'a>> Vector<'a, T> {
+    pub fn len(&self) -> usize {
+        self.span.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Result<T> {
+        self.span
+            .element(index)
+            .and_then(T::read)
+            .map_err(|e| e.index(index))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Result<T>> + '_ {
+        (0..self.len()).map(|i| self.get(i))
+    }
+}
+
+mod sealed {
+    use super::{Location, Result};
+
+    pub trait Number: Copy {
+        fn to_word(self) -> u64;
+        fn from_word(bits: u64, at: usize) -> Result<Self>;
+    }
+
+    pub trait Read<'a>: Copy {
+        fn width() -> usize;
+        fn read(location: Location<'a>) -> Result<Self>;
+    }
+}
+
+/// One fixed-width FlatBuffers scalar. Implemented for bool, i8 through i64,
+/// u8 through u64, f32 and f64.
+pub trait Scalar: sealed::Number {}
+/// An item readable from a vector. Scalars, borrowed UTF-8 strings and tables.
+pub trait Element<'a>: sealed::Read<'a> {}
+impl<'a, T: sealed::Read<'a>> Element<'a> for T {}
+
+macro_rules! scalar {
+    ($ty:ty, $value:ident, $encode:expr, $bits:ident, $at:ident, $decode:expr) => {
+        impl sealed::Number for $ty {
+            fn to_word(self) -> u64 {
+                let $value = self;
+                $encode
+            }
+            fn from_word($bits: u64, $at: usize) -> Result<Self> {
+                $decode
+            }
+        }
+        impl Scalar for $ty {}
+        impl<'a> sealed::Read<'a> for $ty {
+            fn width() -> usize {
+                std::mem::size_of::<$ty>()
+            }
+            fn read(location: Location<'a>) -> Result<Self> {
+                <Self as sealed::Number>::from_word(location.bits(Self::width())?, location.at)
+            }
+        }
+    };
+}
+
+macro_rules! integers {
+    ($($ty:ty),+) => {$(
+        scalar!($ty, v, v as u64, n, _at, Ok(n as $ty));
+    )+};
+}
+integers!(i8, i16, i32, i64, u8, u16, u32, u64);
+scalar!(
+    f32,
+    v,
+    v.to_bits() as u64,
+    n,
+    _at,
+    Ok(f32::from_bits(n as u32))
+);
+scalar!(f64, v, v.to_bits(), n, _at, Ok(f64::from_bits(n)));
+scalar!(
+    bool,
+    v,
+    v as u64,
+    n,
+    at,
+    match n {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::new(ErrorKind::Boolean, "Invalid boolean byte.").at(at)),
+    }
+);
+
+impl<'a> sealed::Read<'a> for &'a str {
+    fn width() -> usize {
+        4
+    }
+    fn read(location: Location<'a>) -> Result<Self> {
+        location.string()
+    }
+}
+
+impl<'a> sealed::Read<'a> for Table<'a> {
+    fn width() -> usize {
+        4
+    }
+    fn read(location: Location<'a>) -> Result<Self> {
+        location.table()
+    }
+}
+
+impl<'a> Vector<'a, Table<'a>> {
+    /// Search a sorted vector of keyed tables without allocating. Serde map
+    /// entries use key slot zero. Verify untrusted maps first to check ordering.
+    pub fn lookup_by_key(&self, slot: usize, key: &str) -> Result<Option<Table<'a>>> {
+        let mut lo = 0;
+        let mut hi = self.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let table = self.get(mid)?;
+            let candidate = table.string(slot)?.ok_or_else(|| {
+                Error::new(ErrorKind::MissingField, "Missing table key.")
+                    .at(table.position())
+                    .slot(slot)
+                    .index(mid)
+            })?;
+            match candidate.cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(Some(table)),
+            }
+        }
+        Ok(None)
+    }
+}

@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+
+use std::io::{self, ErrorKind, IoSlice, Read, Write};
+use std::net::TcpStream;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use crate::{Limits, Result};
+
+/// OS timeouts apply to one syscall. Recompute the remaining budget after
+/// every partial read or write so a trickle cannot renew the deadline.
+pub(crate) struct Socket {
+    stream: TcpStream,
+    nonblocking: bool,
+    stopping: Option<Arc<AtomicBool>>,
+    reading: Instant,
+    writing: Instant,
+    read_timeout: Duration,
+    write_timeout: Duration,
+}
+
+impl Socket {
+    pub fn new(
+        stream: TcpStream,
+        limits: &Limits,
+        stopping: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        stream.set_nodelay(true)?;
+        Ok(Self {
+            stream,
+            nonblocking: false,
+            stopping,
+            reading: Instant::now(),
+            writing: Instant::now(),
+            read_timeout: limits.read_timeout,
+            write_timeout: limits.write_timeout,
+        })
+    }
+
+    pub fn set_nonblocking(&mut self, enabled: bool) -> io::Result<()> {
+        if self.nonblocking != enabled {
+            self.stream.set_nonblocking(enabled)?;
+            self.nonblocking = enabled;
+        }
+        Ok(())
+    }
+
+    pub fn start_read(&mut self) {
+        self.reading = Instant::now();
+    }
+
+    pub fn start_write(&mut self) {
+        self.writing = Instant::now();
+    }
+
+    fn prepare_write(&self) -> io::Result<()> {
+        if !self.nonblocking {
+            let left = remaining(self.writing, self.write_timeout)?;
+            self.stream.set_write_timeout(Some(left))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read_timeout = timeout;
+    }
+
+    pub fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout;
+    }
+
+    pub fn stopping(&self) -> bool {
+        match &self.stopping {
+            Some(flag) => flag.load(Ordering::Acquire),
+            None => false,
+        }
+    }
+}
+
+pub(crate) fn remaining(started: Instant, timeout: Duration) -> io::Result<Duration> {
+    let left = timeout.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    Ok(left)
+}
+
+impl AsRawFd for Socket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.nonblocking {
+            return self.stream.read(out);
+        }
+        loop {
+            if self.stopping() {
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
+            let mut left = remaining(self.reading, self.read_timeout)?;
+            if self.stopping.is_some() {
+                left = left.min(Duration::from_millis(250));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+            match self.stream.read(out) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.prepare_write()?;
+        self.stream.write(bytes)
+    }
+
+    fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.prepare_write()?;
+        self.stream.write_vectored(parts)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}

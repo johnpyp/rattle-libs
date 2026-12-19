@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+//! A bounded client for the isolated X11 and Wayland test hosts.
+
+use rattle_rune::{
+    AppSpec, Backend, Display, Event, Handle, SharedWindowSpec, Window, WindowSender, WindowSpec,
+    Windows, run_windows_with_args, text,
+};
+use std::cell::{Cell, RefCell};
+use std::io::{self, Write};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+struct Local {
+    value: u32,
+}
+
+fn primary(
+    key: &'static str,
+    letter: &'static str,
+    seen: Rc<Cell<bool>>,
+    mut listen: impl FnMut(&mut Local, &Event) -> bool + 'static,
+) -> WindowSpec<Local> {
+    WindowSpec::new(
+        key,
+        AppSpec::new(
+            key,
+            (170., 92.),
+            || Local { value: 0 },
+            |s, _| text(format!("{}",s.value)),
+        )
+        .on_event(move |s, event| {
+            if let Event::KeyDown(key) = event
+                && !key.repeat
+            {
+                assert_eq!(key.key,letter);
+                seen.set(true);
+                return true
+            }
+            listen(s, event)
+        })
+        .window(|options| {
+            options.vsync = false;
+            options.backend = Backend::Accelerated;
+        }),
+    )
+}
+
+fn next(rx: &Receiver<u32>, expected: u32) {
+    let value = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(value,expected);
+}
+
+fn worker(rx: Receiver<u32>, sender: WindowSender, updates: Handle<Local>) {
+    // A quiet sibling owns the blocking wait. Publishing to the other
+    // one must interrupt that wait, for both native and runtime inboxes.
+    std::thread::sleep(Duration::from_millis(80));
+    let start = Instant::now();
+    assert!(sender.post_all(vec![Event::OpenFiles(vec!["one".into()]),Event::OpenUrl("two".into())]));
+    next(&rx, 1);
+    next(&rx, 2);
+    assert!(start.elapsed()<Duration::from_millis(850));
+    std::thread::sleep(Duration::from_millis(80));
+    let start = Instant::now();
+    assert!(updates.update(|s|s.value=3));
+    next(&rx, 3);
+    assert!(start.elapsed()<Duration::from_millis(850));
+}
+
+fn exercise(x11: bool) -> Result<(), String> {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let issued = addresses.clone();
+    let mut windows = Windows::with_factory(move |opts| {
+        let window = Window::open(opts)?;
+        issued.borrow_mut().push((window.x11_id(), window.sender()));
+        Ok(window)
+    });
+    let seen_a = Rc::new(Cell::new(false));
+    let seen_b = Rc::new(Cell::new(false));
+    let left = windows.open(primary("Left", "a", seen_a.clone(), |_, _| false).logical_position((
+        40, 90,
+    )))?;
+    let (tx, rx) = mpsc::channel();
+    let events = tx.clone();
+    let updates = Rc::new(RefCell::new(None));
+    let save = updates.clone();
+    let right = primary("Right", "b", seen_b.clone(), move |s, event| {
+        match event {
+            Event::OpenFiles(files) => {
+                assert_eq!(files, &vec!["one".to_string()]);
+                s.value = 1;
+                events.send(1).unwrap();
+                true
+            }
+            Event::OpenUrl(url) => {
+                assert_eq!(url,"two");
+                assert_eq!(s.value,1);
+                s.value = 2;
+                events.send(2).unwrap();
+                true
+            }
+            _ => false
+        }
+    })
+    .logical_position((320, 90))
+    .map_app(move |app| app
+        .on_ready(move |_, handle| *save.borrow_mut() = Some(handle))
+        .on_presented(move |s| if s.value == 3 {
+            s.value = 4;
+            tx.send(3).unwrap();
+        }));
+    let b = windows.open(right)?;
+    windows.step(0.)?;
+    let native = addresses.take();
+    if x11 {
+        println!("windows {} {}",native[0].0.unwrap(),native[1].0.unwrap());
+        io::stdout().flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !(seen_a.get() && seen_b.get()) {
+            assert!(Instant::now()<deadline,"missing directed keyboard event");
+            windows.step(0.005)?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let updates = updates.borrow_mut().take().unwrap();
+    let sender = native[1].1.clone();
+    let worker = std::thread::spawn(move || {
+        worker(rx, sender, updates);
+        assert!(b.close());
+        assert!(left.close());
+    });
+    windows.run()?;
+    worker.join().unwrap();
+    assert!(!native[0].1.post(Event::Close));
+    assert!(!native[1].1.post(Event::Close));
+    Ok(())
+}
+
+fn startup() -> Result<(), String> {
+    let observed = Rc::new(Cell::new(false));
+    let record = observed.clone();
+    run_windows_with_args(
+        move |displays: &[Display]| {
+            assert!(!displays.is_empty() && displays[0].primary);
+            let (_, area) = displays[0].work_area();
+            assert!(area.0>0 && area.1>0);
+            let mut home = WindowSpec::new(
+                "primary",
+                AppSpec::new(
+                    "Home",
+                    (160., 90.),
+                    || 0usize,
+                    |n, _| text(format!("Count {n}")),
+                )
+                .on_ready(|n, _| *n += 1),
+            );
+            let owner = home.handle();
+            let pane = SharedWindowSpec::new(
+                "detail",
+                "Detail",
+                (150., 100.),
+                |n, _| text(format!("{n}")),
+            );
+            let reopen = pane.handle();
+            home.shared_window(
+                pane.keep_running()
+                    .on_created(|child| {
+                        assert!(child.hide());
+                    })
+                    .on_hide(move |n| {
+                        assert_eq!(*n,1);
+                        *n = 2;
+                        assert!(reopen.open());
+                    })
+                    .on_show(|n| {
+                        assert_eq!(*n,2);
+                        *n = 3;
+                    })
+                    .map_app(move |app| app.on_ready(move |n, _| {
+                        assert_eq!(*n,3);
+                        record.set(true);
+                        owner.close();
+                    })),
+            );
+            [home]
+        },
+        &[],
+    )?;
+    assert!(observed.get());
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let name = std::env::args().nth(1).unwrap_or_default();
+    let x11 = name == "x11" && std::env::var("RUNE_PRIVATE_X11").ok().as_deref() == Some("1");
+    let wayland = matches!(name.as_str(),"weston-1x"|"weston-2x")
+        && std::env::var("WAYLAND_DISPLAY").ok().as_deref() == Some("rune-test");
+    if !x11 && !wayland {
+        return Err("requires the isolated test fixture".into())
+    }
+    exercise(x11)?;
+    startup()?;
+    println!("{name}: both windows, shared lifecycle and wakeups complete");
+    Ok(())
+}

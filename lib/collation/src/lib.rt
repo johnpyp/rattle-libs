@@ -1,0 +1,234 @@
+#![dialect(Rust)]
+
+//! Deterministic, in-process collation over Unicode CLDR 48 root data.
+//! Compare text directly or cache sort keys from one fixed profile.
+
+mod data;
+mod locale;
+mod tailor;
+mod weights;
+#[cfg(test)]
+mod tests;
+
+use locale::{Language, Order};
+pub use locale::Error;
+use rattle_normalization::{Form, Normalizer};
+use std::cmp::Ordering;
+use weights::Weight;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sensitivity {
+    Base,
+    Accent,
+    Case,
+    #[default]
+    Variant,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaseFirst {
+    #[default]
+    Default,
+    Upper,
+    Lower,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collator {
+    language: Language,
+    order: Order,
+    case_first: CaseFirst,
+    sensitivity: Sensitivity,
+    numeric: bool,
+    ignore_punctuation: bool,
+}
+
+/// Opaque, comparable levels for a single collator. Keys are suitable for
+/// in-memory sorting. Their representation can change with the data version.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SortKey {
+    primary: Vec<u32>,
+    secondary: Vec<u16>,
+    tertiary: Vec<u8>,
+}
+
+impl Collator {
+    pub fn sensitivity(mut self, value: Sensitivity) -> Self {
+        self.sensitivity = value;
+        self
+    }
+
+    pub fn case_first(mut self, value: CaseFirst) -> Self {
+        self.case_first = value;
+        self
+    }
+
+    pub fn numeric(mut self, enabled: bool) -> Self {
+        self.numeric = enabled;
+        self
+    }
+
+    pub fn ignore_punctuation(mut self, enabled: bool) -> Self {
+        self.ignore_punctuation = enabled;
+        self
+    }
+
+    pub fn compare(self, left: &str, right: &str) -> Ordering {
+        if left == right {
+            return Ordering::Equal;
+        }
+        self.sort_key(left).cmp(&self.sort_key(right))
+    }
+
+    pub fn sort_key(self, text: &str) -> SortKey {
+        self.try_sort_key(text, |_| Ok::<(), ()>(())).unwrap()
+    }
+
+    /// Report work in input scalars, decomposed scalars and collation
+    /// elements. Returning an error cancels construction without a partial key.
+    pub fn try_sort_key<E>(
+        self,
+        text: &str,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<SortKey, E> {
+        self.key(text.chars().map(Ok), &mut charge)
+    }
+
+    /// Collate arbitrary UTF-16. A valid pair is one scalar. Unpaired units
+    /// retain their code point order through implicit collation weights.
+    pub fn sort_key_utf16(self, units: impl IntoIterator<Item = u16>) -> SortKey {
+        self.try_sort_key_utf16(units, |_| Ok::<(), ()>(()))
+            .unwrap()
+    }
+
+    pub fn try_sort_key_utf16<E>(
+        self,
+        units: impl IntoIterator<Item = u16>,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<SortKey, E> {
+        self.key(char::decode_utf16(units), &mut charge)
+    }
+
+    fn key<E>(
+        self,
+        chars: impl Iterator<Item = Result<char, std::char::DecodeUtf16Error>>,
+        charge: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<SortKey, E> {
+        let mut normalizer = Normalizer::new(Form::Nfd);
+        let mut output = String::new();
+        let mut input = Vec::new();
+        let mut key = SortKey::default();
+        for point in chars {
+            charge(1)?;
+            match point {
+                Ok(ch) => {
+                    normalizer.push(ch, &mut output);
+                    input.extend(output.chars());
+                }
+                Err(unpaired) => {
+                    normalizer.finish(&mut output);
+                    input.extend(output.chars());
+                    self.add_run(&mut key, &input, charge)?;
+                    input.clear();
+                    charge(2)?;
+                    weights::unmapped(
+                        unpaired.unpaired_surrogate() as u32,
+                        |weight| key.add(self, weight),
+                    );
+                }
+            }
+            output.clear();
+        }
+        normalizer.finish(&mut output);
+        input.extend(output.chars());
+        self.add_run(&mut key, &input, charge)?;
+        Ok(key)
+    }
+
+    fn add_run<E>(
+        self,
+        key: &mut SortKey,
+        mut remaining: &[char],
+        charge: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        while !remaining.is_empty() {
+            if self.numeric && weights::decimal(remaining[0]).is_some() {
+                let used = key.digits(remaining, charge)?;
+                remaining = &remaining[used..];
+                continue;
+            }
+            let mut units = 0;
+            let mut put = |weight| {
+                units += 1;
+                key.add(self, weight);
+            };
+            let mut used = tailor::read(self, remaining, &mut put);
+            if used == 0 {
+                used = weights::read(remaining, &mut put);
+            }
+            charge(units + used)?;
+            remaining = &remaining[used..];
+        }
+        Ok(())
+    }
+}
+
+impl SortKey {
+    fn add(&mut self, collator: Collator, weight: Weight) {
+        if collator.ignore_punctuation && weight.variable {
+            return;
+        }
+        if weight.primary != 0 {
+            self.primary.push(weight.primary);
+        }
+        if matches!(collator.sensitivity,Sensitivity::Accent|Sensitivity::Variant)
+            && weight.secondary != 0
+        {
+            self.secondary.push(weight.secondary);
+        }
+        if weight.tertiary == 0 {
+            return;
+        }
+        let upper = matches!(weight.tertiary,8..=12|0x1c..=0x1f);
+        let case = if collator.case_first == CaseFirst::Upper {
+            !upper
+        } else {
+            upper
+        };
+        match collator.sensitivity {
+            Sensitivity::Case if weight.primary != 0 => self.tertiary.push(case as u8),
+            Sensitivity::Variant => {
+                let first = collator.case_first != CaseFirst::Default && case;
+                self.tertiary.push(weight.tertiary | ((first as u8) << 5));
+            }
+            _ => {}
+        }
+    }
+
+    // Compare magnitude, then significant digits. Never round through an
+    // integer or float, even for a run thousands of characters long.
+    fn digits<E>(
+        &mut self,
+        input: &[char],
+        charge: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.primary.push(Weight::ascii('0').primary);
+        let start = self.primary.len();
+        self.primary.extend([0, 0]);
+        let mut consumed = 0;
+        for &ch in input {
+            let Some(digit) = weights::decimal(ch) else {
+                break;
+            };
+            charge(2)?;
+            consumed += 1;
+            if digit != 0 || self.primary.len() > start + 2 {
+                self.primary.push(digit as u32);
+            }
+        }
+        let size = (self.primary.len() - start - 2) as u64;
+        self.primary[start] = (size >> 32) as u32;
+        self.primary[start + 1] = size as u32;
+        Ok(consumed)
+    }
+}

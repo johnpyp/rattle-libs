@@ -1,0 +1,362 @@
+#![dialect(Rust)]
+
+use super::*;
+
+mod options;
+mod decompression;
+mod multiplex;
+mod pool;
+
+#[test]
+fn resolves_relative_paths_without_losing_the_origin() {
+    assert_eq!(origin("https://EXAMPLE.org:443/a?b").unwrap(), "https://example.org");
+    assert_eq!(origin("http://[::1]:8080").unwrap(), "http://[::1]:8080");
+    assert_eq!(resolve("https://test/a/b", "../c?d=e").unwrap(), "https://test/c?d=e");
+}
+
+#[test]
+fn discovered_hosts_cannot_redirect_to_local_or_special_addresses() {
+    for address in [
+        "0.0.0.0",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.2",
+        "127.0.0.1",
+        "100.64.0.1",
+        "169.254.10.1",
+        "192.0.2.3",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "::ffff:127.0.0.1",
+        "64:ff9b::7f00:1",
+        "fe80::1",
+        "fd00::1",
+        "ff01::1",
+        "2001:db8::1",
+        "2002:7f00:0001::",
+        "3fff::1",
+    ] {
+        assert!(!socket::public(address.parse().unwrap()));
+    }
+    for address in ["1.1.1.1", "2606:4700:4700::1111"] {
+        assert!(socket::public(address.parse().unwrap()));
+    }
+    let req = Request::new("GET", "https://localhost:9999/");
+    let result = Client::public_only().send(&req, &|| false);
+    assert!(result.err().unwrap().message.contains("restricted"));
+}
+
+use rattle_http1::{codec, Response as Reply, Limits as WireLimits};
+use std::cell::Cell;
+use std::io::{BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+
+fn server(handle: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/echo", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        handle(stream);
+    });
+    (url, worker)
+}
+
+// Deliver the complete fixture in one write. A client stopping at the head
+// or last payload byte can close before a separate write of the trailers.
+fn send_fixture(stream: &mut TcpStream, reply: Reply) {
+    let mut bytes = Vec::new();
+    codec::write_response(&mut bytes, "GET", &reply, &WireLimits::default()).unwrap();
+    stream.write_all(&bytes).unwrap();
+}
+
+#[test]
+fn reuse_preserves_framing_and_does_not_forward_credentials() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        let limits = WireLimits::default();
+        for auth in [Some("Bearer first"), None] {
+            let request = codec::read_request(&mut input, &limits).unwrap().unwrap();
+            assert_eq!(request.target, "/echo");
+            assert_eq!(request.headers.get("authorization"), auth);
+            let reply = Reply::new(200)
+                .with_header("Transfer-Encoding", "chunked")
+                .with_header("Content-Type", "text/plain; charset=utf-8")
+                .with_body(request.body);
+            codec::write_response(input.get_mut(), "POST", &reply, &limits).unwrap();
+        }
+    });
+    let client = Client::new();
+    let request = Request::post(&url)
+        .header("Authorization", "Bearer first")
+        .body(b"first");
+    let response = client.send(&request, &|| false).unwrap();
+    assert!(response.media("text/plain"));
+    assert_eq!(response.body, b"first");
+    assert!(client.idle_connections() > 0);
+    let request = Request::post(&url).body(b"second");
+    assert_eq!(client.send(&request, &|| false).unwrap().body, b"second");
+    worker.join().unwrap();
+}
+
+#[test]
+fn trailers_arrive_only_after_a_complete_exchange() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        let limits = WireLimits::default();
+        for _ in 0..3 {
+            assert!(codec::read_request(&mut input, &limits).unwrap().is_some());
+            let mut reply = Reply::text(200, "abc")
+                .with_header("Trailer", "X-Count")
+                .with_header("Set-Cookie", "a=1")
+                .with_header("Set-Cookie", "b=2");
+            reply.trailers.append("X-Count", "3");
+            send_fixture(input.get_mut(), reply);
+        }
+    });
+    let client = Client::new();
+    let request = Request::get(&url);
+    let reply = client.execute(&request).unwrap();
+    assert_eq!(reply.body, b"abc");
+    assert_eq!(reply.trailers.get("x-count"), Some("3"));
+    for complete in [true, false] {
+        let mut data = Vec::new();
+        let reply = client
+            .read(&request, &|| false, |head, bytes| {
+                assert_eq!(head.header_values("set-cookie").collect::<Vec<_>>(), vec!["a=1", "b=2"]);
+                assert!(head.trailers.is_empty());
+                data.extend_from_slice(bytes);
+                Ok(complete || data.len() < 3)
+            })
+            .unwrap();
+        assert_eq!(data, b"abc");
+        assert!(reply.body.is_empty());
+        assert_eq!(reply.trailers.get("X-Count"), complete.then_some("3"));
+        assert_eq!(client.idle_connections() > 0, complete);
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn check_all_content_encodings_before_delivering_any_data() {
+    for (coding, accepted) in [("Identity", true), ("unsupported", false)] {
+        let (url, worker) = server(move |stream| {
+            let mut input = BufReader::new(stream);
+            let limits = WireLimits::default();
+            assert!(codec::read_request(&mut input, &limits).unwrap().is_some());
+            let reply = Reply::text(200, "abc")
+                .with_header("Content-Encoding", "identity")
+                .with_header("Content-Encoding", coding);
+            send_fixture(input.get_mut(), reply);
+        });
+        let client = Client::new();
+        let mut visited = false;
+        let response = client.read(&Request::get(&url), &|| false, |_, _| {
+            visited = true;
+            Ok(true)
+        });
+        assert_eq!(visited, accepted);
+        assert_eq!(client.idle_connections() > 0, accepted);
+        if accepted {
+            assert_eq!(response.unwrap().status, 200);
+        } else {
+            assert_eq!(response.unwrap_err().kind, ErrorKind::Invalid);
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn callback_failures_retain_their_kind_and_retire_the_connection() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        let limits = WireLimits::default();
+        assert!(codec::read_request(&mut input, &limits).unwrap().is_some());
+        codec::write_response(input.get_mut(), "GET", &Reply::new(204), &limits).unwrap();
+        assert!(codec::read_request(&mut input, &limits).unwrap().is_none());
+    });
+    let client = Client::new();
+    let result = client.read(&Request::get(&url), &|| false, |_, _| {
+        Err(Error {
+            kind: ErrorKind::Cancelled,
+            message: "Receiver stopped.".into(),
+        })
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert_eq!(error.message, "Receiver stopped.");
+    assert!(client.idle_connections() == 0);
+    worker.join().unwrap();
+}
+
+#[test]
+fn early_stop_retires_the_socket_and_cancellation_interrupts_a_stream() {
+    for cancel in [false, true] {
+        let (url, worker) = server(|stream| {
+            let mut input = BufReader::new(stream);
+            codec::read_request(&mut input, &WireLimits::default())
+                .unwrap()
+                .unwrap();
+            input
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                .unwrap();
+            // The client should close a stream before the promised body arrives.
+            assert!(codec::read_request(&mut input, &WireLimits::default()).unwrap().is_none());
+        });
+        let client = Client::new();
+        let stop = Cell::new(false);
+        let request = Request::new("GET", &url);
+        let result = client.read(&request, &|| stop.get(), |head, bytes| {
+            assert_eq!(head.status, 200);
+            assert!(bytes.is_empty());
+            stop.set(cancel);
+            Ok(cancel)
+        });
+        if cancel {
+            assert_eq!(result.err().unwrap().kind, ErrorKind::Cancelled);
+        } else {
+            assert_eq!(result.unwrap().status, 200);
+        }
+        assert!(client.idle_connections() == 0);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn typed_failures_distinguish_protocol_errors_from_a_stalled_response() {
+    for stall in [false, true] {
+        let (url, worker) = server(move |stream| {
+            let mut input = BufReader::new(stream);
+            codec::read_request(&mut input, &WireLimits::default())
+                .unwrap()
+                .unwrap();
+            if stall {
+                assert!(codec::read_request(&mut input, &WireLimits::default()).unwrap().is_none());
+            } else {
+                input
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+        });
+        let request = Request::get(&url).timeout(Duration::from_millis(if stall {
+            150
+        } else {
+            2000
+        }));
+        let failure = request.read(&|| false, |_, _| Ok(true)).err().unwrap();
+        assert_eq!(failure.kind, if stall { ErrorKind::Timeout } else { ErrorKind::Invalid });
+        assert_eq!(failure.retryable(), stall);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn mixed_request_headers_arrive_in_builder_order() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        let request = codec::read_request(&mut input, &WireLimits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.body, b"{}");
+        assert_eq!(request.headers.get("content-type"), Some("application/json"));
+        let user: Vec<_> = request
+            .headers
+            .fields()
+            .iter()
+            .filter(|(name, _)| name.starts_with("x-"))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(user, [("x-a", "a"), ("x-b", "b"), ("x-c", "c"), ("x-d", "d")]);
+        send_fixture(input.get_mut(), Reply::new(204));
+    });
+    let first = [("X-B".into(), "b".into())];
+    let second = [("X-D".into(), "d".into())];
+    let request = Request::post(&url)
+        .header("Content-Type", "application/json")
+        .header("X-A", "a")
+        .headers(&first)
+        .header("X-C", "c")
+        .headers(&second)
+        .body(b"{}");
+    assert_eq!(request.execute().unwrap().status, 204);
+    worker.join().unwrap();
+}
+
+#[test]
+fn invalid_or_repeated_request_fields_fail_before_dialing() {
+    let url = "http://127.0.0.1:1/";
+    let auth = [("Authorization".into(), "Bearer secret".into())];
+    let check = |request: Request| {
+        let error = request.execute().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(!error.message.contains("secret"));
+    };
+    for key in [
+        "Host",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Upgrade",
+        "Expect",
+        "Bad Field",
+        "authorization",
+    ] {
+        let fields = [(key.to_owned(), "x".to_owned())];
+        check(Request::get(url).headers(&auth).header(key, "x"));
+        check(Request::get(url).header(key, "x").headers(&auth));
+        check(Request::get(url).headers(&auth).headers(&fields));
+    }
+    check(
+        Request::get(url)
+            .header("X-Test", "a")
+            .header("x-Test", "a"),
+    );
+    check(Request::get(url).header("X-Test", "a\r\nInjected: secret"));
+    for limits in [
+        Limits {
+            max_headers: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_header_bytes: 16,
+            ..Limits::default()
+        },
+    ] {
+        let request = Request::get(url).header("X-Test", "a").headers(&auth);
+        let failure = Client::new().limits(limits).execute(&request).unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::Invalid);
+        assert!(!failure.message.contains("secret"));
+    }
+}
+
+#[test]
+fn independent_dial_retains_origin_and_network_policy() {
+    let client = Client::new();
+    assert!(client.endpoint("http://example.org").is_err());
+    assert!(client.endpoint("https://name@host/").is_err());
+    let (url, worker) = server(|mut stream| {
+        stream.write_all(b"probe").unwrap();
+    });
+    let url = format!("{url}?a=%20");
+    let endpoint = client.endpoint(&url).unwrap();
+    assert!(endpoint.authority().starts_with("127.0.0.1:"));
+    assert_eq!(endpoint.path(), "/echo?a=%20");
+    let timeout = Duration::from_secs(3);
+    assert_eq!(endpoint.connect(timeout, &|| true).err().unwrap().kind, ErrorKind::Cancelled);
+    let mut socket = endpoint.connect(timeout, &|| false).unwrap();
+    socket.tcp().set_read_timeout(Some(timeout)).unwrap();
+    let mut bytes = [0; 5];
+    socket.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"probe");
+    assert!(client.idle_connections() == 0);
+    worker.join().unwrap();
+}

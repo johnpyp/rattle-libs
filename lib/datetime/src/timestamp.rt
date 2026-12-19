@@ -1,0 +1,233 @@
+#![dialect(Rust)]
+
+//! Instants on the Unix timeline. Adapted from Jiff 1.1.1 under the MIT
+//! license in ../LICENSE-MIT.
+
+use crate::civil::DateTime;
+use crate::round::{Increment, SECOND};
+use crate::tz::Offset;
+use crate::{Error, RoundMode, SignedDuration, Span, Unit};
+use std::time::SystemTime;
+
+mod arithmetic;
+mod difference;
+mod format;
+mod zone;
+
+pub use arithmetic::{OffsetArithmetic, TimestampArithmetic};
+pub use difference::TimestampDifference;
+pub use format::TimestampDisplayWithOffset;
+
+// Reserve the maximum UTC offset at each end of the civil calendar.
+// Consequently projecting any valid instant through any Offset is infallible.
+const FIRST: i64 = (DateTime::MIN.epoch_nanos() / SECOND) as i64 - Offset::MIN.seconds() as i64;
+const LAST: i64 = (DateTime::MAX.epoch_nanos() / SECOND) as i64 - Offset::MAX.seconds() as i64;
+
+/// An instant with nanosecond precision. Whole seconds and their fractional
+/// remainder both truncate toward zero, including before the Unix epoch.
+///
+/// ```rattle
+/// use rattle_datetime::{Timestamp, ToSpan, Unit};
+///
+/// let start = Timestamp::UNIX_EPOCH;
+/// let end = start + 90.minutes().milliseconds(250);
+/// assert_eq!(end.as_millisecond(), 5_400_250);
+/// assert_eq!(start.until((Unit::Hour, end))?.get_minutes(), 30);
+/// ```
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp(SignedDuration);
+
+impl Timestamp {
+    pub const MIN: Self = Self(SignedDuration::from_secs(FIRST));
+    pub const MAX: Self = Self(SignedDuration::new(LAST, 999_999_999));
+    pub const UNIX_EPOCH: Self = Self(SignedDuration::ZERO);
+
+    pub fn now() -> Self {
+        Self::try_from(SystemTime::now()).expect("system time is outside the timestamp range")
+    }
+
+    // Both components must be valid before normalizing opposite signs.
+    const fn valid(second: i64, nanosecond: i32) -> bool {
+        second >= FIRST
+            && second <= LAST
+            && nanosecond >= -999_999_999
+            && nanosecond <= 999_999_999
+            && (second != FIRST || nanosecond >= 0)
+    }
+
+    /// Combine signed seconds and signed fractional nanoseconds. Opposite
+    /// signs cancel. The fractional component must be less than one second.
+    pub fn new(second: i64, nanosecond: i32) -> Result<Self, Error> {
+        if !Self::valid(second, nanosecond) {
+            if (FIRST..=LAST).contains(&second) && nanosecond.unsigned_abs() >= 1_000_000_000 {
+                return Err(Error::bounds("subsecond nanosecond", -999_999_999, 999_999_999));
+            }
+            return Err(Error::bounds("Unix timestamp seconds", FIRST, LAST));
+        }
+        Ok(Self(SignedDuration::new(second, nanosecond)))
+    }
+
+    /// Like `new` in a constant expression. Invalid components panic.
+    pub const fn constant(second: i64, nanosecond: i32) -> Self {
+        if !Self::valid(second, nanosecond) {
+            panic!("invalid Unix timestamp");
+        }
+        Self(SignedDuration::new(second, nanosecond))
+    }
+
+    pub fn from_second(second: i64) -> Result<Self, Error> {
+        Self::new(second, 0)
+    }
+
+    pub fn from_millisecond(millisecond: i64) -> Result<Self, Error> {
+        Self::from_duration(SignedDuration::from_millis(millisecond))
+    }
+
+    pub fn from_microsecond(microsecond: i64) -> Result<Self, Error> {
+        Self::from_duration(SignedDuration::from_micros(microsecond))
+    }
+
+    pub fn from_nanosecond(nanosecond: i128) -> Result<Self, Error> {
+        let second = i64::try_from(nanosecond / SECOND).map_err(|_| Error::bounds(
+            "Unix timestamp nanoseconds",
+            Self::MIN.as_nanosecond(),
+            Self::MAX.as_nanosecond(),
+        ))?;
+        Self::new(second, (nanosecond % SECOND) as i32)
+    }
+
+    pub fn from_duration(duration: SignedDuration) -> Result<Self, Error> {
+        if duration < Self::MIN.0 || duration > Self::MAX.0 {
+            return Err(Error::bounds("Unix timestamp seconds", FIRST, LAST));
+        }
+        Ok(Self(duration))
+    }
+
+    pub fn as_second(self) -> i64 {
+        self.0.as_secs()
+    }
+
+    pub fn as_millisecond(self) -> i64 {
+        self.0.as_millis() as i64
+    }
+
+    pub fn as_microsecond(self) -> i64 {
+        self.0.as_micros() as i64
+    }
+
+    pub fn as_nanosecond(self) -> i128 {
+        self.0.as_nanos()
+    }
+
+    pub fn subsec_millisecond(self) -> i32 {
+        self.0.subsec_millis()
+    }
+
+    pub fn subsec_microsecond(self) -> i32 {
+        self.0.subsec_micros()
+    }
+
+    pub fn subsec_nanosecond(self) -> i32 {
+        self.0.subsec_nanos()
+    }
+
+    pub fn as_duration(self) -> SignedDuration {
+        self.0
+    }
+
+    pub fn signum(self) -> i8 {
+        self.0.signum()
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.0.is_zero()
+    }
+
+    pub fn duration_until(self, other: Self) -> SignedDuration {
+        other.0 - self.0
+    }
+
+    pub fn duration_since(self, other: Self) -> SignedDuration {
+        other.duration_until(self)
+    }
+
+    /// Iterate fixed elapsed steps. Calendar units require a time zone and
+    /// produce an empty sequence here.
+    pub fn series(self, period: Span) -> TimestampSeries {
+        TimestampSeries {
+            ts: self,
+            duration: SignedDuration::try_from(period).ok(),
+        }
+    }
+
+    /// Round on a grid anchored at midnight UTC. For instants before the
+    /// epoch, truncation moves to the earlier boundary, as on a civil clock.
+    /// The increment must divide a UTC day.
+    pub fn round<R: Into<TimestampRound>>(self, options: R) -> Result<Self, Error> {
+        let options: TimestampRound = options.into();
+        let increment = Increment::for_timestamp(options.smallest, options.increment)?;
+        let mode = match options.mode {
+            RoundMode::Expand => RoundMode::Ceil,
+            RoundMode::Trunc => RoundMode::Floor,
+            RoundMode::HalfExpand => RoundMode::HalfCeil,
+            RoundMode::HalfTrunc => RoundMode::HalfFloor,
+            mode => mode,
+        };
+        Self::from_duration(increment.round(mode, self.0)?)
+    }
+}
+
+impl TryFrom<Timestamp> for SystemTime {
+    type Error = Error;
+
+    fn try_from(value: Timestamp) -> Result<Self, Error> {
+        let duration = value.as_duration();
+        let time = if duration.is_negative() {
+            Self::UNIX_EPOCH.checked_sub(duration.unsigned_abs())
+        } else {
+            Self::UNIX_EPOCH.checked_add(duration.unsigned_abs())
+        };
+        time.ok_or_else(|| Error::new("timestamp exceeds the system clock range"))
+    }
+}
+
+impl TryFrom<SystemTime> for Timestamp {
+    type Error = Error;
+
+    fn try_from(value: SystemTime) -> Result<Self, Error> {
+        Self::from_duration(SignedDuration::system_until(SystemTime::UNIX_EPOCH, value)?)
+    }
+}
+
+impl std::ops::Sub for Timestamp {
+    type Output = SignedDuration;
+
+    fn sub(self, rhs: Self) -> SignedDuration {
+        self.duration_since(rhs)
+    }
+}
+
+crate::round::options!(TimestampRound, Unit::Nanosecond);
+
+/// Yields a timestamp when its full period is representable. A zero step
+/// repeats the starting instant indefinitely.
+#[derive(Clone, Debug)]
+pub struct TimestampSeries {
+    ts: Timestamp,
+    duration: Option<SignedDuration>,
+}
+
+impl Iterator for TimestampSeries {
+    type Item = Timestamp;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let previous = self.ts;
+        self.ts = previous.checked_add(self.duration?).ok()?;
+        Some(previous)
+    }
+}
+
+impl std::iter::FusedIterator for TimestampSeries {}
+
+#[cfg(test)]
+mod tests;

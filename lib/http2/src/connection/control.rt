@@ -1,0 +1,201 @@
+#![dialect(Rust)]
+
+use super::{Closure, Connection};
+use crate::{Code, Event, Role, StreamId};
+use crate::error::WireResult;
+use crate::flow::{self, MAX_WINDOW};
+use crate::frame::{
+    self, Frame, ACK, DEFAULT_SIZE, GOAWAY, MAX_ID, MAX_SIZE, PING, PRIORITY, RST_STREAM, SETTINGS,
+    WINDOW_UPDATE,
+};
+use crate::settings::{
+    ENABLE_CONNECT_PROTOCOL, ENABLE_PUSH, HEADER_TABLE_SIZE, INITIAL_WINDOW_SIZE,
+    MAX_CONCURRENT_STREAMS, MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE, TABLE_SIZE,
+};
+
+impl Connection {
+    pub(super) fn control(&mut self, frame: Frame) -> WireResult<Option<Event>> {
+        let id = frame.id;
+        let payload = frame.payload.as_slice();
+        match frame.kind {
+            SETTINGS | PING | GOAWAY if id != 0 => return Err(Code::PROTOCOL_ERROR),
+            PRIORITY | RST_STREAM if id == 0 => return Err(Code::PROTOCOL_ERROR),
+            _ => {}
+        }
+        match frame.kind {
+            SETTINGS => self.settings(payload, frame.has(ACK)),
+            PING => {
+                if payload.len() != 8 {
+                    return Err(Code::FRAME_SIZE_ERROR);
+                }
+                if frame.has(ACK) {
+                    let mut opaque = [0; 8];
+                    opaque.copy_from_slice(payload);
+                    return Ok(Some(Event::Pong(opaque)));
+                }
+                self.pings = self.pings.saturating_add(1);
+                frame::write(&mut self.output, PING, ACK, 0, payload);
+                Ok(None)
+            }
+            GOAWAY => self.on_goaway(payload),
+            PRIORITY => {
+                // The dependency tree was deprecated by RFC 9113.
+                let error = if payload.len() != 5 {
+                    Code::FRAME_SIZE_ERROR
+                } else if frame::number(payload) & MAX_ID == id {
+                    Code::PROTOCOL_ERROR
+                } else {
+                    return Ok(None);
+                };
+                if self.idle(id) {
+                    return Err(error);
+                }
+                Ok(self.reject(id, error))
+            }
+            RST_STREAM | WINDOW_UPDATE => {
+                if payload.len() != 4 {
+                    return Err(Code::FRAME_SIZE_ERROR);
+                }
+                if self.ignored(id) {
+                    return Ok(None);
+                }
+                if self.idle(id) {
+                    return Err(Code::PROTOCOL_ERROR);
+                }
+                let value = frame::number(payload);
+                if frame.kind == WINDOW_UPDATE {
+                    return self.window_update(id, value & MAX_ID);
+                }
+                if self.is_open(id) {
+                    self.remove(id, Closure::PeerEnded);
+                    return Ok(Some(Event::Reset {
+                        stream_id: id,
+                        code: Code(value),
+                    }));
+                }
+                Ok(None)
+            }
+            // Unknown extension frames can only reach here outside a field block.
+            _ => Ok(None),
+        }
+    }
+
+    fn on_goaway(&mut self, payload: &[u8]) -> WireResult<Option<Event>> {
+        if payload.len() < 8 {
+            return Err(Code::FRAME_SIZE_ERROR);
+        }
+        let last = frame::number(payload) & MAX_ID;
+        if self.peer_goaway.is_some_and(|previous| last > previous) {
+            return Err(Code::PROTOCOL_ERROR);
+        }
+        self.peer_goaway = Some(last);
+        let code = Code(frame::number(&payload[4..]));
+        // Preserve peer-initiated streams and locally initiated streams that
+        // might have been processed. Never retain opaque debug bytes.
+        let refused: Vec<_> = self
+            .streams
+            .keys()
+            .copied()
+            .filter(|id| self.local(*id) && *id > last)
+            .collect();
+        for id in refused {
+            self.remove(id, Closure::InFlight);
+        }
+        Ok(Some(Event::Goaway {
+            last_stream_id: last,
+            code,
+        }))
+    }
+
+    fn window_update(&mut self, id: StreamId, amount: u32) -> WireResult<Option<Event>> {
+        if id == 0 {
+            if amount == 0 {
+                return Err(Code::PROTOCOL_ERROR);
+            }
+            flow::adjust(&mut self.send_window, amount as i64)?;
+        } else {
+            let Some(stream) = self.streams.get_mut(&id) else {
+                return Ok(None);
+            };
+            if amount == 0 {
+                return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+            }
+            if stream.send == crate::stream::Phase::Closed {
+                return Ok(None);
+            }
+            if let Err(code) = flow::adjust(&mut stream.send_window, amount as i64) {
+                return Ok(self.reject(id, code));
+            }
+        }
+        Ok(Some(Event::WindowUpdate { stream_id: id }))
+    }
+
+    fn settings(&mut self, payload: &[u8], ack: bool) -> WireResult<Option<Event>> {
+        if payload.len() % 6 != 0 || (ack && !payload.is_empty()) {
+            return Err(Code::FRAME_SIZE_ERROR);
+        }
+        if ack {
+            let next = self.pending_settings.take().ok_or(Code::PROTOCOL_ERROR)?;
+            let delta = next.initial_window_size as i64 - self.config.initial_window_size as i64;
+            if delta != 0 {
+                for (id, stream) in &mut self.streams {
+                    if stream.recv != crate::stream::Phase::Closed {
+                        stream.recv_window.resize(delta, *id, &mut self.output);
+                    }
+                }
+            }
+            self.config = next;
+            self.decoder
+                .set_max_table_size(next.header_table_size as usize);
+            self.decoder
+                .set_max_header_list_size(next.max_header_list_size as usize);
+            return Ok(None);
+        }
+
+        for item in payload.chunks_exact(6) {
+            let key = u16::from_be_bytes([item[0], item[1]]);
+            let value = frame::number(&item[2..]);
+            match key {
+                HEADER_TABLE_SIZE => {
+                    self.peer.header_table_size = value;
+                    self.encoder
+                        .set_max_table_size((value as usize).min(TABLE_SIZE));
+                }
+                ENABLE_PUSH => {
+                    if value > 1 || self.role == Role::Client && value == 1 {
+                        return Err(Code::PROTOCOL_ERROR);
+                    }
+                    self.peer.enable_push = value == 1;
+                }
+                MAX_CONCURRENT_STREAMS => self.peer.max_concurrent_streams = value,
+                INITIAL_WINDOW_SIZE => {
+                    if value > MAX_WINDOW {
+                        return Err(Code::FLOW_CONTROL_ERROR);
+                    }
+                    let delta = value as i64 - self.peer.initial_window_size as i64;
+                    for stream in self.streams.values_mut() {
+                        flow::adjust(&mut stream.send_window, delta)?;
+                    }
+                    self.peer.initial_window_size = value;
+                }
+                MAX_FRAME_SIZE => {
+                    if !(DEFAULT_SIZE..=MAX_SIZE).contains(&value) {
+                        return Err(Code::PROTOCOL_ERROR);
+                    }
+                    self.peer.max_frame_size = value;
+                }
+                MAX_HEADER_LIST_SIZE => self.peer.max_header_list_size = value,
+                ENABLE_CONNECT_PROTOCOL => {
+                    if value > 1 || value == 0 && self.peer.enable_connect_protocol {
+                        return Err(Code::PROTOCOL_ERROR);
+                    }
+                    self.peer.enable_connect_protocol = value == 1;
+                }
+                _ => {}
+            }
+        }
+        self.peer_received = true;
+        frame::write(&mut self.output, SETTINGS, ACK, 0, &[]);
+        Ok(Some(Event::Settings))
+    }
+}

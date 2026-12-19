@@ -1,0 +1,393 @@
+#![dialect(Rust)]
+
+//! The active line is a native text field, with IME and selection handled by
+//! the runtime. The full document is a second TextEdit so undo history stores
+//! reversible patches, including exact CRLF separators, across line changes.
+
+use std::ops::Range;
+use std::rc::Rc;
+use rune_runtime::{Caret, Event, TextEdit, Tx};
+use super::{
+    DiffBacking, DiffOptions, DiffState, FileDiff, FileStatus, FileUi, GapEvent, LineRef, Side,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffEdit {
+    Started,
+    Changed,
+    Left,
+    Escape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    Pass,
+    Kept,
+    Changed,
+    Escape,
+}
+
+pub(super) struct Editing {
+    pub file: usize,
+    original: FileDiff,
+    pub options: DiffOptions,
+    whole: TextEdit,
+    pub line: u32,
+    eol: &'static str,
+    indent: &'static str,
+    goal: Option<usize>,
+}
+
+impl Editing {
+    fn new(
+        field: &mut TextEdit,
+        file: usize,
+        source: &FileDiff,
+        line: u32,
+        options: DiffOptions,
+    ) -> Self {
+        let text = source.text(Side::New).unwrap();
+        let mut whole = TextEdit::new().multiline(true);
+        whole.set_text(text);
+        let mut session = Self {
+            file,
+            options,
+            original: source.clone(),
+            whole,
+            line: 1,
+            eol: if text.contains("\r\n") { "\r\n" } else { "\n" },
+            indent: indent_unit(text),
+            goal: None,
+        };
+        session.place(field, line, 0);
+        session
+    }
+
+    fn count(&self) -> u32 {
+        let text = self.whole.text();
+        let end = text.len().saturating_sub(usize::from(text.ends_with('\n')));
+        (self.whole.line_of_byte(end) + 1).min(u32::MAX as usize) as u32
+    }
+
+    fn range(&self, line: u32) -> Range<usize> {
+        let mut r = self.whole.line_range(line.saturating_sub(1) as usize);
+        if self.whole.text()[r.clone()].ends_with('\r') {
+            r.end -= 1;
+        }
+        r
+    }
+
+    pub fn place(&mut self, field: &mut TextEdit, line: u32, column: usize) {
+        self.line = line.clamp(1, self.count());
+        let range = self.range(self.line);
+        let source = &self.whole.text()[range.clone()];
+        let caret = source.floor_char_boundary(column.min(source.len()));
+        field.set_text(source);
+        field.set_caret(caret);
+        self.whole.set_caret(range.start + caret);
+        self.goal = None;
+    }
+
+    fn sync_caret(&mut self, field: &mut TextEdit) {
+        let caret = self.whole.caret();
+        let line = (self.whole.line_of_byte(caret) + 1).min(u32::MAX as usize) as u32;
+        self.place(field, line, caret.saturating_sub(self.range(line).start));
+    }
+
+    fn patch(
+        &mut self,
+        field: &mut TextEdit,
+        range: Range<usize>,
+        text: &str,
+        caret: usize,
+    ) -> Action {
+        let old = self.whole.content_revision();
+        self.whole.set_caret(range.start);
+        self.whole
+            .replace_ranges(&[(range, text)], Caret::caret(caret), Vec::new());
+        self.sync_caret(field);
+        if self.whole.content_revision() == old {
+            Action::Kept
+        } else {
+            Action::Changed
+        }
+    }
+
+    pub fn sync(&mut self, field: &mut TextEdit) -> bool {
+        let range = self.range(self.line);
+        if self.whole.text()[range.clone()] == *field.text() {
+            return false;
+        }
+        let text = field.text().to_owned();
+        let caret = range.start + field.caret();
+        if text.contains(['\n', '\r']) {
+            return self.patch(field, range, &text, caret) == Action::Changed;
+        }
+        self.goal = None;
+        self.whole
+            .replace_ranges(&[(range, text)], Caret::caret(caret), Vec::new())
+    }
+
+    pub fn event(&mut self, field: &mut TextEdit, event: &Event) -> Action {
+        use Action::*;
+        if field.is_composing() {
+            return Pass;
+        }
+        if matches!(event, Event::Text(s) | Event::Paste(s) if s.contains('\0')) {
+            return Kept;
+        }
+        let current = self.range(self.line);
+        let selection = field.selection();
+        let a = current.start + selection.start;
+        let b = current.start + selection.end;
+        if let Event::Paste(text) = event {
+            let normalized = text
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\n', self.eol);
+            return self.patch(field, a..b, &normalized, a + normalized.len());
+        }
+        let Event::KeyDown(key) = event else {
+            return Pass
+        };
+        let mods = key.mods;
+        let name = key.key.as_str();
+        if !matches!(name, "ArrowUp" | "ArrowDown") {
+            self.goal = None;
+        }
+        if !mods.alt && (mods.ctrl || mods.cmd) && name.eq_ignore_ascii_case("z") {
+            let changed = if mods.shift {
+                self.whole.redo()
+            } else {
+                self.whole.undo()
+            };
+            if changed {
+                self.sync_caret(field);
+                return Changed;
+            }
+            return Kept;
+        }
+        if mods.ctrl && matches!(name,"Home"|"End") {
+            if name == "Home" {
+                self.place(field, 1, 0);
+            } else {
+                self.place(field, self.count(), usize::MAX);
+            }
+            return Kept;
+        }
+        if mods.alt || mods.ctrl || mods.cmd {
+            return Pass;
+        }
+        match name {
+            "Escape" => Escape,
+            "Tab" if mods.shift => {
+                let line = field.text();
+                let cut = if line.starts_with('\t') {
+                    1
+                } else {
+                    (line.len() - line.trim_start_matches(' ').len()).min(self.indent.len())
+                };
+                self.patch(
+                    field,
+                    current.start..current.start + cut,
+                    "",
+                    a.saturating_sub(cut).max(current.start),
+                )
+            }
+            "Tab" => self.patch(field, a..b, self.indent, a + self.indent.len()),
+            "Enter" => {
+                let line = field.text();
+                let leading = line.len() - line.trim_start_matches([' ', '\t']).len();
+                let indent = if selection.start > leading {
+                    &line[..leading]
+                } else {
+                    ""
+                };
+                let replacement = format!("{}{indent}", self.eol);
+                let rest = &line[selection.end..];
+                let trim = if selection.start > leading {
+                    rest.len() - rest.trim_start_matches([' ', '\t']).len()
+                } else {
+                    0
+                };
+                self.patch(field, a..b + trim, &replacement, a + replacement.len())
+            }
+            "ArrowUp" | "ArrowDown" if !mods.shift => {
+                let up = name == "ArrowUp";
+                let goal = self
+                    .goal
+                    .unwrap_or_else(|| field.text()[..field.caret()].chars().count());
+                let next = if up {
+                    self.line.saturating_sub(1).max(1)
+                } else {
+                    (self.line + 1).min(self.count())
+                };
+                let text = &self.whole.text()[self.range(next)];
+                let byte = if self.line == next {
+                    if up { 0 } else { text.len() }
+                } else {
+                    text.char_indices().nth(goal).map_or(text.len(), |(i, _)| i)
+                };
+                self.place(field, next, byte);
+                self.goal = Some(goal);
+                Kept
+            }
+            "ArrowLeft" if !mods.shift && a == b && a == current.start && self.line > 1 => {
+                self.place(field, self.line - 1, usize::MAX);
+                Kept
+            }
+            "ArrowRight" if !mods.shift && a == b && a == current.end && self.line < self.count() =>
+                {
+                    self.place(field, self.line + 1, 0);
+                    Kept
+                }
+            "Backspace" if a == b && a == current.start && self.line > 1 => {
+                let start = self.range(self.line - 1).end;
+                self.patch(field, start..b, "", start)
+            }
+            "Delete" if a == b && a == current.end && self.line < self.count() => {
+                self.patch(field, a..self.range(self.line + 1).start, "", a)
+            }
+            _ => Pass,
+        }
+    }
+
+    fn diff(&self) -> FileDiff {
+        let old = &self.original;
+        let mut diff = FileDiff::between_with(
+            old.old_path.clone(),
+            old.new_path.clone(),
+            old.text(Side::Old).unwrap(),
+            self.whole.text(),
+            self.options,
+        );
+        diff.similarity = old.similarity;
+        diff.old_mode = old.old_mode.clone();
+        diff.new_mode = old.new_mode.clone();
+        diff.status = old.status;
+        diff
+    }
+
+    pub fn carry(mut self, files: &[FileDiff]) -> Option<Self> {
+        let file = files.iter().position(|f| !f.binary
+            && f.new_path == self.original.new_path
+            && f.text(Side::Old).is_some()
+            && f.text(Side::New) == Some(self.whole.text()))?;
+        self.file = file;
+        self.original = files[file].clone();
+        Some(self)
+    }
+}
+
+fn indent_unit(text: &str) -> &'static str {
+    let (mut tabs, mut spaces, mut width) = (0, 0, usize::MAX);
+    for line in text.lines() {
+        if line.starts_with('\t') {
+            tabs += 1;
+        }
+        let n = line.len() - line.trim_start_matches(' ').len();
+        if n != 0 && n < line.len() {
+            spaces += 1;
+            width = width.min(n);
+        }
+    }
+    if tabs > spaces {
+        "\t"
+    } else if width == usize::MAX {
+        "    "
+    } else {
+        &"        "[..width.clamp(2, 8)]
+    }
+}
+
+impl DiffState {
+    pub fn can_edit(&self, file: usize) -> bool {
+        self.files.get(file).is_some_and(|f| f.backing() == DiffBacking::SourceBacked
+            && !f.binary
+            && f.status != FileStatus::Deleted
+            && f.new_path.is_some()
+            && self.sole_side(file) != Some(Side::Old))
+    }
+
+    pub fn start_edit(&mut self, file: usize, line: u32, options: DiffOptions) -> bool {
+        if !self.can_edit(file) {
+            return false;
+        }
+        self.stop_edit();
+        self.edit = Some(Editing::new(&mut self.field, file, &self.files[file], line, options));
+        self.set_selection(None);
+        self.cursor = None;
+        self.apply_edit();
+        true
+    }
+
+    pub(super) fn apply_edit(&mut self) {
+        let Some(edit) = self.edit.as_ref() else {
+            return
+        };
+        let file = edit.file;
+        let diff = edit.diff();
+        let mut ui = FileUi::new(&diff);
+        ui.edit_lines = Some(edit.count());
+        ui.step_all(GapEvent::ExpandAll, true);
+        Rc::make_mut(&mut self.files)[file] = diff;
+        self.ui[file] = ui;
+        self.invalidate_highlights();
+        self.rebuild();
+    }
+
+    pub fn stop_edit(&mut self) {
+        if let Some(edit) = self.edit.take() {
+            self.field.clear();
+            self.ui[edit.file].edit_lines = None;
+            self.rebuild();
+        }
+    }
+
+    pub fn cancel_edit(&mut self) -> bool {
+        let Some(edit) = self.edit.take() else {
+            return false
+        };
+        self.field.clear();
+        self.ui[edit.file] = FileUi::new(&edit.original);
+        Rc::make_mut(&mut self.files)[edit.file] = edit.original;
+        self.invalidate_highlights();
+        self.rebuild();
+        true
+    }
+
+    pub fn editing(&self) -> Option<usize> {
+        Some(self.edit.as_ref()?.file)
+    }
+
+    pub fn edit_text(&self) -> Option<String> {
+        Some(self.edit.as_ref()?.whole.text().to_owned())
+    }
+
+    pub fn edit_line(&self) -> Option<LineRef> {
+        Some(LineRef::new(Side::New, self.edit.as_ref()?.line))
+    }
+
+    pub fn edit_key(&self) -> Option<String> {
+        let file = self.editing()?;
+        let line = self.edit_line()?;
+        let row = self.row_of_line(file, line.side, line.line)?;
+        let position = self.layout.rows[row].key();
+        // Runtime resolves existing focus paths immediately. A key tied to
+        // the row lets it defer a move until a new hunk has been mounted.
+        Some(format!("{}-edit-{file}-{position}", self.list.borrow().as_str()))
+    }
+
+    pub(super) fn focus_edit(&self, tx: &mut Tx) {
+        if let (Some(file), Some(at), Some(key)) = (
+            self.editing(),
+            self.edit_line(),
+            self.edit_key(),
+        ) {
+            if let Some(index) = self.row_of_line(file, at.side, at.line) {
+                tx.reveal_row(self.list.borrow().clone(), index);
+            }
+            tx.focus(key);
+        }
+    }
+}

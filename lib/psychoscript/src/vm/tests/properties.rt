@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+
+use super::runtime::{evaluate, step};
+use crate::{DiagnosticKind, Limits, Runtime, Step};
+use rattle_json::json;
+
+#[test]
+fn sparse_indices_survive_restoration_without_dense_allocation() {
+    let runtime = Runtime::new().sync("trace").limits(Limits {
+        max_array_length: u32::MAX as usize,
+        ..Limits::default()
+    });
+    let mut run = runtime
+        .start(
+            "
+        const a = [1, 2];
+        a[4294967294] = 'last';
+        a[10] = 'middle';
+        a.note = true;
+        trace(a.length, Object.keys(a));
+        const b = structuredClone(a);
+        const last = b.pop();
+        a.length = 3;
+        return [last, b.length, b[10], a, Object.keys(a)];
+    ",
+        )
+        .unwrap();
+    let initial = run.heap_bytes();
+    let Step::Sync(call) = step(&mut run) else {
+        panic!()
+    };
+    assert_eq!(call.args[0], json!(4294967295u64));
+    assert_eq!(call.args[1], json!(["0", "1", "10", "4294967294", "note"]));
+    assert!(run.heap_bytes() < initial + 64 * 1024);
+    let mut copy = runtime.restore(&run.snapshot().unwrap()).unwrap();
+    copy.resolve_undefined(call.id).unwrap();
+    assert_eq!(
+        step(&mut copy),
+        Step::Done(json!(["last", 4294967294u64, "middle", [1, 2, null], ["0", "1", "note"]]))
+    );
+}
+
+#[test]
+fn sparse_indices_cannot_bypass_the_embedders_limit() {
+    let mut run = Runtime::new()
+        .start(
+            "
+        try { const a = []; a[4294967294] = 1; }
+        catch { return 'caught'; }
+    ",
+        )
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap_err().kind, DiagnosticKind::MemoryLimitExceeded);
+}
+
+#[test]
+fn array_holes_and_own_indices_do_not_repeat_after_filling_the_prefix() {
+    assert_eq!(evaluate("
+        const a = Array(5);
+        a[3] = 'old';
+        a[0] = 0; a[1] = 1; a[2] = 2; a[3] = 'new';
+        const b = Object.seal([2, 1]);
+        try { b.shift(); } catch {}
+        return [a.length, a, Object.keys(a), b];
+    "), json!([5, [0, 1, 2, "new", null], ["0", "1", "2", "3"], [2, 1]]));
+}
+
+#[test]
+fn apply_reads_length_then_each_getter_exactly_once_across_checkpoints() {
+    let runtime = Runtime::new().sync("read");
+    let mut run = runtime
+        .start(
+            "
+        function useList(...args) { return [this.prefix, ...args] }
+        return useList.apply({prefix: 'items'}, {
+            get length() { return read('length') },
+            get 0() { return read('first') },
+            get 2() { return read('last') },
+            [Symbol.iterator]() { throw new Error('not an iterator call') }
+        });
+    ",
+        )
+        .unwrap();
+    for (key, reply) in [("length", 3), ("first", 12), ("last", 26)] {
+        let Step::Sync(call) = step(&mut run) else {
+            panic!()
+        };
+        assert_eq!(call.args, vec![json!(key)]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, json!(reply)).unwrap();
+    }
+    assert_eq!(step(&mut run), Step::Done(json!(["items", 12, null, 26])));
+}
+
+#[test]
+fn guest_writes_reject_cycles_before_mutation_without_reading_getters() {
+    let runtime = Runtime::new().sync("save");
+    let mut run = runtime
+        .start(
+            "
+        const root = [1,2];
+        const box = { child: root, get never() { throw 'getter ran' } };
+        const errors = [];
+        save();
+        for (const write of [
+            () => root.push(0, box),
+            () => root.unshift(0, box),
+            () => root.splice(1, 1, 0, box),
+            () => root.fill(box, 0),
+            () => root[0] = box,
+            () => root.self = root,
+        ]) {
+            try { write() } catch (e) { errors.push(e.name) }
+        }
+        let assigned = false;
+        const target = { set value(v) { assigned = v === this; } };
+        target.value = target;
+        const shared = {};
+        shared.a = root; shared.b = root;
+        return [root, Object.keys(root), errors, shared.a === shared.b, assigned];
+    ",
+        )
+        .unwrap();
+    let Step::Sync(call) = step(&mut run) else {
+        panic!()
+    };
+    let mut copy = runtime.restore(&run.snapshot().unwrap()).unwrap();
+    let expected = Step::Done(json!([[1, 2], ["0", "1"], [
+        "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"
+    ], true, true]));
+    for active in [&mut run, &mut copy] {
+        active.resolve_undefined(call.id).unwrap();
+        assert_eq!(step(active), expected);
+    }
+    assert_eq!(copy.steps(), run.steps());
+}
+
+#[test]
+fn primitive_writes_still_reach_inherited_setters() {
+    assert_eq!(evaluate("
+        let log;
+        Object.defineProperty(String.prototype, 'data', {
+            set(v) { log = this + v; }, configurable: true
+        });
+        'abc'.data = 3;
+        return log;
+    "), json!("abc3"));
+}
+
+#[test]
+fn guest_stringification_has_an_independent_edge_budget() {
+    let runtime = Runtime::new().sync("read").limits(Limits {
+        max_value_depth: 8,
+        max_stringify_depth: 2,
+        ..Limits::default()
+    });
+    let mut run = runtime
+        .start(
+            "
+        const json = JSON.stringify([{ get x() { return read() } }]);
+        try { JSON.stringify([[[1]]]); }
+        catch (error) { return [json, JSON.stringify([[{}]]), error.name]; }
+    ",
+        )
+        .unwrap();
+    let Step::Sync(call) = step(&mut run) else {
+        panic!()
+    };
+    run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+    run.resolve(call.id, json!(1)).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!(["[{\"x\":1}]", "[[{}]]", "RangeError"])));
+}

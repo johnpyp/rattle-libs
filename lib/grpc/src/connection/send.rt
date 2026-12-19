@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+
+use super::{Connection, LocalEnd, Outbound};
+use crate::{
+    CallId, Code, Encoding, Error, Http2Code, Http2Error, Metadata, Result, Role, Status, framing,
+    headers,
+};
+use rattle_http2::{self as h2, Headers};
+
+impl Connection {
+    /// At most one message per call waits for flow-control credit. A caller
+    /// can retain ownership until can_send is true.
+    pub fn can_send(&self, id: CallId) -> bool {
+        self.calls.get(&id).is_some_and(|call| {
+            matches!(call.outbound.end, LocalEnd::Open)
+                && call.outbound.bytes.is_empty()
+                && (call.outbound.sent_headers || self.pending_output() < 256 * 1024)
+        })
+    }
+
+    /// Send initial response metadata with the negotiated response encoding.
+    /// The first send performs this implicitly with empty metadata.
+    pub fn respond(&mut self, id: CallId, metadata: &Metadata) -> Result<()> {
+        let encoding = self.calls.get(&id).ok_or(Error::Closed)?.outbound.encoding;
+        self.respond_with(id, metadata, encoding)
+    }
+
+    /// Prefer this response encoding, falling back to identity if the peer
+    /// did not advertise it.
+    pub fn respond_with(
+        &mut self,
+        id: CallId,
+        metadata: &Metadata,
+        encoding: Encoding,
+    ) -> Result<()> {
+        self.require(Role::Server)?;
+        let call = self.calls.get_mut(&id).ok_or(Error::Closed)?;
+        if call.outbound.sent_headers || !matches!(call.outbound.end, LocalEnd::Open) {
+            return Err(Error::InvalidState);
+        }
+        let encoding = if call.accepted.contains(&encoding) {
+            encoding
+        } else {
+            Encoding::Identity
+        };
+        let mut fields = headers::response(self.config, &call.content_type, encoding);
+        metadata.write(&mut fields);
+        self.h2.send_headers(id, &fields, false)?;
+        self.lifecycle.replied();
+        call.outbound.sent_headers = true;
+        call.outbound.encoding = encoding;
+        Ok(())
+    }
+
+    /// Accept one encoded application message. Empty bytes are a real message.
+    pub fn send(&mut self, id: CallId, data: Vec<u8>) -> Result<()> {
+        let encoding = self.calls.get(&id).ok_or(Error::Closed)?.outbound.encoding;
+        self.send_as(id, data, encoding)
+    }
+
+    /// Suppress compression for this message only, including on a compressed RPC.
+    pub fn send_uncompressed(&mut self, id: CallId, data: Vec<u8>) -> Result<()> {
+        self.send_as(id, data, Encoding::Identity)
+    }
+
+    fn send_as(&mut self, id: CallId, data: Vec<u8>, encoding: Encoding) -> Result<()> {
+        let call = self.calls.get(&id).ok_or(Error::Closed)?;
+        if !matches!(call.outbound.end, LocalEnd::Open) {
+            return Err(Error::InvalidState);
+        }
+        if !self.can_send(id) {
+            return Err(Error::Busy);
+        }
+        let bytes = framing::frame(encoding, data, self.config.max_message_size)?;
+        if !call.outbound.sent_headers {
+            self.respond(id, &Metadata::new())?;
+        }
+        self.calls.get_mut(&id).unwrap().outbound.bytes = bytes;
+        self.writers.push_back(id);
+        self.flush()
+    }
+
+    /// End the request after all previously accepted bytes, keeping the
+    /// response stream open. No extra gRPC message is added.
+    pub fn half_close(&mut self, id: CallId) -> Result<()> {
+        self.require(Role::Client)?;
+        self.end(id, LocalEnd::HalfClose)
+    }
+
+    /// End the response with application trailers. Without initial headers
+    /// this sends a single trailers-only field block.
+    pub fn finish(&mut self, id: CallId, status: Status) -> Result<()> {
+        self.require(Role::Server)?;
+        let call = self.calls.get(&id).ok_or(Error::Closed)?;
+        let mut fields = if call.outbound.sent_headers {
+            Headers::new()
+        } else {
+            headers::response(self.config, &call.content_type, Encoding::Identity)
+        };
+        status.write(&mut fields)?;
+        if fields.size() > self.h2.max_header_list_size() {
+            return Err(Http2Error::HeaderListTooLarge.into());
+        }
+        self.end(id, LocalEnd::Trailers(fields))
+    }
+
+    fn end(&mut self, id: CallId, end: LocalEnd) -> Result<()> {
+        let call = self.calls.get_mut(&id).ok_or(Error::Closed)?;
+        if !matches!(call.outbound.end, LocalEnd::Open) {
+            return Err(Error::InvalidState);
+        }
+        if matches!(end, LocalEnd::Trailers(_)) {
+            // Stop delivering requests when the server finishes early.
+            call.inbound = Default::default();
+            self.readers.remove(&id);
+        }
+        call.outbound.end = end;
+        if call.outbound.bytes.is_empty() {
+            self.writers.push_back(id);
+        }
+        self.flush()
+    }
+
+    /// Immediately stop a call. The peer observes cancellation. Local
+    /// cancellation does not generate another event on this connection.
+    pub fn cancel(&mut self, id: CallId) -> Result<()> {
+        self.abort(id, &Status::new(Code::Cancelled, "RPC cancelled"))
+    }
+
+    pub(super) fn abort(&mut self, id: CallId, status: &Status) -> Result<()> {
+        let call = self.calls.get(&id).ok_or(Error::Closed)?;
+        // A partially sent gRPC message cannot be followed by trailers.
+        if self.role() == Role::Server && call.outbound.offset == 0 {
+            let mut fields = if call.outbound.sent_headers {
+                Headers::new()
+            } else {
+                headers::response(self.config, &call.content_type, Encoding::Identity)
+            };
+            status.write(&mut fields)?;
+            if fields.size() <= self.h2.max_header_list_size() {
+                if call.outbound.sent_headers {
+                    self.h2.send_trailers(id, &fields)?;
+                } else {
+                    self.h2.send_headers(id, &fields, true)?;
+                }
+                self.lifecycle.replied();
+                self.stop_upload(id)?;
+                self.remove(id);
+                return Ok(());
+            }
+        }
+        if !self.closed && self.h2.is_open(id) {
+            self.h2.reset(id, Http2Code::CANCEL)?;
+        }
+        self.remove(id);
+        Ok(())
+    }
+
+    /// An early final response can precede the end of request DATA. Tell
+    /// the peer to stop sending without masking the just-written status.
+    pub(super) fn stop_upload(&mut self, id: CallId) -> Result<()> {
+        if self.h2.is_open(id) {
+            // The final headers are committed. Never report a retryable
+            // failure for them just because their follow-up reset must wait.
+            match self.h2.reset(id, Http2Code::NO_ERROR) {
+                Err(Http2Error::OutputFull) => self.pending_stops.push_back(id),
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Fair scheduling by DATA frame. A stream without credit does not
+    /// prevent another stream from sending a message or a terminal frame.
+    pub(super) fn flush(&mut self) -> Result<()> {
+        while let Some(&id) = self.pending_stops.front() {
+            if self.h2.is_open(id) {
+                match self.h2.reset(id, Http2Code::NO_ERROR) {
+                    Err(Http2Error::OutputFull) => return Ok(()),
+                    result => result?,
+                }
+            }
+            self.pending_stops.pop_front();
+        }
+        let mut waiting = 0;
+        while waiting < self.writers.len() {
+            let id = self.writers.pop_front().unwrap();
+            let Some(call) = self.calls.get_mut(&id) else {
+                continue
+            };
+            match call.outbound.step(&mut self.h2, id) {
+                Ok(Progress::Blocked) => {
+                    self.writers.push_back(id);
+                    waiting += 1;
+                    continue;
+                }
+                Ok(Progress::More) => self.writers.push_back(id),
+                Ok(Progress::Done) => {}
+                Ok(Progress::Finished) => {
+                    self.stop_upload(id)?;
+                    self.remove(id);
+                }
+                Err(Http2Error::OutputFull) => {
+                    self.writers.push_front(id);
+                    break;
+                }
+                Err(Http2Error::HeaderListTooLarge) => {
+                    // A SETTINGS change can shrink the limit while the
+                    // final message is waiting for flow-control credit.
+                    self.h2.reset(id, Http2Code::CANCEL)?;
+                    self.complete(
+                        id,
+                        Status::new(Code::ResourceExhausted, "Peer lowered its header limit"),
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+            self.lifecycle.replied();
+            waiting = 0;
+        }
+        Ok(())
+    }
+}
+
+enum Progress {
+    Blocked,
+    More,
+    Done,
+    Finished,
+}
+
+impl Outbound {
+    fn step(&mut self, h2: &mut h2::Connection, id: CallId) -> h2::Result<Progress> {
+        let closing = matches!(self.end, LocalEnd::HalfClose);
+        if !self.bytes.is_empty() {
+            let n = h2.send_data(id, &self.bytes[self.offset..], closing)?;
+            if n == 0 {
+                return Ok(Progress::Blocked);
+            }
+            self.offset += n;
+            if self.offset < self.bytes.len() {
+                return Ok(Progress::More);
+            }
+            self.offset = 0;
+            self.bytes = Vec::new();
+            if closing {
+                self.end = LocalEnd::Closed;
+            }
+        }
+        match &self.end {
+            LocalEnd::HalfClose => {
+                h2.send_data(id, &[], true)?;
+                self.end = LocalEnd::Closed;
+            }
+            LocalEnd::Trailers(fields) => {
+                if self.sent_headers {
+                    h2.send_trailers(id, fields)?;
+                } else {
+                    h2.send_headers(id, fields, true)?;
+                }
+                return Ok(Progress::Finished);
+            }
+            LocalEnd::Open | LocalEnd::Closed => {}
+        }
+        Ok(Progress::Done)
+    }
+}

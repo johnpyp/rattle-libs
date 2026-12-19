@@ -1,0 +1,261 @@
+#![dialect(Rust)]
+
+mod string;
+mod tree;
+
+use crate::{DuplicateKeys, Error, ErrorKind, Json, Limits, Number, OrderedJson, limits::Budget};
+use std::io::Read;
+use std::str::{self, FromStr};
+use tree::Tree;
+
+impl Limits {
+    pub fn parse(&self, text: &str) -> Result<Json, Error> {
+        self.parse_as(text, DuplicateKeys::Reject)
+    }
+
+    pub fn parse_ordered(
+        &self,
+        text: &str,
+        duplicates: DuplicateKeys,
+    ) -> Result<OrderedJson, Error> {
+        self.parse_as(text, duplicates)
+    }
+
+    fn parse_as<T: Tree>(&self, text: &str, duplicates: DuplicateKeys) -> Result<T, Error> {
+        self.check_bytes(text.as_bytes())?;
+        let mut input = Parser {
+            text,
+            at: 0,
+            budget: self.budget(),
+            duplicates,
+        };
+        let value = input.value(0)?;
+        input.space();
+        input.end()?;
+        Ok(value)
+    }
+
+    pub fn parse_bytes(&self, bytes: &[u8]) -> Result<Json, Error> {
+        self.check_bytes(bytes)?;
+        let text = str::from_utf8(bytes).map_err(|e| Error::at(
+            bytes,
+            e.valid_up_to(),
+            ErrorKind::InvalidUtf8,
+        ))?;
+        self.parse(text)
+    }
+
+    /// Read one document through EOF. Read at most one byte beyond the configured limit.
+    pub fn read(&self, reader: impl Read) -> Result<Json, Error> {
+        let mut bytes = Vec::new();
+        let mut bounded = reader.take(self.max_bytes.saturating_add(1) as u64);
+        bounded.read_to_end(&mut bytes).map_err(|e| Error::at(
+            &bytes,
+            bytes.len(),
+            ErrorKind::Read(e.kind()),
+        ))?;
+        self.parse_bytes(&bytes)
+    }
+
+    fn check_bytes(&self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > self.max_bytes {
+            return Err(Error::at(bytes, self.max_bytes, ErrorKind::ByteLimit));
+        }
+        Ok(())
+    }
+}
+
+/// Parse one document with the default limits.
+pub fn parse(text: &str) -> Result<Json, Error> {
+    Limits::default().parse(text)
+}
+
+/// A smaller input budget leaves room for storage and response envelopes.
+pub fn parse_input(text: &str) -> Result<Json, Error> {
+    let limits = Limits {
+        max_depth: 48,
+        max_values: 65_536,
+        ..Limits::default()
+    };
+    limits.parse(text)
+}
+
+impl FromStr for Json {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Error> {
+        parse(text)
+    }
+}
+
+impl FromStr for Number {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Error> {
+        validate_number(text)?;
+        Ok(Number(text.to_owned()))
+    }
+}
+
+/// The text serializer can validate borrowed numeric spellings in place.
+pub(crate) fn validate_number(text: &str) -> Result<(), Error> {
+    let mut input = Parser {
+        text,
+        at: 0,
+        budget: Limits::default().budget(),
+        duplicates: DuplicateKeys::Reject,
+    };
+    input.number()?;
+    input.end()
+}
+
+struct Parser<'a> {
+    text: &'a str,
+    at: usize,
+    budget: Budget,
+    duplicates: DuplicateKeys,
+}
+
+impl Parser<'_> {
+    fn error(&self, kind: ErrorKind) -> Error {
+        Error::at(self.text.as_bytes(), self.at, kind)
+    }
+
+    fn syntax(&self, reason: &'static str) -> Error {
+        self.error(ErrorKind::Syntax(reason))
+    }
+
+    fn end(&self) -> Result<(), Error> {
+        if self.peek().is_some() {
+            return Err(self.syntax("unexpected trailing data"));
+        }
+        Ok(())
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn take(&mut self, byte: u8) -> bool {
+        if self.peek() != Some(byte) {
+            return false;
+        }
+        self.at += 1;
+        true
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.at += 1;
+        }
+    }
+
+    fn value<T: Tree>(&mut self, depth: usize) -> Result<T, Error> {
+        self.space();
+        let next = self.peek();
+        self.budget
+            .visit(depth, matches!(next, Some(b'[' | b'{')))
+            .map_err(|kind| self.error(kind))?;
+        match next {
+            Some(b'[') => self.array(depth + 1),
+            Some(b'{') => self.object(depth + 1),
+            Some(b'"') => Ok(T::string(self.string()?)),
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.at;
+                self.number()?;
+                Ok(T::number(Number(self.text[start..self.at].to_owned())))
+            }
+            Some(b't') => self.literal("true", T::boolean(true)),
+            Some(b'f') => self.literal("false", T::boolean(false)),
+            Some(b'n') => self.literal("null", T::null()),
+            _ => Err(self.syntax("expected a value")),
+        }
+    }
+
+    fn literal<T>(&mut self, token: &str, value: T) -> Result<T, Error> {
+        for byte in token.bytes() {
+            if !self.take(byte) {
+                return Err(self.syntax("unknown literal"));
+            }
+        }
+        Ok(value)
+    }
+
+    fn entries(
+        &mut self,
+        close: u8,
+        mut read: impl FnMut(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.at += 1;
+        self.space();
+        if self.take(close) {
+            return Ok(());
+        }
+        loop {
+            read(self)?;
+            self.space();
+            if self.take(close) {
+                return Ok(());
+            }
+            if !self.take(b',') {
+                return Err(self.syntax("expected ',' or end of container"));
+            }
+            self.space();
+        }
+    }
+
+    fn array<T: Tree>(&mut self, depth: usize) -> Result<T, Error> {
+        let mut values = Vec::new();
+        self.entries(b']', |input| {
+            values.push(input.value(depth)?);
+            Ok(())
+        })?;
+        Ok(T::array(values))
+    }
+
+    fn object<T: Tree>(&mut self, depth: usize) -> Result<T, Error> {
+        let mut fields = T::Object::default();
+        self.entries(b'}', |input| {
+            let start = input.at;
+            let key = input.string()?;
+            let Some(slot) = T::member(&mut fields, key, input.duplicates) else {
+                return Err(Error::at(input.text.as_bytes(), start, ErrorKind::DuplicateKey));
+            };
+            input.space();
+            if !input.take(b':') {
+                return Err(input.syntax("expected ':' after the key"));
+            }
+            *slot = input.value(depth)?;
+            Ok(())
+        })?;
+        Ok(T::object(fields))
+    }
+
+    fn digits(&mut self) -> Result<(), Error> {
+        let start = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        if self.at == start {
+            return Err(self.syntax("expected a digit"));
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Result<(), Error> {
+        self.take(b'-');
+        if !self.take(b'0') {
+            self.digits()?;
+        }
+        if self.take(b'.') {
+            self.digits()?;
+        }
+        if self.take(b'e') || self.take(b'E') {
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            self.digits()?;
+        }
+        Ok(())
+    }
+}

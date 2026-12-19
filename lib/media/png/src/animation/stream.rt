@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+//! Validate the full sequence before allocating a canvas. Keep a borrowed
+//! suffix beginning at the first frame instead of a table of offsets.
+
+use super::{Animation, Delay, Disposal, Rect};
+use crate::decode::{Format, next_chunk, word};
+use crate::{Error, Limits, Result};
+use rattle_media_codec::animation::Budget;
+
+const ORDER: Error = Error::Invalid("APNG chunk order");
+const CONTROL: Error = Error::Invalid("APNG frame control");
+
+#[derive(Clone, Copy)]
+pub(super) struct Control {
+    pub region: Rect,
+    pub delay: Delay,
+    pub disposal: Disposal,
+    pub blend: bool,
+}
+
+impl Control {
+    fn read(data: &[u8]) -> Result<Self> {
+        if data.len() != 26 {
+            return Err(CONTROL);
+        }
+        Ok(Self {
+            region: Rect {
+                width: word(&data[4..]),
+                height: word(&data[8..]),
+                x: word(&data[12..]),
+                y: word(&data[16..]),
+            },
+            delay: Delay::Fraction {
+                numerator: u16::from_be_bytes([data[20], data[21]]),
+                denominator: u16::from_be_bytes([data[22], data[23]]),
+            },
+            disposal: match data[24] {
+                0 => Disposal::Keep,
+                1 => Disposal::Background,
+                2 => Disposal::Previous,
+                _ => return Err(CONTROL),
+            },
+            blend: match data[25] {
+                0 => false,
+                1 => true,
+                _ => return Err(CONTROL),
+            },
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Scan<'a> {
+    animation: Option<Animation>,
+    declared: usize,
+    budget: Budget,
+    sequence: u32,
+    frames: &'a [u8],
+    idat: bool,
+    frame_data: bool,
+    waiting: bool,
+    poster: bool,
+    metadata: usize,
+}
+
+impl<'a> Scan<'a> {
+    pub fn visit(
+        &mut self,
+        format: Format,
+        tag: &[u8],
+        data: &[u8],
+        suffix: &'a [u8],
+        limits: &Limits,
+    ) -> Result<()> {
+        match tag {
+            b"acTL" => {
+                if self.animation.is_some() || self.idat || data.len() != 8 {
+                    return Err(ORDER);
+                }
+                self.declared = word(data) as usize;
+                let loop_count = word(&data[4..]);
+                if self.declared == 0
+                    || self.declared > i32::MAX as usize
+                    || loop_count > i32::MAX as u32
+                {
+                    return Err(Error::Invalid("APNG frame or play count"));
+                }
+                if self.declared > limits.max_frames {
+                    return Err(Error::Limit("animation frames"));
+                }
+                self.animation = Some(Animation {
+                    width: format.width as u32,
+                    height: format.height as u32,
+                    loop_count,
+                });
+            }
+            b"fcTL" => {
+                let animation = self.animation.ok_or(ORDER)?;
+                if self.waiting || self.budget.frames() == self.declared {
+                    return Err(ORDER);
+                }
+                self.check_sequence(data)?;
+                let region = Control::read(data)?.region;
+                if !region.fits(animation.width, animation.height)
+                    || !self.idat && !region.full(animation.width, animation.height)
+                {
+                    return Err(CONTROL);
+                }
+                if self.frames.is_empty() {
+                    self.frames = suffix;
+                    self.poster = self.idat;
+                }
+                self.budget.consume(region.width, region.height, limits)?;
+                self.waiting = true;
+                self.frame_data = self.idat;
+            }
+            b"IDAT" => {
+                self.idat = true;
+                self.waiting = false;
+            }
+            b"fdAT" => {
+                if !self.frame_data {
+                    return Err(ORDER);
+                }
+                self.check_sequence(data)?;
+                self.waiting = false;
+            }
+            b"PLTE" | b"tRNS" | b"IEND" => {}
+            _ => {
+                self.metadata += data.len();
+                limits.check_metadata(self.metadata)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_sequence(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() < 4 || self.sequence > i32::MAX as u32 || word(data) != self.sequence {
+            return Err(Error::Invalid("APNG sequence number"));
+        }
+        self.sequence += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Option<Stream<'a>>> {
+        let Some(animation) = self.animation else {
+            return Ok(None)
+        };
+        if self.waiting || self.budget.frames() != self.declared {
+            return Err(Error::Invalid("APNG frame count"));
+        }
+        Ok(Some(Stream {
+            animation,
+            count: self.declared,
+            poster: self.poster,
+            chunks: self.frames,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Stream<'a> {
+    pub animation: Animation,
+    pub count: usize,
+    pub poster: bool,
+    chunks: &'a [u8],
+}
+
+impl<'a> Stream<'a> {
+    pub fn next(&mut self) -> Result<Option<(Control, &'a [u8])>> {
+        let (tag, data) = next_chunk(&mut self.chunks);
+        if tag == b"IEND" {
+            return Ok(None);
+        }
+        let control = Control::read(data)?;
+        let frame = self.chunks;
+        loop {
+            let mut next = self.chunks;
+            let (tag, _) = next_chunk(&mut next);
+            if matches!(tag, b"fcTL" | b"IEND") {
+                return Ok(Some((control, &frame[..frame.len() - self.chunks.len()])));
+            }
+            self.chunks = next;
+        }
+    }
+}

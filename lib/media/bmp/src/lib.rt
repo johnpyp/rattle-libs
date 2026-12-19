@@ -1,0 +1,259 @@
+#![dialect(Rust)]
+
+//! Windows BMP. Accept packed palettes, BGR, BGRX and explicit bitfields.
+//! Encode with explicit alpha masks by default to preserve translucent pixels.
+
+use rattle_media_codec::binary::{Reader, allocate};
+pub use rattle_media_codec::{Error, Format, Info, Limits, Pixels, Result};
+
+#[cfg(test)]
+mod tests;
+
+const INVALID: Error = Error::Invalid("BMP header");
+const MASK: Error = Error::Invalid("BMP channel mask");
+const PALETTE: Error = Error::Invalid("BMP palette");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Emit a padded 24-bit BGR bitmap, discarding alpha.
+    pub rgb: bool,
+    pub top_down: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Channel {
+    shift: u32,
+    max: u32,
+}
+
+impl Channel {
+    fn read(mask: u32, bpp: u16, used: &mut u32) -> Result<Self> {
+        if mask == 0 {
+            return Ok(Self { shift: 0, max: 0 });
+        }
+        let shift = mask.trailing_zeros();
+        let max = mask >> shift;
+        if max > 255 || max & (max + 1) != 0 || bpp < 32 && mask >> bpp != 0 || *used & mask != 0 {
+            return Err(MASK);
+        }
+        *used |= mask;
+        Ok(Self { shift, max })
+    }
+
+    #[inline]
+    fn expand(self, value: u32) -> u8 {
+        match self.max {
+            0 => 255,
+            255 => (value >> self.shift) as u8,
+            max => (((value >> self.shift) & max) * 255 / max) as u8,
+        }
+    }
+}
+
+enum Layout<'a> {
+    Indexed(&'a [u8]),
+    Bgr,
+    Masked([Channel; 4]),
+}
+
+struct Header<'a> {
+    info: Info,
+    top_down: bool,
+    offset: usize,
+    bits: u16,
+    layout: Layout<'a>,
+}
+
+fn header<'a>(data: &'a [u8], limits: &Limits) -> Result<Header<'a>> {
+    limits.check_input(data.len())?;
+    let mut r = Reader::new(data);
+    if r.take(2)? != b"BM" {
+        return Err(INVALID);
+    }
+    r.take(8)?;
+    let offset = r.dword()? as usize;
+    let dib = r.dword()? as usize;
+    if dib < 40 {
+        return Err(Error::Unsupported("BMP DIB header"));
+    }
+    let mut first = dib.checked_add(14).ok_or(INVALID)?;
+    if first > data.len() {
+        return Err(Error::Truncated);
+    }
+    let width = r.dword()? as i32;
+    let height = r.dword()? as i32;
+    if width <= 0 || height == i32::MIN || r.word()? != 1 {
+        return Err(INVALID);
+    }
+    let info = Info::new(Format::Bmp, width as u32, height.unsigned_abs(), limits)?;
+    let bits = r.word()?;
+    let compression = r.dword()?;
+    r.take(12)?;
+    let count = r.dword()? as usize;
+    r.take(4)?;
+    let layout = match (compression, bits) {
+        (0, 1 | 4 | 8) => {
+            let maximum = 1usize << bits;
+            if count > maximum {
+                return Err(PALETTE);
+            }
+            let size = if count == 0 { maximum } else { count } * 4;
+            let entries = data
+                .get(first..)
+                .and_then(|b| b.get(..size))
+                .ok_or(Error::Truncated)?;
+            first += size;
+            Layout::Indexed(entries)
+        }
+        (0, 24 | 32) => Layout::Bgr,
+        (0, 16) | (3 | 6, 16 | 24 | 32) => {
+            let masks = if compression == 0 {
+                [0x7c00, 0x03e0, 0x001f, 0]
+            } else {
+                let alpha = dib >= 56 || compression == 6;
+                first = first.max(if alpha { 70 } else { 66 });
+                [
+                    r.dword()?,
+                    r.dword()?,
+                    r.dword()?,
+                    if alpha { r.dword()? } else { 0 },
+                ]
+            };
+            let mut used = 0;
+            if masks[..3].contains(&0) || compression == 6 && masks[3] == 0 {
+                return Err(MASK);
+            }
+            let mut channel = |mask| Channel::read(mask, bits, &mut used);
+            Layout::Masked([
+                channel(masks[0])?,
+                channel(masks[1])?,
+                channel(masks[2])?,
+                channel(masks[3])?,
+            ])
+        }
+        _ => return Err(Error::Unsupported("BMP bit depth or compression")),
+    };
+    if offset < first {
+        return Err(INVALID);
+    }
+    Ok(Header {
+        info,
+        offset,
+        bits,
+        top_down: height < 0,
+        layout,
+    })
+}
+
+pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Info> {
+    Ok(header(bytes, limits)?.info)
+}
+
+pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Pixels> {
+    let h = header(bytes, limits)?;
+    let (w, height) = (h.info.width, h.info.height);
+    let stride = (w as usize * h.bits as usize).div_ceil(32) * 4;
+    let length = stride.checked_mul(height as usize).ok_or(INVALID)?;
+    let data = bytes
+        .get(h.offset..)
+        .and_then(|b| b.get(..length))
+        .ok_or(Error::Truncated)?;
+    let mut out = Pixels::new(w, height, limits)?;
+    for (index, src) in data.chunks_exact(stride).enumerate() {
+        let y = if h.top_down {
+            index as u32
+        } else {
+            height - 1 - index as u32
+        };
+        let row = out.row_mut(y).unwrap();
+        let pixels = row.chunks_exact_mut(4);
+        match &h.layout {
+            Layout::Bgr => {
+                let n = h.bits as usize / 8;
+                for (rgba, bgr) in pixels.zip(src.chunks_exact(n)) {
+                    // The high byte of Windows BI_RGB is reserved, even
+                    // when all the producer wrote there was zero.
+                    rgba.copy_from_slice(&[bgr[2], bgr[1], bgr[0], 255]);
+                }
+            }
+            Layout::Indexed(table) => {
+                let bits = h.bits as usize;
+                let mask = (1usize << bits) - 1;
+                for (x, rgba) in pixels.enumerate() {
+                    let start = x * bits;
+                    let shift = 8 - bits - start % 8;
+                    let i = (src[start / 8] as usize >> shift) & mask;
+                    let color = table.get(i * 4..i * 4 + 4).ok_or(PALETTE)?;
+                    rgba.copy_from_slice(&[color[2], color[1], color[0], 255]);
+                }
+            }
+            Layout::Masked(channels) => {
+                let n = h.bits as usize / 8;
+                for (rgba, raw) in pixels.zip(src.chunks_exact(n)) {
+                    let mut word = [0u8; 4];
+                    word[..n].copy_from_slice(raw);
+                    let value = u32::from_le_bytes(word);
+                    for c in 0..4 {
+                        rgba[c] = channels[c].expand(value);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn encode(frame: &Pixels, options: &Options, limits: &Limits) -> Result<Vec<u8>> {
+    let (w, h) = (frame.width(), frame.height());
+    limits.rgba_len(w, h)?;
+    if h > i32::MAX as u32 {
+        return Err(Error::Limit("BMP height"));
+    }
+    let n = if options.rgb { 3usize } else { 4 };
+    let dib = if options.rgb { 40usize } else { 108 };
+    let offset = 14 + dib;
+    let stride = (w as usize * n).div_ceil(4) * 4;
+    let size = offset
+        .checked_add(stride * h as usize)
+        .ok_or(Error::Limit("BMP size"))?;
+    limits.check_output(size)?;
+    let length = u32::try_from(size).map_err(|_| Error::Limit("BMP file length"))?;
+    let mut out = allocate(size)?;
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(offset as u32).to_le_bytes());
+    out.extend_from_slice(&(dib as u32).to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    let height = if options.top_down {
+        -(h as i32)
+    } else {
+        h as i32
+    };
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&((n * 8) as u16).to_le_bytes());
+    out.extend_from_slice(&(if options.rgb { 0u32 } else { 3u32 }).to_le_bytes());
+    out.extend_from_slice(&((size - offset) as u32).to_le_bytes());
+    if !options.rgb {
+        out.resize(54, 0);
+        for mask in [0x00ff0000u32, 0x0000ff00, 0x000000ff, 0xff000000] {
+            out.extend_from_slice(&mask.to_le_bytes());
+        }
+        out.extend_from_slice(&0x73524742u32.to_le_bytes());
+    }
+    out.resize(offset, 0);
+    for index in 0..h {
+        let y = if options.top_down {
+            index
+        } else {
+            h - 1 - index
+        };
+        let row = frame.row(y).unwrap();
+        for pixel in row.chunks_exact(4) {
+            out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]][..n]);
+        }
+        out.resize(out.len() + (stride - w as usize * n), 0);
+    }
+    Ok(out)
+}

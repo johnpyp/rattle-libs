@@ -1,0 +1,278 @@
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, VecDeque};
+use rattle_hpack::{Decoder, Encoder};
+use crate::{Code, Config, Error, Result, Role, StreamId};
+use crate::error::WireResult;
+use crate::flow::{Window, DEFAULT_WINDOW};
+use crate::frame::{self, Reader};
+use crate::settings::{PeerSettings, TABLE_SIZE};
+use crate::StreamState;
+use crate::stream::{Phase, Stream};
+
+mod control;
+mod fields;
+mod receive;
+mod send;
+
+use fields::Block;
+
+// Bound an undrained queue even if the peer grants enormous windows or
+// continuously elicits automatic replies. Keep space for control after DATA.
+const DATA_LIMIT: usize = 256 * 1024;
+const OUTPUT_LIMIT: usize = 1024 * 1024;
+const CLOSED_HISTORY: usize = 128;
+
+enum Closure {
+    PeerEnded,
+    InFlight,
+}
+
+/// One HTTP/2 connection, including the compression contexts in each
+/// direction. The caller owns the ordered transport and outgoing bodies.
+pub struct Connection {
+    role: Role,
+    config: Config,
+    peer: PeerSettings,
+    peer_received: bool,
+    pending_settings: Option<Config>,
+    reader: Reader,
+    output: Vec<u8>,
+    decoder: Decoder,
+    encoder: Encoder,
+    block: Option<Block>,
+    streams: BTreeMap<StreamId, Stream>,
+    recent: VecDeque<(StreamId, Closure)>,
+    pings: u64,
+    last_local: StreamId,
+    last_peer: StreamId,
+    send_window: i64,
+    recv_window: Window,
+    draining: bool,
+    peer_goaway: Option<StreamId>,
+    closed: bool,
+}
+
+impl Connection {
+    pub fn client() -> Self {
+        Self::new(Role::Client, Config::default()).unwrap()
+    }
+
+    pub fn server() -> Self {
+        Self::new(Role::Server, Config::default()).unwrap()
+    }
+
+    /// The connection preface and local SETTINGS are immediately ready in take_output.
+    pub fn new(role: Role, config: Config) -> Result<Self> {
+        Ok(Self {
+            role,
+            config,
+            peer: PeerSettings::initial(role),
+            peer_received: false,
+            pending_settings: Some(config),
+            reader: Reader::new(role),
+            output: config.preface(role)?,
+            decoder: Decoder::new(TABLE_SIZE, config.max_header_list_size as usize),
+            encoder: Encoder::new(TABLE_SIZE),
+            block: None,
+            streams: BTreeMap::new(),
+            recent: VecDeque::new(),
+            pings: 0,
+            last_local: 0,
+            last_peer: 0,
+            send_window: DEFAULT_WINDOW as i64,
+            recv_window: Window::new(config.connection_window_size),
+            draining: false,
+            peer_goaway: None,
+            closed: false,
+        })
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    pub fn peer_settings(&self) -> Option<PeerSettings> {
+        self.peer_received.then_some(self.peer)
+    }
+
+    pub fn settings_pending(&self) -> bool {
+        self.pending_settings.is_some()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Zero and IDs with the reserved bit set are not stream IDs.
+    pub fn stream_state(&self, id: StreamId) -> Option<StreamState> {
+        if id == 0 || id > frame::MAX_ID {
+            return None;
+        }
+        Some(match self.streams.get(&id) {
+            Some(stream) if stream.reserved && self.local(id) => StreamState::ReservedLocal,
+            Some(stream) if stream.reserved => StreamState::ReservedRemote,
+            Some(stream) if stream.send == Phase::Closed => StreamState::HalfClosedLocal,
+            Some(stream) if stream.recv == Phase::Closed => StreamState::HalfClosedRemote,
+            Some(_) => StreamState::Open,
+            None if self.idle(id) && !self.closed => StreamState::Idle,
+            None => StreamState::Closed,
+        })
+    }
+
+    pub fn supports_connect_protocol(&self) -> bool {
+        self.role == Role::Client && self.peer.enable_connect_protocol
+    }
+
+    pub fn supports_push(&self) -> bool {
+        self.role == Role::Server && self.peer_received && self.peer.enable_push
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining || self.peer_goaway.is_some() || self.closed
+    }
+
+    pub fn is_open(&self, id: StreamId) -> bool {
+        self.streams.contains_key(&id)
+    }
+
+    pub fn max_header_list_size(&self) -> usize {
+        self.config
+            .max_header_list_size
+            .min(self.peer.max_header_list_size) as usize
+    }
+
+    /// Incoming non-ACK PING frames. A driver can enforce its own rate policy.
+    pub fn received_pings(&self) -> u64 {
+        self.pings
+    }
+
+    pub fn pending_output(&self) -> usize {
+        self.output.len()
+    }
+
+    /// Hand ownership of all pending bytes to the transport, in order.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    /// Mark transport EOF. An interrupted stream must not be replayed
+    /// without application knowledge that replay is safe.
+    pub fn finish(&mut self) -> Result<()> {
+        self.active()?;
+        self.closed = true;
+        if self.reader.incomplete()
+            || self.block.is_some()
+            || !self.peer_received
+            || !self.streams.is_empty()
+        {
+            self.streams.clear();
+            return Err(Error::Truncated);
+        }
+        Ok(())
+    }
+
+    fn active(&self) -> Result<()> {
+        if self.closed {
+            Err(Error::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn writable(&self) -> Result<()> {
+        self.active()?;
+        if self.output.len() >= OUTPUT_LIMIT {
+            return Err(Error::OutputFull);
+        }
+        Ok(())
+    }
+
+    fn stream(&self, id: StreamId) -> Result<&Stream> {
+        self.streams.get(&id).ok_or(Error::StreamClosed)
+    }
+
+    fn local(&self, id: StreamId) -> bool {
+        (id % 2 == 1) == (self.role == Role::Client)
+    }
+
+    fn idle(&self, id: StreamId) -> bool {
+        if self.local(id) {
+            id > self.last_local
+        } else {
+            id > self.last_peer
+        }
+    }
+
+    fn count(&self, local: bool, reserved: bool) -> u32 {
+        self.streams
+            .iter()
+            .filter(|(id, stream)| { self.local(**id) == local && stream.reserved == reserved })
+            .count() as u32
+    }
+
+    fn remove(&mut self, id: StreamId, reason: Closure) {
+        if self.recent.len() == CLOSED_HISTORY {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((id, reason));
+        if let Some(stream) = self.streams.remove(&id) {
+            self.recv_window
+                .release(stream.connection_held(), 0, &mut self.output);
+        }
+    }
+
+    /// A peer that already ended a stream cannot have additional HEADERS
+    /// or DATA in flight. After a local reset, or once the bounded history
+    /// ages out, only update shared state (RFC 9113 §5.1).
+    fn late_frame(&self, id: StreamId) -> WireResult<()> {
+        match self.recent.iter().rev().find(|(closed, _)| *closed == id) {
+            Some((_, Closure::PeerEnded)) => Err(Code::STREAM_CLOSED),
+            Some((_, Closure::InFlight)) => Ok(()),
+            None if self.recent.len() < CLOSED_HISTORY => Err(Code::PROTOCOL_ERROR),
+            None => Ok(()),
+        }
+    }
+
+    /// The peer no longer needs stream credit. Restore all remaining
+    /// connection credit now, even if the application later drops the event.
+    fn end_remote(&mut self, id: StreamId) {
+        let stream = self.streams.get_mut(&id).unwrap();
+        if stream.send == Phase::Closed {
+            self.remove(id, Closure::PeerEnded);
+        } else {
+            self.recv_window
+                .release(stream.connection_held(), 0, &mut self.output);
+            stream.recv_window = Window::new(0);
+            stream.credited = 0;
+        }
+    }
+
+    fn reset_stream(&mut self, id: StreamId, code: Code) {
+        self.remove(id, Closure::InFlight);
+        frame::write(
+            &mut self.output,
+            frame::RST_STREAM,
+            0,
+            id,
+            &code.0.to_be_bytes(),
+        );
+    }
+
+    fn shutdown(&mut self, code: Code, debug: &[u8]) {
+        self.draining = true;
+        let mut payload = Vec::with_capacity(8 + debug.len());
+        payload.extend_from_slice(&self.last_peer.to_be_bytes());
+        payload.extend_from_slice(&code.0.to_be_bytes());
+        payload.extend_from_slice(debug);
+        frame::write(&mut self.output, frame::GOAWAY, 0, 0, &payload);
+        if code != Code::NO_ERROR {
+            self.closed = true;
+            self.streams.clear();
+        }
+    }
+}

@@ -1,0 +1,393 @@
+#![dialect(Rust)]
+
+//! URL record and relative reference resolution. Query and fragment
+//! delimiters matter in the serialized URL even when their text is empty.
+
+use super::encoding::{Component, encode};
+use super::host;
+use rattle_serde::Serde;
+
+#[derive(Clone, Debug, PartialEq, Serde)]
+pub(super) struct Address {
+    scheme: String,
+    username: String,
+    password: String,
+    hostname: Option<String>,
+    port: Option<u16>,
+    path: String,
+    pub query: Option<String>,
+    fragment: Option<String>,
+    opaque: bool,
+}
+
+fn scheme(value: &str) -> Option<String> {
+    if !value.as_bytes().first()?.is_ascii_alphabetic()
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))
+    {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+fn special(scheme: &str) -> bool {
+    scheme == "file" || default_port(scheme).is_some()
+}
+
+fn authority(value: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(ip) = value.strip_prefix('[') {
+        let index = ip.find(']')? + 2;
+        let tail = &value[index..];
+        return Some((
+            &value[..index],
+            if tail.is_empty() {
+                None
+            } else {
+                Some(tail.strip_prefix(':')?)
+            },
+        ));
+    }
+    Some(match value.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (value, None),
+    })
+}
+
+fn drive(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && matches!(bytes[1], b':'|b'|')
+}
+
+fn path(input: &str, file: bool) -> String {
+    let mut segments = Vec::new();
+    let mut parts = input
+        .strip_prefix('/')
+        .unwrap_or(input)
+        .split('/')
+        .peekable();
+    while let Some(part) = parts.next() {
+        let dot = part == "." || part.eq_ignore_ascii_case("%2e");
+        let parent = part == ".."
+            || part.eq_ignore_ascii_case(".%2e")
+            || part.eq_ignore_ascii_case("%2e.")
+            || part.eq_ignore_ascii_case("%2e%2e");
+        if dot || parent {
+            if parent && !(file && segments.len() == 1 && drive(segments[0])) {
+                segments.pop();
+            }
+            if parts.peek().is_none() {
+                segments.push("");
+            }
+        } else {
+            segments.push(part);
+        }
+    }
+    let mut normalized = format!("/{}", segments.join("/"));
+    if file
+        && segments.first().is_some_and(|part| drive(part))
+        && normalized.as_bytes()[2] == b'|'
+    {
+        normalized.replace_range(2..3, ":");
+    }
+    encode(&normalized, Component::Path)
+}
+
+fn suffix(text: &str, marker: char) -> (&str, Option<&str>) {
+    match text.split_once(marker) {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (text, None),
+    }
+}
+
+fn strip_tabs(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c,'\t'|'\n'|'\r'))
+        .collect()
+}
+
+impl Address {
+    pub(super) fn parse(text: &str, base: Option<&Self>) -> Option<Self> {
+        let text = strip_tabs(text.trim_matches(|c| c <= ' '));
+        let (text, fragment) = suffix(&text, '#');
+        let (text, query) = suffix(text, '?');
+        let explicit = text
+            .split_once(':')
+            .and_then(|(proto, rest)| Some((scheme(proto)?, rest)));
+        let (protocol, rest, relative) = match explicit {
+            Some((protocol, rest)) => {
+                let relative = base.is_some_and(|b| b.scheme == protocol && special(&protocol))
+                    && !rest.starts_with("//");
+                (protocol, rest, relative)
+            }
+            None => (base?.scheme.clone(), text, true),
+        };
+        let special = special(&protocol);
+        let file = protocol == "file";
+        let rest = if special {
+            rest.replace('\\', "/")
+        } else {
+            rest.to_string()
+        };
+        let mut result = if relative {
+            base?.clone()
+        } else {
+            Self {
+                scheme: protocol,
+                username: String::new(),
+                password: String::new(),
+                hostname: None,
+                port: None,
+                path: String::new(),
+                query: None,
+                fragment: None,
+                opaque: false,
+            }
+        };
+        if result.opaque && (!rest.is_empty() || query.is_some() || fragment.is_none()) {
+            return None;
+        }
+        if rest.starts_with("//") || (!relative && special && !file) {
+            let body = if special && !file {
+                rest.trim_start_matches('/')
+            } else {
+                &rest[2..]
+            };
+            let split = body.find('/').unwrap_or(body.len());
+            let (authority, tail) = body.split_at(split);
+            result.username.clear();
+            result.password.clear();
+            result.port = None;
+            if file && drive(authority) {
+                result.hostname = Some(String::new());
+                result.path = path(body, true);
+            } else {
+                result.set_authority(authority)?;
+                result.path = if tail.is_empty() && !special {
+                    String::new()
+                } else {
+                    path(tail, file)
+                };
+            }
+        } else if relative {
+            if !rest.is_empty() {
+                if rest.starts_with('/') {
+                    result.path = path(&rest, file);
+                } else {
+                    let directory = result.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                    result.path = path(&format!("{directory}/{rest}"), file);
+                }
+            }
+        } else if file || rest.starts_with('/') {
+            if file {
+                result.hostname = Some(String::new());
+            }
+            result.path = path(&rest, file);
+        } else {
+            result.opaque = true;
+            result.path = encode(&rest, Component::Opaque);
+        }
+        if !relative || !rest.is_empty() || query.is_some() {
+            result.query = query.map(|s| encode(s, Component::Query(special)));
+        }
+        result.fragment = fragment.map(|s| encode(s, Component::Fragment));
+        Some(result)
+    }
+
+    fn set_authority(&mut self, input: &str) -> Option<()> {
+        let rest = if let Some((info, rest)) = input.rsplit_once('@') {
+            if self.scheme == "file" || rest.is_empty() {
+                return None;
+            }
+            let (user, password) = info.split_once(':').unwrap_or((info, ""));
+            self.username = encode(user, Component::User);
+            self.password = encode(password, Component::User);
+            rest
+        } else {
+            input
+        };
+        self.set_host(rest, false)
+    }
+
+    fn set_host(&mut self, value: &str, hostname_only: bool) -> Option<()> {
+        let (name, port) = authority(value)?;
+        if (hostname_only || self.scheme == "file") && port.is_some() {
+            return None;
+        }
+        if name.is_empty()
+            && (default_port(&self.scheme).is_some()
+                || port.is_some()
+                || !self.username.is_empty()
+                || !self.password.is_empty()
+                || self.port.is_some())
+        {
+            return None;
+        }
+        let mut name = host::parse(name, special(&self.scheme))?;
+        if name == "localhost" && self.scheme == "file" {
+            name.clear();
+        }
+        if let Some(port) = port
+            && !port.is_empty()
+        {
+            if !port.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            self.port = Some(port.parse::<u16>().ok()?).filter(|&p| Some(p)
+                != default_port(&self.scheme));
+        }
+        self.hostname = Some(name);
+        Some(())
+    }
+
+    fn host(&self) -> String {
+        let mut result = self.hostname.clone().unwrap_or_default();
+        if let Some(port) = self.port {
+            result.push(':');
+            result.push_str(&port.to_string());
+        }
+        result
+    }
+
+    fn origin(&self) -> String {
+        if default_port(&self.scheme).is_some() {
+            return format!("{}://{}", self.scheme,self.host());
+        }
+        if self.scheme == "blob"
+            && let Some(url) = Self::parse(&self.path, None)
+            && matches!(url.scheme.as_str(),"http"|"https")
+        {
+            return format!("{}://{}",url.scheme,url.host());
+        }
+        "null".to_owned()
+    }
+
+    pub(super) fn href(&self) -> String {
+        let mut text = format!("{}:",self.scheme);
+        if self.hostname.is_some() {
+            text.push_str("//");
+            if !self.username.is_empty() || !self.password.is_empty() {
+                text.push_str(&self.username);
+                if !self.password.is_empty() {
+                    text.push(':');
+                    text.push_str(&self.password);
+                }
+                text.push('@');
+            }
+            text.push_str(&self.host());
+        } else if !self.opaque && self.path.starts_with("//") {
+            text.push_str("/.");
+        }
+        text.push_str(&self.path);
+        if let Some(query) = &self.query {
+            text.push('?');
+            text.push_str(query);
+        }
+        if let Some(fragment) = &self.fragment {
+            text.push('#');
+            text.push_str(fragment);
+        }
+        text
+    }
+
+    pub(super) fn get(&self, field: &str) -> Option<String> {
+        Some(match field {
+            "origin" => self.origin(),
+            "protocol" => format!("{}:",self.scheme),
+            "username" => self.username.clone(),
+            "password" => self.password.clone(),
+            "host" => self.host(),
+            "hostname" => self.hostname.clone().unwrap_or_default(),
+            "port" => self.port.map(|port| port.to_string()).unwrap_or_default(),
+            "pathname" => self.path.clone(),
+            "search" => self
+                .query
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("?{s}"))
+                .unwrap_or_default(),
+            "hash" => self
+                .fragment
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("#{s}"))
+                .unwrap_or_default(),
+            "href" | "toString" | "toJSON" => self.href(),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn set(&mut self, key: &str, value: &str) -> Option<()> {
+        let can_auth = self.scheme != "file"
+            && self.hostname.as_ref().is_some_and(|s| !s.is_empty());
+        let value = strip_tabs(value);
+        match key {
+            "href" => *self = Self::parse(&value, None)?,
+            "protocol" => {
+                let proto = scheme(value.split(':').next()?)?;
+                if special(&proto) != special(&self.scheme)
+                    || (proto == "file"
+                        && (!self.username.is_empty()
+                            || !self.password.is_empty()
+                            || self.port.is_some()))
+                    || (self.scheme == "file"
+                        && !self.hostname.as_ref().is_some_and(|s| !s.is_empty()))
+                {
+                    return None;
+                }
+                if self.port == default_port(&proto) {
+                    self.port = None;
+                }
+                self.scheme = proto;
+            }
+            "username" if can_auth => self.username = encode(&value, Component::User),
+            "password" if can_auth => self.password = encode(&value, Component::User),
+            "host" | "hostname" if !self.opaque => {
+                let name = value
+                    .split(|c| matches!(c,'/'|'?'|'#') || c == '\\' && special(&self.scheme))
+                    .next()?;
+                self.set_host(name, key == "hostname")?;
+            }
+            "port" if can_auth => {
+                if value.is_empty() {
+                    self.port = None;
+                } else {
+                    let digits = value.bytes().take_while(|c| c.is_ascii_digit()).count();
+                    self.port = Some(value[..digits].parse::<u16>().ok()?).filter(|&p| Some(p)
+                        != default_port(&self.scheme));
+                }
+            }
+            "pathname" if !self.opaque => {
+                let full = if special(&self.scheme) {
+                    value.replace('\\', "/")
+                } else {
+                    value
+                };
+                self.path = path(&full, self.scheme == "file");
+            }
+            "search" => self.query = (!value.is_empty()).then(|| {
+                encode(
+                    value.strip_prefix('?').unwrap_or(&value),
+                    Component::Query(special(&self.scheme)),
+                )
+            }),
+            "hash" => self.fragment = (!value.is_empty()).then(|| {
+                encode(
+                    value.strip_prefix('#').unwrap_or(&value),
+                    Component::Fragment,
+                )
+            }),
+            _ => return None,
+        }
+        Some(())
+    }
+}

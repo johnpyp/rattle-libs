@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::linux::page_size;
+
+#[test]
+fn advice_and_flush_check_the_sum_before_page_rounding() -> io::Result<()> {
+    let page = page_size();
+    let file = fixture(&vec![b'x'; page * 4], false)?;
+    let map = unsafe {
+        MmapOptions::new()
+            .offset((page - 3) as u64)
+            .len(page + 4)
+            .map_mut(&file)
+    }?;
+    for hint in [
+        Advice::Normal,
+        Advice::Random,
+        Advice::Sequential,
+        Advice::WillNeed,
+    ] {
+        assert!(hint.is_supported());
+        map.advise_range(hint, 2, page + 2)?;
+    }
+    assert!(UncheckedAdvice::DontNeed.is_supported());
+    for (offset, len) in [
+        (page + 4, 1),
+        (page, 5),
+        (page + 5, 0),
+        (1, usize::MAX),
+        (usize::MAX, 1),
+    ] {
+        invalid(map.advise_range(Advice::Normal, offset, len));
+        invalid(unsafe { map.unchecked_advise_range(UncheckedAdvice::DontNeed, offset, len) });
+        invalid(map.flush_async_range(offset, len));
+        invalid(map.flush_range(offset, len));
+    }
+    map.advise_range(Advice::Sequential, map.len(), 0)?;
+    map.flush_async_range(map.len(), 0)?;
+    map.flush_range(map.len(), 0)?;
+    let raw: MmapRaw = map.into();
+    raw.advise(Advice::Normal)?;
+    raw.advise_range(Advice::Sequential, 3, page)?;
+    invalid(raw.advise_range(Advice::WillNeed, page, 5));
+    Ok(())
+}
+
+#[test]
+fn discard_only_touches_intersecting_pages() -> io::Result<()> {
+    let page = page_size();
+    let mut private = MmapMut::map_anon(page * 3)?;
+    private.fill(255);
+    let read = private.make_read_only()?;
+    // No outstanding references. Empty ranges must leave even their
+    // containing page unchanged.
+    unsafe { read.unchecked_advise_range(UncheckedAdvice::DontNeed, page + 7, 0) }?;
+    assert!(read.iter().all(|&b| b == 255));
+    unsafe { read.unchecked_advise_range(UncheckedAdvice::DontNeed, page + 7, 1) }?;
+    assert!(read[..page].iter().all(|&b| b == 255));
+    assert!(read[page..page * 2].iter().all(|&b| b == 0));
+    assert!(read[page * 2..].iter().all(|&b| b == 255));
+    unsafe { read.unchecked_advise(UncheckedAdvice::DontNeed) }?;
+    assert!(read.iter().all(|&b| b == 0));
+    Ok(())
+}
+
+#[test]
+fn discarding_an_unaligned_private_window_recovers_the_file_bytes() -> io::Result<()> {
+    let page = page_size();
+    let file = fixture(&vec![b'a'; page * 3], true)?;
+    let mut copy = unsafe {
+        MmapOptions::new()
+            .offset((page - 1) as u64)
+            .len(page + 2)
+            .map_copy(&file)
+    }?;
+    copy.fill(b'b');
+    // Only the page whose first byte is at offset 1 should be replaced.
+    unsafe { copy.unchecked_advise_range(UncheckedAdvice::DontNeed, 1, page) }?;
+    assert_eq!(copy[0], b'b');
+    assert!(copy[1..page + 1].iter().all(|&b| b == b'a'));
+    assert_eq!(copy[page + 1], b'b');
+    Ok(())
+}
+
+#[test]
+fn supported_linux_hints_preserve_bytes() -> io::Result<()> {
+    let mut page = MmapMut::map_anon(page_size())?;
+    page.fill(23);
+    for hint in [
+        Advice::DontFork,
+        Advice::DoFork,
+        Advice::DontDump,
+        Advice::DoDump,
+        Advice::Mergeable,
+        Advice::Unmergeable,
+        Advice::HugePage,
+        Advice::NoHugePage,
+        Advice::PopulateRead,
+        Advice::PopulateWrite,
+    ] {
+        if hint.is_supported() {
+            page.advise(hint)?;
+            assert!(page.iter().all(|&b| b == 23));
+        }
+    }
+    assert!(!Advice::HwPoison.is_supported());
+    if UncheckedAdvice::Free.is_supported() {
+        // Private, fully owned and never read after the release.
+        let raw = MmapRaw::from(page);
+        unsafe { raw.unchecked_advise(UncheckedAdvice::Free) }?;
+    }
+    Ok(())
+}
+
+fn locked_kb() -> io::Result<usize> {
+    fs::read_to_string("/proc/self/status")?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmLck:"))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| io::Error::other("Missing VmLck in process status."))
+}
+
+#[test]
+fn locks_cover_both_pages_of_a_crossing_window_and_do_not_stack() -> io::Result<()> {
+    let page = page_size();
+    let file = fixture(&vec![0; page * 2], true)?;
+    let read = unsafe {
+        MmapOptions::new()
+            .offset((page - 1) as u64)
+            .len(2)
+            .map(&file)
+    }?;
+    let before = locked_kb()?;
+    if let Err(error) = read.lock() {
+        if matches!(error.raw_os_error(), Some(1 | 12)) {
+            eprintln!("Memory locking restricted by test host: {error}");
+            return Ok(())
+        }
+        return Err(error)
+    }
+    assert_eq!(locked_kb()?, before + 2 * page / 1024);
+    read.lock()?;
+    read.unlock()?;
+    read.unlock()?;
+    assert_eq!(locked_kb()?, before);
+    let raw = MmapRaw::from(read);
+    raw.lock()?;
+    drop(raw);
+    assert_eq!(locked_kb()?, before);
+    let writable = MmapMut::map_anon(1)?;
+    writable.lock()?;
+    writable.unlock()?;
+    Ok(())
+}
+
+#[test]
+fn huge_options_validate_sizes_and_leave_file_pages_unchanged() -> io::Result<()> {
+    let options = MmapOptions::new().len(4).huge(Some(255)).stack();
+    invalid(options.map_anon());
+    invalid(options.huge(Some(1)).map_anon());
+    invalid(options.huge(Some(21)).len(usize::MAX).map_anon());
+    invalid(options.huge(None).len(usize::MAX).map_anon());
+    let file = fixture(b"data", true)?;
+    let map = unsafe { options.map(&file) }?;
+    assert_eq!(map.as_slice(), b"data");
+    Ok(())
+}
+
+#[test]
+fn explicit_huge_pages_can_be_reserved_without_faulting_them_in() -> io::Result<()> {
+    let attempt = MmapOptions::new()
+        .len(17)
+        .no_reserve_swap()
+        .huge(Some(21))
+        .map_anon();
+    match attempt {
+        Ok(map) => {
+            assert_eq!(map.len(), 17);
+            // Avoid borrowing unallocated pages. The host need not have
+            // any huge pages available for physical allocation.
+            let raw = MmapRaw::from(map);
+            assert_eq!((raw.as_ptr() as usize) % (1 << 21), 0);
+        }
+        Err(error) if matches!(error.raw_os_error(), Some(1 | 12 | 22 | 95)) => {
+            eprintln!("Huge pages unavailable on this host: {error}");
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}

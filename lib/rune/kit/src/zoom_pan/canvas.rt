@@ -1,0 +1,234 @@
+#![dialect(Rust)]
+
+//! A measured, clipped element tree. Child buttons and text fields keep
+//! their own hit targets and keyboard handlers after scaling and rotation.
+
+use super::{
+    CanvasBounds, PanDragPolicy, WheelMode, ZOOM_STEP, ZoomPan, ZoomPanEvent, ZoomPanGeom,
+    ZoomPanKeyAction as Action, ZoomPanView, decode_zoom_pan_key, wheel_zoom_factor,
+};
+use crate::{Access, Kit};
+use rune_runtime::{Cursor, El, Event, Key, MouseButton, Phase, Tx, col};
+use std::rc::Rc;
+
+type Notify<S> = Rc<dyn Fn(&mut S, &mut Tx, ZoomPanView)>;
+
+pub struct Canvas<'a, S> {
+    key: String,
+    label: String,
+    state: &'a ZoomPan,
+    access: Access<S, ZoomPan>,
+    content: Box<dyn FnOnce(f32) -> El<S> + 'a>,
+    geom: ZoomPanGeom,
+    wheel: WheelMode,
+    changed: Notify<S>,
+}
+
+fn extent(x: f32) -> f32 {
+    if x.is_finite() { x.max(1.0) } else { 1.0 }
+}
+
+impl<'a, S: 'static> Canvas<'a, S> {
+    pub fn new(
+        key: impl Into<String>,
+        state: &'a ZoomPan,
+        access: impl Fn(&mut S) -> &mut ZoomPan + 'static,
+        size: [f32; 2],
+        content: El<S>,
+    ) -> Self {
+        Self::scaled(key, state, access, size, move |_| content)
+    }
+
+    /// Build the content once per view, with its final measured scale.
+    pub fn scaled(
+        key: impl Into<String>,
+        state: &'a ZoomPan,
+        access: impl Fn(&mut S) -> &mut ZoomPan + 'static,
+        size: [f32; 2],
+        content: impl FnOnce(f32) -> El<S> + 'a,
+    ) -> Self {
+        let key = key.into();
+        Self {
+            label: key.clone(),
+            key,
+            state,
+            access: Rc::new(access),
+            content: Box::new(content),
+            geom: ZoomPanGeom {
+                content: size.map(extent),
+                bounds: state.geom().bounds,
+                ..ZoomPanGeom::default()
+            },
+            wheel: state.wheel_mode(),
+            changed: Rc::new(|_, _, _| {}),
+        }
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    pub fn padding(mut self, pad: f32) -> Self {
+        if pad.is_finite() {
+            self.geom.padding = pad.max(0.0);
+        }
+        self
+    }
+
+    pub fn min_scale(mut self, min: f32) -> Self {
+        if min.is_finite() && min > 0.0 {
+            self.geom.min_scale = min;
+        }
+        self
+    }
+
+    pub fn max_scale(mut self, max: f32) -> Self {
+        if max.is_finite() && max > 0.0 {
+            self.geom.max_scale = max;
+        }
+        self
+    }
+
+    pub fn grows(mut self, yes: bool) -> Self {
+        self.geom.grows = yes;
+        self
+    }
+
+    pub fn bounds(mut self, bounds: CanvasBounds) -> Self {
+        self.geom.bounds = bounds;
+        self
+    }
+
+    pub fn wheel_mode(mut self, mode: WheelMode) -> Self {
+        self.wheel = mode;
+        self
+    }
+
+    pub fn on_change(mut self, f: impl Fn(&mut S, &mut Tx, ZoomPanView) + 'static) -> Self {
+        self.changed = Rc::new(f);
+        self
+    }
+
+    pub fn build(self, k: &Kit, size: [f32; 2]) -> El<S> {
+        let Self {
+            key,
+            label,
+            state,
+            access,
+            content,
+            mut geom,
+            wheel,
+            changed,
+        } = self;
+        geom.viewport = size.map(extent);
+        geom.max_scale = geom.max_scale.max(geom.min_scale);
+        let [w, h] = geom.viewport;
+        let [cw, ch] = geom.content;
+        state.measure(geom);
+        let (scale, [x, y]) = state.resolved();
+        let content = content(scale)
+            .absolute((w - cw) * 0.5 + x, (h - ch) * 0.5 + y)
+            .size(cw, ch)
+            .scale(scale)
+            .rotation(state.rotation().radians());
+        let get = access.clone();
+        let notify = changed.clone();
+        let movable = match state.pan_drag_policy() {
+            PanDragPolicy::Always | PanDragPolicy::WhenOverflowing => true,
+            PanDragPolicy::Never => false,
+        };
+        let mut root = col()
+            .key(key.clone())
+            .label(label)
+            .role("group")
+            .value(format!("{:.0}% zoom",scale*100.0))
+            .size(w, h)
+            .min_w(0.0)
+            .min_h(0.0)
+            .clip(true)
+            .focusable(true)
+            .focus_ring(k.focus_width(2.0), k.c.border_focus)
+            .on_event(move |s, tx, event| {
+                let camera = get(s);
+                let before = camera.view();
+                match event {
+                    Event::Scroll { dx, dy, mods, .. } => {
+                        if !dx.is_finite() || !dy.is_finite() {
+                            return false
+                        }
+                        let p = tx.local();
+                        if wheel.zooms(*mods) {
+                            camera.zoom_at(camera.scale() * wheel_zoom_factor(*dy), [p.x, p.y]);
+                        } else if !camera.pan_by([-*dx, -*dy]) {
+                            return false
+                        }
+                    }
+                    Event::KeyDown(k) => {
+                        if let Some(action) = decode_zoom_pan_key(k) {
+                            match action {
+                                Action::ZoomIn => camera.zoom_by(ZOOM_STEP),
+                                Action::ZoomOut => camera.zoom_by(1.0 / ZOOM_STEP),
+                                Action::Fit => camera.fit(),
+                            }
+                        } else if !k.mods.cmd && !k.mods.ctrl && !k.mods.logo && !k.mods.alt {
+                            let step = if k.mods.shift { 96.0 } else { 24.0 };
+                            let delta = match k.logical() {
+                                Key::Left => [step, 0.0],
+                                Key::Right => [-step, 0.0],
+                                Key::Up => [0.0, step],
+                                Key::Down => [0.0, -step],
+                                _ => return false,
+                            };
+                            if !camera.pan_by(delta) {
+                                return false
+                            }
+                        } else {
+                            return false
+                        }
+                    }
+                    _ => return false,
+                }
+                let view = camera.view();
+                if before != view {
+                    notify(s, tx, view);
+                }
+                true
+            })
+            .child(content);
+        if movable {
+            let cursor = if state.panning() {
+                Cursor::Grabbing
+            } else if state.overflows() {
+                Cursor::Grab
+            } else {
+                Cursor::Default
+            };
+            root = root.cursor(cursor).on_drag(move |s, d, tx| {
+                if tx.drag_button() != Some(MouseButton::Left) {
+                    return
+                }
+                let camera = access(s);
+                let before = camera.view();
+                if d.phase == Phase::Down {
+                    tx.focus(key.clone());
+                    camera.step_event(ZoomPanEvent::Down { view: before });
+                } else if d.cancelled() || d.escaped() {
+                    camera.step_event(ZoomPanEvent::Cancel);
+                } else {
+                    camera.step_event(ZoomPanEvent::Moved {
+                        travel: [d.x - d.start_x, d.y - d.start_y],
+                    });
+                    if d.phase == Phase::Up {
+                        camera.step_event(ZoomPanEvent::Up { clicks: d.clicks });
+                    }
+                }
+                let view = camera.view();
+                if before != view {
+                    changed(s, tx, view);
+                }
+            });
+        }
+        root
+    }
+}

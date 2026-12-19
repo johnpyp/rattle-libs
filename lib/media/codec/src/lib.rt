@@ -1,0 +1,249 @@
+#![dialect(Rust)]
+
+//! Common codec boundary. A Pixels value owns exactly one tightly packed,
+//! straight-alpha RGBA8 frame of nonzero dimensions.
+
+pub mod animation;
+pub mod binary;
+mod geometry;
+mod lzw;
+
+pub use geometry::{Orientation, crop};
+pub use lzw::Lzw;
+pub use rattle_media_types::{Format, Kind, sniff};
+use std::fmt;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    UnknownFormat,
+    Truncated,
+    Allocation,
+    Invalid(&'static str),
+    Unsupported(&'static str),
+    Limit(&'static str),
+    BadOptions(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownFormat => f.write_str("Unrecognized image format"),
+            Self::Truncated => f.write_str("Incomplete image data"),
+            Self::Allocation => f.write_str("Cannot allocate the image buffer"),
+            Self::Invalid(reason) => write!(f,"Invalid image ({reason})"),
+            Self::Unsupported(reason) => write!(f,"Unsupported image feature ({reason})"),
+            Self::Limit(reason) => write!(f,"Image limit exceeded ({reason})"),
+            Self::BadOptions(reason) => write!(f,"Invalid image options ({reason})"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Resource limits apply independently to the compressed source, each
+/// image canvas, the encoded output, metadata and transform scratch space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_pixels: u64,
+    /// Maximum number of frames in one encoded animation.
+    pub max_frames: usize,
+    /// Sum of decoded frame rectangle areas in one pass, before looping.
+    pub max_animation_pixels: u64,
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+    pub max_metadata_bytes: usize,
+    pub max_scratch_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_pixels: 64 * 1024 * 1024,
+            max_frames: 65_536,
+            max_animation_pixels: 1 << 30,
+            max_input_bytes: 256 * 1024 * 1024,
+            max_output_bytes: 256 * 1024 * 1024,
+            max_metadata_bytes: 8 * 1024 * 1024,
+            max_scratch_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+impl Limits {
+    /// Check before allocating any buffer proportional to dimensions.
+    pub fn rgba_len(&self, width: u32, height: u32) -> Result<usize> {
+        if width == 0 || height == 0 {
+            return Err(Error::Invalid("empty canvas"));
+        }
+        rattle_pixels::rgba_len(width, height, self.max_pixels).ok_or(Error::Limit("pixels"))
+    }
+
+    pub fn check_input(&self, bytes: usize) -> Result<()> {
+        check(bytes, self.max_input_bytes, "input bytes")
+    }
+
+    pub fn check_output(&self, bytes: usize) -> Result<()> {
+        check(bytes, self.max_output_bytes, "output bytes")
+    }
+
+    pub fn check_scratch(&self, bytes: usize) -> Result<()> {
+        check(bytes, self.max_scratch_bytes, "scratch bytes")
+    }
+
+    pub fn check_metadata(&self, bytes: usize) -> Result<()> {
+        check(bytes, self.max_metadata_bytes, "metadata bytes")
+    }
+}
+
+fn check(size: usize, limit: usize, name: &'static str) -> Result<()> {
+    if size > limit || size > isize::MAX as usize {
+        return Err(Error::Limit(name));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Info {
+    pub fn new(format: Format, width: u32, height: u32, limits: &Limits) -> Result<Self> {
+        limits.rgba_len(width, height)?;
+        Ok(Self {
+            format,
+            width,
+            height,
+        })
+    }
+}
+
+/// A half-open rectangle in canvas pixels. Crops, frame controls and
+/// disposal all use the same top-left origin and coordinate checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    pub fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn contains(self, x: u32, y: u32) -> bool {
+        x >= self.x && x - self.x < self.width && y >= self.y && y - self.y < self.height
+    }
+
+    pub fn fits(self, width: u32, height: u32) -> bool {
+        rattle_pixels::contains(
+            width as usize,
+            height as usize,
+            self.x as usize,
+            self.y as usize,
+            self.width as usize,
+            self.height as usize,
+        )
+    }
+
+    pub fn full(self, width: u32, height: u32) -> bool {
+        self.x == 0 && self.y == 0 && self.width == width && self.height == height
+    }
+
+    pub(crate) fn rows(self, frame: &mut Pixels, mut visit: impl FnMut(usize, &mut [u8])) {
+        let start = self.x as usize * 4;
+        let end = start + self.width as usize * 4;
+        for y in 0..self.height {
+            let row = frame.row_mut(self.y + y).unwrap();
+            visit(y as usize, &mut row[start..end]);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pixels {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl Pixels {
+    /// Create an entirely transparent canvas.
+    pub fn new(width: u32, height: u32, limits: &Limits) -> Result<Self> {
+        let len = limits.rgba_len(width, height)?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
+        rgba.resize(len, 0);
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>, limits: &Limits) -> Result<Self> {
+        if limits.rgba_len(width, height)? != rgba.len() {
+            return Err(Error::Invalid("RGBA byte count"));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn stride(&self) -> usize {
+        self.width as usize * 4
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    pub fn rgba_mut(&mut self) -> &mut [u8] {
+        &mut self.rgba
+    }
+
+    pub fn into_rgba(self) -> Vec<u8> {
+        self.rgba
+    }
+
+    pub fn row(&self, y: u32) -> Option<&[u8]> {
+        if y >= self.height {
+            return None;
+        }
+        let start = self.stride() * y as usize;
+        Some(&self.rgba[start..start + self.stride()])
+    }
+
+    pub fn row_mut(&mut self, y: u32) -> Option<&mut [u8]> {
+        if y >= self.height {
+            return None;
+        }
+        let stride = self.stride();
+        let start = stride * y as usize;
+        Some(&mut self.rgba[start..start + stride])
+    }
+}
+
+#[cfg(test)]
+mod tests;

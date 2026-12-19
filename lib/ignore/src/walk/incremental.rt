@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+
+//! Resolve one root-relative path at a time, sharing directory matchers
+//! between siblings. Queries never enumerate directory contents.
+
+use super::{Error, Filters, filters::Scope};
+use crate::Decision;
+use std::collections::BTreeMap;
+use std::fs::{self, AsPath};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IncrementalMatch {
+    decision: Decision,
+    descend: bool,
+    within: bool,
+}
+
+impl IncrementalMatch {
+    fn new(decision: Decision, is_dir: bool) -> Self {
+        Self {
+            decision,
+            descend: is_dir && !decision.is_ignore(),
+            within: true,
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.decision.is_none()
+    }
+
+    pub fn is_ignore(&self) -> bool {
+        self.decision.is_ignore()
+    }
+
+    pub fn is_whitelist(&self) -> bool {
+        self.decision.is_include()
+    }
+
+    pub fn should_descend(&self) -> bool {
+        self.descend
+    }
+
+    pub fn is_within_depth(&self) -> bool {
+        self.within
+    }
+
+    pub fn invert(self) -> Self {
+        let decision = match self.decision {
+            Decision::None => Decision::None,
+            Decision::Ignore => Decision::Include,
+            Decision::Include => Decision::Ignore,
+        };
+        Self { decision, ..self }
+    }
+}
+
+#[derive(Clone)]
+pub struct IncrementalIgnore {
+    root: PathBuf,
+    filters: Arc<Filters>,
+    base: Option<(PathBuf, Scope)>,
+    not_dir: bool,
+    dirs: BTreeMap<PathBuf, Option<Scope>>,
+}
+
+impl IncrementalIgnore {
+    pub(super) fn new(root: PathBuf, filters: Arc<Filters>) -> Self {
+        Self {
+            root,
+            filters,
+            base: None,
+            not_dir: false,
+            dirs: BTreeMap::new(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Resolve an arbitrary path lexically. It need not exist. Never follow
+    /// symlinks or rewrite a path to a place outside its configured root.
+    pub fn normalize(&self, path: impl AsPath) -> Option<PathBuf> {
+        if self.root.as_os_str().as_encoded_bytes() == b"-" {
+            return None;
+        }
+        let absolute = normalize(path.as_ref())?;
+        let root = normalize(&self.root)?;
+        absolute.strip_prefix(root).ok().map(|p| p.to_owned())
+    }
+
+    pub fn matched(&mut self, path: impl AsPath, is_dir: bool) -> IncrementalMatch {
+        self.matched_with_errors(path, is_dir).0
+    }
+
+    /// Report problems only when a scope is first loaded. Call clear_cache()
+    /// when a watcher announces a change to an ignore file.
+    pub fn matched_with_errors(
+        &mut self,
+        path: impl AsPath,
+        is_dir: bool,
+    ) -> (IncrementalMatch, Option<Error>) {
+        let mut errors = Vec::new();
+        let result = self.resolve(path.as_ref(), is_dir, &mut errors);
+        (result, Error::collect(errors))
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.base = None;
+        self.not_dir = false;
+        self.dirs.clear();
+        self.filters.clear_parents();
+    }
+
+    fn load_base(&mut self, errors: &mut Vec<Error>) -> Option<(PathBuf, Scope)> {
+        if self.not_dir {
+            return None;
+        }
+        if let Some(scope) = &self.base {
+            return Some(scope.clone());
+        }
+        let settings = &self.filters.settings;
+        let actual = settings.actual(&self.root);
+        if !actual.is_dir() {
+            self.not_dir = true;
+            return None;
+        }
+        let absolute = fs::canonicalize(&actual).unwrap_or_else(|_| actual.clone());
+        let mut scope = Scope::parents(&self.filters, &absolute, errors);
+        scope.push(settings, &self.root, &absolute, None, None, errors);
+        self.base = Some((absolute.clone(), scope.clone()));
+        Some((absolute, scope))
+    }
+
+    fn resolve(
+        &mut self,
+        relative: &Path,
+        is_dir: bool,
+        errors: &mut Vec<Error>,
+    ) -> IncrementalMatch {
+        let mut result = IncrementalMatch::new(Decision::None, is_dir);
+        if self.root.as_os_str().as_encoded_bytes() == b"-" || relative.is_absolute() {
+            return result;
+        }
+        let mut depth = 0;
+        let mut clean = PathBuf::new();
+        for part in relative.components() {
+            match part {
+                Component::Normal(name) => {
+                    clean.push(name);
+                    depth += 1;
+                }
+                Component::CurDir => {}
+                _ => return result,
+            }
+        }
+        let min = self.filters.settings.min_depth.unwrap_or(0);
+        let max = self
+            .filters
+            .settings
+            .options
+            .max_depth
+            .unwrap_or(usize::MAX);
+        result.within = depth >= min && depth <= max;
+        result.descend = is_dir && depth < max;
+        if depth > max || (!is_dir && depth < min) {
+            result.decision = Decision::Ignore;
+            return result;
+        }
+        if depth == 0 {
+            return result;
+        }
+        let Some((root, mut scope)) = self.load_base(errors) else {
+            return result;
+        };
+        let mut dir = PathBuf::new();
+        for component in clean.components().take(depth - 1) {
+            dir.push(component.as_os_str());
+            if let Some(hit) = self.dirs.get(&dir) {
+                if let Some(allowed) = hit {
+                    scope = allowed.clone();
+                    continue;
+                }
+                return IncrementalMatch::new(Decision::Ignore, false);
+            }
+            let path = self.root.join(&dir);
+            let actual = root.join(&dir);
+            if self
+                .filters
+                .decision(&scope, &path, &actual, true)
+                .is_ignore()
+            {
+                self.dirs.insert(dir, None);
+                return IncrementalMatch::new(Decision::Ignore, false);
+            }
+            scope.push(&self.filters.settings, &path, &actual, None, None, errors);
+            self.dirs.insert(dir.clone(), Some(scope.clone()));
+        }
+        let path = self.root.join(relative);
+        let actual = root.join(relative);
+        result.decision = self.filters.decision(&scope, &path, &actual, is_dir);
+        if result.is_ignore() {
+            result.descend = false;
+            return result;
+        }
+        let opts = &self.filters.settings.options;
+        if !is_dir
+            && let Some(limit) = opts.max_filesize
+        {
+            let metadata = if opts.follow {
+                fs::metadata(&actual)
+            } else {
+                fs::symlink_metadata(&actual)
+            };
+            match metadata {
+                Ok(meta) if meta.len() > limit => result.decision = Decision::Ignore,
+                Err(e) => errors.push(Error::Io(e).at(&path)),
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
+fn normalize(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut result = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            _ => result.push(component.as_os_str()),
+        }
+    }
+    Some(result)
+}

@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+//! Display-free windows with a virtual clock and a window-local clipboard.
+//! The driver never reads native events or invokes the interactive startup hooks.
+
+mod script;
+
+pub use script::{PointerAction, Script, ScriptEvent, ScriptPoint, TimedEvent};
+use crate::devtools::Inspector;
+use crate::{
+    App, AppSpec, Color, DragItem, Effect, Env, Event, FrameRgba, FrameSnapshot, KeyEvent, Mods, MouseButton,
+    Runtime, tok,
+};
+
+pub struct Headless<S> {
+    app: App<S>,
+    background: Option<Color>,
+    pub clipboard: String,
+    pub drag_out: Option<DragItem>,
+    pub title: String,
+    pub closed: bool,
+    pub marks: Vec<(f64, String)>,
+}
+
+impl<S: 'static> AppSpec<S> {
+    pub fn test_window(self, env: Env, scene: Option<&str>) -> Result<Headless<S>, String> {
+        let title = self.window.title.clone();
+        let background = self.background;
+        let mut app = self.build(env, scene)?;
+        app.offscreen_frame(0.0);
+        Ok(Headless {
+            app,
+            title,
+            background,
+            clipboard: String::new(),
+            drag_out: None,
+            closed: false,
+            marks: Vec::new(),
+        })
+    }
+}
+
+impl<S> Headless<S> {
+    pub fn inspector(&self) -> Option<&Inspector> {
+        self.app.inspector.as_deref()
+    }
+
+    pub fn inspector_mut(&mut self) -> Option<&mut Inspector> {
+        self.app.inspector.as_deref_mut()
+    }
+
+    pub fn runtime(&self) -> &Runtime<S> {
+        &self.app.runtime
+    }
+
+    pub fn runtime_mut(&mut self) -> &mut Runtime<S> {
+        &mut self.app.runtime
+    }
+
+    pub fn state(&self) -> &S {
+        &self.runtime().state
+    }
+
+    pub fn time(&self) -> f64 {
+        self.runtime().time()
+    }
+
+    pub fn snapshot(&self) -> FrameSnapshot {
+        self.runtime().snapshot()
+    }
+
+    fn flush(&mut self) {
+        for effect in self.app.runtime.take_effects() {
+            match effect {
+                Effect::Copy(text) => self.clipboard = text,
+                Effect::DragOut(item) => self.drag_out = Some(item),
+                Effect::Title(title) => self.title = title,
+                Effect::Close => self.closed = true,
+                Effect::Focus(_)
+                | Effect::ScrollTo { .. }
+                | Effect::ScrollRow { .. }
+                | Effect::Blur
+                | Effect::Invalidate => unreachable!(),
+            }
+        }
+    }
+
+    pub fn dispatch(&mut self, event: Event) -> Result<bool, String> {
+        if self.closed {
+            return Err("window has closed".into())
+        }
+        let handled = self.app.input(event, || Ok(self.clipboard.clone()))?;
+        self.app.offscreen_frame(0.0);
+        self.flush();
+        Ok(handled)
+    }
+
+    pub fn advance(&mut self, seconds: f64) -> Result<(), String> {
+        let until = self.time() + seconds;
+        if !until.is_finite() || seconds < 0.0 {
+            return Err("invalid frame interval".into())
+        }
+        if seconds == 0.0 {
+            self.app.offscreen_frame(0.0);
+            self.flush();
+            return Ok(())
+        }
+        // A timer can start an animation between two events. Step to every
+        // deadline exactly and subdivide only while the scene is moving.
+        for _ in 0..100_000 {
+            let remaining = until - self.time();
+            if remaining <= 0.0 {
+                return Ok(())
+            }
+            let mut dt = remaining;
+            if let Some(wake) = self.runtime().next_wake() {
+                dt = dt.min(if wake > 0.0 { wake } else { 1.0 / 60.0 });
+            }
+            if let Some(deadline) = self.runtime().next_deadline().filter(|d| *d > 0.0) {
+                dt = dt.min(deadline);
+            }
+            self.app.offscreen_frame(dt);
+            self.flush();
+        }
+        Err("too many timed updates in one advance".into())
+    }
+
+    pub fn settle(&mut self, frames: usize) -> Result<(), String> {
+        for _ in 0..frames {
+            if self.runtime().next_wake() != Some(0.0) {
+                return Ok(())
+            }
+            self.advance(1.0 / 60.0)?;
+        }
+        if self.runtime().next_wake() == Some(0.0) {
+            return Err(format!("surface still moving after {frames} frames"))
+        }
+        Ok(())
+    }
+
+    pub fn tap(&mut self, key: &str) -> Result<(), String> {
+        let (x, y) = self
+            .runtime()
+            .find(key)
+            .ok_or_else(|| format!("no visible element {key:?}"))?;
+        self.dispatch(Event::PointerDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            mods: Mods::NONE,
+        })?;
+        self.dispatch(Event::PointerUp {
+            x,
+            y,
+            button: MouseButton::Left,
+            mods: Mods::NONE,
+        })?;
+        Ok(())
+    }
+
+    pub fn focus(&mut self, key: &str) -> Result<(), String> {
+        if !self.runtime_mut().focus(key) {
+            return Err(format!("cannot focus {key:?}"))
+        }
+        self.advance(0.0)
+    }
+
+    pub fn key(&mut self, name: impl Into<String>, mods: Mods) -> Result<bool, String> {
+        let key = KeyEvent::new(name, mods);
+        let handled = self.dispatch(Event::KeyDown(key.clone()))?;
+        self.dispatch(Event::KeyUp(key))?;
+        Ok(handled)
+    }
+
+    pub fn type_text(&mut self, text: &str) -> Result<bool, String> {
+        self.dispatch(Event::Text(text.to_string()))
+    }
+
+    pub fn capture(&self) -> Result<FrameRgba, String> {
+        let rt = self.runtime();
+        let scale = rt.env().display_scale();
+        let width = (rt.size().w * scale).round() as u32;
+        let height = (rt.size().h * scale).round() as u32;
+        let color = self
+            .background
+            .unwrap_or_else(|| tok::theme(rt.env().system_dark).bg);
+        let overlay = self.app.composite();
+        overlay
+            .as_ref()
+            .unwrap_or(rt.display_list())
+            .render(width, height, scale, color)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn png(&self) -> Result<Vec<u8>, String> {
+        self.capture()?.png().map_err(|e| e.to_string())
+    }
+}

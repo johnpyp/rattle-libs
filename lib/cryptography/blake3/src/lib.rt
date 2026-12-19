@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+//! Portable BLAKE3 for hashing, keyed authentication and context-specific
+//! derivation. The same state supports fixed and extendable output.
+
+mod compress;
+mod hash;
+mod reader;
+pub mod hazmat;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+use std::io::{self, ErrorKind, Read, Write};
+use compress::{Cv, Output, Parameters};
+pub use hash::{Hash, HexError};
+pub use reader::OutputReader;
+pub use rattle_blake3_schedule::{BLOCK_LEN, CHUNK_LEN};
+use rattle_blake3_schedule::{MAX_DEPTH, accepts, merges, pending, pop, step};
+pub use rattle_digest_core::{CryptographicDigest, Digest};
+
+pub const OUT_LEN: usize = 32;
+pub const KEY_LEN: usize = 32;
+
+/// Hash a message without a key.
+pub fn hash(input: &[u8]) -> Hash {
+    Hasher::new().update(input).snapshot()
+}
+
+/// Compute a keyed tag using a 32-byte key.
+pub fn keyed_hash(key: &[u8; KEY_LEN], input: &[u8]) -> Hash {
+    Hasher::new_keyed(key).update(input).snapshot()
+}
+
+/// Use a fixed, application-specific context for each key purpose.
+pub fn derive_key(context: &str, material: &[u8]) -> [u8; KEY_LEN] {
+    Hasher::new_derive_key(context)
+        .update(material)
+        .snapshot()
+        .into()
+}
+
+/// State of one message. The bits of the completed chunk count indicate
+/// which levels currently have a left sibling. No input history is retained
+/// beyond the last block and these fixed-size chaining values.
+#[derive(Clone)]
+pub struct Hasher {
+    parameters: Parameters,
+    offset: u64,
+    count: u64,
+    block: [u8; BLOCK_LEN],
+    cv: Cv,
+    left: [Cv; MAX_DEPTH],
+}
+
+impl Hasher {
+    fn with(parameters: Parameters) -> Self {
+        Self {
+            parameters,
+            offset: 0,
+            count: 0,
+            block: [0; BLOCK_LEN],
+            cv: parameters.key,
+            left: [[0; 8]; MAX_DEPTH],
+        }
+    }
+
+    pub fn new() -> Self {
+        Self::with(Parameters::HASH)
+    }
+
+    pub fn new_keyed(key: &[u8; KEY_LEN]) -> Self {
+        Self::with(Parameters::keyed(key))
+    }
+
+    pub fn new_derive_key(context: &str) -> Self {
+        let key = hazmat::hash_derive_key_context(context);
+        Self::with(Parameters::material(&key))
+    }
+
+    /// Clear the message and any subtree offset, retaining the mode and key.
+    pub fn reset(&mut self) -> &mut Self {
+        *self = Self::with(self.parameters);
+        self
+    }
+
+    /// Number of bytes written since construction or reset, excluding any offset.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// A following byte proves this full block cannot be the root.
+    fn commit(&mut self, chunk: u64, block: usize) {
+        let end = block == CHUNK_LEN / BLOCK_LEN - 1;
+        let mut cv = self.leaf(chunk, block, BLOCK_LEN, end).chaining_value();
+        if end {
+            let height = merges(chunk + 1);
+            for level in 0..height {
+                cv = self
+                    .parameters
+                    .parent(self.left[level], cv)
+                    .chaining_value();
+            }
+            self.left[height] = cv;
+            self.cv = self.parameters.key;
+        } else {
+            self.cv = cv;
+        }
+        self.block.fill(0);
+    }
+
+    fn append(&mut self, mut input: &[u8]) -> io::Result<()> {
+        let limit = hazmat::max_subtree_len(self.offset)
+            .unwrap_or(u64::MAX)
+            .min(u64::MAX - self.offset);
+        if !accepts(self.count, input.len(), limit) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        while !input.is_empty() {
+            let next = step(self.count, input.len());
+            if let Some((chunk, block)) = next.emit {
+                self.commit(chunk, block);
+            }
+            self.block[next.start..next.start + next.len].copy_from_slice(&input[..next.len]);
+            self.count += next.len as u64;
+            input = &input[next.len..];
+        }
+        Ok(())
+    }
+
+    /// Append a message fragment. Use Write for fallible length checking.
+    pub fn update(&mut self, input: &[u8]) -> &mut Self {
+        self.append(input)
+            .expect("BLAKE3 input exceeds the message or subtree limit");
+        self
+    }
+
+    pub fn update_reader(&mut self, reader: impl Read) -> io::Result<&mut Self> {
+        Digest::update_reader(self, reader)
+    }
+
+    fn leaf(&self, chunk: u64, block: usize, used: usize, last: bool) -> Output {
+        self.parameters.leaf(
+            self.cv,
+            &self.block,
+            used,
+            self.offset / CHUNK_LEN as u64 + chunk,
+            block == 0,
+            last,
+        )
+    }
+
+    /// Fold the occupied levels from the smallest and rightmost subtree
+    /// toward the largest. Leave the last compression for its consumer.
+    fn output(&self) -> Output {
+        let (chunk, block, used) = pending(self.count);
+        let mut output = self.leaf(chunk, block, used, true);
+        let mut occupied = chunk;
+        while let Some((level, rest)) = pop(occupied) {
+            output = self
+                .parameters
+                .parent(self.left[level], output.chaining_value());
+            occupied = rest;
+        }
+        output
+    }
+
+    fn root(&self) -> Output {
+        assert_eq!(self.offset, 0, "Use finalize_non_root for a subtree");
+        self.output()
+    }
+
+    /// Return the current hash without consuming or resetting the state.
+    pub fn snapshot(&self) -> Hash {
+        Hash::from_bytes(self.root().root_hash())
+    }
+
+    /// Create an independent output stream, leaving this message open.
+    pub fn finalize_xof(&self) -> OutputReader {
+        OutputReader::new(self.root())
+    }
+
+    /// Consume this state and return the canonical 32-byte digest.
+    pub fn finalize(self) -> [u8; OUT_LEN] {
+        self.snapshot().into()
+    }
+
+    pub fn finalize_hex(self) -> String {
+        self.snapshot().to_hex()
+    }
+
+    /// Return the digest and begin another message under the same key and mode.
+    pub fn finalize_reset(&mut self) -> [u8; OUT_LEN] {
+        let value = self.snapshot();
+        self.reset();
+        value.into()
+    }
+
+    pub fn digest(input: &[u8]) -> [u8; OUT_LEN] {
+        hash(input).into()
+    }
+}
+
+impl Default for Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for Hasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hasher")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Write for Hasher {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.append(input)?;
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Digest for Hasher {
+    type Output = [u8; OUT_LEN];
+    const OUTPUT_SIZE: usize = OUT_LEN;
+
+    fn finalize(self) -> Self::Output {
+        Hasher::finalize(self)
+    }
+
+    fn digest(input: &[u8]) -> Self::Output {
+        Hasher::digest(input)
+    }
+}
+
+impl CryptographicDigest for Hasher {}

@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+
+//! Decode each event while libwayland still owns its arguments. No borrowed
+//! event data crosses the dispatcher boundary. Keymap fds transfer ownership.
+
+use std::cell::RefCell;
+use crate::clipboard::Transfer;
+use crate::ime::Edit;
+use super::abi;
+use std::ffi::{CStr, c_char, c_void};
+use std::os::linux;
+use super::{Arg, Proxy};
+use super::abi::{Message, Native, wl_proxy_get_class};
+
+pub(crate) struct Fd(pub i32);
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { linux::close(self.0 as u32) };
+        }
+    }
+}
+
+pub(crate) enum Signal {
+    Clipboard(Transfer),
+    TextInput(Edit),
+    Done(Proxy),
+    Global(u32, String, u32),
+    Removed(u32),
+    Configure(u32, u32, u32),
+    Closed,
+    PreferredScale(u32),
+    Release(Proxy),
+    OutputMode(Proxy, i32, i32),
+    LogicalSize(Proxy, i32, i32),
+    OutputScale(Proxy, i32),
+    OutputName(Proxy, String),
+    OutputTransform(Proxy, i32),
+    EnterOutput(Proxy),
+    LeaveOutput(Proxy),
+    Devices(Proxy, u32),
+    PointerEnter(u32, f32, f32),
+    PointerLeave,
+    Motion(f32, f32),
+    Button(u32, u32, bool),
+    Axis(u32, f32),
+    TouchDown(u32, i32, f32, f32),
+    TouchMove(i32, f32, f32),
+    TouchUp(i32),
+    TouchCancel,
+    Keymap(u32, Fd, u32),
+    Focus(bool),
+    Key(u32, u32, bool),
+    Modifiers(u32, u32, u32, u32),
+    Repeat(i32, i32),
+}
+
+pub(super) type Inbox = RefCell<Vec<Signal>>;
+
+pub(super) extern "C" fn dispatch(
+    data: *const c_void,
+    target: *mut Native,
+    opcode: u32,
+    _message: *const Message,
+    args: *mut Arg,
+) -> i32 {
+    // libwayland validates message signatures. Read only the active union
+    // fields, never padding bytes in an integer slot.
+    let source = Proxy(target);
+    let class = unsafe { CStr::from_ptr(wl_proxy_get_class(target)) }.to_bytes();
+    let i = |n: usize| unsafe { args.add(n).cast::<i32>().read() };
+    let u = |n: usize| i(n) as u32;
+    let f = |n: usize| i(n) as f32 / 256.0;
+    let object = |n: usize| Proxy(unsafe { args.add(n).cast::<*mut Native>().read() });
+    let text = |n: usize| {
+        let raw = unsafe { args.add(n).cast::<*const c_char>().read() };
+        if raw.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let optional = |n: usize| {
+        let proxy = object(n);
+        if proxy.0.is_null() { None } else { Some(proxy) }
+    };
+    let event = match (class, opcode) {
+        (b"zwp_text_input_v3", 0) => Signal::TextInput(Edit::Enter(object(0))),
+        (b"zwp_text_input_v3", 1) => Signal::TextInput(Edit::Leave(object(0))),
+        (b"zwp_text_input_v3", 2) => Signal::TextInput(Edit::Preedit(text(0), i(1), i(2))),
+        (b"zwp_text_input_v3", 3) => Signal::TextInput(Edit::Commit(text(0))),
+        (b"zwp_text_input_v3", 5) => Signal::TextInput(Edit::Done),
+        (b"wl_data_device", 0) => {
+            // Install synchronously: MIME events may follow the new-id
+            // in this very dispatch. Connection adopts the proxy below.
+            let offer = object(0);
+            if offer.0.is_null() {
+                return -1;
+            }
+            if unsafe {
+                abi::wl_proxy_add_dispatcher(offer.0, dispatch, data, std::ptr::null_mut())
+            } != 0
+            {
+                unsafe { abi::wl_proxy_destroy(offer.0) };
+                return -1;
+            }
+            Signal::Clipboard(Transfer::Offer(offer))
+        }
+        (b"wl_data_device", 1) => Signal::Clipboard(Transfer::Drag(optional(4))),
+        (b"wl_data_device", 5) => Signal::Clipboard(Transfer::Selection(optional(0))),
+        (b"wl_data_offer", 0) => Signal::Clipboard(Transfer::Mime(source, text(0))),
+        (b"wl_data_source", 1) => Signal::Clipboard(Transfer::Send(source, text(0), Fd(i(1)))),
+        (b"wl_data_source", 2) => Signal::Clipboard(Transfer::Cancel(source)),
+        (b"wp_fractional_scale_v1", 0) => Signal::PreferredScale(u(0)),
+        (b"wl_callback", 0) => Signal::Done(source),
+        (b"wl_registry", 0) => Signal::Global(u(0), text(1), u(2)),
+        (b"wl_registry", 1) => Signal::Removed(u(0)),
+        (b"zwlr_layer_surface_v1", 0) => Signal::Configure(u(0), u(1), u(2)),
+        (b"zwlr_layer_surface_v1", 1) => Signal::Closed,
+        (b"wl_buffer", 0) => Signal::Release(source),
+        (b"wl_output", 0) => Signal::OutputTransform(source, i(7)),
+        (b"wl_output", 1) if u(0) & 1 != 0 => Signal::OutputMode(source, i(1), i(2)),
+        (b"wl_output", 3) => Signal::OutputScale(source, i(0)),
+        (b"zxdg_output_v1", 1) => Signal::LogicalSize(source, i(0), i(1)),
+        (b"zxdg_output_v1", 3) | (b"wl_output", 4) => Signal::OutputName(source, text(0)),
+        (b"wl_surface", 0) => Signal::EnterOutput(object(0)),
+        (b"wl_surface", 1) => Signal::LeaveOutput(object(0)),
+        (b"wl_seat", 0) => Signal::Devices(source, u(0)),
+        (b"wl_pointer", 0) => Signal::PointerEnter(u(0), f(2), f(3)),
+        (b"wl_pointer", 1) => Signal::PointerLeave,
+        (b"wl_pointer", 2) => Signal::Motion(f(1), f(2)),
+        (b"wl_pointer", 3) => Signal::Button(u(0), u(2), u(3) != 0),
+        (b"wl_pointer", 4) => Signal::Axis(u(1), f(2)),
+        (b"wl_touch", 0) => Signal::TouchDown(u(0), i(3), f(4), f(5)),
+        (b"wl_touch", 1) => Signal::TouchUp(i(2)),
+        (b"wl_touch", 2) => Signal::TouchMove(i(1), f(2), f(3)),
+        (b"wl_touch", 4) => Signal::TouchCancel,
+        (b"wl_keyboard", 0) => Signal::Keymap(u(0), Fd(i(1)), u(2)),
+        (b"wl_keyboard", 1) => Signal::Focus(true),
+        (b"wl_keyboard", 2) => Signal::Focus(false),
+        (b"wl_keyboard", 3) => Signal::Key(u(0), u(2), u(3) != 0),
+        (b"wl_keyboard", 4) => Signal::Modifiers(u(1), u(2), u(3), u(4)),
+        (b"wl_keyboard", 5) => Signal::Repeat(i(0), i(1)),
+        _ => return 0,
+    };
+    // The inbox stays at a stable address and is only drained between dispatches.
+    let inbox = unsafe { &*data.cast::<Inbox>() };
+    inbox.borrow_mut().push(event);
+    0
+}

@@ -1,0 +1,377 @@
+#![dialect(Rust)]
+
+//! Incremental web encoding. The caller owns the output buffer. No scalar
+//! or numeric reference is split, even when only its ISO shift fits.
+
+use super::{CoderResult, Encoding};
+use super::mapping::{self, Set};
+use crate::Encoding as Codec;
+use crate::tables::Reverse;
+use std::borrow::Cow;
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderResult {
+    InputEmpty,
+    OutputFull,
+    /// The input count includes this scalar.
+    Unmappable(char),
+}
+
+impl EncoderResult {
+    fn replaced(self) -> CoderResult {
+        match self {
+            Self::InputEmpty => CoderResult::InputEmpty,
+            Self::OutputFull => CoderResult::OutputFull,
+            Self::Unmappable(_) => unreachable!(),
+        }
+    }
+}
+
+/// A stream encoder. Input lengths count UTF-8 bytes or UTF-16 code
+/// units. Keep a UTF-16 surrogate pair in the same input chunk.
+pub struct Encoder {
+    encoding: &'static Encoding,
+    codec: Codec,
+    table: Option<Reverse>,
+    active: Set,
+}
+
+impl std::fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Encoder({}, {:?})", self.encoding.name(), self.active)
+    }
+}
+
+impl Encoding {
+    pub fn new_encoder(&'static self) -> Encoder {
+        let encoding = self.output_encoding();
+        let codec = encoding.codec().unwrap();
+        Encoder {
+            encoding,
+            codec,
+            table: codec.reverse(),
+            active: Set::Ascii,
+        }
+    }
+}
+
+// The longest decimal HTML reference is &#1114111;.
+const EXTRA: usize = 10;
+
+impl Encoder {
+    pub fn encoding(&self) -> &'static Encoding {
+        self.encoding
+    }
+
+    /// A non-ASCII ISO-2022-JP stream still owes its final ASCII escape.
+    pub fn has_pending_state(&self) -> bool {
+        self.active != Set::Ascii
+    }
+
+    pub fn max_buffer_length_from_utf8_without_replacement(&self, n: usize) -> Option<usize> {
+        match self.codec {
+            Codec::Iso2022Jp => n.checked_mul(3)?.checked_add(3),
+            Codec::Gb18030 => n.checked_mul(2)?.checked_add(2),
+            Codec::Gbk => n.checked_add(3),
+            Codec::EucKr | Codec::EucJp | Codec::ShiftJis | Codec::Big5 => n.checked_add(1),
+            _ => Some(n),
+        }
+    }
+
+    pub fn max_buffer_length_from_utf16_without_replacement(&self, n: usize) -> Option<usize> {
+        match self.codec {
+            Codec::Utf8 => n.checked_mul(3),
+            Codec::Iso2022Jp => n.checked_mul(4)?.checked_add(3)?.checked_add((n + 1) / 2),
+            Codec::Gb18030 => n.checked_mul(4),
+            Codec::Gbk => n.checked_mul(2)?.checked_add(2),
+            Codec::EucKr | Codec::EucJp | Codec::ShiftJis | Codec::Big5 => n.checked_mul(2),
+            _ => Some(n),
+        }
+    }
+
+    fn extra(&self) -> usize {
+        if self.codec == Codec::Utf8 { 0 } else { EXTRA }
+    }
+
+    /// Includes scratch room for one reference. If there are unmappable
+    /// scalars, additional output space may still be needed.
+    pub fn max_buffer_length_from_utf8_if_no_unmappables(&self, n: usize) -> Option<usize> {
+        self.max_buffer_length_from_utf8_without_replacement(n)?
+            .checked_add(self.extra())
+    }
+
+    pub fn max_buffer_length_from_utf16_if_no_unmappables(&self, n: usize) -> Option<usize> {
+        self.max_buffer_length_from_utf16_without_replacement(n)?
+            .checked_add(self.extra())
+    }
+
+    /// Returns status, bytes consumed, bytes written, and whether any
+    /// character was replaced by a decimal HTML reference.
+    pub fn encode_from_utf8(
+        &mut self,
+        src: &str,
+        dst: &mut [u8],
+        last: bool,
+    ) -> (CoderResult, usize, usize, bool) {
+        let (status, read, written, errors) = self.run(
+            Input::Utf8(src),
+            Output::Bytes(dst),
+            last,
+            false,
+        );
+        (status.replaced(), read, written, errors)
+    }
+
+    pub fn encode_from_utf8_without_replacement(
+        &mut self,
+        src: &str,
+        dst: &mut [u8],
+        last: bool,
+    ) -> (EncoderResult, usize, usize) {
+        let (status, read, written, _) = self.run(Input::Utf8(src), Output::Bytes(dst), last, true);
+        (status, read, written)
+    }
+
+    /// Append only to the vector's spare capacity.
+    pub fn encode_from_utf8_to_vec(
+        &mut self,
+        src: &str,
+        dst: &mut Vec<u8>,
+        last: bool,
+    ) -> (CoderResult, usize, bool) {
+        let (status, read, _, errors) = self.run(
+            Input::Utf8(src),
+            Output::Append(dst),
+            last,
+            false,
+        );
+        (status.replaced(), read, errors)
+    }
+
+    pub fn encode_from_utf8_to_vec_without_replacement(
+        &mut self,
+        src: &str,
+        dst: &mut Vec<u8>,
+        last: bool,
+    ) -> (EncoderResult, usize) {
+        let (status, read, _, _) = self.run(Input::Utf8(src), Output::Append(dst), last, true);
+        (status, read)
+    }
+
+    pub fn encode_from_utf16(
+        &mut self,
+        src: &[u16],
+        dst: &mut [u8],
+        last: bool,
+    ) -> (CoderResult, usize, usize, bool) {
+        let (status, read, written, errors) = self.run(
+            Input::Utf16(src),
+            Output::Bytes(dst),
+            last,
+            false,
+        );
+        (status.replaced(), read, written, errors)
+    }
+
+    pub fn encode_from_utf16_without_replacement(
+        &mut self,
+        src: &[u16],
+        dst: &mut [u8],
+        last: bool,
+    ) -> (EncoderResult, usize, usize) {
+        let (status, read, written, _) = self.run(
+            Input::Utf16(src),
+            Output::Bytes(dst),
+            last,
+            true,
+        );
+        (status, read, written)
+    }
+
+    fn required(&self, ch: char, after_scalar: bool) -> usize {
+        match self.codec {
+            Codec::Iso2022Jp => 3,
+            Codec::Utf8 => ch.len_utf8(),
+            _ if ch.is_ascii() && !after_scalar => 1,
+            Codec::Gbk | Codec::Gb18030 => 4,
+            Codec::Big5 | Codec::EucJp | Codec::EucKr | Codec::ShiftJis => 2,
+            _ => 1,
+        }
+    }
+
+    fn run(
+        &mut self,
+        src: Input<'_>,
+        mut dst: Output<'_>,
+        last: bool,
+        strict: bool,
+    ) -> (EncoderResult, usize, usize, bool) {
+        use EncoderResult::*;
+        let limit = dst
+            .available()
+            .saturating_sub(if strict { 0 } else { self.extra() });
+        let mut read = 0;
+        let mut written = 0;
+        let mut errors = false;
+        let mut after_scalar = false;
+        while read < src.len() {
+            if written >= limit {
+                return (OutputFull, read, written, errors)
+            }
+            if self.codec != Codec::Iso2022Jp && !after_scalar {
+                if let Input::Utf8(text) = src {
+                    let n = (limit - written).min(text.len() - read);
+                    let chunk = &text.as_bytes()[read..read + n];
+                    let count = if self.codec == Codec::Utf8 {
+                        let mut end = read + n;
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        end - read
+                    } else {
+                        Encoding::ascii_valid_up_to(chunk)
+                    };
+                    if count > 0 {
+                        dst.put(written, &chunk[..count]);
+                        read += count;
+                        written += count;
+                        continue
+                    }
+                }
+            }
+            let (ch, size) = src.scalar(read);
+            let required = self.required(ch, after_scalar);
+            if limit - written < required {
+                return (OutputFull, read, written, errors)
+            }
+            let (set, unit) = mapping::map(self.codec, self.table, self.active, ch);
+            if set != self.active {
+                dst.put(written, set.escape());
+                self.active = set;
+                written += 3;
+                // The shift is committed independently of the payload.
+                if limit - written < required && (unit.is_ok() || ch.is_ascii()) {
+                    return (OutputFull, read, written, errors)
+                }
+            }
+            read += size;
+            match unit {
+                Ok(unit) => {
+                    // Keep the same space checks as encoding_rs at the
+                    // boundary between a multibyte run and ASCII.
+                    after_scalar = !ch.is_ascii()
+                        || (after_scalar && self.codec == Codec::EucKr && ch < '<');
+                    dst.put(written, unit.bytes());
+                    written += unit.bytes().len();
+                }
+                Err(c) if strict => return (Unmappable(c), read, written, false),
+                Err(c) => {
+                    after_scalar = false;
+                    errors = true;
+                    let mut buf = [0; EXTRA];
+                    let bytes = reference(c, &mut buf);
+                    dst.put(written, bytes);
+                    written += bytes.len();
+                }
+            }
+        }
+        if last && self.has_pending_state() {
+            if limit.saturating_sub(written) < 3 {
+                return (OutputFull, read, written, errors)
+            }
+            self.active = Set::Ascii;
+            dst.put(written, self.active.escape());
+            written += 3;
+        }
+        (InputEmpty, read, written, errors)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Utf8(&'a str),
+    Utf16(&'a [u16]),
+}
+
+impl Input<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Utf8(s) => s.len(),
+            Self::Utf16(s) => s.len(),
+        }
+    }
+
+    fn scalar(self, at: usize) -> (char, usize) {
+        match self {
+            Self::Utf8(s) => {
+                let c = s[at..].chars().next().unwrap();
+                (c, c.len_utf8())
+            }
+            Self::Utf16(s) => {
+                let c = char::decode_utf16(s[at..].iter().copied())
+                    .next()
+                    .unwrap()
+                    .unwrap_or('\u{fffd}');
+                (c, c.len_utf16())
+            }
+        }
+    }
+}
+
+enum Output<'a> {
+    Bytes(&'a mut [u8]),
+    Append(&'a mut Vec<u8>),
+}
+
+impl Output<'_> {
+    fn available(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Append(vec) => vec.capacity() - vec.len(),
+        }
+    }
+
+    fn put(&mut self, at: usize, bytes: &[u8]) {
+        match self {
+            Self::Bytes(dst) => dst[at..at + bytes.len()].copy_from_slice(bytes),
+            Self::Append(dst) => dst.extend_from_slice(bytes),
+        }
+    }
+}
+
+fn reference(c: char, buf: &mut [u8; EXTRA]) -> &[u8] {
+    buf[EXTRA - 1] = b';';
+    let mut i = EXTRA - 1;
+    let mut code = c as u32;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (code % 10) as u8;
+        code /= 10;
+        if code == 0 {
+            break
+        }
+    }
+    buf[i - 2] = b'&';
+    buf[i - 1] = b'#';
+    &buf[i - 2..]
+}
+
+pub(super) fn collect<'a>(encoding: &'static Encoding, src: &'a str) -> (Cow<'a, [u8]>, bool) {
+    if encoding.unchanged(src.as_bytes()) {
+        return (Cow::Borrowed(src.as_bytes()), false)
+    }
+    let mut encoder = encoding.new_encoder();
+    let mut bytes = Vec::with_capacity(src.len().saturating_add(16));
+    let mut errors = false;
+    let mut rest = src;
+    loop {
+        let (result, read, replaced) = encoder.encode_from_utf8_to_vec(rest, &mut bytes, true);
+        errors |= replaced;
+        if result == CoderResult::InputEmpty {
+            return (Cow::Owned(bytes), errors)
+        }
+        rest = &rest[read..];
+        bytes.reserve(rest.len().max(32));
+    }
+}

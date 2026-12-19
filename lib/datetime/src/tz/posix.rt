@@ -1,0 +1,446 @@
+#![dialect(Rust)]
+
+//! A POSIX rule specifies its two transitions in local time. The incoming
+//! offset determines each instant, and the sign of a POSIX offset is the
+//! opposite of an ISO 8601 offset.
+
+use super::{AmbiguousOffset, Date, DateTime, Dst, Error, LocalType, Offset, Timestamp};
+use crate::civil::Weekday;
+use crate::round::{DAY, SECOND};
+use std::fmt::{self, Write};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Rules {
+    standard: LocalType,
+    daylight: Option<Daylight>,
+    pub(super) text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Daylight {
+    local: LocalType,
+    start: Change,
+    end: Change,
+    all_year: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Change {
+    day: Day,
+    seconds: i32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Day {
+    Julian(i16),
+    Ordinal(i16),
+    Weekday { month: i8, week: i8, weekday: Weekday },
+}
+
+impl Change {
+    // J1 is January 1 and skips leap day every year. Plain 0 is January 1
+    // and includes leap day. M3.5.0 means the last Sunday of March.
+    fn day_number(self, leap: bool) -> Option<i32> {
+        match self.day {
+            Day::Julian(n) => Some(n as i32 - 1 + (leap && n >= 60) as i32),
+            Day::Ordinal(n) => Some(n as i32),
+            Day::Weekday { .. } => None,
+        }
+    }
+
+    fn at(self, year: i16, before: Offset) -> i128 {
+        let day = match self.day {
+            Day::Weekday {
+                month,
+                week,
+                weekday,
+            } => {
+                let first = Date::constant(year, month, 1);
+                let week = if week == 5 { -1 } else { week };
+                first
+                    .nth_weekday_of_month(week, weekday)
+                    .unwrap()
+                    .epoch_day()
+            }
+            _ => {
+                let january = Date::constant(year, 1, 1);
+                let index = self.day_number(january.in_leap_year()).unwrap();
+                if index == 365 && !january.in_leap_year() {
+                    return (january.epoch_day() + 365) as i128 * DAY - 1
+                }
+                january.epoch_day() + index
+            }
+        };
+        let nanos = day as i128 * DAY + (self.seconds - before.seconds()) as i128 * SECOND;
+        nanos.clamp(DateTime::MIN.epoch_nanos(), DateTime::MAX.epoch_nanos())
+    }
+}
+
+impl Daylight {
+    fn all_year(standard: Offset, daylight: Offset, start: Change, end: Change) -> bool {
+        for leap in [false, true] {
+            let (Some(s), Some(e)) = (start.day_number(leap), end.day_number(leap)) else {
+                return false
+            };
+            let seconds = (e - s) * 86400 + end.seconds - daylight.seconds() - start.seconds
+                + standard.seconds();
+            if seconds < (365 + leap as i32) * 86400 {
+                return false
+            }
+        }
+        true
+    }
+
+    fn changes(&self, year: i16, standard: Offset) -> [(i128, bool); 2] {
+        [
+            (self.start.at(year, standard), true),
+            (self.end.at(year, self.local.offset), false),
+        ]
+    }
+
+    fn active(&self, nanos: i128, standard: Offset) -> bool {
+        if self.all_year {
+            return true
+        }
+        let year = year_of(nanos);
+        let [(start, _), (end, _)] = self.changes(year, standard);
+        // Most rules stay well inside their UTC calendar year. For January,
+        // December and close-together changes, inspect nearby years too. A
+        // signed transition hour can move a rule across New Year.
+        let january = Date::constant(year, 1, 1).epoch_day() as i128 * DAY;
+        let december = Date::constant(year, 12, 1).epoch_day() as i128 * DAY;
+        let normal = if start <= end {
+            start <= nanos && nanos < end
+        } else {
+            nanos < end || start <= nanos
+        };
+        if start.min(end) >= january + 31 * DAY && start.max(end) < december {
+            if nanos >= start.min(end) || (start - end).abs() > 62 * DAY {
+                return normal
+            }
+            // Very close weekday rules can switch order from year to year.
+            // The Gregorian calendar repeats every 400 years, including
+            // the otherwise unrepresentable year before Date::MIN.
+            let previous = if year == -9999 { year + 399 } else { year - 1 };
+            let [(from, _), (to, _)] = self.changes(previous, standard);
+            return to < from
+        }
+        let mut last = i128::MIN;
+        let mut active = normal;
+        for y in years_around(year) {
+            for (at, daylight) in self.changes(y, standard) {
+                if at <= nanos && at >= last {
+                    last = at;
+                    active = daylight;
+                }
+            }
+        }
+        active
+    }
+}
+
+fn year_of(nanos: i128) -> i16 {
+    let day = nanos.div_euclid(DAY) as i32;
+    Date::from_epoch_day(day.clamp(Date::MIN.epoch_day(), Date::MAX.epoch_day()))
+        .unwrap()
+        .year()
+}
+
+fn years_around(year: i16) -> impl Iterator<Item = i16> {
+    (year - 2).max(-9999)..=(year + 2).min(9999)
+}
+
+impl Rules {
+    pub(super) fn parse(text: &str) -> Result<Self, Error> {
+        let mut parser = Parser {
+            input: text.as_bytes(),
+            at: 0,
+        };
+        let abbreviation = parser.abbreviation()?;
+        let offset = Offset::from_seconds(-parser.clock(false)?)?;
+        let standard = LocalType {
+            offset,
+            dst: Dst::No,
+            abbreviation,
+        };
+        let daylight = if parser.peek().is_none() {
+            None
+        } else {
+            let abbreviation = parser.abbreviation()?;
+            let offset = if parser.peek() == Some(b',') {
+                Offset::from_seconds(standard.offset.seconds() + 3600)?
+            } else {
+                Offset::from_seconds(-parser.clock(false)?)?
+            };
+            parser.expect(b',')?;
+            let start = parser.change()?;
+            parser.expect(b',')?;
+            let end = parser.change()?;
+            if parser.peek().is_some() {
+                return Err(parser.error("end of the rule"))
+            }
+            let all_year = Daylight::all_year(standard.offset, offset, start, end);
+            let local = LocalType {
+                offset,
+                dst: Dst::Yes,
+                abbreviation,
+            };
+            Some(Daylight {
+                local,
+                start,
+                end,
+                all_year,
+            })
+        };
+        let mut zone = Self {
+            standard,
+            daylight,
+            text: String::new(),
+        };
+        zone.text = zone.to_string();
+        Ok(zone)
+    }
+
+    pub(super) fn at(&self, nanos: i128) -> &LocalType {
+        if let Some(dst) = &self.daylight {
+            if dst.active(nanos, self.standard.offset) {
+                return &dst.local
+            }
+        }
+        &self.standard
+    }
+
+    pub(super) fn ambiguous(&self, nanos: i128) -> AmbiguousOffset {
+        let standard = self.standard.offset;
+        let Some(dst) = &self.daylight else {
+            return AmbiguousOffset::unique(standard)
+        };
+        let daylight = dst.local.offset;
+        if standard == daylight {
+            return AmbiguousOffset::unique(standard)
+        }
+        // Resolve the two candidate instants independently, including
+        // negative DST rules such as Europe/Dublin.
+        let in_dst = |offset: Offset| {
+            let ts = (nanos - offset.seconds() as i128 * SECOND).clamp(
+                DateTime::MIN.epoch_nanos(),
+                DateTime::MAX.epoch_nanos(),
+            );
+            dst.active(ts, standard)
+        };
+        match (!in_dst(standard), in_dst(daylight)) {
+            (true, false) => AmbiguousOffset::unique(standard),
+            (false, true) => AmbiguousOffset::unique(daylight),
+            (true, true) => AmbiguousOffset::Fold {
+                before: standard.max(daylight),
+                after: standard.min(daylight),
+            },
+            (false, false) => AmbiguousOffset::Gap {
+                before: standard.min(daylight),
+                after: standard.max(daylight),
+            },
+        }
+    }
+
+    pub(super) fn transition(
+        &self,
+        ts: Timestamp,
+        previous: bool,
+    ) -> Option<(Timestamp, &LocalType)> {
+        let dst = self.daylight.as_ref()?;
+        if dst.all_year {
+            return None
+        }
+        let here = ts.as_nanosecond();
+        let mut nearest = None;
+        for y in years_around(year_of(here)) {
+            for (nanos, _) in dst.changes(y, self.standard.offset) {
+                let better = if previous {
+                    nanos < here && nearest.is_none_or(|old| nanos > old)
+                } else {
+                    nanos > here && nearest.is_none_or(|old| nanos < old)
+                };
+                if better {
+                    nearest = Some(nanos)
+                }
+            }
+        }
+        let nanos = nearest?;
+        Some((Timestamp::from_nanosecond(nanos).ok()?, self.at(nanos)))
+    }
+}
+
+struct Parser<'a> {
+    input: &'a [u8],
+    at: usize,
+}
+
+impl Parser<'_> {
+    fn error(&self, expect: &str) -> Error {
+        Error::new(format!("invalid POSIX time zone at byte {}. Expected {expect}.", self.at))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.get(self.at).copied()
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        if self.peek() != Some(b) {
+            return false
+        }
+        self.at += 1;
+        true
+    }
+
+    fn expect(&mut self, b: u8) -> Result<(), Error> {
+        if self.eat(b) {
+            Ok(())
+        } else {
+            Err(self.error(&format!("'{}'", b as char)))
+        }
+    }
+
+    fn abbreviation(&mut self) -> Result<String, Error> {
+        let quoted = self.eat(b'<');
+        let start = self.at;
+        while let Some(c) = self.peek() {
+            if !c.is_ascii_alphabetic()
+                && !(quoted && (c.is_ascii_digit() || matches!(c, b'+' | b'-')))
+            {
+                break
+            }
+            self.at += 1;
+        }
+        let text = &self.input[start..self.at];
+        if !(3..=255).contains(&text.len()) {
+            return Err(self.error("a 3 to 255 byte abbreviation"))
+        }
+        if quoted {
+            self.expect(b'>')?
+        }
+        Ok(std::str::from_utf8(text).unwrap().to_owned())
+    }
+
+    fn number(
+        &mut self,
+        min_digits: usize,
+        max_digits: usize,
+        low: i32,
+        high: i32,
+    ) -> Result<i32, Error> {
+        let start = self.at;
+        let mut n = 0;
+        while self.at - start < max_digits {
+            let Some(c) = self.peek() else { break };
+            if !c.is_ascii_digit() {
+                break
+            }
+            n = n * 10 + (c - b'0') as i32;
+            self.at += 1;
+        }
+        if self.at - start < min_digits || n < low || n > high {
+            return Err(self.error(&format!("an integer from {low} to {high}")))
+        }
+        Ok(n)
+    }
+
+    fn clock(&mut self, transition: bool) -> Result<i32, Error> {
+        let sign = if self.eat(b'-') {
+            -1
+        } else {
+            self.eat(b'+');
+            1
+        };
+        let hour = if transition {
+            self.number(1, 3, 0, 167)?
+        } else {
+            self.number(1, 2, 0, 24)?
+        };
+        let mut value = hour * 3600;
+        if self.eat(b':') {
+            value += self.number(2, 2, 0, 59)? * 60;
+            if self.eat(b':') {
+                value += self.number(2, 2, 0, 59)?;
+            }
+        }
+        Ok(sign * value)
+    }
+
+    fn change(&mut self) -> Result<Change, Error> {
+        let day = if self.eat(b'J') {
+            Day::Julian(self.number(1, 3, 1, 365)? as i16)
+        } else if self.eat(b'M') {
+            let month = self.number(1, 2, 1, 12)? as i8;
+            self.expect(b'.')?;
+            let week = self.number(1, 1, 1, 5)? as i8;
+            self.expect(b'.')?;
+            let weekday = Weekday::from_sunday_zero_offset(self.number(1, 1, 0, 6)? as i8)?;
+            Day::Weekday {
+                month,
+                week,
+                weekday,
+            }
+        } else {
+            Day::Ordinal(self.number(1, 3, 0, 365)? as i16)
+        };
+        let seconds = if self.eat(b'/') {
+            self.clock(true)?
+        } else {
+            7200
+        };
+        Ok(Change { day, seconds })
+    }
+}
+
+fn clock(f: &mut fmt::Formatter<'_>, seconds: i32) -> fmt::Result {
+    let t = seconds.abs();
+    if seconds < 0 {
+        f.write_char('-')?
+    }
+    write!(f, "{}", t / 3600)?;
+    if t % 3600 != 0 {
+        write!(f, ":{:02}", t / 60 % 60)?
+    }
+    if t % 60 != 0 {
+        write!(f, ":{:02}", t % 60)?
+    }
+    Ok(())
+}
+
+fn abbreviation(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    if text.bytes().all(|b| b.is_ascii_alphabetic()) {
+        f.write_str(text)
+    } else {
+        write!(f, "<{text}>")
+    }
+}
+
+impl fmt::Display for Rules {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        abbreviation(f, &self.standard.abbreviation)?;
+        clock(f, -self.standard.offset.seconds())?;
+        if let Some(dst) = &self.daylight {
+            abbreviation(f, &dst.local.abbreviation)?;
+            if dst.local.offset.seconds() != self.standard.offset.seconds() + 3600 {
+                clock(f, -dst.local.offset.seconds())?
+            }
+            for change in [dst.start, dst.end] {
+                f.write_char(',')?;
+                match change.day {
+                    Day::Julian(n) => write!(f, "J{n}")?,
+                    Day::Ordinal(n) => write!(f, "{n}")?,
+                    Day::Weekday {
+                        month,
+                        week,
+                        weekday,
+                    } => write!(f, "M{month}.{week}.{}", weekday.to_sunday_zero_offset())?,
+                }
+                if change.seconds != 7200 {
+                    f.write_char('/')?;
+                    clock(f, change.seconds)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,313 @@
+#![dialect(Rust)]
+
+//! One interpretation of the framing fields, shared by the decoder and encoder.
+
+use std::io::{BufRead, Read};
+use std::net::Ipv6Addr;
+use crate::{Error, Headers, Limits, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Length {
+    Fixed(usize),
+    Chunked,
+    UntilClose,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Plan {
+    pub length: Length,
+    pub close: bool,
+    pub expect_continue: bool,
+    pub upgrading: bool,
+}
+
+pub fn token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| { b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b) })
+}
+
+fn field_text(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || b == b' ' || b.is_ascii_graphic())
+}
+
+/// A line's delimiter consumes budget too. Capping the reader itself avoids
+/// allocating in proportion to an unterminated line from the peer.
+pub(crate) fn line(
+    input: &mut impl BufRead,
+    remaining: &mut usize,
+    limit: Error,
+) -> Result<String> {
+    let mut bytes = Vec::new();
+    let len = input.take(*remaining as u64).read_until(b'\n', &mut bytes)?;
+    *remaining -= len;
+    if !bytes.ends_with(b"\n") {
+        return Err(if *remaining == 0 {
+            limit
+        } else {
+            Error::Truncated
+        });
+    }
+    if !bytes.ends_with(b"\r\n") {
+        return Err(Error::Header);
+    }
+    bytes.truncate(len - 2);
+    let text = String::from_utf8(bytes).map_err(|_| Error::Header)?;
+    if !field_text(&text) {
+        return Err(Error::Header);
+    }
+    Ok(text)
+}
+
+pub(crate) fn fields(
+    input: &mut impl BufRead,
+    remaining: &mut usize,
+    limits: &Limits,
+    trailers: bool,
+) -> Result<Headers> {
+    let mut headers = Headers::new();
+    let overflow = if trailers {
+        Error::ChunkLimit
+    } else {
+        Error::HeaderLimit
+    };
+    loop {
+        let text = line(input, remaining, overflow)?;
+        if text.is_empty() {
+            validate_fields(&headers, limits, trailers)?;
+            return Ok(headers);
+        }
+        if headers.fields().len() >= limits.max_headers {
+            return Err(Error::HeaderLimit);
+        }
+        let (name, value) = text.split_once(':').ok_or(Error::Header)?;
+        headers.append(name, value);
+    }
+}
+
+pub(crate) fn validate_fields(headers: &Headers, limits: &Limits, trailers: bool) -> Result<()> {
+    let fields = headers.fields();
+    if fields.len() > limits.max_headers {
+        return Err(Error::HeaderLimit);
+    }
+    for (i, (name, value)) in fields.iter().enumerate() {
+        if !token(name) || !field_text(value) {
+            return Err(Error::Header);
+        }
+        if trailers && !allowed_trailer(name) {
+            return Err(Error::Trailer);
+        }
+        if matches!(name.as_str(), "host" | "content-length" | "transfer-encoding" |
+            "authorization" | "proxy-authorization" | "expect" | "content-type")
+            && fields[..i].iter().any(|previous| previous.0 == *name)
+        {
+            return Err(Error::DuplicateHeader);
+        }
+    }
+    Ok(())
+}
+
+fn allowed_trailer(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "connection" | "keep-alive" | "te" | "trailer" | "upgrade" |
+        "expect" | "content-length" | "transfer-encoding" | "content-type" |
+        "content-encoding" | "content-range" | "authorization" | "proxy-authorization" |
+        "proxy-authenticate" | "www-authenticate" | "cookie" | "set-cookie" |
+        "cache-control" | "max-forwards" | "range" | "if-range" | "if-match" |
+        "if-none-match" | "if-modified-since" | "if-unmodified-since" | "location" |
+        "retry-after" | "vary"
+    )
+}
+
+/// Accept an origin server's DNS name, IPv4 literal or bracketed IPv6, with
+/// an optional numeric port. Never interpret userinfo as part of the host.
+pub(crate) fn authority(raw: &str) -> Result<(&str, u16)> {
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let (ip, tail) = rest.split_once(']').ok_or(Error::Host)?;
+        ip.parse::<Ipv6Addr>().map_err(|_| Error::Host)?;
+        let port = if tail.is_empty() {
+            "80"
+        } else {
+            tail.strip_prefix(':').ok_or(Error::Host)?
+        };
+        (ip, port)
+    } else {
+        let (name, port) = raw.split_once(':').unwrap_or((raw, "80"));
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        {
+            return Err(Error::Host);
+        }
+        (name, port)
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Host);
+    }
+    Ok((host, port.parse::<u16>().map_err(|_| Error::Host)?))
+}
+
+fn origin_form(target: &str) -> bool {
+    if !target.starts_with('/') {
+        return false;
+    }
+    let mut bytes = target.bytes();
+    while let Some(b) = bytes.next() {
+        if !b.is_ascii_graphic() || b == b'#' || b == b'\\' {
+            return false;
+        }
+        if b == b'%' {
+            for _ in 0..2 {
+                if !bytes.next().is_some_and(|digit| digit.is_ascii_hexdigit()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn framing(headers: &Headers, allow_upgrade: bool) -> Result<Plan> {
+    let length = match (
+        headers.get("content-length"),
+        headers.get("transfer-encoding"),
+    ) {
+        (None, None) => Length::UntilClose,
+        (Some(_), Some(_)) => return Err(Error::AmbiguousLength),
+        (Some(raw), None) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::ContentLength);
+            }
+            Length::Fixed(raw.parse::<usize>().map_err(|_| Error::BodyLimit)?)
+        }
+        (None, Some(raw)) => {
+            if !raw.eq_ignore_ascii_case("chunked") {
+                return Err(Error::TransferEncoding);
+            }
+            Length::Chunked
+        }
+    };
+    let mut close = false;
+    let mut upgrading = false;
+    for (name, value) in headers.fields() {
+        match name.as_str() {
+            "connection" => {
+                for item in value.split(',') {
+                    let option = item.trim().to_ascii_lowercase();
+                    if !token(&option) {
+                        return Err(Error::Connection);
+                    }
+                    match option.as_str() {
+                        "close" => close = true,
+                        "upgrade" if allow_upgrade => upgrading = true,
+                        "upgrade" => return Err(Error::ProtocolSwitch),
+                        "connection"
+                        | "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "authorization"
+                        | "expect"
+                        | "trailer" => return Err(Error::Connection),
+                        _ => {}
+                    }
+                }
+            }
+            "trailer" => {
+                for item in value.split(',') {
+                    if length != Length::Chunked
+                        || !token(item.trim())
+                        || !allowed_trailer(item.trim())
+                    {
+                        return Err(Error::Trailer);
+                    }
+                }
+            }
+            "upgrade" if !allow_upgrade => return Err(Error::ProtocolSwitch),
+            "upgrade" => {
+                for protocol in value.split(',') {
+                    let item = protocol.trim();
+                    let valid = match item.split_once('/') {
+                        Some((name, version)) => token(name) && token(version),
+                        None => token(item),
+                    };
+                    if !valid {
+                        return Err(Error::Header);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if upgrading != headers.get("upgrade").is_some() || upgrading && close {
+        return Err(Error::Connection);
+    }
+    Ok(Plan {
+        length,
+        close,
+        expect_continue: false,
+        upgrading,
+    })
+}
+
+pub(crate) fn request(method: &str, target: &str, headers: &Headers) -> Result<Plan> {
+    request_plan(method, target, headers, false)
+}
+
+pub(crate) fn request_plan(
+    method: &str,
+    target: &str,
+    headers: &Headers,
+    allow_upgrade: bool,
+) -> Result<Plan> {
+    if !token(method) {
+        return Err(Error::StartLine);
+    }
+    if method == "CONNECT" {
+        return Err(Error::ProtocolSwitch);
+    }
+    if !(origin_form(target) || method == "OPTIONS" && target == "*") {
+        return Err(Error::Target);
+    }
+    authority(headers.get("host").ok_or(Error::Host)?)?;
+    let mut plan = framing(headers, allow_upgrade)?;
+    if plan.length == Length::UntilClose {
+        plan.length = Length::Fixed(0);
+    }
+    if plan.upgrading && (plan.length != Length::Fixed(0) || headers.get("expect").is_some()) {
+        return Err(Error::UnexpectedBody);
+    }
+    if let Some(expect) = headers.get("expect") {
+        if !expect.eq_ignore_ascii_case("100-continue") {
+            return Err(Error::Expectation);
+        }
+        plan.expect_continue = plan.length != Length::Fixed(0);
+    }
+    Ok(plan)
+}
+
+pub(crate) fn response(method: &str, status: u16, headers: &Headers) -> Result<Plan> {
+    if !(100..=599).contains(&status) {
+        return Err(Error::StartLine);
+    }
+    if status == 101 || method == "CONNECT" && (200..300).contains(&status) {
+        return Err(Error::ProtocolSwitch);
+    }
+    let mut plan = framing(headers, false)?;
+    if (status < 200 || status == 204) && plan.length != Length::UntilClose {
+        return Err(Error::UnexpectedBody);
+    }
+    if status == 205 && matches!(plan.length, Length::Fixed(n) if n != 0) {
+        return Err(Error::UnexpectedBody);
+    }
+    // HEAD and 304 may advertise a representation length. Never read that
+    // many bytes: they belong to the next response on a persistent socket.
+    if method == "HEAD" || status < 200 || status == 204 || status == 304 {
+        plan.length = Length::Fixed(0);
+    } else if plan.length == Length::UntilClose {
+        plan.close = true;
+    }
+    Ok(plan)
+}

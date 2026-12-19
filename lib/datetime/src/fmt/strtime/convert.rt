@@ -1,0 +1,249 @@
+#![dialect(Rust)]
+
+use super::{
+    BrokenDownTime, Date, DateTime, Error, ISOWeekDate, Meridiem, Offset, Time, TimeZone,
+    Timestamp, Weekday, ZonedDateTime,
+};
+use crate::tz::{OffsetConflict, TimeZoneDatabase};
+
+impl BrokenDownTime {
+    /// A timestamp fixes the instant. Otherwise resolve the civil time
+    /// through the supplied zone, validating any concurrent numeric offset.
+    pub fn to_zoned_datetime(&self) -> Result<ZonedDateTime, Error> {
+        self.to_zoned_datetime_with(crate::tz::db())
+    }
+
+    pub fn to_zoned_datetime_with(&self, db: &TimeZoneDatabase) -> Result<ZonedDateTime, Error> {
+        let zone = match self.iana_time_zone() {
+            Some(name) => db.get(name)?,
+            None => match self.offset {
+                Some(offset) => TimeZone::fixed(offset),
+                None if self.timestamp.is_some() => TimeZone::unknown(),
+                None => return Err(Error::new(
+                    "either offset (from `%z`) or IANA time zone identifier (from `%Q`) is required for parsing zoned datetime",
+                )),
+            },
+        };
+        if let Some(ts) = self.timestamp {
+            let zdt = ts.to_zoned_datetime(zone);
+            if let Some(offset) = self.offset {
+                if zdt.offset() != offset {
+                    return Err(Error::new(format!(
+                        "parsed time zone offset `{}`, but offset from timestamp and time zone is `{}`",
+                        offset, zdt.offset(),
+                    )));
+                }
+            }
+            return Ok(zdt);
+        }
+        let dt = self
+            .to_datetime()
+            .map_err(|e| e.context("datetime required to parse zoned datetime"))?;
+        match (self.offset, self.iana_time_zone()) {
+            (Some(offset), Some(_)) => OffsetConflict::Reject
+                .resolve(dt, offset, zone)?
+                .unambiguous(),
+            (Some(offset), None) => Ok(timestamp_at(offset, dt)?.to_zoned_datetime(zone)),
+            _ => zone.to_zoned_datetime(dt),
+        }
+    }
+
+    pub fn to_timestamp(&self) -> Result<Timestamp, Error> {
+        if let Some(ts) = self.timestamp {
+            return Ok(ts);
+        }
+        let dt = self
+            .to_datetime()
+            .map_err(|e| e.context("datetime required to parse timestamp"))?;
+        let offset = self
+            .offset
+            .ok_or_else(|| Error::new("offset required to parse timestamp"))?;
+        timestamp_at(offset, dt)
+    }
+
+    pub fn to_datetime(&self) -> Result<DateTime, Error> {
+        let date = self
+            .to_date()
+            .map_err(|e| e.context("date required to parse datetime"))?;
+        let time = self
+            .to_time()
+            .map_err(|e| e.context("time required to parse datetime"))?;
+        Ok(DateTime::from_parts(date, time))
+    }
+
+    /// Complete a Gregorian, ISO week, ordinal or week-number date, in
+    /// precedence order. A supplied weekday must agree with the result.
+    pub fn to_date(&self) -> Result<Date, Error> {
+        let date = self.date_fields()?;
+        if let Some(parsed) = self.weekday {
+            let got = date.weekday();
+            if parsed != got {
+                return Err(Error::new(format!(
+                    "parsed weekday `{:?}` does not match weekday `{:?}` from parsed date",
+                    parsed, got,
+                )));
+            }
+        }
+        Ok(date)
+    }
+
+    fn date_fields(&self) -> Result<Date, Error> {
+        if let (Some(year), Some(month), Some(day)) = (self.year, self.month, self.day) {
+            return Date::new(year, month, day).map_err(|e| e.context("invalid date"));
+        }
+        if let (Some(year), Some(week), Some(day)) = (
+            self.iso_week_year,
+            self.iso_week,
+            self.weekday,
+        ) {
+            return ISOWeekDate::new(year, week, day)
+                .map(|wd| wd.date())
+                .map_err(|e| e.context("invalid ISO 8601 week date"));
+        }
+        let year = self
+            .year
+            .ok_or_else(|| Error::new("year required to parse date"))?;
+        let jan1 = Date::new(year, 1, 1)?;
+        let ordinal = match (self.day_of_year, self.weekday, self.week_sun, self.week_mon) {
+            (Some(day), _, _, _) => day,
+            (None, Some(day), Some(week), _) => { by_week(jan1, Weekday::Sunday, week, day)? }
+            (None, Some(day), _, Some(week)) => { by_week(jan1, Weekday::Monday, week, day)? }
+            _ => return Err(Error::new(
+                "a month/day, day-of-year or week date must be present to create a date, but none were found",
+            )),
+        };
+        jan1.with()
+            .day_of_year(ordinal)
+            .build()
+            .map_err(|e| e.context("invalid date"))
+    }
+
+    /// No clock fields means midnight. Smaller units may be omitted only
+    /// as a suffix, so `%H:%M` is complete while `%H:%S` has a hole.
+    pub fn to_time(&self) -> Result<Time, Error> {
+        let mut missing = None;
+        for (name, present) in [
+            ("hour", self.hour.is_some()),
+            ("minute", self.minute.is_some()),
+            ("second", self.second.is_some()),
+            ("fractional second", self.subsec.is_some()),
+        ] {
+            if !present && missing.is_none() {
+                missing = Some(name);
+            } else if present {
+                if let Some(needed) = missing {
+                    return Err(Error::new(format!(
+                        "parsing format did not include {} directive, but did include {} directive (cannot have smaller time units with bigger time units missing)",
+                        needed, name,
+                    )));
+                }
+            }
+        }
+        Time::new(
+            self.hour.unwrap_or(0),
+            self.minute.unwrap_or(0),
+            self.second.unwrap_or(0),
+            self.subsec.unwrap_or(0),
+        )
+    }
+}
+
+fn timestamp_at(offset: Offset, dt: DateTime) -> Result<Timestamp, Error> {
+    offset.to_timestamp(dt).map_err(|e| e.context(
+        "parsed datetime and offset, but combining them into a zoned datetime is outside Jiff's supported timestamp range",
+    ))
+}
+
+// Week zero is the partial week before the first Sunday (%U) or Monday
+// (%W). The ordinal conversion rejects dates outside the requested year.
+fn by_week(jan1: Date, start: Weekday, week: i8, weekday: Weekday) -> Result<i16, Error> {
+    let first = jan1.nth_weekday_of_month(1, start)?.day_of_year();
+    let offset = if start == Weekday::Sunday {
+        weekday.to_sunday_zero_offset()
+    } else {
+        weekday.to_monday_zero_offset()
+    };
+    let day = first + 7 * (week as i16 - 1) + offset as i16;
+    if day == 0 {
+        return Err(Error::new(format!(
+            "weekday `{:?}` is not valid for {:?} based week number", weekday, start
+        )));
+    }
+    Ok(day)
+}
+
+impl<'a> From<&'a ZonedDateTime> for BrokenDownTime {
+    fn from(zdt: &'a ZonedDateTime) -> BrokenDownTime {
+        BrokenDownTime {
+            offset: Some(zdt.offset()),
+            timestamp: Some(zdt.timestamp()),
+            tz: Some(zdt.time_zone().clone()),
+            iana_from_tz: true,
+            ..BrokenDownTime::from(zdt.datetime())
+        }
+    }
+}
+
+impl From<Timestamp> for BrokenDownTime {
+    fn from(ts: Timestamp) -> BrokenDownTime {
+        let dt = Offset::UTC.to_datetime(ts);
+        BrokenDownTime {
+            offset: Some(Offset::UTC),
+            timestamp: Some(ts),
+            tz: Some(TimeZone::UTC),
+            ..BrokenDownTime::from(dt)
+        }
+    }
+}
+
+impl From<DateTime> for BrokenDownTime {
+    fn from(dt: DateTime) -> BrokenDownTime {
+        let (d, t) = (dt.date(), dt.time());
+        BrokenDownTime {
+            year: Some(d.year()),
+            month: Some(d.month()),
+            day: Some(d.day()),
+            hour: Some(t.hour()),
+            minute: Some(t.minute()),
+            second: Some(t.second()),
+            subsec: Some(t.subsec_nanosecond()),
+            meridiem: Some(Meridiem::from(t)),
+            ..BrokenDownTime::default()
+        }
+    }
+}
+
+impl From<Date> for BrokenDownTime {
+    fn from(d: Date) -> BrokenDownTime {
+        BrokenDownTime {
+            year: Some(d.year()),
+            month: Some(d.month()),
+            day: Some(d.day()),
+            ..BrokenDownTime::default()
+        }
+    }
+}
+
+impl From<ISOWeekDate> for BrokenDownTime {
+    fn from(wd: ISOWeekDate) -> BrokenDownTime {
+        BrokenDownTime {
+            iso_week_year: Some(wd.year()),
+            iso_week: Some(wd.week()),
+            weekday: Some(wd.weekday()),
+            ..BrokenDownTime::default()
+        }
+    }
+}
+
+impl From<Time> for BrokenDownTime {
+    fn from(t: Time) -> BrokenDownTime {
+        BrokenDownTime {
+            hour: Some(t.hour()),
+            minute: Some(t.minute()),
+            second: Some(t.second()),
+            subsec: Some(t.subsec_nanosecond()),
+            meridiem: Some(Meridiem::from(t)),
+            ..BrokenDownTime::default()
+        }
+    }
+}

@@ -1,0 +1,224 @@
+#![dialect(Rust)]
+
+use crate::device::{Program, Target, Texture, check};
+use crate::plan::{Batch, Pass, Plan};
+use crate::quad::{Quad, color};
+use crate::{Error, blur::Blur, gl};
+use rune_paint::Color;
+use std::ffi::c_void;
+use std::mem;
+
+pub struct Pipeline {
+    blur: Blur,
+    matrix: i32,
+    program: Program,
+    array: u32,
+    buffer: u32,
+    viewport: i32,
+    clip_count: i32,
+    clips: i32,
+    stop_count: i32,
+    colors: i32,
+    positions: i32,
+    mask_bounds: i32,
+    empty: Texture,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        unsafe {
+            gl::glDeleteVertexArrays(1, &self.array);
+            gl::glDeleteBuffers(1, &self.buffer);
+        }
+    }
+}
+
+impl Pipeline {
+    pub fn new() -> Result<Self, Error> {
+        let blur = Blur::new()?;
+        let program = Program::new(
+            include_str!("shaders/quad.vert"),
+            include_str!("shaders/quad.frag"),
+        )?;
+        program.bind();
+        let mut this = Self {
+            array: 0,
+            buffer: 0,
+            blur,
+            matrix: program.location("matrix[0]")?,
+            viewport: program.location("viewport")?,
+            clip_count: program.location("clipCount")?,
+            clips: program.location("clips[0]")?,
+            stop_count: program.location("stopCount")?,
+            colors: program.location("colors[0]")?,
+            positions: program.location("positions[0]")?,
+            mask_bounds: program.location("maskBounds")?,
+            empty: Texture::allocate(1, 1, gl::RGBA)?,
+            program,
+        };
+        let stride = mem::size_of::<Quad>();
+        unsafe {
+            gl::glUniform1i(this.program.location("image")?, 0);
+            gl::glUniform1i(this.program.location("mask")?, 1);
+            gl::glUniform1i(this.program.location("backdrop")?, 2);
+            gl::glGenVertexArrays(1, &mut this.array);
+            gl::glGenBuffers(1, &mut this.buffer);
+            gl::glBindVertexArray(this.array);
+            gl::glBindBuffer(gl::ARRAY_BUFFER, this.buffer);
+            for attribute in 0..10u32 {
+                gl::glEnableVertexAttribArray(attribute);
+                gl::glVertexAttribPointer(
+                    attribute,
+                    4,
+                    gl::FLOAT,
+                    0,
+                    stride as i32,
+                    (attribute as usize * 16) as *const c_void,
+                );
+                gl::glVertexAttribDivisor(attribute, 1);
+            }
+        }
+        check()?;
+        Ok(this)
+    }
+
+    fn texture(&self, unit: u32, id: u32) {
+        unsafe {
+            gl::glActiveTexture(unit);
+            gl::glBindTexture(gl::TEXTURE, if id == 0 { self.empty.id } else { id });
+        }
+    }
+
+    fn batch(&self, b: &Batch, texture: u32, backdrop: u32) {
+        unsafe {
+            gl::glUniform1i(self.clip_count, b.clip.analytic.len() as i32);
+            if !b.clip.analytic.is_empty() {
+                gl::glUniform4fv(
+                    self.clips,
+                    (b.clip.analytic.len() * 4) as i32,
+                    b.clip.analytic.as_ptr().cast(),
+                );
+            }
+            gl::glUniform4fv(self.mask_bounds, 1, b.clip.mask_bounds.as_ptr());
+            self.texture(gl::TEXTURE1, b.clip.mask);
+            self.texture(gl::TEXTURE2, backdrop);
+            self.texture(gl::TEXTURE0, texture);
+            if let Some(g) = &b.gradient {
+                let mut colors = [[0.; 4]; 16];
+                let mut stops = [0.; 16];
+                for (i, &(position, c)) in g.stops().iter().enumerate() {
+                    colors[i] = c.premul_srgb(1.);
+                    stops[i] = position;
+                }
+                let n = g.stops().len() as i32;
+                gl::glUniform1i(self.stop_count, n);
+                gl::glUniform1fv(self.positions, n, stops.as_ptr());
+                gl::glUniform4fv(self.colors, n, colors.as_ptr().cast());
+            }
+            gl::glBufferData(
+                gl::ARRAY_BUFFER,
+                (b.quads.len() * mem::size_of::<Quad>()) as isize,
+                b.quads.as_ptr().cast(),
+                gl::STREAM_DRAW,
+            );
+            gl::glDrawArraysInstanced(gl::STRIP, 0, 4, b.quads.len() as i32);
+        }
+    }
+
+    fn resume(&self, target: &Target, blend: bool) {
+        target.bind();
+        self.program.bind();
+        unsafe {
+            if blend {
+                gl::glEnable(gl::BLEND);
+            } else {
+                gl::glDisable(gl::BLEND);
+            }
+            gl::glBindVertexArray(self.array);
+            gl::glBindBuffer(gl::ARRAY_BUFFER, self.buffer);
+        }
+    }
+
+    pub fn draw(&self, plan: &Plan, targets: &[Target], bg: Color) -> Result<usize, Error> {
+        let base = &targets[0];
+        self.resume(base, true);
+        let [r, g, b, a] = color(bg);
+        unsafe {
+            gl::glClearColor(r, g, b, a);
+            gl::glClear(gl::COLOR);
+            gl::glClearColor(0., 0., 0., 0.);
+            gl::glBlendEquation(0x8006);
+            gl::glBlendFunc(1, 0x0303);
+            gl::glUniform2f(
+                self.viewport,
+                base.texture.width as f32,
+                base.texture.height as f32,
+            );
+        }
+        let mut top = 0usize;
+        let mut draws = 0;
+        for pass in &plan.passes {
+            match pass {
+                Pass::Draw(batch) => self.batch(batch, batch.texture, 0),
+                Pass::Push => {
+                    top += 1;
+                    targets[top].bind();
+                    unsafe {
+                        gl::glClear(gl::COLOR);
+                    }
+                    continue
+                }
+                Pass::Layer {
+                    batch,
+                    blur,
+                    filter,
+                    blend,
+                } => {
+                    let layer = &targets[top];
+                    let parent = &targets[top - 1];
+                    if blur[0] > 0 {
+                        draws += self.blur.run(layer, &targets[top + 1], layer, *blur, false);
+                    }
+                    // Fixed-function source-over needs no destination copy.
+                    // Other modes combine both samples before mask coverage.
+                    let backdrop = if blend.is_normal() {
+                        0
+                    } else {
+                        parent.copy_to(&targets[top + 1])?;
+                        targets[top + 1].texture.id
+                    };
+                    self.resume(parent, blend.is_normal());
+                    if let Some(matrix) = filter {
+                        let ([r, g, b, a], bias) = matrix.to_columns_4x4_and_offset();
+                        let columns = [r, g, b, a, bias];
+                        unsafe {
+                            gl::glUniform4fv(self.matrix, 5, columns.as_ptr().cast());
+                        }
+                    }
+                    self.batch(batch, layer.texture.id, backdrop);
+                    if !blend.is_normal() {
+                        unsafe {
+                            gl::glEnable(gl::BLEND);
+                        }
+                    }
+                    top -= 1;
+                }
+                Pass::Backdrop { batch, blur } => {
+                    let original = &targets[top];
+                    let tmp = &targets[top + 1];
+                    let blurred = &targets[top + 2];
+                    draws += self.blur.run(original, tmp, blurred, *blur, true);
+                    original.copy_to(tmp)?;
+                    self.resume(original, false);
+                    self.batch(batch, blurred.texture.id, tmp.texture.id);
+                    unsafe {
+                        gl::glEnable(gl::BLEND);
+                    }
+                }
+            }
+            draws += 1;
+        }
+        check()?;
+        Ok(draws)
+    }
+}

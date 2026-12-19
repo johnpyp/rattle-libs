@@ -1,0 +1,358 @@
+#![dialect(Rust)]
+
+//! Compare filesystem snapshots at a caller-chosen cadence. No helper
+//! threads, blocking event queues or assumptions about the caller's runtime.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, Metadata};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Identity and change metadata for one path. Reading a file never changes
+/// its stamp. Atomic replacement is detected even if length and mtime match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp(Option<Identity>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    /// Follow a link at the specified path. Absence is a value, permission
+    /// and I/O failures are errors. Never collapse an error into deletion.
+    pub fn read(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_result(fs::metadata(path))
+    }
+
+    /// Read a link itself instead of following its target.
+    pub fn link(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_result(fs::symlink_metadata(path))
+    }
+
+    fn from_result(result: io::Result<Metadata>) -> io::Result<Self> {
+        match result {
+            Ok(meta) => Ok(Self::from(&meta)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self(None)),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn exists(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.0.is_some_and(|stat| stat.mode & 0o170000 == 0o040000)
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.0.is_some_and(|stat| stat.mode & 0o170000 == 0o100000)
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        self.0.map(|stat| stat.bytes)
+    }
+
+    /// When the inode's metadata last changed, including link-count changes.
+    pub fn change_time(&self) -> Option<SystemTime> {
+        let (seconds, nanos) = self.0?.changed;
+        let epoch = SystemTime::UNIX_EPOCH;
+        let whole = Duration::from_secs(seconds.unsigned_abs());
+        let time = if seconds < 0 {
+            epoch.checked_sub(whole)
+        } else {
+            epoch.checked_add(whole)
+        }?;
+        time.checked_add(Duration::from_nanos(nanos as u64))
+    }
+
+    /// Compare the file opened at a path against a previous sample. Changing
+    /// another hard link can change ctime alone. A match is only a hint to
+    /// reread the bytes, never proof that the contents are the same.
+    pub fn same_file_except_ctime(&self, other: &Self) -> bool {
+        match (self.0, other.0) {
+            (Some(a), Some(b)) if self.is_file() => {
+                a.device == b.device
+                    && a.inode == b.inode
+                    && a.bytes == b.bytes
+                    && a.mode == b.mode
+                    && a.modified == b.modified
+            }
+            _ => false,
+        }
+    }
+
+    /// Stable across restarts on the same filesystem. For content-addressed
+    /// caches hash the bytes separately when a change is observed.
+    pub fn id(&self) -> String {
+        match self.0 {
+            None => "missing".into(),
+            Some(m) => format!("v1:{}:{}:{}:{}:{}:{}:{}:{}",m.device,m.inode,
+                m.mode,m.bytes,m.modified.0,m.modified.1,m.changed.0,m.changed.1),
+        }
+    }
+}
+
+impl From<&Metadata> for Stamp {
+    fn from(meta: &Metadata) -> Self {
+        Self(Some(Identity {
+            device: meta.dev(),
+            inode: meta.ino(),
+            bytes: meta.size(),
+            mode: meta.mode(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Depth {
+    /// Only the specified file or directory itself.
+    Entry,
+    /// The root and its immediate children.
+    Children,
+    /// The root and its descendants. Child symlinks are never traversed.
+    Recursive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Created, Removed, Modified }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub before: Stamp,
+    pub after: Stamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    root: PathBuf,
+    entries: BTreeMap<PathBuf, Stamp>,
+}
+
+const DEFAULT_LIMIT: usize = 65_536;
+
+fn limit_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Watch exceeds the entry limit. Narrow the path or raise the limit.",
+    )
+}
+
+impl Snapshot {
+    pub fn read(root: impl AsRef<Path>, depth: Depth) -> io::Result<Self> {
+        Self::bounded(root, depth, DEFAULT_LIMIT)
+    }
+
+    pub fn bounded(root: impl AsRef<Path>, depth: Depth, limit: usize) -> io::Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let mut entries = BTreeMap::new();
+        let stamp = Stamp::read(&root)?;
+        if stamp.exists() {
+            if limit == 0 {
+                return Err(limit_error());
+            }
+            entries.insert(root.clone(), stamp);
+        }
+        let mut dirs = Vec::new();
+        if stamp.is_dir() && depth != Depth::Entry {
+            dirs.push(root.clone());
+        }
+        while let Some(dir) = dirs.pop() {
+            let children = match fs::read_dir(&dir) {
+                Ok(children) => children,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    entries.remove(&dir);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for child in children {
+                let path = child?.path();
+                let child = Stamp::link(&path)?;
+                if !child.exists() {
+                    continue;
+                }
+                if entries.len() >= limit {
+                    return Err(limit_error());
+                }
+                if depth == Depth::Recursive && child.is_dir() {
+                    dirs.push(path.clone());
+                }
+                entries.insert(path, child);
+            }
+        }
+        Ok(Self { root, entries })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn entries(&self) -> &BTreeMap<PathBuf, Stamp> {
+        &self.entries
+    }
+
+    pub fn changes(&self, next: &Self) -> Vec<Change> {
+        let paths: BTreeSet<_> = self.entries.keys().chain(next.entries.keys()).collect();
+        let mut changes = Vec::new();
+        for path in paths {
+            let before = self.entries.get(path).copied().unwrap_or(Stamp(None));
+            let after = next.entries.get(path).copied().unwrap_or(Stamp(None));
+            if before != after {
+                let kind = if !before.exists() {
+                    Kind::Created
+                } else if !after.exists() {
+                    Kind::Removed
+                } else {
+                    Kind::Modified
+                };
+                changes.push(Change {
+                    path: path.clone(),
+                    kind,
+                    before,
+                    after,
+                });
+            }
+        }
+        changes
+    }
+}
+
+struct Watch {
+    depth: Depth,
+    current: Snapshot,
+    waiting: Option<(Snapshot, Instant)>,
+}
+
+impl Watch {
+    fn advance(&mut self, sample: Snapshot, now: Instant, debounce: Duration) -> Option<Snapshot> {
+        if self.current == sample {
+            self.waiting = None;
+            return None
+        }
+        if !debounce.is_zero() {
+            match &self.waiting {
+                Some((last, when)) if last == &sample => {
+                    if now.saturating_duration_since(*when) < debounce {
+                        return None
+                    }
+                }
+                _ => {
+                    self.waiting = Some((sample, now));
+                    return None
+                }
+            }
+        }
+        self.waiting = None;
+        Some(std::mem::replace(&mut self.current, sample))
+    }
+}
+
+/// Poll one or more independent roots. A quiet period is tracked separately
+/// for each registration so writes to busy paths cannot starve unrelated ones.
+pub struct Watcher {
+    roots: BTreeMap<PathBuf, Watch>,
+    quiet: Duration,
+    limit: usize,
+}
+
+impl Default for Watcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Watcher {
+    pub fn new() -> Self {
+        Self {
+            roots: BTreeMap::new(),
+            quiet: Duration::ZERO,
+            limit: DEFAULT_LIMIT,
+        }
+    }
+
+    pub fn debounce(mut self, quiet: Duration) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    pub fn max_entries(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn watch(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.watch_with(path, Depth::Children)
+    }
+
+    pub fn watch_tree(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.watch_with(path, Depth::Recursive)
+    }
+    /// Starting a watch establishes the baseline. Re-register to explicitly
+    /// adopt the current contents without publishing a pending update.
+    pub fn watch_with(&mut self, path: impl AsRef<Path>, depth: Depth) -> io::Result<()> {
+        let current = Snapshot::bounded(path, depth, self.limit)?;
+        self.roots.insert(
+            current.root.clone(),
+            Watch {
+                depth,
+                current,
+                waiting: None,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn unwatch(&mut self, path: impl AsRef<Path>) -> bool {
+        self.roots.remove(path.as_ref()).is_some()
+    }
+
+    pub fn snapshot(&self, path: impl AsRef<Path>) -> Option<&Snapshot> {
+        self.roots.get(path.as_ref()).map(|entry| &entry.current)
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.roots.keys()
+    }
+
+    /// Return changed registered paths in sorted order. When any scan fails,
+    /// all baselines are preserved and the next poll can retry the whole set.
+    pub fn poll(&mut self) -> io::Result<Vec<PathBuf>> {
+        self.collect(|_, after| after.root.clone())
+    }
+
+    /// Report individual changed entries grouped by the owning watch.
+    pub fn poll_changes(&mut self) -> io::Result<Vec<(PathBuf, Vec<Change>)>> {
+        self.collect(|before, after| (after.root.clone(), before.changes(after)))
+    }
+
+    fn collect<T>(&mut self, report: impl Fn(&Snapshot, &Snapshot) -> T) -> io::Result<Vec<T>> {
+        let mut samples = Vec::new();
+        for (path, watch) in &self.roots {
+            samples.push(Snapshot::bounded(path, watch.depth, self.limit)?);
+        }
+        let now = Instant::now();
+        let mut changes = Vec::new();
+        for (watch, sample) in self.roots.values_mut().zip(samples) {
+            if let Some(previous) = watch.advance(sample, now, self.quiet) {
+                changes.push(report(&previous, &watch.current));
+            }
+        }
+        Ok(changes)
+    }
+}
+
+#[cfg(test)]
+mod tests;

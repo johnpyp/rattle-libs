@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+use crate::{Error, Metadata, Result};
+use crate::metadata::{decode_binary, unique, unique_str};
+use rattle_encoding::base64::STANDARD_NO_PAD;
+use rattle_http2::{Code as Reset, Headers};
+use rattle_protobuf::wire::{Reader, Value};
+use std::fmt;
+
+macro_rules! codes {
+    ($($variant:ident = $number:literal => $name:literal),* $(,)?) => {
+        /// The canonical gRPC status codes.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(i32)]
+        pub enum Code {
+            $($variant = $number,)*
+        }
+
+        impl Code {
+            pub fn from_i32(value: i32) -> Self {
+                match value {
+                    $($number => Self::$variant,)*
+                    _ => Self::Unknown,
+                }
+            }
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    }
+}
+
+codes! {
+    Ok = 0 => "OK",
+    Cancelled = 1 => "CANCELLED",
+    Unknown = 2 => "UNKNOWN",
+    InvalidArgument = 3 => "INVALID_ARGUMENT",
+    DeadlineExceeded = 4 => "DEADLINE_EXCEEDED",
+    NotFound = 5 => "NOT_FOUND",
+    AlreadyExists = 6 => "ALREADY_EXISTS",
+    PermissionDenied = 7 => "PERMISSION_DENIED",
+    ResourceExhausted = 8 => "RESOURCE_EXHAUSTED",
+    FailedPrecondition = 9 => "FAILED_PRECONDITION",
+    Aborted = 10 => "ABORTED",
+    OutOfRange = 11 => "OUT_OF_RANGE",
+    Unimplemented = 12 => "UNIMPLEMENTED",
+    Internal = 13 => "INTERNAL",
+    Unavailable = 14 => "UNAVAILABLE",
+    DataLoss = 15 => "DATA_LOSS",
+    Unauthenticated = 16 => "UNAUTHENTICATED",
+}
+
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Final RPC outcome, including optional application trailers. The details
+/// field is a serialized google.rpc.Status, kept intact for the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub code: Code,
+    pub message: String,
+    pub details: Vec<u8>,
+    pub metadata: Metadata,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.code)?;
+        if !self.message.is_empty() {
+            write!(f, ": {}", self.message)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Status {}
+
+impl Status {
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: Vec::new(),
+            metadata: Metadata::new(),
+        }
+    }
+
+    pub fn ok() -> Self {
+        Self::new(Code::Ok, "")
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.code == Code::Ok
+    }
+
+    pub fn with_metadata(mut self, metadata: Metadata) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    pub fn with_details(mut self, details: Vec<u8>) -> Result<Self> {
+        validate_details(self.code, &details)?;
+        self.details = details;
+        Ok(self)
+    }
+
+    /// Return successful trailers, preserving the whole status on failure.
+    pub fn into_result(self) -> std::result::Result<Metadata, Self> {
+        if self.is_ok() {
+            Ok(self.metadata)
+        } else {
+            Err(self)
+        }
+    }
+
+    pub(crate) fn internal(message: &'static str) -> Self {
+        Self::new(Code::Internal, message)
+    }
+
+    pub(crate) fn timeout() -> Self {
+        Self::new(Code::DeadlineExceeded, "RPC deadline exceeded")
+    }
+
+    pub(crate) fn reset(code: Reset) -> Self {
+        let grpc = match code {
+            Reset::REFUSED_STREAM => Code::Unavailable,
+            Reset::CANCEL => Code::Cancelled,
+            Reset::ENHANCE_YOUR_CALM => Code::ResourceExhausted,
+            Reset::INADEQUATE_SECURITY => Code::PermissionDenied,
+            _ => Code::Internal,
+        };
+        Self::new(grpc, format!("HTTP/2 stream reset with code {}", code.0))
+    }
+
+    /// A proxy may have returned an ordinary HTTP response without trailers.
+    pub(crate) fn missing(http: u16) -> Self {
+        let code = match http {
+            400 => Code::Internal,
+            401 => Code::Unauthenticated,
+            403 => Code::PermissionDenied,
+            404 => Code::Unimplemented,
+            429 | 502 | 503 | 504 => Code::Unavailable,
+            _ => Code::Unknown,
+        };
+        Self::new(code, format!("HTTP status {http} without grpc-status"))
+    }
+
+    pub(crate) fn write(&self, headers: &mut Headers) -> Result<()> {
+        headers.append("grpc-status", &(self.code as i32).to_string());
+        if !self.message.is_empty() {
+            headers.append("grpc-message", &encode_message(&self.message));
+        }
+        if !self.details.is_empty() {
+            validate_details(self.code, &self.details)?;
+            headers.append(
+                "grpc-status-details-bin",
+                &STANDARD_NO_PAD.encode(&self.details),
+            );
+        }
+        self.metadata.write(headers);
+        Ok(())
+    }
+
+    pub(crate) fn read(headers: &Headers, http: u16, limit: u32) -> Self {
+        match Self::parse(headers, http, limit) {
+            Ok(status) => status,
+            Err(Error::InvalidDetails) => Self::internal(
+                "Malformed or inconsistent status details",
+            ),
+            Err(Error::Http2(crate::Http2Error::HeaderListTooLarge)) => Self::new(
+                Code::ResourceExhausted,
+                "Trailing metadata exceeds the header limit",
+            ),
+            Err(_) => Self::internal("Malformed gRPC trailers"),
+        }
+    }
+
+    fn parse(headers: &Headers, http: u16, limit: u32) -> Result<Self> {
+        let Some(raw) = unique_str(headers, "grpc-status")? else {
+            return Ok(Self::missing(http));
+        };
+        if raw.is_empty()
+            || raw.len() > 1 && raw.starts_with('0')
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Error::InvalidMetadata);
+        }
+        let code = Code::from_i32(raw.parse().unwrap_or(-1));
+        let message = unique(headers, "grpc-message")?
+            .map(decode_message)
+            .unwrap_or_default();
+        let mut status = Self::new(code, message).with_metadata(Metadata::read(headers, limit)?);
+        if let Some(details) = unique(headers, "grpc-status-details-bin")? {
+            status = status.with_details(decode_binary(details)?)?;
+        }
+        Ok(status)
+    }
+}
+
+fn validate_details(code: Code, details: &[u8]) -> Result<()> {
+    if code == Code::Ok {
+        return Err(Error::InvalidDetails);
+    }
+    // Field 1 of google.rpc.Status is a varint code. Check every occurrence,
+    // preserving unknown fields and packed Any messages byte for byte.
+    for field in Reader::new(details).map_err(|_| Error::InvalidDetails)? {
+        let field = field.map_err(|_| Error::InvalidDetails)?;
+        if field.number == 1 && field.value != Value::Varint(code as u64) {
+            return Err(Error::InvalidDetails);
+        }
+    }
+    Ok(())
+}
+
+fn encode_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let hex = b"0123456789ABCDEF";
+    for (index, byte) in message.bytes().enumerate() {
+        // HTTP/2 disallows leading and trailing spaces in a field value.
+        let edge_space = byte == b' ' && (index == 0 || index + 1 == message.len());
+        if (32..=126).contains(&byte) && byte != b'%' && !edge_space {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(hex[(byte >> 4) as usize] as char);
+            out.push(hex[(byte & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+fn decode_message(raw: &[u8]) -> String {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            let high = (raw[i + 1] as char).to_digit(16);
+            let low = (raw[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (high, low) {
+                decoded.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}

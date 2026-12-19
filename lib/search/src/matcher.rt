@@ -1,0 +1,436 @@
+#![dialect(Rust)]
+
+use super::{ByteSet, LineTerminator};
+use std::ops::Range;
+
+/// A half-open byte range with optional capture offsets. If supplied, group
+/// zero denotes the entire match and a missing group has no range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub start: usize,
+    pub end: usize,
+    pub groups: Vec<Option<(usize, usize)>>,
+}
+
+impl Match {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            groups: Vec::new(),
+        }
+    }
+
+    /// Collect a regex engine's capture slots by index, preserving unmatched
+    /// groups. Engines provide the complete match at index zero.
+    pub fn from_captures(
+        count: usize,
+        slot: impl FnMut(usize) -> Option<(usize, usize)>,
+    ) -> Option<Self> {
+        let groups: Vec<_> = (0..count).map(slot).collect();
+        let (start, end) = groups.first().copied().flatten()?;
+        Some(Self { start, end, groups })
+    }
+
+    pub fn zero(at: usize) -> Self {
+        Self::new(at, at)
+    }
+
+    pub fn len(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.start..self.end
+    }
+
+    pub fn bytes<'a>(&self, input: &'a [u8]) -> Option<&'a [u8]> {
+        input.get(self.range())
+    }
+
+    pub fn capture<'a>(&self, input: &'a [u8], index: usize) -> Option<&'a [u8]> {
+        let (start, end) = self.get(index)?;
+        input.get(start..end)
+    }
+
+    /// Offset the match and all present capture ranges together.
+    pub fn offset(&self, amount: usize) -> Option<Self> {
+        let mut shifted = self.clone();
+        shifted.start = shifted.start.checked_add(amount)?;
+        shifted.end = shifted.end.checked_add(amount)?;
+        for pair in shifted.groups.iter_mut().flatten() {
+            pair.0 = pair.0.checked_add(amount)?;
+            pair.1 = pair.1.checked_add(amount)?;
+        }
+        Some(shifted)
+    }
+
+    pub(super) fn validate(&self, len: usize, from: usize) -> Result<(), String> {
+        if self.start < from
+            || self.start > self.end
+            || self.end > len
+            || self.groups.iter().flatten().any(|&(a, b)| a > b || b > len)
+        {
+            return Err(
+                "Matcher returned an invalid range. Use offsets in the complete input.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, index: usize) -> Option<(usize, usize)> {
+        if index == 0 {
+            Some((self.start, self.end))
+        } else {
+            self.groups.get(index).copied().flatten()
+        }
+    }
+}
+
+/// A byte in a possible or confirmed matching line. Positions always
+/// refer to the haystack passed to find_candidate_line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineMatchKind {
+    Candidate(usize),
+    Confirmed(usize),
+}
+
+/// Find the leftmost match at or after start. Both start and returned ranges
+/// refer to the full haystack, which can include preceding or following lines.
+pub trait Matcher {
+    fn find(&self, hay: &[u8], start: usize) -> Result<Option<Match>, String>;
+
+    fn matches<'m, 'h>(&'m self, hay: &'h [u8]) -> Matches<'m, 'h> {
+        Matches::new(self, hay)
+    }
+
+    fn matches_at<'m, 'h>(&'m self, hay: &'h [u8], start: usize) -> Matches<'m, 'h> {
+        Matches::at(self, hay, start)
+    }
+
+    fn find_iter(&self, hay: &[u8], visit: impl FnMut(Match) -> bool) -> Result<(), String> {
+        self.find_iter_at(hay, 0, visit)
+    }
+
+    fn find_iter_at(
+        &self,
+        hay: &[u8],
+        at: usize,
+        mut visit: impl FnMut(Match) -> bool,
+    ) -> Result<(), String> {
+        for hit in self.matches_at(hay, at) {
+            if !visit(hit?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_find_iter<E: From<String>>(
+        &self,
+        hay: &[u8],
+        visit: impl FnMut(Match) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        self.try_find_iter_at(hay, 0, visit)
+    }
+
+    fn try_find_iter_at<E: From<String>>(
+        &self,
+        hay: &[u8],
+        at: usize,
+        mut visit: impl FnMut(Match) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        for hit in self.matches_at(hay, at) {
+            if !visit(hit?)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Append the transformed suffix to dst. Returning false copies the
+    /// remaining bytes unchanged and stops evaluating matches.
+    fn replace_at(
+        &self,
+        hay: &[u8],
+        start: usize,
+        dst: &mut Vec<u8>,
+        mut append: impl FnMut(&Match, &mut Vec<u8>) -> bool,
+    ) -> Result<(), String> {
+        if start > hay.len() {
+            return Err("Replacement start is outside the input.".into());
+        }
+        let mut pos = start;
+        for item in self.matches_at(hay, start) {
+            let hit = item?;
+            dst.extend_from_slice(&hay[pos..hit.start]);
+            pos = hit.end;
+            if !append(&hit, dst) {
+                break;
+            }
+        }
+        dst.extend_from_slice(&hay[pos..]);
+        Ok(())
+    }
+
+    fn replace(
+        &self,
+        hay: &[u8],
+        dst: &mut Vec<u8>,
+        append: impl FnMut(&Match, &mut Vec<u8>) -> bool,
+    ) -> Result<(), String> {
+        self.replace_at(hay, 0, dst, append)
+    }
+
+    fn replace_all(&self, hay: &[u8], template: &[u8]) -> Result<Vec<u8>, String> {
+        let replacement = super::Replacement::new(template, self);
+        let mut output = Vec::with_capacity(hay.len());
+        let mut pos = 0;
+        for item in self.matches(hay) {
+            let hit = item?;
+            output.extend_from_slice(&hay[pos..hit.start]);
+            replacement.expand(hay, &hit, &mut output)?;
+            pos = hit.end;
+        }
+        output.extend_from_slice(&hay[pos..]);
+        Ok(output)
+    }
+
+    /// For matchers with look-behind or absolute assertions, recover capture
+    /// ranges with the preceding bytes from this read window still visible.
+    /// Eligibility is always tested on a single record in line mode.
+    fn requires_context(&self) -> bool {
+        false
+    }
+
+    /// Number of groups including the whole match.
+    fn capture_count(&self) -> usize {
+        1
+    }
+
+    fn is_match(&self, hay: &[u8]) -> Result<bool, String> {
+        self.is_match_at(hay, 0)
+    }
+
+    fn is_match_at(&self, hay: &[u8], at: usize) -> Result<bool, String> {
+        Ok(self.shortest_match_at(hay, at)?.is_some())
+    }
+
+    fn shortest_match(&self, hay: &[u8]) -> Result<Option<usize>, String> {
+        self.shortest_match_at(hay, 0)
+    }
+
+    /// Return any end offset sufficient to establish a match. Engines can
+    /// short-circuit here without recovering a leftmost start or captures.
+    fn shortest_match_at(&self, hay: &[u8], at: usize) -> Result<Option<usize>, String> {
+        if at > hay.len() {
+            return Ok(None);
+        }
+        let Some(hit) = self.find(hay, at)? else {
+            return Ok(None);
+        };
+        hit.validate(hay.len(), at)?;
+        Ok(Some(hit.end))
+    }
+
+    /// A matcher can cheaply point to a candidate that still needs checking.
+    /// Do not skip any matching lines before the returned position.
+    fn find_candidate_line(&self, hay: &[u8]) -> Result<Option<LineMatchKind>, String> {
+        Ok(self.shortest_match(hay)?.map(LineMatchKind::Confirmed))
+    }
+
+    /// A fixed line separator, if the matcher was compiled for one.
+    fn line_terminator(&self) -> Option<LineTerminator> {
+        None
+    }
+
+    /// Bytes that can occur in no matching span.
+    fn non_matching_bytes(&self) -> Option<ByteSet> {
+        None
+    }
+
+    /// True only if searching consecutive terminated records as a single
+    /// slice cannot skip the first matching record. Enables skipping whole
+    /// runs of unmatched lines on searches that need no context.
+    fn line_independent(&self, term: u8, crlf: bool) -> bool {
+        if let Some(fixed) = self.line_terminator() {
+            return fixed.as_byte() == term && fixed.is_crlf() == crlf;
+        }
+        self.non_matching_bytes()
+            .is_some_and(|s| s.contains(term) && (!crlf || s.contains(b'\r')))
+    }
+
+    fn capture_index(&self, _name: &str) -> Option<usize> {
+        None
+    }
+
+    /// Move past an empty match. Override to maintain UTF-8 boundaries.
+    /// Called only if pos is strictly less than hay.len().
+    fn next_empty(&self, _hay: &[u8], pos: usize) -> usize {
+        pos + 1
+    }
+}
+
+/// Literal bytes. An empty pattern matches at every byte boundary.
+pub struct Literal<'a>(pub &'a [u8]);
+
+impl Matcher for Literal<'_> {
+    fn find(&self, hay: &[u8], start: usize) -> Result<Option<Match>, String> {
+        if start > hay.len() {
+            return Ok(None);
+        }
+        if self.0.is_empty() {
+            return Ok(Some(Match::new(start, start)));
+        }
+        Ok(literal(&hay[start..], self.0).map(|i| Match::new(start + i, start + i + self.0.len())))
+    }
+
+    fn non_matching_bytes(&self) -> Option<ByteSet> {
+        let mut set = ByteSet::full();
+        for &b in self.0 {
+            set.remove(b)
+        }
+        Some(set)
+    }
+
+    fn line_independent(&self, term: u8, crlf: bool) -> bool {
+        !self.0.contains(&term) && !(crlf && self.0.contains(&b'\r'))
+    }
+}
+
+// Usually the first byte is selective. Switch to a linear prefix table
+// before speculative full comparisons cost more than a pass over the input.
+fn literal(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
+    let len = pattern.len();
+    let last = bytes.len().checked_sub(len)?;
+    let mut at = 0;
+    let mut budget = bytes.len();
+    while at <= last {
+        at += core::slice::words::find_byte(pattern[0], &bytes[at..=last])?;
+        if len == 1 || bytes[at + len - 1] == pattern[len - 1] {
+            if &bytes[at..at + len] == pattern {
+                return Some(at);
+            }
+            if budget < len {
+                return prefix_search(bytes, pattern, at + 1);
+            }
+            budget -= len;
+        }
+        at += 1;
+    }
+    None
+}
+
+fn prefix_search(bytes: &[u8], pattern: &[u8], start: usize) -> Option<usize> {
+    let mut table = vec![0usize; pattern.len()];
+    let mut n = 0;
+    for i in 1..pattern.len() {
+        while n > 0 && pattern[i] != pattern[n] {
+            n = table[n - 1]
+        }
+        if pattern[i] == pattern[n] {
+            n += 1
+        }
+        table[i] = n;
+    }
+    n = 0;
+    for i in start..bytes.len() {
+        while n > 0 && bytes[i] != pattern[n] {
+            n = table[n - 1]
+        }
+        if bytes[i] == pattern[n] {
+            n += 1
+        }
+        if n == pattern.len() {
+            return Some(i + 1 - n);
+        }
+    }
+    None
+}
+
+/// A cursor is local to one haystack. A zero-width match advances by a single
+/// unit and never overlaps the end of the previous nonempty match.
+#[derive(Default)]
+pub(super) struct Cursor {
+    next: usize,
+    last: Option<usize>,
+    done: bool,
+}
+
+impl Cursor {
+    pub(super) fn find(
+        &mut self,
+        matcher: &dyn Matcher,
+        bytes: &[u8],
+    ) -> Result<Option<Match>, String> {
+        while !self.done {
+            let Some(hit) = matcher.find(bytes, self.next)? else {
+                self.done = true;
+                break;
+            };
+            hit.validate(bytes.len(), self.next)?;
+            self.next = hit.end;
+            if hit.start == hit.end {
+                if hit.end == bytes.len() {
+                    self.done = true;
+                } else {
+                    self.next = matcher.next_empty(bytes, hit.end);
+                    if self.next <= hit.end || self.next > bytes.len() {
+                        return Err("Matcher must advance after an empty match.".into());
+                    }
+                }
+                if self.last == Some(hit.end) {
+                    continue;
+                }
+            }
+            self.last = Some(hit.end);
+            return Ok(Some(hit));
+        }
+        Ok(None)
+    }
+}
+
+/// Non-overlapping matches with full capture ranges. One engine error ends
+/// iteration, so consumers can safely collect into Result<Vec<_>, String>.
+pub struct Matches<'m, 'h> {
+    matcher: &'m dyn Matcher,
+    input: &'h [u8],
+    cursor: Cursor,
+}
+
+impl<'m, 'h> Matches<'m, 'h> {
+    pub fn new(matcher: &'m dyn Matcher, bytes: &'h [u8]) -> Self {
+        Self::at(matcher, bytes, 0)
+    }
+
+    pub fn at(matcher: &'m dyn Matcher, bytes: &'h [u8], start: usize) -> Self {
+        Self {
+            matcher,
+            input: bytes,
+            cursor: Cursor {
+                next: start,
+                done: start > bytes.len(),
+                ..Cursor::default()
+            },
+        }
+    }
+}
+
+impl Iterator for Matches<'_, '_> {
+    type Item = Result<Match, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.cursor.find(self.matcher, self.input) {
+            Ok(Some(hit)) => Some(Ok(hit)),
+            Ok(None) => None,
+            Err(error) => {
+                self.cursor.done = true;
+                Some(Err(error))
+            }
+        }
+    }
+}

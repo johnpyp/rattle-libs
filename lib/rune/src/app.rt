@@ -1,0 +1,494 @@
+#![dialect(Rust)]
+
+mod accessibility;
+mod output;
+mod windows;
+
+pub use windows::{
+    AnyWindowSpec, SharedWindowSpec, WindowHandle, WindowSpec, Windows, open_window,
+};
+use accessibility::Reader;
+use output::Output;
+use crate::devtools::{Frame, Inspector, hot::Reload};
+use crate::{
+    AccessibilityBridge, Color, Cx, DisplayList, Effect, El, Env, Event, Handle, KeyEvent, Runtime,
+    Surface, WindowOptions, WindowView, tok,
+};
+use std::time::Instant;
+
+type Initial<S> = Box<dyn FnOnce() -> S>;
+type Build<S> = Box<dyn Fn(&S, &mut Cx<S>) -> El<S>>;
+type Ready<S> = Box<dyn FnOnce(&mut S, Handle<S>)>;
+type BeforeEvent<S> = Box<dyn FnMut(&mut S, &Event) -> bool>;
+type Poll<S> = Box<dyn FnMut(&mut S) -> bool>;
+type Presented<S> = Box<dyn FnMut(&mut S)>;
+type Caption<S> = Box<dyn Fn(&S) -> String>;
+
+/// A launch description. Initial state is created once per application, on
+/// the caller's thread. A screenshot can select a scene without starting I/O.
+pub struct AppSpec<S: 'static, I = Initial<S>> {
+    pub window: WindowOptions,
+    pub scenes: &'static [(&'static str, fn(&mut S))],
+    pub background: Option<Color>,
+    pub reduced_motion: bool,
+    pub initial: I,
+    pub view: Build<S>,
+    pub on_ready: Option<Ready<S>>,
+    pub poll: Option<Poll<S>>,
+    presented: Option<Presented<S>>,
+    caption: Option<Caption<S>>,
+    pub on_event: Option<BeforeEvent<S>>,
+    reader: Option<accessibility::Open>,
+    pub(super) inspector: Option<Box<Inspector>>,
+    reload: Option<Reload<S>>,
+}
+
+impl<S: 'static> AppSpec<S> {
+    pub fn new(
+        title: impl Into<String>,
+        size: (f32, f32),
+        initial: impl FnOnce() -> S + 'static,
+        view: impl Fn(&S, &mut Cx<S>) -> El<S> + 'static,
+    ) -> Self {
+        Self::create(title, size, Box::new(initial), view)
+    }
+}
+
+impl<S: 'static, I> AppSpec<S, I> {
+    fn create(
+        title: impl Into<String>,
+        size: (f32, f32),
+        initial: I,
+        view: impl Fn(&S, &mut Cx<S>) -> El<S> + 'static,
+    ) -> Self {
+        let window = WindowOptions::new(title, size.0.round() as u32, size.1.round() as u32);
+        Self {
+            window,
+            scenes: &[],
+            background: None,
+            reduced_motion: false,
+            initial,
+            view: Box::new(view),
+            on_ready: None,
+            poll: None,
+            presented: None,
+            caption: None,
+            on_event: None,
+            reader: None,
+            inspector: None,
+            reload: None,
+        }
+    }
+
+    pub fn window(mut self, configure: impl FnOnce(&mut WindowOptions)) -> Self {
+        configure(&mut self.window);
+        self
+    }
+
+    pub fn scenes(mut self, scenes: &'static [(&'static str, fn(&mut S))]) -> Self {
+        self.scenes = scenes;
+        self
+    }
+
+    pub fn background(mut self, color: Color) -> Self {
+        self.background = Some(color);
+        self
+    }
+
+    pub fn reduced_motion(mut self, on: bool) -> Self {
+        self.reduced_motion = on;
+        self
+    }
+
+    pub fn on_ready(mut self, f: impl FnOnce(&mut S, Handle<S>) + 'static) -> Self {
+        self.on_ready = Some(Box::new(f));
+        self
+    }
+    /// Observe host events before routing. Return true to consume the event.
+    pub fn on_event(mut self, f: impl FnMut(&mut S, &Event) -> bool + 'static) -> Self {
+        self.on_event = Some(Box::new(f));
+        self
+    }
+    /// Open an accessibility bridge only once the interactive window exists.
+    pub fn accessibility<B: AccessibilityBridge + 'static>(
+        mut self,
+        open: impl FnOnce() -> Result<B, String> + 'static,
+    ) -> Self {
+        self.reader = Some(Box::new(move || Ok(Box::new(open()?) as Box<dyn AccessibilityBridge>)));
+        self
+    }
+    /// Enable local timing, shape inspection and bounded geometry history.
+    pub fn devtools(mut self, inspector: Inspector) -> Self {
+        self.inspector = Some(Box::new(inspector));
+        self
+    }
+    /// Accept validated, typed view replacements in the interactive loop.
+    pub fn reload(mut self, updates: Reload<S>) -> Self {
+        self.reload = Some(updates);
+        self
+    }
+    /// Called after a successful live presentation, never for measurement,
+    /// screenshots or failed submissions.
+    pub fn on_presented(mut self, f: impl FnMut(&mut S) + 'static) -> Self {
+        self.presented = Some(Box::new(f));
+        self
+    }
+    /// Derive the native title from UI state. Identical titles are coalesced.
+    pub fn caption(mut self, f: impl Fn(&S) -> String + 'static) -> Self {
+        self.caption = Some(Box::new(f));
+        self
+    }
+
+    pub fn poll(mut self, f: impl FnMut(&mut S) -> bool + 'static) -> Self {
+        self.poll = Some(Box::new(f));
+        self
+    }
+
+    fn prepare(self, env: Env, live: bool) -> Result<(I, Parked<S>), String> {
+        let size = (self.window.width as f32, self.window.height as f32);
+        let title = self.window.title;
+        let reader = if live
+            && let Some(open) = self.reader
+        {
+            Some(Reader::open(open, title.clone())?)
+        } else {
+            None
+        };
+        let session = Session {
+            output: Output::default(),
+            background: self.background,
+            on_ready: self.on_ready,
+            poll: self.poll,
+            presented: self.presented,
+            caption: self.caption,
+            title,
+            on_event: self.on_event,
+            reader,
+            reload: if live { self.reload } else { None },
+            input_at: None,
+        };
+        Ok((
+            self.initial,
+            Parked {
+                view: WindowView::new(self.view, size, env),
+                session,
+                inspector: self.inspector,
+            },
+        ))
+    }
+}
+
+impl<S: 'static> AppSpec<S> {
+    pub(super) fn build(self, env: Env, scene: Option<&str>) -> Result<App<S>, String> {
+        self.start(env, scene, false)
+    }
+
+    fn start(self, env: Env, scene: Option<&str>, live: bool) -> Result<App<S>, String> {
+        let setup = match scene {
+            Some(name) => Some(
+                self.scenes
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, apply)| *apply)
+                    .ok_or_else(|| format!("unknown scene {name:?}"))?,
+            ),
+            None => None,
+        };
+        let reduced = self.reduced_motion;
+        let (initial, parked) = self.prepare(env, live)?;
+        let mut state = initial();
+        if let Some(apply) = setup {
+            apply(&mut state);
+        }
+        let mut runtime = parked.view.attach(state);
+        runtime.set_reduced_motion(reduced);
+        Ok(App {
+            runtime,
+            inspector: parked.inspector,
+            session: parked.session,
+        })
+    }
+
+    /// Does not open a window or run the interactive startup callback.
+    pub fn headless(self, env: Env, scene: Option<&str>) -> Result<Runtime<S>, String> {
+        Ok(self.build(env, scene)?.runtime)
+    }
+
+    pub fn attach(self, surface: &dyn Surface) -> Result<App<S>, String> {
+        self.attach_scene(surface, None)
+    }
+
+    pub(super) fn attach_scene(
+        self,
+        surface: &dyn Surface,
+        scene: Option<&str>,
+    ) -> Result<App<S>, String> {
+        let mut app = self.start(surface.env(), scene, true)?;
+        app.runtime.set_waker(surface.waker());
+        Ok(app)
+    }
+}
+
+/// Driver for a single window. Hosts can integrate their own scheduler by
+/// sending events to `runtime` and calling `draw` with a frame interval.
+pub struct App<S> {
+    pub runtime: Runtime<S>,
+    pub inspector: Option<Box<Inspector>>,
+    session: Session<S>,
+}
+
+struct Session<S> {
+    output: Output,
+    background: Option<Color>,
+    on_ready: Option<Ready<S>>,
+    poll: Option<Poll<S>>,
+    presented: Option<Presented<S>>,
+    caption: Option<Caption<S>>,
+    title: String,
+    on_event: Option<BeforeEvent<S>>,
+    reader: Option<Reader>,
+    reload: Option<Reload<S>>,
+    input_at: Option<Instant>,
+}
+
+/// The retained state of a secondary view between turns. Application
+/// state stays in the primary runtime for the lifetime of the group.
+struct Parked<S> {
+    view: WindowView<S>,
+    session: Session<S>,
+    inspector: Option<Box<Inspector>>,
+}
+
+impl<S> Parked<S> {
+    fn exchange(&mut self, app: &mut App<S>) {
+        app.runtime.swap_window(&mut self.view);
+        std::mem::swap(&mut self.session, &mut app.session);
+        std::mem::swap(&mut self.inspector, &mut app.inspector);
+    }
+}
+
+impl<S> App<S> {
+    /// Returns false when a close request was accepted.
+    pub fn dispatch(&mut self, surface: &mut dyn Surface, event: Event) -> Result<bool, String> {
+        self.input(event, || surface.clipboard())?;
+        self.flush(surface)
+    }
+
+    pub(super) fn input(
+        &mut self,
+        event: Event,
+        clipboard: impl FnOnce() -> Result<String, String>,
+    ) -> Result<bool, String> {
+        if self.runtime.take_ime_key(&event) {
+            return Ok(true)
+        }
+        if let Some(tools) = &mut self.inspector {
+            self.session.input_at.get_or_insert_with(Instant::now);
+            if tools.input(&self.runtime, &event) {
+                return Ok(true)
+            }
+        }
+        if self
+            .session
+            .on_event
+            .as_mut()
+            .is_some_and(|before| before(&mut self.runtime.state, &event))
+        {
+            self.runtime.invalidate();
+            return Ok(true)
+        }
+        let paste = matches!(&event,Event::KeyDown(key) if paste_key(key));
+        let handled = self.runtime.event(event);
+        if !handled && paste {
+            return Ok(self.runtime.event(Event::Paste(clipboard()?)))
+        }
+        Ok(handled)
+    }
+
+    fn set_title(&mut self, surface: &mut dyn Surface, title: String) -> Result<(), String> {
+        if self.session.title != title {
+            surface.set_title(&title)?;
+            if let Some(reader) = &mut self.session.reader {
+                reader.title = title.clone();
+                reader.title_changed = true;
+            }
+            self.session.title = title;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, surface: &mut dyn Surface) -> Result<bool, String> {
+        for effect in self.runtime.take_effects() {
+            match effect {
+                Effect::Copy(text) => surface.copy(&text)?,
+                Effect::DragOut(item) => {
+                    if let Err(outcome) = surface.drag_out(item) {
+                        self.runtime.event(Event::DragFinished(outcome));
+                    }
+                }
+                Effect::Title(title) => self.set_title(surface, title)?,
+                Effect::Close => return Ok(false),
+                Effect::Focus(_)
+                | Effect::ScrollTo { .. }
+                | Effect::ScrollRow { .. }
+                | Effect::Blur
+                | Effect::Invalidate => unreachable!(),
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn offscreen_frame(&mut self, seconds: f64) {
+        let start = self.inspector.as_ref().map(|_| Instant::now());
+        self.runtime.frame(seconds);
+        if let (Some(start), Some(tools)) = (start, &mut self.inspector) {
+            let frame = Frame::measured(&self.runtime, start.elapsed(), None).input_delay(
+                self.session.input_at.take().map(|t| t.elapsed()),
+            );
+            tools.record(&self.runtime, frame);
+        }
+    }
+
+    pub(super) fn composite(&self) -> Option<DisplayList> {
+        let inspector = self.inspector.as_ref().filter(|tools| tools.visible())?;
+        let mut list = self.runtime.display_list().clone();
+        inspector.overlay(&self.runtime, &mut list);
+        Some(list)
+    }
+
+    pub fn draw(
+        &mut self,
+        surface: &mut dyn Surface,
+        seconds: f64,
+        exposed: bool,
+    ) -> Result<bool, String>
+    where
+        S: 'static,
+    {
+        let start = self.inspector.as_ref().map(|_| Instant::now());
+        let env = surface.env();
+        let scale = env.display_scale();
+        let (width, height) = surface.size();
+        if width == 0 || height == 0 {
+            return Ok(true)
+        }
+        let rt = &mut self.runtime;
+        if let Some(reload) = &self.session.reload {
+            reload.apply(rt);
+        }
+        rt.resize(width as f32 / scale, height as f32 / scale, scale);
+        rt.set_system_dark(env.system_dark);
+        if let Some(poll) = self.session.poll.as_mut() {
+            rt.update_if(poll);
+        }
+        let mut changed = rt.frame(seconds);
+        if let Some(reader) = &mut self.session.reader {
+            changed |= reader.draw(rt, surface, changed);
+        }
+        changed |= self
+            .inspector
+            .as_mut()
+            .is_some_and(|tools| tools.take_redraw());
+        if changed || exposed || !self.session.output.ready() {
+            let update = start.map(|t| t.elapsed());
+            let overlay = self.composite();
+            let rt = &self.runtime;
+            let bg = self
+                .session
+                .background
+                .unwrap_or_else(|| tok::theme(env.system_dark).bg);
+            let list = overlay.as_ref().unwrap_or(rt.display_list());
+            let refresh = exposed || changed && self.session.presented.is_some();
+            let submission = self
+                .session
+                .output
+                .submit(surface, list, (width, height), scale, bg, refresh)?;
+            if let (Some(start), Some(update), Some(tools)) = (start, update, &mut self.inspector) {
+                let mut frame = Frame::measured(
+                    rt,
+                    update,
+                    Some(start.elapsed().saturating_sub(update)),
+                ).input_delay(self.session.input_at.take().map(|t| t.elapsed()));
+                frame.damaged_pixels = submission.damaged_pixels;
+                tools.record(rt, frame);
+            }
+            if submission.presented {
+                if let Some(notify) = &mut self.session.presented {
+                    notify(&mut self.runtime.state);
+                }
+            }
+            surface.set_drag_regions(&self.runtime.window_drag_regions())?;
+            surface.set_cursor(self.runtime.cursor())?;
+            if let Some(area) = self.runtime.ime_area() {
+                surface.text_input_rect(area);
+            } else {
+                surface.end_text_input();
+            }
+        }
+        if let Some(caption) = &self.session.caption {
+            self.set_title(surface, caption(&self.runtime.state))?;
+        }
+        if let Some(ready) = self.session.on_ready.take() {
+            let rt = &mut self.runtime;
+            let handle = rt.handle();
+            rt.update(|state| ready(state, handle));
+        }
+        self.flush(surface)
+    }
+
+    fn wait_ms(&self, notified: bool) -> u32 {
+        let poll = !notified
+            || self.session.poll.is_some()
+            || self.session.reader.is_some()
+            || self.session.reload.is_some();
+        let ceiling = if poll { 50 } else { 1000 };
+        let millis = |seconds: f64| (seconds * 1000.).ceil() as u32;
+        match self.runtime.next_wake() {
+            Some(0.) => self
+                .runtime
+                .next_deadline()
+                .filter(|s| *s > 0.)
+                .map_or(16, |s| millis(s).min(16)),
+            Some(seconds) => millis(seconds).min(ceiling),
+            None => ceiling,
+        }
+    }
+
+    pub fn run(mut self, surface: &mut dyn Surface) -> Result<(), String>
+    where
+        S: 'static,
+    {
+        let wake = surface.waker();
+        let notified = wake.is_some();
+        self.runtime.set_waker(wake);
+        let mut clock = Instant::now();
+        if !self.draw(surface, 0.0, true)? {
+            return Ok(())
+        }
+        loop {
+            let wait = self.wait_ms(notified);
+            let events = surface.events(wait)?;
+            let mut exposed = false;
+            for event in events {
+                exposed |= matches!(event,Event::Resize{..}|Event::Focus(true));
+                if !self.dispatch(surface, event)? {
+                    return Ok(())
+                }
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(clock).as_secs_f64();
+            clock = now;
+            if !self.draw(surface, dt, exposed)? {
+                return Ok(())
+            }
+        }
+    }
+}
+
+fn paste_key(key: &KeyEvent) -> bool {
+    let m = key.mods;
+    !m.alt
+        && !m.logo
+        && ((!m.shift && key.is_command('v'))
+            || (m.shift && !m.cmd && !m.ctrl && key.key == "Insert"))
+}

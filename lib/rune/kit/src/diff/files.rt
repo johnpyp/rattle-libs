@@ -1,0 +1,282 @@
+#![dialect(Rust)]
+
+//! Pure data can be prepared on another thread. The main loop adopts its
+//! actual row index and source buffers without re-running the diff.
+
+use std::cell::RefCell;
+use rune_runtime::TextEdit;
+use std::rc::Rc;
+use std::sync::Arc;
+use super::{DiffMode, DiffState, FileDiff, FileUi, GapEvent, Layout, SharedFileDiffs};
+use super::gaps::gaps_with_len;
+
+pub struct PreparedDiff {
+    files: Vec<FileDiff>,
+    ui: Vec<FileUi>,
+    layout: Layout,
+    mode: DiffMode,
+    wrap: bool,
+    only: Option<usize>,
+}
+
+impl PreparedDiff {
+    pub fn new(files: Vec<FileDiff>) -> Self {
+        Self::with_options(files, DiffMode::Unified, false, None)
+    }
+
+    pub fn with_options(
+        files: Vec<FileDiff>,
+        mode: DiffMode,
+        wrap: bool,
+        only: Option<usize>,
+    ) -> Self {
+        let only = only.filter(|&n| n < files.len());
+        let ui: Vec<_> = files.iter().map(FileUi::new).collect();
+        let layout = Layout::new(&files, &ui, mode, only);
+        Self {
+            files,
+            ui,
+            layout,
+            mode,
+            wrap,
+            only,
+        }
+    }
+
+    pub fn files(&self) -> &[FileDiff] {
+        &self.files
+    }
+
+    pub fn into_files(self) -> Vec<FileDiff> {
+        self.files
+    }
+
+    pub fn strip_sources(&mut self) {
+        for (file, ui) in self.files.iter_mut().zip(&mut self.ui) {
+            file.strip_sources();
+            let attached = ui.attached.take();
+            *ui = FileUi::new(file);
+            if let Some(source) = attached {
+                ui.attach(file, source.0);
+            }
+        }
+        self.layout = Layout::new(&self.files, &self.ui, self.mode, self.only);
+    }
+
+    pub fn attach_file_text(&mut self, file: usize, text: impl Into<Arc<str>>) -> bool {
+        let Some(ui) = self.ui.get_mut(file) else {
+            return false
+        };
+        ui.attach(&self.files[file], text.into());
+        self.layout = Layout::new(&self.files, &self.ui, self.mode, self.only);
+        true
+    }
+
+    pub fn with_attached_texts<T: Into<Arc<str>>>(
+        mut self,
+        texts: impl IntoIterator<Item = (usize, T)>,
+    ) -> Self {
+        for (file, text) in texts {
+            if let Some(ui) = self.ui.get_mut(file) {
+                ui.attach(&self.files[file], text.into());
+            }
+        }
+        self.layout = Layout::new(&self.files, &self.ui, self.mode, self.only);
+        self
+    }
+
+    pub fn into_state(self) -> DiffState {
+        DiffState::from_prepared(self)
+    }
+
+    pub fn into_state_reusing(
+        self,
+        shared: Option<&SharedFileDiffs>,
+    ) -> (DiffState, Option<Vec<FileDiff>>) {
+        let (files, unused) = match shared {
+            Some(old) if !self.files.is_empty() && old.as_slice() == self.files.as_slice() => {
+                (old.clone(), Some(self.files))
+            }
+            _ => (Rc::new(self.files), None),
+        };
+        let state = DiffState {
+            files,
+            ui: self.ui,
+            layout: self.layout,
+            mode: self.mode,
+            wrap: self.wrap,
+            only: self.only,
+            rev: 1,
+            keys_rev: 1,
+            list: RefCell::new("diff".to_owned()),
+            visible: 0..0,
+            horizontal: 0.0,
+            annotations: Vec::new(),
+            selection: Default::default(),
+            cursor: None,
+            before_drag: None,
+            hover: None,
+            text: Default::default(),
+            highlighter: Default::default(),
+            provider: None,
+            colors: Default::default(),
+            field: TextEdit::new().multiline(true),
+            edit: None,
+        };
+        (state, unused)
+    }
+}
+
+impl DiffState {
+    pub fn from_prepared(prepared: PreparedDiff) -> Self {
+        prepared.into_state_reusing(None).0
+    }
+
+    pub fn adopt_prepared(&mut self, prepared: PreparedDiff) -> Option<Vec<FileDiff>> {
+        self.adopt_prepared_reusing(prepared, None)
+    }
+
+    pub fn adopt_prepared_reusing(
+        &mut self,
+        prepared: PreparedDiff,
+        shared: Option<&SharedFileDiffs>,
+    ) -> Option<Vec<FileDiff>> {
+        let candidate = shared
+            .filter(|f| f.as_slice() == prepared.files())
+            .unwrap_or(&self.files);
+        let (next, unused) = prepared.into_state_reusing(Some(candidate));
+        self.files = next.files;
+        self.layout = next.layout;
+        self.ui = next.ui;
+        self.mode = next.mode;
+        self.wrap = next.wrap;
+        self.only = next.only;
+        self.reset_transient();
+        unused
+    }
+
+    fn reset_transient(&mut self) {
+        self.keys_rev += 1;
+        self.visible = 0..0;
+        self.horizontal = 0.0;
+        self.text = Default::default();
+        self.cursor = None;
+        self.before_drag = None;
+        self.hover = None;
+        self.selection = Default::default();
+        self.annotations.clear();
+        self.edit = self.edit.take().and_then(|edit| edit.carry(&self.files));
+        if self.edit.is_some() {
+            self.apply_edit();
+        } else {
+            self.field.clear();
+            self.invalidate_highlights();
+        }
+    }
+
+    pub fn files(&self) -> &[FileDiff] {
+        &self.files
+    }
+
+    pub fn shared_files(&self) -> SharedFileDiffs {
+        self.files.clone()
+    }
+
+    pub fn set_files(&mut self, files: Vec<FileDiff>) {
+        self.set_shared_files(Rc::new(files));
+    }
+
+    pub fn set_shared_files(&mut self, files: SharedFileDiffs) {
+        self.ui = files.iter().map(FileUi::new).collect();
+        self.only = None;
+        self.layout = Layout::new(&files, &self.ui, self.mode, None);
+        self.files = files;
+        self.reset_transient();
+    }
+
+    pub fn file_index(&self, path: &str) -> Option<usize> {
+        self.files.iter().position(|f| f.path() == path || f.old_path.as_deref() == Some(path))
+    }
+
+    pub fn is_file_monotonic(&self, file: usize) -> bool {
+        self.ui.get(file).is_some_and(|ui| ui.monotonic)
+    }
+
+    pub fn take_files(&mut self) -> Vec<FileDiff> {
+        let files = std::mem::take(&mut self.files);
+        self.set_files(Vec::new());
+        Rc::try_unwrap(files).unwrap_or_else(|shared| shared.as_ref().clone())
+    }
+
+    pub fn into_files(self) -> Option<Vec<FileDiff>> {
+        Rc::try_unwrap(self.files)
+            .ok()
+            .filter(|files| !files.is_empty())
+    }
+
+    pub fn into_send_drop(self) -> impl Send + 'static {
+        (
+            Rc::try_unwrap(self.files).ok(),
+            self.ui,
+            self.layout,
+            self.annotations,
+        )
+    }
+
+    pub fn attached_text(&self, file: usize) -> Option<&Arc<str>> {
+        self.ui.get(file)?.attached.as_ref().map(|text| &text.0)
+    }
+
+    pub fn attach_file_text(&mut self, file: usize, text: impl Into<Arc<str>>) -> bool {
+        self.attach_file_texts([(file, text)]) > 0
+    }
+
+    pub fn attach_file_texts<T: Into<Arc<str>>>(
+        &mut self,
+        texts: impl IntoIterator<Item = (usize, T)>,
+    ) -> usize {
+        let mut count = 0;
+        for (file, text) in texts {
+            if let Some(ui) = self.ui.get_mut(file) {
+                ui.attach(&self.files[file], text.into());
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.invalidate_highlights();
+            self.rebuild();
+        }
+        count
+    }
+
+    pub fn fail_file_text(&mut self, file: usize) {
+        if let Some(ui) = self.ui.get_mut(file) {
+            ui.step_all(GapEvent::TextFailed, false);
+            self.rev += 1;
+        }
+    }
+
+    fn detach(&mut self, file: usize) -> Option<Arc<str>> {
+        let ui = self.ui.get_mut(file)?;
+        let source = ui.attached.take()?;
+        ui.gaps = gaps_with_len(&self.files[file], None);
+        ui.step_all(GapEvent::CollapseAll, false);
+        Some(source.0)
+    }
+
+    pub fn detach_file_text(&mut self, file: usize) -> Option<Arc<str>> {
+        let text = self.detach(file)?;
+        self.invalidate_highlights();
+        self.rebuild();
+        Some(text)
+    }
+
+    pub fn clear_attached_texts(&mut self) -> Vec<Arc<str>> {
+        let texts: Vec<_> = (0..self.ui.len()).filter_map(|i| self.detach(i)).collect();
+        if !texts.is_empty() {
+            self.invalidate_highlights();
+            self.rebuild();
+        }
+        texts
+    }
+}

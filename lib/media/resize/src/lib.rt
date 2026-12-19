@@ -1,0 +1,309 @@
+#![dialect(Rust)]
+
+//! Separable resampling. Accumulate premultiplied colors at full precision
+//! through both passes so fully transparent RGB never bleeds into an edge.
+
+mod filter;
+#[cfg(test)]
+mod tests;
+
+pub use filter::Filter;
+use filter::{Axis, Window};
+pub use rattle_media_codec::{Error, Limits, Pixels, Result};
+use std::mem::size_of;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fit {
+    /// Stretch to the requested dimensions.
+    #[default]
+    Fill,
+    /// Preserve the aspect ratio and stay inside the requested box.
+    Inside,
+    /// Fill the box by clipping equally from opposite edges.
+    Cover,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resize {
+    pub width: u32,
+    pub height: u32,
+    pub fit: Fit,
+    pub filter: Filter,
+    pub without_enlargement: bool,
+    /// Interpolate in linear light, assuming an sRGB source.
+    pub linear: bool,
+}
+
+/// A centered source region and the exact pixel dimensions of its destination.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResizePlan {
+    x: Window,
+    y: Window,
+}
+
+impl ResizePlan {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.x.count as u32, self.y.count as u32)
+    }
+
+    /// Width and height used for resampling, before rounding to whole pixels.
+    /// A cover operation can sample a fractional part of the first or last pixel.
+    pub fn source_extent(&self) -> (f64, f64) {
+        (self.x.extent, self.y.extent)
+    }
+
+    pub fn unchanged(&self) -> bool {
+        self.x.count == self.x.source && self.y.count == self.y.source
+    }
+}
+
+impl Resize {
+    /// Pass zero for one dimension to derive it from the other.
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            ..Self::default()
+        }
+    }
+
+    pub fn thumbnail(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            fit: Fit::Inside,
+            without_enlargement: true,
+            ..Self::default()
+        }
+    }
+
+    /// Resolve the output size and crop without allocating a pixel buffer.
+    pub fn plan(&self, sw: u32, sh: u32, limits: &Limits) -> Result<ResizePlan> {
+        limits.rgba_len(sw, sh)?;
+        let (mut w, mut h) = (self.width, self.height);
+        if w == 0 && h == 0 {
+            return Err(Error::BadOptions("supply a resize width or height"));
+        }
+        let width = sw as f64;
+        let height = sh as f64;
+        let (mut x, mut y) = (width, height);
+        if w == 0 {
+            w = (width * h as f64 / height).round().max(1.0) as u32;
+        } else if h == 0 {
+            h = (height * w as f64 / width).round().max(1.0) as u32;
+        } else if self.fit != Fit::Fill {
+            let sx = w as f64 / width;
+            let sy = h as f64 / height;
+            if self.fit == Fit::Inside {
+                let scale = sx.min(sy);
+                w = (width * scale).round().max(1.0) as u32;
+                h = (height * scale).round().max(1.0) as u32;
+            } else {
+                let scale = sx.max(sy);
+                x = w as f64 / scale;
+                y = h as f64 / scale;
+            }
+        }
+        if self.without_enlargement && (w > sw || h > sh) {
+            (w, h) = (sw, sh);
+            (x, y) = (width, height);
+        }
+        limits.rgba_len(w, h)?;
+        Ok(ResizePlan {
+            x: Window {
+                source: sw as usize,
+                count: w as usize,
+                extent: x,
+            },
+            y: Window {
+                source: sh as usize,
+                count: h as usize,
+                extent: y,
+            },
+        })
+    }
+
+    /// Consume the frame, reusing its storage when no resize is needed.
+    pub fn apply_owned(&self, source: Pixels, limits: &Limits) -> Result<Pixels> {
+        let plan = self.plan(source.width(), source.height(), limits)?;
+        if plan.unchanged() {
+            return Ok(source);
+        }
+        self.resample(&source, plan, limits)
+    }
+
+    pub fn apply(&self, source: &Pixels, limits: &Limits) -> Result<Pixels> {
+        let plan = self.plan(source.width(), source.height(), limits)?;
+        if plan.unchanged() {
+            return Ok(source.clone());
+        }
+        self.resample(source, plan, limits)
+    }
+
+    fn resample(&self, source: &Pixels, plan: ResizePlan, limits: &Limits) -> Result<Pixels> {
+        let ResizePlan { x, y } = plan;
+        if self.filter == Filter::Nearest {
+            return nearest(source, x, y, limits);
+        }
+        let first_x = x.count * y.source <= y.count * x.source;
+        let (first, last) = if first_x { (x, y) } else { (y, x) };
+        let middle = first
+            .count
+            .checked_mul(last.source)
+            .ok_or(Error::Limit("resize area"))?;
+        let scratch = middle
+            .saturating_mul(size_of::<[f32; 4]>())
+            .saturating_add(x.memory(self.filter))
+            .saturating_add(y.memory(self.filter));
+        limits.check_scratch(scratch)?;
+        let a = Axis::build(first, self.filter, limits)?;
+        let b = Axis::build(last, self.filter, limits)?;
+        let mut intermediate = Vec::new();
+        intermediate
+            .try_reserve_exact(middle)
+            .map_err(|_| Error::Allocation)?;
+        let input = source.rgba().as_chunks::<4>().0;
+        let transfer = Transfer::new(self.linear);
+        if first_x {
+            sample::<true>(input, x, y, &a, &transfer, &mut intermediate);
+        } else {
+            sample::<false>(input, y, x, &a, &transfer, &mut intermediate);
+        }
+        let mut result = Pixels::new(x.count as u32, y.count as u32, limits)?;
+        let dest = result.rgba_mut().as_chunks_mut::<4>().0;
+        if first_x {
+            finish::<true>(&intermediate, first, last, &b, &transfer, dest);
+        } else {
+            finish::<false>(&intermediate, first, last, &b, &transfer, dest);
+        }
+        Ok(result)
+    }
+}
+
+fn nearest(source: &Pixels, x: Window, y: Window, limits: &Limits) -> Result<Pixels> {
+    let mut result = Pixels::new(x.count as u32, y.count as u32, limits)?;
+    let input = source.rgba().as_chunks::<4>().0;
+    let rows = result
+        .rgba_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_exact_mut(x.count);
+    for (j, row) in rows.enumerate() {
+        let start = y.nearest(j) * x.source;
+        for (i, pixel) in row.iter_mut().enumerate() {
+            *pixel = input[start + x.nearest(i)];
+        }
+    }
+    Ok(result)
+}
+
+struct Transfer {
+    decode: [f32; 256],
+    linear: bool,
+}
+
+impl Transfer {
+    fn new(linear: bool) -> Self {
+        let mut decode = [0.0; 256];
+        for (i, v) in decode.iter_mut().enumerate() {
+            let x = i as f32 / 255.0;
+            *v = if !linear {
+                i as f32
+            } else if x <= 0.04045 {
+                255.0 * x / 12.92
+            } else {
+                255.0 * ((x + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        Self { decode, linear }
+    }
+
+    #[inline]
+    fn encode(&self, value: f32) -> u8 {
+        let encoded = if !self.linear {
+            value
+        } else if value < 255.0 * 0.0031308 {
+            12.92 * value
+        } else {
+            255.0 * (1.055 * (value / 255.0).powf(1.0 / 2.4) - 0.055)
+        };
+        (encoded.clamp(0.0, 255.0) + 0.5) as u8
+    }
+
+    #[inline]
+    fn pixel(&self, value: [f32; 4]) -> [u8; 4] {
+        let alpha = value[3];
+        if alpha < 0.5 {
+            return [0; 4]
+        }
+        let inv = 1.0 / alpha;
+        [
+            self.encode(value[0] * inv),
+            self.encode(value[1] * inv),
+            self.encode(value[2] * inv),
+            (alpha.min(255.0) + 0.5) as u8,
+        ]
+    }
+}
+
+// The first pass is stored in scan order along the selected axis. When a
+// very tall input becomes a wide output this keeps intermediate memory
+// proportional to the smaller of the two possible temporary rectangles.
+fn sample<const HORIZONTAL: bool>(
+    input: &[[u8; 4]],
+    first: Window,
+    last: Window,
+    axis: &Axis,
+    transfer: &Transfer,
+    out: &mut Vec<[f32; 4]>,
+) {
+    let step = if HORIZONTAL { 1 } else { last.source };
+    for j in 0..last.source {
+        let base = if HORIZONTAL { j * first.source } else { j };
+        for i in 0..first.count {
+            let (start, weights) = axis.span(i);
+            let mut sum = [0.0f32; 4];
+            let mut index = base + start * step;
+            for &weight in weights {
+                let [r, g, b, a] = input[index];
+                let factor = a as f32 * weight;
+                sum[0] += transfer.decode[r as usize] * factor;
+                sum[1] += transfer.decode[g as usize] * factor;
+                sum[2] += transfer.decode[b as usize] * factor;
+                sum[3] += factor;
+                index += step;
+            }
+            out.push(sum);
+        }
+    }
+}
+
+fn finish<const HORIZONTAL: bool>(
+    intermediate: &[[f32; 4]],
+    first: Window,
+    last: Window,
+    axis: &Axis,
+    transfer: &Transfer,
+    output: &mut [[u8; 4]],
+) {
+    for j in 0..last.count {
+        let (start, weights) = axis.span(j);
+        for i in 0..first.count {
+            let mut sum = [0.0f32; 4];
+            let mut index = start * first.count + i;
+            for &weight in weights {
+                let pixel = intermediate[index];
+                for k in 0..4 {
+                    sum[k] += pixel[k] * weight;
+                }
+                index += first.count;
+            }
+            let dst = if HORIZONTAL {
+                j * first.count + i
+            } else {
+                i * last.count + j
+            };
+            output[dst] = transfer.pixel(sum);
+        }
+    }
+}

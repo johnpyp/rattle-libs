@@ -1,0 +1,105 @@
+#![dialect(Rust)]
+
+//! Exactly one message or chunk is outstanding on a socket. Its offset
+//! survives partial writes. Neither a retry nor progress renews its deadline.
+
+use std::io::{ErrorKind, IoSlice, Write};
+use crate::head::Length;
+use crate::{Error, Headers, Limits, Result, encode};
+use super::buffer::{Lease, Memory};
+
+const QUANTUM: usize = 64 * 1024;
+
+pub(super) struct Output {
+    segments: [Vec<u8>; 3],
+    offset: usize,
+    _lease: Lease,
+}
+
+impl Output {
+    fn new(head: Vec<u8>, data: Vec<u8>, end: Vec<u8>, memory: &Memory) -> Result<Self> {
+        let mut lease = memory.lease();
+        lease.grow(data.len())?;
+        Ok(Self {
+            segments: [head, data, end],
+            offset: 0,
+            _lease: lease,
+        })
+    }
+
+    pub fn head(bytes: Vec<u8>, memory: &Memory) -> Result<Self> {
+        Self::new(bytes, Vec::new(), Vec::new(), memory)
+    }
+
+    pub fn response(frame: encode::Frame, body: Vec<u8>, memory: &Memory) -> Result<Self> {
+        match frame.plan.length {
+            Length::Fixed(0) => Self::head(frame.head, memory),
+            Length::Fixed(_) => Self::new(frame.head, body, Vec::new(), memory),
+            Length::Chunked => Self::framed(frame.head, body, frame.ending, memory),
+            Length::UntilClose => Err(Error::InvalidState),
+        }
+    }
+
+    fn framed(mut head: Vec<u8>, data: Vec<u8>, ending: Vec<u8>, memory: &Memory) -> Result<Self> {
+        if data.is_empty() {
+            return Self::new(head, Vec::new(), ending, memory);
+        }
+        write!(head, "{:x}\r\n", data.len())?;
+        let mut end = b"\r\n".to_vec();
+        end.extend(ending);
+        Self::new(head, data, end, memory)
+    }
+
+    pub fn chunk(data: Vec<u8>, last: bool, limits: &Limits, memory: &Memory) -> Result<Self> {
+        if data.len() > limits.max_body_bytes {
+            return Err(Error::BodyLimit);
+        }
+        if !last && data.is_empty() {
+            return Err(Error::InvalidState);
+        }
+        let ending = if last {
+            encode::finish(&Headers::new(), limits)?
+        } else {
+            Vec::new()
+        };
+        Self::framed(Vec::new(), data, ending, memory)
+    }
+
+    pub fn write(&mut self, out: &mut impl Write) -> Result<bool> {
+        // Gather framing and payload without copying the application bytes.
+        // Submit at most one quantum per readiness event.
+        let mut parts = [IoSlice::new(&[]); 3];
+        let mut skip = self.offset;
+        let mut remaining = 0usize;
+        let mut used = 0;
+        for segment in &self.segments {
+            if skip >= segment.len() {
+                skip -= segment.len();
+                continue;
+            }
+            let pending = &segment[skip..];
+            skip = 0;
+            if remaining < QUANTUM {
+                let len = pending.len().min(QUANTUM - remaining);
+                parts[used] = IoSlice::new(&pending[..len]);
+                used += 1;
+            }
+            remaining += pending.len();
+        }
+        if remaining == 0 {
+            return Ok(true);
+        }
+        loop {
+            match out.write_vectored(&parts[..used]) {
+                Ok(0) => return Err(Error::Closed),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+                Ok(n) => {
+                    self.offset += n;
+                    return Ok(n == remaining);
+                }
+            }
+        }
+    }
+}

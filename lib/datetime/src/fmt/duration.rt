@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+
+//! Common duration representation for the friendly and ISO syntaxes.
+//! Keep unbalanced calendar fields until the destination is known. A Span
+//! can represent a month while an elapsed duration has no reference date.
+
+use crate::round::{SECOND, nanos};
+use crate::{Error, SignedDuration, Span, Unit};
+use std::time::Duration;
+
+pub(super) const ORDER: [Unit; 10] = [
+    Unit::Year,
+    Unit::Month,
+    Unit::Week,
+    Unit::Day,
+    Unit::Hour,
+    Unit::Minute,
+    Unit::Second,
+    Unit::Millisecond,
+    Unit::Microsecond,
+    Unit::Nanosecond,
+];
+
+#[derive(Default)]
+pub(super) struct Fields {
+    values: [u64; 10],
+    pub negative: bool,
+    calendar: Option<Unit>,
+    last: Option<Unit>,
+    fractional_nanos: i128,
+}
+
+impl Fields {
+    pub fn set(&mut self, unit: Unit, value: u64, fraction: Option<u32>) -> Result<(), Error> {
+        if self.last.is_some_and(|last| last <= unit) {
+            return Err(Error::new(format!(
+                "expected units in descending order before {}",
+                unit.plural()
+            )));
+        }
+        if let Some(part) = fraction {
+            if unit > Unit::Hour || unit == Unit::Nanosecond {
+                return Err(Error::new(format!(
+                    "fractional {} are unsupported",
+                    unit.plural()
+                )));
+            }
+            self.fractional_nanos = part as i128 * nanos(unit) / SECOND;
+        }
+        self.values[unit.as_usize()] = value;
+        if unit >= Unit::Day && self.calendar.is_none() {
+            self.calendar = Some(unit);
+        }
+        self.last = Some(unit);
+        Ok(())
+    }
+
+    pub fn value(&self, unit: Unit) -> u64 {
+        self.values[unit.as_usize()]
+    }
+
+    pub fn has_calendar(&self) -> bool {
+        self.calendar.is_some()
+    }
+
+    pub fn from_span(span: &Span) -> Self {
+        let mut fields = Self::default();
+        fields.negative = span.is_negative();
+        for unit in ORDER {
+            let n = span.get_unit(unit).unsigned_abs();
+            fields.values[unit.as_usize()] = n;
+            if n != 0 && unit >= Unit::Day && fields.calendar.is_none() {
+                fields.calendar = Some(unit);
+            }
+        }
+        fields
+    }
+
+    pub fn from_duration(value: Duration, negative: bool) -> Self {
+        let mut fields = Self::default();
+        fields.negative = negative;
+        let mut total = value.as_nanos() as i128;
+        for unit in ORDER {
+            if unit > Unit::Hour {
+                continue;
+            }
+            let quantum = nanos(unit);
+            fields.values[unit.as_usize()] = (total / quantum) as u64;
+            total %= quantum;
+        }
+        fields
+    }
+
+    pub fn below(&self, unit: Unit) -> i128 {
+        let mut total = self.fractional_nanos;
+        for item in ORDER {
+            if item <= unit {
+                total += self.value(item) as i128 * nanos(item);
+            }
+        }
+        total
+    }
+
+    fn check_elapsed(&self) -> Result<(), Error> {
+        if let Some(unit) = self.calendar {
+            return Err(Error::new(format!(
+                "parsing calendar units ({} in this case) in this context is not supported \
+                 (perhaps try parsing into a `jiff::Span` instead)",
+                unit.plural()
+            )));
+        }
+        if self.last.is_none() {
+            return Err(Error::new("a duration needs at least one unit"));
+        }
+        Ok(())
+    }
+
+    pub fn to_signed(&self) -> Result<SignedDuration, Error> {
+        self.check_elapsed()?;
+        let limit = i64::MAX as u64 + self.negative as u64;
+        if self.values.iter().any(|n| *n > limit) {
+            return Err(Error::new("duration component exceeds signed 64-bit range"));
+        }
+        let total = self.below(Unit::Hour);
+        SignedDuration::try_from_nanos_i128(if self.negative { -total } else { total }).ok_or_else(
+            || Error::new("signed duration overflow"),
+        )
+    }
+
+    pub fn to_unsigned(&self) -> Result<Duration, Error> {
+        self.check_elapsed()?;
+        if self.negative {
+            return Err(Error::new("unsigned duration requires a positive sign"));
+        }
+        let total = self.below(Unit::Hour);
+        if total > Duration::MAX.as_nanos() as i128 {
+            return Err(Error::new("unsigned duration overflow"));
+        }
+        Ok(Duration::new((total / SECOND) as u64, (total % SECOND) as u32))
+    }
+
+    pub fn to_span(&self) -> Result<Span, Error> {
+        let last = self
+            .last
+            .ok_or_else(|| Error::new("a span needs at least one unit"))?;
+        let mut span = Span::new();
+        let mut excess = 0i128;
+        for unit in ORDER {
+            let mut n = self.value(unit) as i128;
+            if self.negative {
+                n = -n;
+            }
+            if unit <= Unit::Hour {
+                // If one clock field is full, continue in the next smaller
+                // field. This lets a normalized ISO string round-trip very
+                // large unbalanced millisecond and microsecond components.
+                let scale = nanos(unit);
+                n += excess / scale;
+                excess %= scale;
+                if unit > Unit::Nanosecond {
+                    let max = Span::max_component(unit) as i128;
+                    let stored = n.clamp(-max, max);
+                    excess += (n - stored) * scale;
+                    n = stored;
+                }
+                if unit == last {
+                    excess += if self.negative {
+                        -self.fractional_nanos
+                    } else {
+                        self.fractional_nanos
+                    };
+                }
+            }
+            let value = i64::try_from(n).map_err(|_| Error::new(
+                "duration field exceeds signed 64-bit range",
+            ))?;
+            if value != 0 {
+                span = span.try_unit(unit, value)?;
+            }
+        }
+        Ok(span)
+    }
+}
+
+/// Decimal expansion without floating point. Precision is truncation, and a
+/// missing precision omits trailing zeroes.
+pub(super) fn digits(text: &mut String, whole: u64, fraction: u32, pad: u8, precision: Option<u8>) {
+    let int = whole.to_string();
+    for _ in int.len()..(pad.min(20) as usize) {
+        text.push('0');
+    }
+    text.push_str(&int);
+    if precision == Some(0) || precision.is_none() && fraction == 0 {
+        return;
+    }
+    text.push('.');
+    let mut divisor = 100_000_000u32;
+    let mut rest = fraction;
+    for _ in 0..precision.unwrap_or(9).min(9) {
+        text.push((b'0' + (rest / divisor) as u8) as char);
+        rest %= divisor;
+        if precision.is_none() && rest == 0 {
+            break;
+        }
+        divisor /= 10;
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+// Both syntaxes share the same destinations. Convert the fields before the
+// trailing-input check so a valid prefix that overflows reports its range.
+macro_rules! span_parser {
+    ($read:ident, $context:expr) => {
+        #[derive(Clone, Copy, Default, Debug)]
+        pub struct SpanParser {
+            _private: (),
+        }
+
+        impl SpanParser {
+            pub const fn new() -> Self {
+                Self { _private: () }
+            }
+
+            pub fn parse_span<I: AsRef<[u8]>>(&self, input: I) -> Result<Span, Error> {
+                self.parse(input.as_ref(), false, Fields::to_span)
+            }
+            pub fn parse_duration<I: AsRef<[u8]>>(
+                &self,
+                input: I,
+            ) -> Result<SignedDuration, Error> {
+                self.parse(input.as_ref(), true, Fields::to_signed)
+            }
+            pub fn parse_unsigned_duration<I: AsRef<[u8]>>(
+                &self,
+                input: I,
+            ) -> Result<Duration, Error> {
+                self.parse(input.as_ref(), true, Fields::to_unsigned)
+            }
+
+            fn parse<T>(
+                &self,
+                bytes: &[u8],
+                elapsed: bool,
+                convert: fn(&Fields) -> Result<T, Error>,
+            ) -> Result<T, Error> {
+                let mut input = Input { rest: bytes };
+                let result = $read(&mut input, elapsed)
+                    .and_then(|fields| convert(&fields))
+                    .and_then(|value| input.finish().map(|_| value));
+                let context: Option<&str> = $context;
+                match context {
+                    Some(message) => result.map_err(|e| e.context(message)),
+                    None => result,
+                }
+            }
+        }
+    };
+}
+
+pub(super) use span_parser;

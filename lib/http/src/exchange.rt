@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+//! One request deadline and one content decoder, independent of negotiation.
+//! Validate the complete head and known body length before acquiring a socket.
+
+use std::io::Read;
+use std::time::{Duration, Instant};
+use rattle_http1::{Deadline, Limits as WireLimits, PreparedRequest};
+use crate::{Client, Error, Request, Response, Result, Socket, cancelled, h2, timed_out, url};
+use crate::content::Receiver;
+use crate::pool::Transport;
+use crate::request::Upload;
+
+#[derive(Clone, Copy)]
+pub(super) struct Budget<'a> {
+    start: Instant,
+    total: Duration,
+    pub stop: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Budget<'a> {
+    pub fn new(total: Duration, stop: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            start: Instant::now(),
+            total,
+            stop,
+        }
+    }
+
+    pub fn left(&self) -> Result<Duration> {
+        if (self.stop)() {
+            return Err(cancelled());
+        }
+        let left = self.total.saturating_sub(self.start.elapsed());
+        if left.is_zero() {
+            return Err(timed_out());
+        }
+        Ok(left)
+    }
+}
+
+/// The HTTP/1.1 codec decides whether the stream is clean at the next
+/// message boundary. Preserve application failures outside its error type.
+fn http1(
+    mut socket: Socket,
+    prepared: PreparedRequest,
+    limits: &WireLimits,
+    budget: &Budget,
+    mut receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+) -> Result<(Response, Option<Socket>)> {
+    let stream = Deadline::new(&mut socket, budget.left()?, budget.stop);
+    let mut failure = None;
+    let result = prepared.exchange(stream, limits, |head, bytes| match receive(head, bytes) {
+        Ok(more) => Ok(more),
+        Err(error) => {
+            failure = Some(error);
+            Ok(false)
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let (response, reusable) = result.map_err(|error| {
+        if (budget.stop)() {
+            cancelled()
+        } else {
+            Error::http(error)
+        }
+    })?;
+    Ok((response, reusable.then_some(socket)))
+}
+
+impl Client {
+    pub(super) fn exchange(
+        &self,
+        request: &Request,
+        upload: Option<(&mut dyn Read, Option<usize>)>,
+        response_limit: usize,
+        stop: &dyn Fn() -> bool,
+        receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+    ) -> Result<Response> {
+        let stopping = || self.pool.closed() || stop();
+        let budget = Budget::new(Duration::from_millis(request.timeout_ms), &stopping);
+        let target = url::parse(request.url, self.plain, self.limits.max_url_bytes)?;
+        let mut message = request.prepare(&target, upload.is_some(), &self.limits)?;
+        self.decompression.negotiate(&mut message.headers);
+        if upload.is_some() && !request.body.is_empty() {
+            return Err("Supply either a request body or an upload reader.".into());
+        }
+        let length = upload
+            .as_ref()
+            .map_or(Some(request.body.len()), |(_, length)| *length);
+        let negotiate = self.protocol.allows_h2(&target);
+        let fields = negotiate.then(|| h2::fields(&message, &target, length));
+
+        // Preparation checks framing and content limits without consuming the
+        // source. Both protocols then read from that same bounded source.
+        let limits = self.limits.wire(self.limits.max_request_bytes);
+        let mut failed_upload = false;
+        let mut source = upload.map(|(source, remaining)| {
+            let reader = Upload {
+                source,
+                remaining,
+                failed: &mut failed_upload,
+            };
+            Deadline::new(
+                reader,
+                budget.total.saturating_sub(budget.start.elapsed()),
+                budget.stop,
+            )
+        });
+        let prepared = match source.as_mut() {
+            Some(reader) => PreparedRequest::upload(message, reader, length, &limits),
+            None => PreparedRequest::bytes(message, request.body, &limits),
+        }
+        .map_err(
+            |e| format!("Invalid HTTP request ({}). Check the request and client limits.", e.message()),
+        )?;
+        let timeout = Duration::from_millis(request.connect_ms);
+        if timeout.is_zero() {
+            return Err(timed_out());
+        }
+        let (mut lease, transport) = self
+            .pool
+            .checkout(&target.origin(), &budget, negotiate, || {
+                self.connect(&target, timeout, &budget)
+            })?;
+        let mut sink = Receiver::new(
+            self.decompression,
+            request.method,
+            &self.limits,
+            response_limit,
+            budget,
+            receive,
+        );
+        let result = match transport {
+            Transport::Http1(socket) => {
+                let limits = self.limits.wire(self.limits.max_encoded_bytes);
+                http1(
+                    socket,
+                    prepared,
+                    &limits,
+                    &budget,
+                    |head, bytes| sink.receive(head, bytes),
+                )
+            }
+            Transport::Http2(session) => {
+                drop(prepared);
+                let mut bytes = request.body;
+                let input: &mut dyn Read = match source.as_mut() {
+                    Some(reader) => reader,
+                    None => &mut bytes,
+                };
+                session
+                    .exchange(
+                        fields.unwrap(),
+                        input,
+                        length,
+                        self.limits.max_request_bytes,
+                        &budget,
+                        |head, bytes| sink.receive(head, bytes),
+                    )
+                    .map(|reply| (reply, None))
+            }
+        };
+        if failed_upload {
+            return Err(
+                "HTTP upload reader failed or ended early. Check the source and declared length.".into(),
+            );
+        }
+        let (response, idle) = result?;
+        sink.finish()?;
+        lease.idle = idle;
+        Ok(response)
+    }
+}

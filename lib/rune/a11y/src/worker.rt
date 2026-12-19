@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+//! The session bus is used only to observe desktop enablement and obtain
+//! the dedicated accessibility address. The object tree is never exported
+//! on the session bus.
+
+use crate::bus::{self, Bus, Message};
+use crate::exchange::Exchange;
+use crate::service::{Answer, Confirmation, Service};
+use crate::tree::ROOT;
+use crate::{Address, Status};
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Result};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const REGISTRY: &str = "org.a11y.atspi.Registry";
+const SOCKET: &str = "org.a11y.atspi.Socket";
+const A11Y: &str = "org.a11y.Bus";
+const SWITCH: &str = "org.a11y.Status";
+const BUS_PATH: &str = "/org/a11y/bus";
+const DBUS: &str = "org.freedesktop.DBus";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const METHOD: u8 = 1;
+const SIGNAL: u8 = 4;
+const ACTION_TIMEOUT_MS: u64 = 1500;
+
+fn watch(bus: &Bus, rule: &str) -> Result<()> {
+    let mut call = bus.method(DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch")?;
+    call.string(rule)?;
+    bus.call(call)?;
+    Ok(())
+}
+
+fn enabled(session: &Bus) -> Result<bool> {
+    let mut get = session.method(A11Y, BUS_PATH, PROPERTIES, "Get")?;
+    get.string(SWITCH)?;
+    get.string("IsEnabled")?;
+    Ok(
+        session
+            .call(get)?
+            .read_group(b'v', "b", Message::read_flag)?
+            != 0,
+    )
+}
+
+fn address(session: &Bus) -> Result<String> {
+    let call = session.method(A11Y, BUS_PATH, A11Y, "GetAddress")?;
+    session.call(call)?.read_string()
+}
+
+fn changed(session: &Bus) -> Result<bool> {
+    for _ in 0..8 {
+        let Some(message) = session.next()? else {
+            return Ok(false)
+        };
+        if message.kind()? == SIGNAL
+            && matches!(message.member(), "PropertiesChanged" | "NameOwnerChanged")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn register(bus: &Bus, application: &str) -> Result<Service> {
+    let name = bus.name()?;
+    let mut embed = bus.method(REGISTRY, ROOT, SOCKET, "Embed")?;
+    embed.reference(&name, ROOT)?;
+    let mut response = bus.call(embed)?;
+    let owner = response.sender().to_owned();
+    let reference = response.read_group(
+        b'r',
+        "so",
+        |reply| Ok((reply.read_string()?, reply.read_path()?)),
+    )?;
+    watch(
+        bus,
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.a11y.atspi.Registry'",
+    )?;
+    Ok(Service::new(name, reference, owner, application))
+}
+
+fn confirm(bus: &Bus, call: Message, kind: Confirmation, accepted: bool) -> Result<()> {
+    let reply = match kind {
+        Confirmation::Boolean => {
+            let mut out = call.reply()?;
+            out.boolean(accepted)?;
+            out
+        }
+        Confirmation::Property if accepted => call.reply()?,
+        Confirmation::Property => call.error(
+            "org.freedesktop.DBus.Error.Failed",
+            "The control rejected the new value",
+        )?,
+    };
+    bus.send(reply)
+}
+
+fn serve(
+    shared: &Exchange,
+    application: &str,
+    destination: &str,
+    session: Option<&Bus>,
+) -> Result<()> {
+    let bus = Bus::connect(destination)?;
+    let mut service = register(&bus, application)?;
+    let mut pending = BTreeMap::new();
+    let mut check_status = Instant::now();
+    shared.transition(Status::Active, Some(bus.name()?));
+    loop {
+        // The UI can legitimately close the window in response to a
+        // request. Drain its final reply before unregistering the object.
+        let stopping = shared.stopping();
+        if !stopping
+            && let Some(session) = session
+            && (changed(session)? || check_status.elapsed() >= Duration::from_secs(3))
+        {
+            if !enabled(session)? {
+                break;
+            }
+            check_status = Instant::now();
+        }
+        service.update(&bus, shared.take())?;
+        while let Some((id, accepted)) = shared.answered() {
+            if let Some((call, kind)) = pending.remove(&id) {
+                confirm(&bus, call, kind, accepted)?;
+            }
+        }
+        if stopping {
+            for (_, (call, kind)) in pending {
+                confirm(&bus, call, kind, false)?;
+            }
+            break;
+        }
+        // Yield to snapshots, cancellation and action deadlines even under
+        // a continuous stream of read requests.
+        for _ in 0..32 {
+            let Some(mut call) = bus.next()? else { break };
+            match call.kind()? {
+                SIGNAL if call.sender() == DBUS && call.member() == "NameOwnerChanged" => {
+                    return Err(ErrorKind::ConnectionReset.into());
+                }
+                METHOD => {
+                    match service.respond(&mut call)? {
+                        Answer::Immediate(reply) => bus.send(reply)?,
+                        Answer::Deferred(request, kind) => {
+                            if let Some(id) = shared.submit(
+                                request,
+                                Instant::now() + Duration::from_millis(ACTION_TIMEOUT_MS),
+                            ) {
+                                pending.insert(id, (call, kind));
+                            } else {
+                                confirm(&bus, call, kind, false)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        bus.wait(16_000)?;
+    }
+    // Disconnect also unregisters the tree. Give a live registry an
+    // explicit removal first, without waiting for a response.
+    service.close(&bus)?;
+    let mut remove = bus.method(REGISTRY, ROOT, SOCKET, "Unembed")?;
+    remove.reference(&bus.name()?, ROOT)?;
+    remove.no_reply()?;
+    bus.send(remove)
+}
+
+fn session_loop(shared: &Exchange, application: &str, source: &str) -> Result<()> {
+    let session = Bus::connect(source)?;
+    watch(
+        &session,
+        "type='signal',sender='org.a11y.Bus',path='/org/a11y/bus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.a11y.Status'",
+    )?;
+    watch(
+        &session,
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.a11y.Bus'",
+    )?;
+    while !shared.stopping() {
+        if enabled(&session)? {
+            serve(shared, application, &address(&session)?, Some(&session))?;
+        }
+        shared.transition(Status::Disabled, None);
+        let began = Instant::now();
+        while !shared.stopping()
+            && began.elapsed() < Duration::from_secs(3)
+            && !changed(&session)?
+        {
+            session.wait(100_000)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(shared: &Exchange, application: &str, address: &Address) {
+    if let Address::Session(source) = address
+        && !bus::local(source)
+    {
+        shared.transition(Status::Unavailable, None);
+        return;
+    }
+    while !shared.stopping() {
+        let result = match address {
+            Address::Session(source) => session_loop(shared, application, source),
+            Address::Accessibility(target) => serve(shared, application, target, None),
+        };
+        shared.transition(Status::Unavailable, None);
+        if result.is_err() && !shared.stopping() {
+            thread::park_timeout(Duration::from_secs(1));
+        }
+    }
+}

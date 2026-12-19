@@ -1,0 +1,383 @@
+#![dialect(Rust)]
+
+//! RFC 9649 §2.7. Each frame is an independent VP8 or VP8L image.
+//! The decoder retains a single canvas and borrows compressed frame data.
+
+use rattle_media_codec::{Rect, animation::Budget};
+use crate::decoder::Image;
+use crate::encoder::{has_alpha, write_frame};
+use crate::riff::{
+    self, ALPHA_FLAG, ANIM, ANIMATION_FLAG, ANMF, Chunks, Container, Content, Writer, le24, u24,
+};
+use crate::{Error, Info, Limits, Options, Pixels, Result};
+
+/// Animation canvas, suggested background (RGBA) and repetition count.
+/// A count of zero means loop forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Animation {
+    pub width: u32,
+    pub height: u32,
+    pub background: [u8; 4],
+    pub loop_count: u16,
+}
+
+impl Animation {
+    pub(crate) fn parse(info: Info, data: &[u8]) -> Result<Self> {
+        let &[b, g, r, a, lo, hi] = data else {
+            return Err(Error::Invalid("WebP ANIM length"));
+        };
+        Ok(Self {
+            width: info.width,
+            height: info.height,
+            background: [r, g, b, a],
+            loop_count: u16::from_le_bytes([lo, hi]),
+        })
+    }
+}
+
+/// A rectangle to encode. Offsets are in pixels and must be even.
+/// Set blend to composite over the preceding canvas. Set
+/// dispose_to_background to clear this rectangle before the next frame.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameInput<'a> {
+    pub pixels: &'a Pixels,
+    pub x: u32,
+    pub y: u32,
+    pub duration_ms: u32,
+    pub blend: bool,
+    pub dispose_to_background: bool,
+}
+
+impl<'a> FrameInput<'a> {
+    /// Place the supplied pixels at the origin and replace the covered area.
+    pub fn new(pixels: &'a Pixels, duration_ms: u32) -> Self {
+        Self {
+            pixels,
+            x: 0,
+            y: 0,
+            duration_ms,
+            blend: false,
+            dispose_to_background: false,
+        }
+    }
+
+    fn header(&self, animation: Animation) -> Result<[u8; 16]> {
+        let (width, height) = (self.pixels.width(), self.pixels.height());
+        let rect = Rect {
+            x: self.x,
+            y: self.y,
+            width,
+            height,
+        };
+        if self.x % 2 != 0 || self.y % 2 != 0 || !rect.fits(animation.width, animation.height) {
+            return Err(Error::BadOptions("WebP frame requires even offsets inside the canvas"));
+        }
+        if self.duration_ms > 0xffffff {
+            return Err(Error::BadOptions("WebP frame duration exceeds 24 bits"));
+        }
+        let [x0, x1, x2] = le24(self.x / 2);
+        let [y0, y1, y2] = le24(self.y / 2);
+        let [w0, w1, w2] = le24(width - 1);
+        let [h0, h1, h2] = le24(height - 1);
+        let [d0, d1, d2] = le24(self.duration_ms);
+        let flags = u8::from(self.dispose_to_background) | (u8::from(!self.blend) << 1);
+        Ok([
+            x0, x1, x2, y0, y1, y2, w0, w1, w2, h0, h1, h2, d0, d1, d2, flags,
+        ])
+    }
+}
+
+pub fn encode_animation(
+    animation: &Animation,
+    frames: &[FrameInput<'_>],
+    options: &Options,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    options.check()?;
+    let (width, height) = (animation.width, animation.height);
+    if frames.is_empty() {
+        return Err(Error::BadOptions("empty WebP animation"));
+    }
+    if width > 1 << 24 || height > 1 << 24 || width.checked_mul(height).is_none() {
+        return Err(Error::BadOptions("WebP animation dimensions"));
+    }
+    limits.rgba_len(width, height)?;
+    let mut budget = Budget::default();
+    for frame in frames {
+        budget.consume(frame.pixels.width(), frame.pixels.height(), limits)?;
+    }
+    let mut writer = Writer::new(limits)?;
+    let [r, g, b, a] = animation.background;
+    let [lo, hi] = animation.loop_count.to_le_bytes();
+    let alpha = frames.iter().any(|f| has_alpha(f.pixels));
+    let flags = ANIMATION_FLAG | if alpha { ALPHA_FLAG } else { 0 };
+    writer.canvas(width, height, flags)?;
+    writer.chunk(ANIM, &[b, g, r, a, lo, hi])?;
+    for frame in frames {
+        let header = frame.header(*animation)?;
+        writer.frame(&header, |writer| {
+            write_frame(
+                writer,
+                frame.pixels,
+                has_alpha(frame.pixels),
+                options,
+                limits,
+            )
+        })?;
+    }
+    Ok(writer.finish())
+}
+
+fn clear(rect: Rect, canvas: &mut Pixels) {
+    let stride = canvas.stride();
+    for y in rect.y..rect.y + rect.height {
+        let start = y as usize * stride + rect.x as usize * 4;
+        canvas.rgba_mut()[start..start + rect.width as usize * 4].fill(0);
+    }
+}
+
+pub(crate) struct FrameData<'a> {
+    image: Image<'a>,
+    rect: Rect,
+    duration_ms: u32,
+    blend: bool,
+    dispose: bool,
+}
+
+impl<'a> FrameData<'a> {
+    pub(crate) fn charge(&self, budget: &mut Budget, limits: &Limits) -> Result<()> {
+        budget.consume(self.rect.width, self.rect.height, limits)
+    }
+
+    pub(crate) fn parse(
+        animation: Animation,
+        data: &'a [u8],
+        metadata: &mut usize,
+    ) -> Result<Self> {
+        let (
+            &[
+                x0,
+                x1,
+                x2,
+                y0,
+                y1,
+                y2,
+                w0,
+                w1,
+                w2,
+                h0,
+                h1,
+                h2,
+                d0,
+                d1,
+                d2,
+                flags,
+            ],
+            payload,
+        ) = data.split_first_chunk().ok_or(Error::Truncated)?;
+        let rect = Rect {
+            x: 2 * u24([x0, x1, x2]),
+            y: 2 * u24([y0, y1, y2]),
+            width: 1 + u24([w0, w1, w2]),
+            height: 1 + u24([h0, h1, h2]),
+        };
+        if !rect.fits(animation.width, animation.height) {
+            return Err(Error::Invalid("WebP frame outside canvas"));
+        }
+        let image = riff::subimage(payload, metadata)?;
+        if image.dimensions() != (rect.width, rect.height) {
+            return Err(Error::Invalid("WebP frame rectangle and image dimensions differ"));
+        }
+        Ok(Self {
+            image,
+            rect,
+            duration_ms: u24([d0, d1, d2]),
+            blend: flags & 2 == 0,
+            dispose: flags & 1 != 0,
+        })
+    }
+}
+
+pub(crate) struct AnimationData<'a> {
+    pub(crate) header: Animation,
+    pub(crate) chunks: Chunks<'a>,
+    pub(crate) count: usize,
+}
+
+/// A composited canvas, borrowed until the next call to next_frame.
+#[derive(Debug)]
+pub struct Frame<'a> {
+    pub pixels: &'a Pixels,
+    pub duration_ms: u32,
+}
+
+/// A single pass over the animation. Call reset to loop.
+/// Disposal clears to transparent black, matching libwebp's RGBA API.
+pub struct AnimationDecoder<'a> {
+    data: AnimationData<'a>,
+    start: Chunks<'a>,
+    limits: Limits,
+    canvas: Option<Pixels>,
+    remaining: usize,
+    clear: Option<Rect>,
+    previous_key: bool,
+}
+
+impl<'a> AnimationDecoder<'a> {
+    pub fn new(bytes: &'a [u8], limits: &Limits) -> Result<Self> {
+        Self::detect(bytes, limits)?.ok_or(Error::Invalid("expected animated WebP"))
+    }
+
+    /// A still WebP has no animation timeline.
+    pub fn detect(bytes: &'a [u8], limits: &Limits) -> Result<Option<Self>> {
+        match Container::parse(bytes, limits)?.content {
+            Content::Animated(data) => Ok(Some(Self::from_parts(data, *limits))),
+            Content::Still(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn from_parts(data: AnimationData<'a>, limits: Limits) -> Self {
+        let remaining = data.count;
+        Self {
+            start: data.chunks,
+            data,
+            limits,
+            canvas: None,
+            remaining,
+            clear: None,
+            previous_key: false,
+        }
+    }
+
+    pub fn animation(&self) -> Animation {
+        self.data.header
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.data.count
+    }
+
+    /// Zero-based index of the next frame.
+    pub fn frame_index(&self) -> usize {
+        self.data.count - self.remaining
+    }
+
+    pub fn reset(&mut self) {
+        self.data.chunks = self.start;
+        self.remaining = self.data.count;
+        self.canvas = None;
+        self.clear = None;
+        self.previous_key = false;
+    }
+
+    pub(crate) fn first(mut self) -> Result<Pixels> {
+        self.next_frame()?;
+        self.canvas.ok_or(Error::Invalid("empty WebP animation"))
+    }
+
+    /// None marks the end of one pass. A failed decode leaves the current
+    /// frame and position intact.
+    pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let mut chunks = self.data.chunks;
+        let header = self.animation();
+        let frame = loop {
+            let (tag, bytes) = chunks.next()?.ok_or(Error::Truncated)?;
+            if tag == ANMF {
+                let mut metadata = 0;
+                break FrameData::parse(header, bytes, &mut metadata)?;
+            }
+        };
+        let FrameData {
+            image,
+            rect,
+            duration_ms,
+            blend,
+            dispose,
+        } = frame;
+        let key = self.canvas.is_none()
+            || (rect.full(header.width, header.height) && (!blend || image.opaque()))
+            || self.clear.is_some_and(|prior| prior.full(header.width, header.height)
+                || self.previous_key);
+        if key && rect.full(header.width, header.height) {
+            self.canvas = Some(image.decode(&self.limits)?);
+        } else {
+            // While compositing, the decoded subframe is temporary storage.
+            let mut limits = self.limits;
+            let bytes = limits.rgba_len(rect.width, rect.height)?;
+            limits.check_scratch(bytes)?;
+            limits.max_scratch_bytes -= bytes;
+            let tile = image.decode(&limits)?;
+            if self.canvas.is_none() {
+                self.canvas = Some(Pixels::new(header.width, header.height, &self.limits)?);
+            }
+            let canvas = self
+                .canvas
+                .as_mut()
+                .ok_or(Error::Invalid("missing WebP canvas"))?;
+            if key {
+                canvas.rgba_mut().fill(0);
+            } else if let Some(prior) = self.clear {
+                clear(prior, canvas);
+            }
+            composite(canvas, rect, &tile, blend && !key, self.clear);
+        }
+        self.clear = dispose.then_some(rect);
+        self.previous_key = key;
+        self.data.chunks = chunks;
+        self.remaining -= 1;
+        Ok(
+            self.canvas.as_ref().map(|pixels| Frame {
+                pixels,
+                duration_ms,
+            }),
+        )
+    }
+}
+
+fn composite(canvas: &mut Pixels, rect: Rect, tile: &Pixels, blend: bool, cleared: Option<Rect>) {
+    let stride = canvas.stride();
+    for (row, source) in tile.rgba().chunks_exact(tile.stride()).enumerate() {
+        let y = rect.y + row as u32;
+        let start = y as usize * stride + rect.x as usize * 4;
+        let destination = &mut canvas.rgba_mut()[start..start + source.len()];
+        if !blend {
+            destination.copy_from_slice(source);
+            continue;
+        }
+        let pixels = destination
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source.as_chunks::<4>().0);
+        for (i, (to, &from)) in pixels.enumerate() {
+            let x = rect.x + i as u32;
+            *to = if cleared.is_some_and(|area| area.contains(x, y)) {
+                from
+            } else {
+                over(from, *to)
+            };
+        }
+    }
+}
+
+/// Straight-alpha source over, using libwebp's 24-bit reciprocal and
+/// 8-bit attenuation (src/demux/anim_decode.c).
+fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
+    match source[3] {
+        0 => destination,
+        255 => source,
+        alpha => {
+            let a = u32::from(alpha);
+            let b = (u32::from(destination[3]) * (256 - a)) >> 8;
+            let scale = (1u32 << 24) / (a + b);
+            let [red, green, blue] = [0, 1, 2].map(|i| {
+                let sum = u32::from(source[i]) * a + u32::from(destination[i]) * b;
+                ((sum * scale) >> 24) as u8
+            });
+            [red, green, blue, (a + b) as u8]
+        }
+    }
+}

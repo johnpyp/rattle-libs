@@ -1,0 +1,107 @@
+#![dialect(Rust)]
+
+//! Combinators preserve the input order. A group slot is never reused in
+//! one run because a losing input of a race may still notify its listener.
+
+use super::{Vm, stack::invalid};
+use crate::error::Result;
+use crate::object::Descriptor;
+use crate::promise::{Group, GroupKind, Input, Listener, Outcome};
+use crate::value::Value;
+use std::mem::size_of;
+
+impl Vm<'_> {
+    pub(super) fn group(&mut self, kind: GroupKind, source: &Value) -> Result<Value> {
+        let promise = self.new_promise()?;
+        let items = match self.elements(source) {
+            Ok(items) => items,
+            Err(fault) => {
+                let reason = self.exception(fault)?;
+                self.settle(promise, Outcome::Rejected(reason))?;
+                return Ok(Value::Object(promise));
+            }
+        };
+        if items.is_empty() {
+            if kind == GroupKind::Race {
+                let reason = self.error_value(
+                    "TypeError",
+                    "Promise.race([]) would never settle; provide at least one promise or value.".into(),
+                )?;
+                self.settle(promise, Outcome::Rejected(reason))?;
+            } else {
+                self.group_result(promise, kind, Vec::new())?;
+            }
+            return Ok(Value::Object(promise));
+        }
+        self.reserve(size_of::<Group>() + items.len() * size_of::<Value>())?;
+        let group = self.state.groups.len();
+        self.state.groups.push(Some(Group {
+            promise,
+            kind,
+            remaining: items.len(),
+            values: vec![Value::Hole; items.len()],
+        }));
+        for (index, value) in items.into_iter().enumerate() {
+            let input = self.as_promise(value)?;
+            self.listen(input, Listener::Gather(Input { group, index }))?;
+        }
+        Ok(Value::Object(promise))
+    }
+
+    pub(super) fn gather(&mut self, input: Input, result: Outcome) -> Result<()> {
+        let slot = self.state.groups.get_mut(input.group).ok_or_else(invalid)?;
+        let Some(mut group) = slot.take() else {
+            return Ok(());
+        };
+        let count = group.values.len();
+        let value = match (group.kind, result) {
+            (GroupKind::Any, result @ Outcome::Fulfilled(_))
+            | (GroupKind::All, result @ Outcome::Rejected(_))
+            | (GroupKind::Race, result) => {
+                self.release_inputs(&group.values);
+                return self.settle(group.promise, result);
+            }
+            (GroupKind::AllSettled, Outcome::Fulfilled(value)) => self.object(vec![
+                ("status".into(), Value::String("fulfilled".into())), ("value".into(), value),
+            ])?,
+            (GroupKind::AllSettled, Outcome::Rejected(reason)) => self.object(vec![
+                ("status".into(), Value::String("rejected".into())), ("reason".into(), reason),
+            ])?,
+            (_, Outcome::Fulfilled(value) | Outcome::Rejected(value)) => value,
+        };
+        if input.index >= count || group.values[input.index] != Value::Hole {
+            return Err(invalid());
+        }
+        self.reserve(value.bytes())?;
+        group.values[input.index] = value;
+        group.remaining = group.remaining.checked_sub(1).ok_or_else(invalid)?;
+        if group.remaining == 0 {
+            self.release_inputs(&group.values);
+            self.group_result(group.promise, group.kind, group.values)
+        } else {
+            self.state.groups[input.group] = Some(group);
+            Ok(())
+        }
+    }
+
+    fn release_inputs(&mut self, values: &[Value]) {
+        let bytes = values.len() * size_of::<Value>()
+            + values.iter().map(Value::bytes).sum::<usize>();
+        self.state.heap_bytes = self.state.heap_bytes.saturating_sub(bytes);
+    }
+
+    fn group_result(&mut self, promise: usize, kind: GroupKind, values: Vec<Value>) -> Result<()> {
+        let array = self.array(values)?;
+        let result = if kind == GroupKind::Any {
+            let error = self.error_value(
+                "AggregateError",
+                "All promises were rejected".to_owned(),
+            )?;
+            self.define(&error, "errors", Descriptor::hidden(array))?;
+            Outcome::Rejected(error)
+        } else {
+            Outcome::Fulfilled(array)
+        };
+        self.settle(promise, result)
+    }
+}

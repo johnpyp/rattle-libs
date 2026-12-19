@@ -1,0 +1,291 @@
+#![dialect(Rust)]
+
+//! Shape-cache hints for hosts that draw successive views of a document.
+//! Text is private, so every committed mutation invalidates the cache.
+//! XXH64 with seed zero is Rune's non-cryptographic text fingerprint.
+
+use super::{History, TextEdit, erase};
+use rattle_xxhash::xxh64;
+use std::{mem, ops::Range, sync::{Arc, Weak, atomic::{AtomicU64, Ordering}}};
+
+#[derive(Debug)]
+pub struct Model(u64);
+
+impl Default for Model {
+    fn default() -> Self {
+        static NEXT:AtomicU64=AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct LastEdit {
+    pub prev_rev:u64,
+    pub new_rev:u64,
+    pub prev_hash:u64,
+    pub new_hash:u64,
+    pub at:u32,
+    pub removed:u32,
+    pub inserted:u32,
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct PreeditDisplay {
+    pub text:String,
+    pub base_hash:u64,
+    pub display_hash:u64,
+    pub at:u32,
+    pub removed:u32,
+    pub inserted:u32,
+}
+
+#[derive(Clone,Copy,Default)]
+pub(super) struct Cache {
+    hash:Option<u64>,
+    trusted:bool,
+    latest:Option<LastEdit>,
+    previous:Option<LastEdit>,
+    burst:Option<Extent>,
+}
+
+// A batch can change disjoint sites. The union is represented by the
+// prefix and suffix common to all intermediate versions.
+#[derive(Clone, Copy)]
+struct Extent {
+    start: usize,
+    suffix: usize,
+}
+
+impl Cache {
+    pub fn touch(&mut self, old_length: usize, range: Range<usize>) {
+        if let Some(extent) = &mut self.burst {
+            extent.start = extent.start.min(range.start);
+            extent.suffix = extent.suffix.min(old_length - range.end);
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.hash = None;
+        self.trusted = false;
+        self.previous = self.latest.take();
+    }
+}
+
+impl TextEdit {
+    pub fn model_id(&self) -> u64 {
+        self.model.0
+    }
+
+    pub fn same_model(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.model, &other.model)
+    }
+
+    pub fn weak_history(&self) -> Weak<Model> {
+        Arc::downgrade(&self.model)
+    }
+
+    pub fn matches_history(&self, anchor: &Weak<Model>) -> bool {
+        anchor.ptr_eq(&self.weak_history())
+    }
+
+    pub fn hash_bytes(bytes: &[u8]) -> u64 {
+        xxh64(bytes, 0)
+    }
+
+    /// Passwords never expose a reusable fingerprint.
+    pub fn text_fingerprint(&self) -> (usize, u64) {
+        if self.password {
+            return (0, 0);
+        }
+        (
+            self.text.len(),
+            self.cache
+                .hash
+                .unwrap_or_else(|| Self::hash_bytes(self.text.as_bytes())),
+        )
+    }
+
+    pub fn cached_text_hash(&self) -> Option<u64> {
+        self.cache.hash
+    }
+
+    pub fn certify_text_hash(&mut self) -> u64 {
+        let hash = self.text_fingerprint().1;
+        if !self.password {
+            self.cache.hash = Some(hash);
+            self.cache.trusted = true;
+        }
+        hash
+    }
+
+    pub fn certified_text_hash(&self) -> Option<u64> {
+        self.cache.hash.filter(|_| self.cache.trusted)
+    }
+
+    pub fn clear_certified_text_hash(&mut self) {
+        self.cache.trusted = false;
+    }
+
+    pub fn last_edit(&self) -> Option<LastEdit> {
+        self.cache.latest
+    }
+
+    pub fn prev_edit(&self) -> Option<LastEdit> {
+        self.cache.previous
+    }
+
+    pub(super) fn track_single(&self) -> Option<u64> {
+        // Typing into a large inactive field must not require a full
+        // buffer scan. Hosts may request tracking via certify_text_hash.
+        if self.password
+            || self.cache.burst.is_some()
+            || self.text.len() > 65536 && self.cache.hash.is_none()
+        {
+            return None;
+        }
+        Some(self.text_fingerprint().1)
+    }
+
+    pub(super) fn record_single(
+        &mut self,
+        prev_rev: u64,
+        prev_hash: u64,
+        range: Range<usize>,
+        inserted: usize,
+    ) {
+        if self.password || range.end > u32::MAX as usize || self.text.len() > u32::MAX as usize {
+            return;
+        }
+        let new_hash = Self::hash_bytes(self.text.as_bytes());
+        self.cache.hash = Some(new_hash);
+        self.cache.latest = Some(LastEdit {
+            prev_rev,
+            prev_hash,
+            new_rev: self.revision,
+            new_hash,
+            at: range.start as u32,
+            removed: range.len() as u32,
+            inserted: inserted as u32,
+        });
+    }
+
+    /// Coalesce layout hints across a sequence of edits, independently
+    /// of their undo grouping. No thread-local token or second document
+    /// buffer is required. Nested calls share the outer extent.
+    pub fn edit_burst<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
+        if self.password || self.cache.burst.is_some() {
+            return edit(self);
+        }
+        let (len, hash) = self.text_fingerprint();
+        let revision = self.revision;
+        self.cache.burst = Some(Extent {
+            start: len,
+            suffix: len,
+        });
+        let result = edit(self);
+        if let Some(extent) = self.cache.burst.take()
+            && self.revision != revision
+        {
+            let end = len - extent.suffix;
+            if extent.start <= end && extent.start + extent.suffix <= self.text.len() {
+                self.record_single(
+                    revision,
+                    hash,
+                    extent.start..end,
+                    self.text.len() - extent.start - extent.suffix,
+                );
+            }
+        }
+        result
+    }
+
+    pub fn certified_preedit_display(&mut self) -> Option<PreeditDisplay> {
+        if self.password || self.has_display_transforms() {
+            return None;
+        }
+        let inserted = u32::try_from(self.preedit()?.0.len()).ok()?;
+        let text = self.display_text();
+        Some(PreeditDisplay {
+            base_hash: self.certify_text_hash(),
+            display_hash: Self::hash_bytes(text.as_bytes()),
+            text,
+            inserted,
+            at: u32::try_from(self.selection().start).ok()?,
+            removed: u32::try_from(self.selection().len()).ok()?,
+        })
+    }
+
+    pub fn editing_capacity(len: usize) -> usize {
+        if len < 64 * 1024 {
+            return len;
+        }
+        let target = len.saturating_add((len / 8).max(16 * 1024));
+        let aligned = target.saturating_add(4095) & !4095;
+        aligned.min(isize::MAX as usize).max(len)
+    }
+
+    pub fn view_snapshot(&self) -> Self {
+        let mut view = Self::new();
+        self.refresh_view_snapshot_into(&mut view);
+        view
+    }
+
+    pub fn view_snapshot_certified(&self) -> Self {
+        let mut view = self.view_snapshot();
+        view.certify_text_hash();
+        view
+    }
+
+    pub fn refresh_view_snapshot_into(&self, target: &mut Self) {
+        if target.password {
+            erase(&mut target.text);
+        }
+        let mut text = mem::take(&mut target.text);
+        text.clear();
+        text.reserve_exact(Self::editing_capacity(self.text.len()));
+        text.push_str(&self.text);
+        *target = Self {
+            text,
+            model: self.model.clone(),
+            cache: self.cache,
+            state: self.state.clone(),
+            composition: self.composition.clone(),
+            typing: self.typing.clone(),
+            transforms: self.transforms.clone(),
+            prose: self.prose.clone(),
+            rich: self.rich,
+            allowed: self.allowed,
+            byte_order: self.byte_order,
+            line_home_end: self.line_home_end,
+            direction: self.direction,
+            budget: self.budget,
+            column: self.column,
+            multiline: self.multiline,
+            return_newline: self.return_newline,
+            password: self.password,
+            revealed: self.revealed,
+            read_only: self.read_only,
+            edited: self.edited,
+            revision: self.revision,
+            drag: None,
+            history: History::default(),
+        };
+        target.cache.burst = None;
+    }
+
+    pub fn refresh_view_snapshot_certified_into(&self, target: &mut Self) {
+        self.refresh_view_snapshot_into(target);
+        target.certify_text_hash();
+    }
+
+    pub fn reset_for_non_secure_pool(&mut self) -> bool {
+        if self.password {
+            return false;
+        }
+        let mut text = mem::take(&mut self.text);
+        text.clear();
+        *self = Self::new();
+        self.text = text;
+        true
+    }
+}

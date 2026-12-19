@@ -1,0 +1,228 @@
+#![dialect(Rust)]
+
+//! Pooled HTTP/1.1 and HTTP/2 requests with verified TLS. The server
+//! namespace exposes HTTP/1.1 handlers. Use http1 or http2 directly to
+//! drive a connection over your own transport.
+
+mod content;
+mod error;
+mod exchange;
+mod h2;
+mod policy;
+mod pool;
+mod protocol;
+mod request;
+mod socket;
+mod url;
+
+#[cfg(test)]
+mod tests;
+
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use rattle_tls::ClientConfig;
+use error::{cancelled, timed_out, unavailable};
+use pool::Pool;
+
+pub use content::Decompression;
+pub use error::{Error, ErrorKind, Result};
+pub use policy::{Limits, PlainHttp};
+pub use pool::PoolConfig;
+pub use protocol::Protocol;
+pub use request::Request;
+pub use socket::{Endpoint, Socket};
+pub use url::{origin, resolve};
+
+pub use rattle_http1::{Headers, Response, field_name, server, sse};
+pub use rattle_http1 as http1;
+pub use rattle_http2 as http2;
+
+/// Clones share a bounded pool keyed by canonical origin. Configure trust,
+/// protocol and limits before cloning. Each request supplies its own headers.
+#[derive(Clone)]
+pub struct Client {
+    public_only: bool,
+    plain: PlainHttp,
+    limits: Limits,
+    protocol: Protocol,
+    decompression: Decompression,
+    tls: ClientConfig,
+    pool: Arc<Pool>,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self {
+            public_only: false,
+            plain: PlainHttp::Loopback,
+            limits: Limits::default(),
+            protocol: Protocol::Auto,
+            decompression: Decompression::Auto,
+            tls: ClientConfig::http1(),
+            pool: Arc::new(Pool::new(PoolConfig::default())),
+        }
+    }
+}
+
+impl Client {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// For discovered URLs. Reject a resolution containing restricted
+    /// addresses, even when plaintext is explicitly enabled.
+    pub fn public_only() -> Self {
+        Self {
+            public_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.reset_pool();
+        self.limits = limits;
+        self
+    }
+
+    pub fn plain_http(mut self, policy: PlainHttp) -> Self {
+        self.reset_pool();
+        self.plain = policy;
+        self
+    }
+
+    /// Trust the specified PEM bundle instead of the system roots.
+    /// Server identity and certificate verification remain mandatory.
+    pub fn ca_bundle(mut self, path: impl AsRef<Path>) -> Self {
+        self.reset_pool();
+        self.tls = self.tls.ca_bundle(path);
+        self
+    }
+
+    fn reset_pool(&mut self) {
+        self.pool = Arc::new(Pool::new(self.pool.config));
+    }
+
+    pub fn pool(mut self, config: PoolConfig) -> Self {
+        self.pool = Arc::new(Pool::new(config));
+        self
+    }
+
+    pub fn protocol(mut self, protocol: Protocol) -> Self {
+        self.reset_pool();
+        self.protocol = protocol;
+        self
+    }
+
+    pub fn decompression(mut self, policy: Decompression) -> Self {
+        self.decompression = policy;
+        self
+    }
+
+    /// Zero disables idle connection caching.
+    pub fn idle_timeout(self, timeout: Duration) -> Self {
+        let config = PoolConfig {
+            idle_timeout: timeout,
+            ..self.pool.config
+        };
+        self.pool(config)
+    }
+
+    pub fn idle_connections(&self) -> usize {
+        self.pool.idle()
+    }
+
+    pub fn close_idle(&self) {
+        self.pool.close_idle()
+    }
+
+    /// Close idle connections and cancel current and future exchanges on
+    /// this client and all its clones. Independent upgrade sockets are owned
+    /// by their callers and remain unaffected.
+    pub fn shutdown(&self) {
+        self.pool.shutdown()
+    }
+
+    /// Validate a URL under this client's policy without resolving its host.
+    pub fn origin(&self, url: &str) -> Result<String> {
+        Ok(url::parse(url, self.plain, self.limits.max_url_bytes)?.origin())
+    }
+
+    pub fn resolve(&self, base: &str, reference: &str) -> Result<String> {
+        url::relative(base, reference, self.plain, self.limits.max_url_bytes)
+    }
+
+    /// Send a buffered request without a cancellation predicate.
+    pub fn execute(&self, request: &Request) -> Result<Response> {
+        self.send(request, &|| false)
+    }
+
+    /// Collect the complete reply, including trailers, up to max_buffered_bytes.
+    pub fn send(&self, request: &Request, stop: &dyn Fn() -> bool) -> Result<Response> {
+        self.buffered(request, None, stop)
+    }
+
+    /// Send a reader instead of request.body. Some(n) consumes exactly the
+    /// next n bytes, None streams to EOF with protocol-appropriate framing.
+    pub fn upload(
+        &self,
+        request: &Request,
+        source: &mut dyn Read,
+        length: Option<usize>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Response> {
+        self.buffered(request, Some((source, length)), stop)
+    }
+
+    fn buffered(
+        &self,
+        request: &Request,
+        upload: Option<(&mut dyn Read, Option<usize>)>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Response> {
+        let mut data = Vec::new();
+        let response = self.exchange(
+            request,
+            upload,
+            self.limits.max_buffered_bytes,
+            stop,
+            |_, chunk| {
+                data.extend_from_slice(chunk);
+                Ok(true)
+            },
+        )?;
+        Ok(response.with_body(data))
+    }
+
+    /// Visit the response head, then the decoded chunks. Return false to stop
+    /// the transfer. The returned response has an empty body and
+    /// includes any trailers only when the entire stream was consumed.
+    pub fn read(
+        &self,
+        request: &Request,
+        stop: &dyn Fn() -> bool,
+        receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+    ) -> Result<Response> {
+        self.exchange(request, None, self.limits.max_streamed_bytes, stop, receive)
+    }
+
+    /// Stream both the request and response. As in read, returning
+    /// false cancels the stream on HTTP/2 or closes HTTP/1.1.
+    pub fn upload_stream(
+        &self,
+        request: &Request,
+        source: &mut dyn Read,
+        length: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+    ) -> Result<Response> {
+        self.exchange(
+            request,
+            Some((source, length)),
+            self.limits.max_streamed_bytes,
+            stop,
+            receive,
+        )
+    }
+}

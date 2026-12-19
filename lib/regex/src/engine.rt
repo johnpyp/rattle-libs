@@ -1,0 +1,419 @@
+#![dialect(Rust)]
+
+//! Ordered lockstep NFA execution. The first thread reaching an instruction
+//! at an input offset dominates later threads, including those from later
+//! start offsets. No pattern can trigger recursive matching or backtracking.
+
+use crate::ast::Look;
+use crate::compile::{Program, Inst, Literal};
+use crate::unicode;
+use crate::control::{Control, Cooperative, Direct, direct, scan};
+use crate::dfa::Outcome;
+use std::rc::Rc;
+use core::slice::words::find_byte;
+
+#[derive(Clone)]
+struct Thread {
+    ip: usize,
+    start: usize,
+    delay: u8,
+    captures: Option<Rc<Vec<usize>>>,
+}
+
+pub(crate) const NONE: usize = usize::MAX;
+
+pub(crate) struct Found {
+    pub start: usize,
+    pub end: usize,
+    pub slots: Vec<usize>,
+}
+
+impl Found {
+    fn finish(winner: Thread, end: usize, record: bool) -> Self {
+        let mut slots = match winner.captures {
+            Some(saved) => Rc::unwrap_or_clone(saved),
+            None if record => vec![0; 2],
+            None => Vec::new(),
+        };
+        if record {
+            slots[0] = winner.start;
+            slots[1] = end;
+        }
+        Self {
+            start: winner.start,
+            end,
+            slots,
+        }
+    }
+}
+
+impl Literal {
+    fn verifies<C: Control>(&self, hay: &[u8], control: &mut C) -> Result<bool, C::Error> {
+        // The pair scan has already proved that this candidate fits.
+        let mut at = 0;
+        while at < self.text.len() {
+            let width = control.batch(self.text.len() - at);
+            let matched = hay[at..].starts_with(&self.text[at..at + width]);
+            control.work(width)?;
+            if !matched {
+                return Ok(false)
+            }
+            at += width;
+        }
+        Ok(true)
+    }
+
+    fn find<C: Control>(
+        &self,
+        hay: &[u8],
+        start: usize,
+        end: usize,
+        control: &mut C,
+    ) -> Result<Option<usize>, C::Error> {
+        let text = &self.text;
+        if text.len() > end - start {
+            return Ok(None)
+        }
+        if text.len() == 1 {
+            let input = &hay[start..end];
+            let hit = scan(
+                control,
+                input.len(),
+                |window| find_byte(text[0], &input[window]),
+            )?;
+            return Ok(hit.map(|i| start + i))
+        }
+        // Most inputs contain few candidate positions. Switch to a linear
+        // scan if the prefix and suffix occur together too often.
+        let mut start = start;
+        for _ in 0..4 {
+            let Some(offset) = crate::filter::literal_pair(text, &hay[start..end], control)? else {
+                return Ok(None)
+            };
+            start += offset;
+            if self.verifies(&hay[start..end], control)? {
+                return Ok(Some(start))
+            }
+            start += 1;
+        }
+        let mut n = 0;
+        for i in start..end {
+            control.work(1)?;
+            let b = hay[i];
+            while n > 0 && text[n] != b {
+                control.work(1)?;
+                n = self.fallback[n - 1];
+            }
+            if text[n] == b {
+                n += 1;
+            }
+            if n == text.len() {
+                return Ok(Some(i + 1 - text.len()))
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct Membership<'a> {
+    marks: &'a mut [bool],
+    any: bool,
+}
+
+impl Program {
+    fn prefix(&self) -> Option<&crate::filter::Filter> {
+        self.filter.as_ref().filter(|filter| filter.is_prefix())
+    }
+
+    pub(crate) fn search(
+        &self,
+        hay: &[u8],
+        start: usize,
+        end: usize,
+        record: bool,
+        earliest: bool,
+    ) -> Option<Found> {
+        direct(self.search_with(hay, start, end, record, earliest, &mut Direct))
+    }
+
+    pub(crate) fn find_cancellable(
+        &self,
+        hay: &[u8],
+        start: usize,
+        end: usize,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Found>, crate::Cancelled> {
+        let mut control = Cooperative::new(cancelled)?;
+        self.search_with(hay, start, end, false, false, &mut control)
+    }
+
+    fn search_with<C: Control>(
+        &self,
+        hay: &[u8],
+        start: usize,
+        end: usize,
+        record: bool,
+        earliest: bool,
+        control: &mut C,
+    ) -> Result<Option<Found>, C::Error> {
+        if start > end || end > hay.len() {
+            return Ok(None)
+        }
+        let mut start = start;
+        if let Some(filter) = &self.filter {
+            let Some(offset) = filter.earliest_start(&hay[start..end], control)? else {
+                return Ok(None)
+            };
+            start += offset;
+        }
+        if end == hay.len()
+            && let Some(dfa) = &self.dfa
+        {
+            match dfa.find(hay, start, earliest, self.prefix(), control)? {
+                Outcome::Fallback => {}
+                Outcome::Resolved(None) => return Ok(None),
+                Outcome::Resolved(Some((a, b))) => {
+                    if record && self.names.len() > 1 {
+                        return self.run(hay, a, b, true, false, None, control)
+                    }
+                    return Ok(Some(Found {
+                        start: a,
+                        end: b,
+                        slots: if record { vec![a,b] } else { Vec::new() },
+                    }))
+                }
+            }
+        }
+        self.run(hay, start, end, record, earliest, None, control)
+    }
+
+    pub fn which(&self, hay: &[u8], start: usize, marks: &mut [bool]) -> bool {
+        let mut matches = Membership { marks, any: false };
+        direct(self.run(
+            hay,
+            start,
+            hay.len(),
+            false,
+            false,
+            Some(&mut matches),
+            &mut Direct,
+        ));
+        matches.any
+    }
+
+    fn run<C: Control>(
+        &self,
+        hay: &[u8],
+        start: usize,
+        end: usize,
+        record: bool,
+        earliest: bool,
+        mut matches: Option<&mut Membership<'_>>,
+        control: &mut C,
+    ) -> Result<Option<Found>, C::Error> {
+        if start > end || end > hay.len() {
+            return Ok(None)
+        }
+        if let Some(literal) = &self.literal {
+            let Some(at) = literal.find(hay, start, end, control)? else {
+                return Ok(None)
+            };
+            let end = at + literal.text.len();
+            return Ok(Some(Found {
+                start: at,
+                end,
+                slots: if record { vec![at,end] } else { Vec::new() },
+            }))
+        }
+        if self.code.is_empty() {
+            return Ok(None)
+        }
+        let captures = if record && self.names.len() > 1 {
+            Some(Rc::new(vec![NONE; self.names.len()*2]))
+        } else {
+            None
+        };
+        let mut winner = None;
+        let mut seen = vec![NONE; self.code.len()];
+        let mut stack = Vec::new();
+        let mut next = Vec::new();
+        let mut at = start;
+        let prefix = self.prefix();
+        while at <= end {
+            // No live threads can begin before this position. Resume the
+            // prefix scan after each rejected candidate, including on UTF-8.
+            if stack.is_empty() && at != start {
+                if let Some(filter) = prefix {
+                    let Some(skip) = filter.earliest_start(&hay[at..end], control)? else {
+                        return Ok(None)
+                    };
+                    at += skip;
+                }
+            }
+            if winner.is_none() && (!self.utf8 || boundary(hay, at)) {
+                stack.push(Thread {
+                    ip: self.start,
+                    start: at,
+                    delay: 0,
+                    captures: captures.clone(),
+                });
+            }
+            // The most preferred thread is always popped first.
+            stack.reverse();
+            while let Some(mut t) = stack.pop() {
+                if t.delay > 0 {
+                    control.work(1)?;
+                    t.delay -= 1;
+                    next.push(t);
+                    continue
+                }
+                loop {
+                    // Many branches can run without advancing one byte.
+                    control.work(1)?;
+                    if seen[t.ip] == at {
+                        break
+                    }
+                    seen[t.ip] = at;
+                    match self.code[t.ip] {
+                        Inst::Matched(id) => {
+                            if let Some(ref mut membership) = matches {
+                                membership.marks[id] = true;
+                                membership.any = true;
+                                break
+                            }
+                            if earliest {
+                                return Ok(Some(Found::finish(t, at, record)))
+                            }
+                            winner = Some((t, at));
+                            // Keep only earlier branches which consumed a
+                            // byte before this match. They may yet win.
+                            stack.clear();
+                            break
+                        }
+                        Inst::Split(a, b) => {
+                            t.ip = b;
+                            stack.push(t.clone());
+                            t.ip = a;
+                        }
+                        Inst::Save(slot, jump) => {
+                            if let Some(ref mut caps) = t.captures {
+                                Rc::make_mut(caps)[slot] = at;
+                            }
+                            t.ip = jump;
+                        }
+                        Inst::Look(test, jump) => {
+                            if !test.matches(hay, at, self.line) {
+                                break
+                            }
+                            t.ip = jump;
+                        }
+                        Inst::Byte(b, jump) => {
+                            if at < end && hay[at] == b {
+                                t.ip = jump;
+                                next.push(t);
+                            }
+                            break
+                        }
+                        Inst::Class(id, jump) => {
+                            if at == end {
+                                break
+                            }
+                            let class = &self.classes[id];
+                            let (c, width) = if class.unicode && hay[at] >= 128 {
+                                let Some(scalar) = decode(&hay[at..end]) else {
+                                    break
+                                };
+                                scalar
+                            } else {
+                                (hay[at] as u32, 1)
+                            };
+                            if class.contains(c) {
+                                t.ip = jump;
+                                // Stay in order alongside raw-byte branches
+                                // while a multi-byte scalar finishes consuming.
+                                t.delay = width - 1;
+                                next.push(t);
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if winner.is_some() && next.is_empty() {
+                break
+            }
+            std::mem::swap(&mut stack, &mut next);
+            at += 1;
+        }
+        Ok(winner.map(|(t, at)| Found::finish(t, at, record)))
+    }
+}
+
+fn boundary(hay: &[u8], at: usize) -> bool {
+    at == hay.len() || hay[at] & 0xc0 != 0x80
+}
+
+fn decode(hay: &[u8]) -> Option<(u32, u8)> {
+    let n = match *hay.first()? {
+        0..=127 => return Some((hay[0] as u32, 1)),
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    let text = std::str::from_utf8(hay.get(..n)?).ok()?;
+    Some((text.chars().next()? as u32, n as u8))
+}
+
+fn word(hay: &[u8], at: usize, before: bool, unicode: bool) -> Option<bool> {
+    if (before && at == 0) || (!before && at == hay.len()) {
+        return Some(false)
+    }
+    let b = if before { hay[at - 1] } else { hay[at] };
+    if !unicode || b < 128 {
+        return Some(b == b'_' || b.is_ascii_alphanumeric())
+    }
+    let c = if before {
+        let mut left = at - 1;
+        while left > at.saturating_sub(4) && hay[left] & 0xc0 == 0x80 {
+            left -= 1;
+        }
+        // Match the reverse decoder in regex-automata: start at the
+        // nearest leading byte in the four-byte window. On raw input
+        // an extra continuation byte can follow a complete scalar.
+        decode(&hay[left..at])?.0
+    } else {
+        decode(&hay[at..])?.0
+    };
+    Some(unicode::is_word(c))
+}
+
+impl Look {
+    pub(crate) fn matches(self, hay: &[u8], at: usize, line: u8) -> bool {
+        use Look::*;
+        match self {
+            Start => at == 0,
+            End => at == hay.len(),
+            StartLine => at == 0 || hay[at - 1] == line,
+            EndLine => at == hay.len() || hay[at] == line,
+            StartCRLF => at == 0
+                || hay[at - 1] == b'\n'
+                || (hay[at - 1] == b'\r' && hay.get(at) != Some(&b'\n')),
+            EndCRLF => at == hay.len()
+                || hay[at] == b'\r'
+                || (hay[at] == b'\n' && (at == 0 || hay[at - 1] != b'\r')),
+            Word(unicode) => word(hay, at, true, unicode).unwrap_or(false)
+                != word(hay, at, false, unicode).unwrap_or(false),
+            NotWord(unicode) => {
+                let left = word(hay, at, true, unicode);
+                left.is_some() && left == word(hay, at, false, unicode)
+            }
+            WordStart(unicode) => word(hay, at, true, unicode) != Some(true)
+                && word(hay, at, false, unicode) == Some(true),
+            WordEnd(unicode) => word(hay, at, true, unicode) == Some(true)
+                && word(hay, at, false, unicode) != Some(true),
+            WordStartHalf(unicode) => word(hay, at, true, unicode) == Some(false),
+            WordEndHalf(unicode) => word(hay, at, false, unicode) == Some(false),
+        }
+    }
+}

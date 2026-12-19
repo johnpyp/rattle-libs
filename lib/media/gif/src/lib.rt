@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! GIF87a and GIF89a images. Read the first canvas or borrow each
+//! composited frame in one pass over a complete animation.
+
+mod encode;
+mod lzw;
+mod stream;
+#[cfg(test)]
+mod tests;
+
+pub use encode::{
+    FrameInput, encode, encode_animation, encode_animation_with_profile, encode_with_profile,
+};
+pub use rattle_media_codec::{
+    Error,
+    Format,
+    Info,
+    Limits,
+    Pixels,
+    Rect,
+    Result,
+    animation::{Animation, Disposal},
+};
+pub use rattle_palette::Quantize as Options;
+use rattle_media_codec::animation::{Budget, Canvas};
+use rattle_media_codec::binary::Reader;
+use stream::{Image, Stream};
+
+const INVALID: Error = Error::Invalid("GIF frame");
+const PALETTE: Error = Error::Invalid("GIF color table");
+
+const PROFILE: &[u8; 11] = b"ICCRGBG1012";
+
+/// Reassemble the ICC application extension before the first image, if any.
+pub fn icc_profile(data: &[u8], limits: &Limits) -> Result<Option<Vec<u8>>> {
+    Stream::new(data, limits)?.profile(limits)
+}
+
+fn palette<'a>(r: &mut Reader<'a>, flags: u8) -> Result<&'a [u8]> {
+    if flags & 0x80 == 0 {
+        return Ok(&[]);
+    }
+    r.take(3usize << (1 + (flags & 7)))
+}
+
+fn skip_blocks(r: &mut Reader<'_>) -> Result<()> {
+    loop {
+        let n = r.byte()? as usize;
+        if n == 0 {
+            return Ok(())
+        }
+        r.take(n)?;
+    }
+}
+
+fn color(palette: &[u8], index: u8) -> Result<[u8; 4]> {
+    let start = index as usize * 3;
+    let rgb = palette.get(start..start + 3).ok_or(PALETTE)?;
+    Ok([rgb[0], rgb[1], rgb[2], 255])
+}
+
+/// A complete displayed canvas borrowed until the next frame request.
+#[derive(Debug)]
+pub struct Frame<'a> {
+    pub pixels: &'a Pixels,
+    pub duration_ms: u32,
+    pub region: Rect,
+    pub disposal: Disposal,
+    pub user_input: bool,
+}
+
+/// Count and validate sub-blocks without retaining a frame index or
+/// decompressing the rasters. A still GIF is a single-frame sequence.
+pub struct AnimationDecoder<'a> {
+    animation: Animation,
+    start: Stream<'a>,
+    stream: Stream<'a>,
+    canvas: Canvas,
+    limits: Limits,
+    count: usize,
+    remaining: usize,
+}
+
+impl<'a> AnimationDecoder<'a> {
+    pub fn new(bytes: &'a [u8], limits: &Limits) -> Result<Self> {
+        let stream = Stream::new(bytes, limits)?;
+        let mut scan = stream;
+        let mut budget = Budget::default();
+        while let Some(frame) = scan.next(limits)? {
+            budget.consume(frame.region.width, frame.region.height, limits)?;
+        }
+        if budget.frames() == 0 {
+            return Err(INVALID);
+        }
+        let animation = scan.animation();
+        Ok(Self {
+            animation,
+            start: stream,
+            stream,
+            canvas: Canvas::new(animation),
+            limits: *limits,
+            count: budget.frames(),
+            remaining: budget.frames(),
+        })
+    }
+
+    pub fn animation(&self) -> Animation {
+        self.animation
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.count
+    }
+
+    /// Zero-based index of the next frame.
+    pub fn frame_index(&self) -> usize {
+        self.count - self.remaining
+    }
+
+    pub fn reset(&mut self) {
+        self.stream = self.start;
+        self.remaining = self.count;
+        self.canvas = Canvas::new(self.animation);
+    }
+
+    /// A failed frame leaves the current canvas and cursor intact.
+    pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let mut next = self.stream;
+        let image = next.next(&self.limits)?.ok_or(Error::Truncated)?;
+        let frame = image.draw(&mut self.canvas, &self.limits)?;
+        self.stream = next;
+        self.remaining -= 1;
+        Ok(Some(frame))
+    }
+}
+
+pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Info> {
+    let stream = Stream::new(bytes, limits)?;
+    stream.first(limits)?;
+    Ok(stream.info)
+}
+
+pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Pixels> {
+    let stream = Stream::new(bytes, limits)?;
+    let mut canvas = Canvas::new(stream.animation());
+    let image = stream.first(limits)?;
+    image.draw(&mut canvas, limits)?;
+    canvas.into_pixels().ok_or(INVALID)
+}
+
+impl Image<'_> {
+    fn draw<'a>(self, canvas: &'a mut Canvas, limits: &Limits) -> Result<Frame<'a>> {
+        let region = self.region;
+        let (w, h) = (region.width as usize, region.height as usize);
+        let available = canvas.available(limits, 0)?;
+        let indices = lzw::indices(self.bytes, self.min_code, w * h, &available)?;
+        let count = self.palette.len() / 3;
+        let mut colors = [[0u8; 4]; 256];
+        for i in 0..count {
+            colors[i] = color(self.palette, i as u8)?;
+        }
+        let transparent = self.control.transparent;
+        if indices.iter().any(|&index| index as usize >= count && Some(index) != transparent) {
+            return Err(PALETTE);
+        }
+        let pixels = canvas.paint(
+            region,
+            self.control.disposal,
+            self.background,
+            indices.len(),
+            limits,
+            |y, row| {
+                let y = if self.interlace {
+                    interlaced_row(y, h)
+                } else {
+                    y
+                };
+                let source = &indices[y * w..(y + 1) * w];
+                for (&index, pixel) in source.iter().zip(row.as_chunks_mut::<4>().0) {
+                    if Some(index) != transparent {
+                        *pixel = colors[index as usize];
+                    }
+                }
+            },
+        )?;
+        Ok(Frame {
+            pixels,
+            duration_ms: self.control.duration_ms,
+            region,
+            disposal: self.control.disposal,
+            user_input: self.control.user_input,
+        })
+    }
+}
+
+// The four GIF passes start on rows 0, 4, 2, and 1 respectively.
+fn interlaced_row(y: usize, height: usize) -> usize {
+    match y % 8 {
+        0 => y / 8,
+        4 => height.div_ceil(8) + y / 8,
+        2 | 6 => height.div_ceil(4) + y / 4,
+        _ => height.div_ceil(2) + y / 2,
+    }
+}

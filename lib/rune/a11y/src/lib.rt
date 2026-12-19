@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+//! A per-window AT-SPI service. Rune supplies public semantics and applies
+//! requests on the UI thread. D-Bus traffic stays on one worker thread.
+
+mod bus;
+mod exchange;
+mod protocol;
+mod service;
+mod tree;
+mod worker;
+
+use std::io::{self, Error, ErrorKind};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use rune_runtime::{Accessible, AccessibleLayout, AccessibilityBridge, AccessibilityRequest, Size};
+use exchange::{Exchange, Frame, Window};
+
+/// A paused bridge retains no accessibility tree or outstanding requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Starting,
+    Disabled,
+    Unavailable,
+    Active,
+}
+
+enum Address {
+    Session(String),
+    Accessibility(String),
+}
+
+/// The desktop adapter owns its bus connection. Construct it once for each
+/// attached window, never from the view function.
+pub struct LinuxBridge {
+    shared: Arc<Exchange>,
+    thread: Option<JoinHandle<()>>,
+    observed: Option<u64>,
+}
+
+impl LinuxBridge {
+    /// Discover the accessibility bus through the session's org.a11y.Bus
+    /// service. Without a local session bus, the adapter stays unavailable.
+    pub fn new(application_name: &str) -> io::Result<Self> {
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+        Self::spawn(application_name, Address::Session(address))
+    }
+
+    /// For an app embedded in a session with an explicitly provisioned,
+    /// trusted accessibility bus. This bypasses desktop enablement checks.
+    pub fn at_address(application_name: &str, address: &str) -> io::Result<Self> {
+        if !bus::local(address) {
+            return Err(Error::new(ErrorKind::InvalidInput, "AT-SPI requires a local Unix bus"));
+        }
+        Self::spawn(application_name, Address::Accessibility(address.to_owned()))
+    }
+
+    fn spawn(name: &str, address: Address) -> io::Result<Self> {
+        if name.trim().is_empty() || name.contains('\0') {
+            return Err(Error::new(ErrorKind::InvalidInput, "expected an application name"));
+        }
+        let name = name.to_owned();
+        let shared = Arc::new(Exchange::new());
+        let worker = shared.clone();
+        let thread = thread::Builder::new()
+            .name("rune-atspi".into())
+            .spawn(move || {
+                worker::run(&worker, &name, &address);
+            })?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            observed: None,
+        })
+    }
+
+    pub fn status(&self) -> Status {
+        self.shared.status()
+    }
+
+    /// The unique name assigned on the private accessibility bus while active.
+    pub fn bus_name(&self) -> Option<String> {
+        self.shared.name()
+    }
+}
+
+impl AccessibilityBridge for LinuxBridge {
+    fn active(&mut self) -> bool {
+        // A whole disconnect and reconnect can fit between draws. Make
+        // the host observe the missed pause so it presents an initial
+        // frame even if no application state changed during that interval.
+        let current = self.shared.activation();
+        let previous = std::mem::replace(&mut self.observed, current);
+        current.is_some() && (previous.is_none() || previous == current)
+    }
+
+    fn poll(&mut self) -> Option<(u64, AccessibilityRequest)> {
+        self.shared.poll()
+    }
+
+    fn reply(&mut self, request: u64, accepted: bool) {
+        self.shared.reply(request, accepted);
+    }
+
+    fn window(&mut self, title: &str, origin: Option<[i32; 2]>, focused: bool) {
+        self.shared.window(Window {
+            title: title.to_owned(),
+            origin,
+            focused,
+        });
+    }
+
+    fn text_layouts(&mut self, layouts: Vec<(u64, AccessibleLayout)>) {
+        self.shared.layouts(layouts);
+    }
+
+    fn present(&mut self, size: Size, scale: f32, nodes: Vec<Accessible>) {
+        self.shared.present(Frame {
+            size,
+            scale,
+            nodes,
+            layouts: Vec::new(),
+        });
+    }
+}
+
+impl Drop for LinuxBridge {
+    fn drop(&mut self) {
+        self.shared.stop();
+        if let Some(worker) = self.thread.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

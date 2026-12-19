@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+
+use crate::descriptor::{Enumeration, Field, File, Kind, Label, Message};
+use crate::names::{camel, check, package, qualified, relative, snake};
+use crate::{Error, Result};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Extension options are carried verbatim in the reflection descriptor.
+/// They do not declare extra fields in any generated application message.
+pub fn check_extensions(name: &str, extensions: &[Field]) -> Result<()> {
+    for field in extensions {
+        if !matches!(field.extendee.as_str(),
+            ".google.protobuf.FileOptions" | ".google.protobuf.MessageOptions" |
+            ".google.protobuf.FieldOptions" | ".google.protobuf.OneofOptions" |
+            ".google.protobuf.EnumOptions" | ".google.protobuf.EnumValueOptions" |
+            ".google.protobuf.ServiceOptions" | ".google.protobuf.MethodOptions" |
+            ".google.protobuf.ExtensionRangeOptions")
+        {
+            return Err(Error(format!("{name}: extensions of {} are unsupported.", field.extendee)));
+        }
+    }
+    Ok(())
+}
+
+pub struct Symbol<'a> {
+    id: usize,
+    module: Vec<String>,
+    name: String,
+    message: Option<&'a Message>,
+}
+
+impl Symbol<'_> {
+    pub fn path(&self, module: &[String]) -> String {
+        relative(module, &self.module, &self.name)
+    }
+
+    pub fn map(&self) -> Option<&Message> {
+        self.message.filter(|message| message.options.map_entry)
+    }
+}
+
+#[derive(Default)]
+pub struct Symbols<'a> {
+    types: BTreeMap<String, Symbol<'a>>,
+    component: Vec<usize>,
+}
+
+impl<'a> Symbols<'a> {
+    pub fn collect(files: &'a [File], requested: &[String]) -> Result<Self> {
+        if files.is_empty() {
+            return Err(Error("No file descriptors supplied.".to_owned()));
+        }
+        let mut names = BTreeSet::new();
+        let dependencies: BTreeSet<_> = files
+            .iter()
+            .flat_map(|file| file.dependencies.iter())
+            .collect();
+        for file in files {
+            if file.name.is_empty() || !names.insert(file.name.as_str()) {
+                return Err(Error(
+                    format!("Missing or duplicate descriptor filename {:?}.", file.name),
+                ));
+            }
+            if file.syntax != "proto3"
+                && (!dependencies.contains(&file.name) || requested.contains(&file.name))
+            {
+                return Err(Error(format!("{}: expected a proto3 schema.", file.name)));
+            }
+        }
+        for path in requested
+            .iter()
+            .chain(files.iter().flat_map(|file| file.dependencies.iter()))
+        {
+            if !names.contains(path.as_str()) {
+                return Err(Error(
+                    format!("Missing file descriptor {path:?}. Include imports in the descriptor set."),
+                ));
+            }
+        }
+        let mut symbols = Self::default();
+        for file in files.iter().filter(|file| file.syntax == "proto3") {
+            // Imports used only to define custom options often use proto2.
+            // Their bytes remain available to reflection. A field or RPC that
+            // actually needs a non-proto3 type will fail symbol resolution.
+            check_extensions(&file.name, &file.extensions)?;
+            symbols.register(
+                &file.package,
+                &package(&file.package)?,
+                &file.messages,
+                &file.enums,
+            )?;
+        }
+        symbols.component = components(&symbols.types);
+        Ok(symbols)
+    }
+
+    fn register(
+        &mut self,
+        scope: &str,
+        module: &[String],
+        messages: &'a [Message],
+        enums: &'a [Enumeration],
+    ) -> Result<()> {
+        for message in messages {
+            self.add(scope, module, &message.name, Some(message))?;
+            let mut path = module.to_vec();
+            path.push(snake(&message.name));
+            self.register(
+                &qualified(scope, &message.name),
+                &path,
+                &message.nested,
+                &message.enums,
+            )?;
+        }
+        for enumeration in enums {
+            self.add(scope, module, &enumeration.name, None)?;
+        }
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        scope: &str,
+        module: &[String],
+        name: &str,
+        message: Option<&'a Message>,
+    ) -> Result<()> {
+        check(name)?;
+        let full = format!(".{}", qualified(scope, name));
+        let symbol = Symbol {
+            id: self.types.len(),
+            module: module.to_vec(),
+            name: camel(name),
+            message,
+        };
+        if self.types.insert(full.clone(), symbol).is_some() {
+            return Err(Error(format!("Duplicate declaration {full}.")));
+        }
+        Ok(())
+    }
+
+    pub fn find(&self, name: &str, kind: Kind) -> Result<&Symbol<'a>> {
+        let Some(symbol) = self.types.get(name) else {
+            return Err(Error(format!("Unresolved Protobuf type {name:?}.")));
+        };
+        if symbol.message.is_some() != (kind == Kind::Message) {
+            return Err(Error(format!("Wrong kind for Protobuf type {name}.")));
+        }
+        Ok(symbol)
+    }
+
+    /// Singular edges in one strongly connected component need indirection.
+    pub fn recursive(&self, source: &str, target: &str) -> bool {
+        self.component[self.types[source].id] == self.component[self.types[target].id]
+    }
+}
+
+/// Two iterative passes over the layout graph (Kosaraju's algorithm) avoid a
+/// recursive walk for every field. Repeated fields and maps break cycles by
+/// storing their elements outside the parent record.
+fn components(types: &BTreeMap<String, Symbol<'_>>) -> Vec<usize> {
+    let n = types.len();
+    let mut children = vec![Vec::new(); n];
+    let mut parents = vec![Vec::new(); n];
+    for source in types.values() {
+        let Some(message) = source.message else {
+            continue;
+        };
+        for field in &message.fields {
+            if field.kind == Kind::Message && field.label != Label::Repeated {
+                if let Some(target) = types.get(&field.type_name) {
+                    children[source.id].push(target.id);
+                    parents[target.id].push(source.id);
+                }
+            }
+        }
+    }
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut work = Vec::new();
+    for root in 0..n {
+        work.push((root, false));
+        while let Some((node, done)) = work.pop() {
+            if done {
+                order.push(node);
+            } else if !seen[node] {
+                seen[node] = true;
+                work.push((node, true));
+                work.extend(children[node].iter().map(|&next| (next, false)));
+            }
+        }
+    }
+    let mut component = vec![usize::MAX; n];
+    let mut stack = Vec::new();
+    for root in order.into_iter().rev() {
+        stack.push(root);
+        while let Some(node) = stack.pop() {
+            if component[node] == usize::MAX {
+                component[node] = root;
+                stack.extend_from_slice(&parents[node]);
+            }
+        }
+    }
+    component
+}

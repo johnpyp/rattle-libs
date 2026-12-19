@@ -1,0 +1,272 @@
+#![dialect(Rust)]
+
+//! Locate single grapheme boundaries without flattening a rope. The cursor
+//! keeps only properties and offsets, so each borrowed chunk can be released
+//! before the next call.
+
+use super::data::*;
+use super::grapheme::{property, pair, Rule};
+
+/// How to resume a cursor query given only part of the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphemeIncomplete {
+    /// Call provide_context with a chunk ending here, then retry the query.
+    PreContext(usize),
+    /// Retry prev_boundary with the preceding chunk.
+    PrevChunk,
+    /// Retry next_boundary with the following chunk.
+    NextChunk,
+    /// The supplied chunk does not cover the cursor at a UTF-8 boundary.
+    InvalidOffset,
+}
+
+use GraphemeIncomplete::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Scan {
+    Pair,
+    Decided(bool),
+    Indic(bool), // Has the suffix contained an InCB linker?
+    Emoji,
+    Regional(usize),
+}
+
+/// A byte position within one UTF-8 string, optionally split across chunks.
+/// All chunks must agree on their contents and start at scalar boundaries.
+#[derive(Clone, Debug)]
+pub struct GraphemeCursor {
+    offset: usize,
+    len: usize,
+    extended: bool,
+    scan: Scan,
+    before: Option<u8>,
+    after: Option<u8>,
+    context_end: Option<usize>,
+    // Number of regional indicators immediately before offset, when known.
+    // Retaining this count keeps long flag runs linear in either direction.
+    regionals: Option<usize>,
+    resume: Option<Direction>,
+}
+
+impl GraphemeCursor {
+    /// Both offset and total length are bytes. Pass true for extended clusters.
+    pub fn new(offset: usize, len: usize, is_extended: bool) -> Self {
+        Self {
+            offset,
+            len,
+            extended: is_extended,
+            scan: Scan::Pair,
+            before: None,
+            after: None,
+            context_end: None,
+            regionals: if offset == 0 { Some(0) } else { None },
+            resume: None,
+        }
+    }
+
+    /// Move to a specific scalar boundary, discarding pending queries.
+    pub fn set_cursor(&mut self, offset: usize) {
+        *self = Self::new(offset, self.len, self.extended);
+    }
+
+    /// The current byte offset in the full string.
+    pub fn cur_cursor(&self) -> usize {
+        self.offset
+    }
+
+    /// Supply the nonempty chunk immediately before a PreContext request.
+    /// Retry the original query afterwards. It may need more context.
+    pub fn provide_context(&mut self, chunk: &str, chunk_start: usize) {
+        assert!(!chunk.is_empty());
+        assert_eq!(chunk_start.checked_add(chunk.len()), Some(self.context_end.unwrap()));
+        self.inspect(chunk, chunk_start);
+    }
+
+    fn position(&self, chunk: &str, start: usize) -> Result<usize, GraphemeIncomplete> {
+        let local = self.offset.checked_sub(start).ok_or(InvalidOffset)?;
+        if start > self.len || chunk.len() > self.len - start || !chunk.is_char_boundary(local) {
+            return Err(InvalidOffset)
+        }
+        Ok(local)
+    }
+
+    // Feed the next scalar from right to left, even across chunk boundaries.
+    fn examine(&mut self, flags: u8) -> Scan {
+        let kind = flags & 0xf;
+        match self.scan {
+            Scan::Pair => match pair(flags, self.after.unwrap(), self.extended) {
+                Rule::Boundary(value) => Scan::Decided(value),
+                Rule::Emoji => Scan::Emoji,
+                Rule::Indic => Scan::Indic(flags & INCB_LINKER != 0),
+                Rule::Regional => match self.regionals {
+                    Some(n) => Scan::Decided(n % 2 == 0),
+                    None => Scan::Regional(1),
+                },
+            },
+            Scan::Indic(linked) => {
+                if flags & INCB_LINKER != 0 {
+                    Scan::Indic(true)
+                } else if flags & INCB_EXTEND != 0 {
+                    Scan::Indic(linked)
+                } else {
+                    Scan::Decided(!linked || flags & INCB_CONSONANT == 0)
+                }
+            },
+            Scan::Emoji if kind == EXTEND => Scan::Emoji,
+            Scan::Emoji => Scan::Decided(flags & EXTENDED_PICTOGRAPHIC == 0),
+            Scan::Regional(n) if kind == REGIONAL_INDICATOR => Scan::Regional(n + 1),
+            Scan::Regional(n) => {
+                self.regionals = Some(n);
+                Scan::Decided(n % 2 == 0)
+            },
+            Scan::Decided(value) => Scan::Decided(value),
+        }
+    }
+
+    fn inspect(&mut self, prefix: &str, start: usize) {
+        self.context_end = None;
+        for ch in prefix.chars().rev() {
+            self.scan = self.examine(property(ch));
+            if matches!(self.scan, Scan::Decided(_)) {
+                return
+            }
+        }
+        if start == 0 {
+            // Start of text ends all lookbacks just like a control character.
+            self.scan = self.examine(CONTROL);
+        } else {
+            self.context_end = Some(start);
+        }
+    }
+
+    /// Does the current offset start or end a cluster? For an interior
+    /// position supply at least the scalar following the cursor.
+    pub fn is_boundary(
+        &mut self,
+        chunk: &str,
+        chunk_start: usize,
+    ) -> Result<bool, GraphemeIncomplete> {
+        if self.offset == 0 || self.offset == self.len {
+            return Ok(true)
+        }
+        let local = self.position(chunk, chunk_start)?;
+        if let Scan::Decided(value) = self.scan {
+            return Ok(value)
+        }
+        if let Some(end) = self.context_end {
+            return Err(PreContext(end))
+        }
+        if self.after.is_none() {
+            self.after = Some(property(chunk[local..].chars().next().ok_or(InvalidOffset)?));
+        }
+        // At a seam, forward traversal has already seen the left scalar.
+        // For rules with unbounded lookback request context in whole chunks.
+        let right = self.after.unwrap();
+        if local == 0
+            && right & (EXTENDED_PICTOGRAPHIC | INCB_CONSONANT) == 0
+            && right & 0xf != REGIONAL_INDICATOR
+        {
+            if let Some(left) = self.before {
+                self.scan = self.examine(left);
+            }
+        }
+        if matches!(self.scan, Scan::Pair) {
+            self.inspect(&chunk[..local], chunk_start);
+        }
+        match self.scan {
+            Scan::Decided(value) => Ok(value),
+            _ => Err(PreContext(self.context_end.unwrap())),
+        }
+    }
+
+    /// Move strictly past the cursor, or return None at end of text.
+    pub fn next_boundary(
+        &mut self,
+        chunk: &str,
+        chunk_start: usize,
+    ) -> Result<Option<usize>, GraphemeIncomplete> {
+        self.travel(chunk, chunk_start, Direction::Forward)
+    }
+
+    /// Move strictly before the cursor, or return None at start of text.
+    pub fn prev_boundary(
+        &mut self,
+        chunk: &str,
+        chunk_start: usize,
+    ) -> Result<Option<usize>, GraphemeIncomplete> {
+        self.travel(chunk, chunk_start, Direction::Backward)
+    }
+
+    fn travel(
+        &mut self,
+        chunk: &str,
+        start: usize,
+        direction: Direction,
+    ) -> Result<Option<usize>, GraphemeIncomplete> {
+        let forward = direction == Direction::Forward;
+        let limit = if forward { self.len } else { 0 };
+        if self.offset == limit {
+            return Ok(None)
+        }
+        let mut local = self.position(chunk, start)?;
+        loop {
+            // On resumption the cursor has already reached the candidate.
+            // Resolve that position before consuming another scalar.
+            if self.resume != Some(direction) {
+                let ch = if forward {
+                    chunk[local..].chars().next().ok_or(NextChunk)?
+                } else {
+                    chunk[..local].chars().next_back().ok_or(PrevChunk)?
+                };
+                self.advance(ch, forward);
+                local = self.offset - start;
+                self.resume = Some(direction);
+            }
+            if self.offset != limit {
+                if forward && local == chunk.len() {
+                    return Err(NextChunk)
+                }
+                if !forward && local == 0 {
+                    return Err(PrevChunk)
+                }
+            }
+            let found = self.is_boundary(chunk, start)?;
+            self.resume = None;
+            if found {
+                return Ok(Some(self.offset))
+            }
+        }
+    }
+
+    fn advance(&mut self, ch: char, forward: bool) {
+        let flags = property(ch);
+        let regional = flags & 0xf == REGIONAL_INDICATOR;
+        self.scan = Scan::Pair;
+        self.context_end = None;
+        if forward {
+            self.offset += ch.len_utf8();
+            self.before = Some(flags);
+            self.after = None;
+            self.regionals = if regional {
+                self.regionals.map(|n| n + 1)
+            } else {
+                Some(0)
+            };
+        } else {
+            self.offset -= ch.len_utf8();
+            self.before = None;
+            self.after = Some(flags);
+            self.regionals = if regional {
+                self.regionals.map(|n| n - 1)
+            } else {
+                None
+            };
+        }
+    }
+}

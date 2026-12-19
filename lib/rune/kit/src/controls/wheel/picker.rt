@@ -1,0 +1,485 @@
+#![dialect(Rust)]
+
+//! A bounded wheel viewport. Only visible rows and two overscan rows
+//! are laid out. The same selection path serves all input methods.
+
+mod input;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    DEFAULT_ITEM_HEIGHT, DEFAULT_VISIBLE_COUNT, RowLook, WheelIndicatorStyle, WheelOption,
+    WheelPickerState, WheelRole, edge_enabled_index, snap_nearest_index, wrap_offset,
+};
+use super::math::compute_row_look;
+use crate::{Access, Kit};
+use rune_runtime::{Cursor, Cx, El, TextStyle, Tx, col, el, row, text};
+use std::rc::Rc;
+use std::time::Duration;
+
+type Change<S, T> = Box<dyn Fn(&mut S, T, &mut Tx)>;
+type Renderer<'a, S, T> = Box<dyn Fn(&WheelOption<T>, RowLook) -> El<S> + 'a>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Style {
+    pub height: f32,
+    pub visible: usize,
+    pub tilt: bool,
+    pub disabled: bool,
+    pub contrast: bool,
+    pub role: WheelRole,
+    pub band: WheelIndicatorStyle,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            height: DEFAULT_ITEM_HEIGHT,
+            visible: DEFAULT_VISIBLE_COUNT,
+            tilt: false,
+            disabled: false,
+            contrast: false,
+            role: WheelRole::SpinButton,
+            band: WheelIndicatorStyle::default(),
+        }
+    }
+}
+
+impl Style {
+    fn band<S>(&self, k: &Kit, mid: f32) -> El<S> {
+        let height = self.height;
+        let band = self.band;
+        let line = el()
+            .h_full()
+            .grow(1.0)
+            .radius(band.radius.unwrap_or(k.radius.md))
+            .fill(band.fill.unwrap_or(k.c.hover))
+            .border(
+                band.border_width,
+                band.border.unwrap_or(if self.contrast {
+                    k.c.border_focus
+                } else {
+                    k.c.border_muted
+                }),
+            )
+            .backdrop_blur(band.backdrop_blur);
+        col().child(
+            row()
+                .absolute(0.0, mid - height / 2.0)
+                .w_full()
+                .h(height)
+                .pad_x(band.inset_x)
+                .pointer_passthrough(true)
+                .aria_hidden(true)
+                .child(line),
+        )
+    }
+}
+
+macro_rules! appearance {
+    () => {
+        pub fn item_height(mut self, points: f32) -> Self {
+            self.style.height = super::sanitize_item_height(points);
+            self
+        }
+        pub fn visible_count(mut self, count: usize) -> Self {
+            self.style.visible = super::sanitize_visible_count(count);
+            self
+        }
+        pub fn tilt(mut self, yes: bool) -> Self {
+            self.style.tilt = yes;
+            self
+        }
+        pub fn indicator(mut self, band: super::WheelIndicatorStyle) -> Self {
+            self.style.band = band;
+            self
+        }
+        pub fn role(mut self, role: super::WheelRole) -> Self {
+            self.style.role = role;
+            self
+        }
+        pub fn high_contrast(mut self, yes: bool) -> Self {
+            self.style.contrast = yes;
+            self
+        }
+        pub fn disabled(mut self, yes: bool) -> Self {
+            self.style.disabled = yes;
+            self
+        }
+    };
+}
+
+pub(super) use appearance;
+
+struct Binding<S, T> {
+    items: Rc<[WheelOption<T>]>,
+    access: Access<S, WheelPickerState>,
+    change: Option<Change<S, T>>,
+    live: Option<Change<S, T>>,
+    before: Option<String>,
+    after: Option<String>,
+    looping: bool,
+    animated: bool,
+}
+
+/// A typed wheel with keyboard stepping, typeahead, scroll and fling.
+pub struct WheelPicker<'a, S, T> {
+    key: String,
+    state: &'a WheelPickerState,
+    binding: Binding<S, T>,
+    value: Option<T>,
+    label: String,
+    description: String,
+    width: Option<f32>,
+    opacity: f32,
+    scale: f32,
+    font: Option<TextStyle>,
+    render: Option<Renderer<'a, S, T>>,
+    pub(super) style: Style,
+}
+
+impl<'a, S: 'static, T: Clone + PartialEq + 'static> WheelPicker<'a, S, T> {
+    pub fn new(
+        key: impl Into<String>,
+        state: &'a WheelPickerState,
+        items: &[WheelOption<T>],
+        access: impl Fn(&mut S) -> &mut WheelPickerState + 'static,
+    ) -> Self {
+        Self::shared(key, state, Rc::from(items), access)
+    }
+
+    /// Share a large options list across view rebuilds without copying its values.
+    pub fn shared(
+        key: impl Into<String>,
+        state: &'a WheelPickerState,
+        items: Rc<[WheelOption<T>]>,
+        access: impl Fn(&mut S) -> &mut WheelPickerState + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            state,
+            binding: Binding {
+                items,
+                access: Rc::new(access),
+                change: None,
+                live: None,
+                before: None,
+                after: None,
+                looping: false,
+                animated: false,
+            },
+            value: None,
+            label: "Picker".into(),
+            description: String::new(),
+            width: None,
+            opacity: 0.54,
+            scale: 0.86,
+            font: None,
+            render: None,
+            style: Style::default(),
+        }
+    }
+
+    appearance!();
+
+    pub fn value(mut self, selected: T) -> Self {
+        self.value = Some(selected);
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.description = text.into();
+        self
+    }
+
+    pub fn width(mut self, points: f32) -> Self {
+        self.width = points.is_finite().then_some(points.max(1.0));
+        self
+    }
+
+    pub fn looping(mut self, yes: bool) -> Self {
+        self.binding.looping = yes && self.binding.items.len() > 1;
+        self
+    }
+
+    pub fn min_opacity(mut self, alpha: f32) -> Self {
+        if alpha.is_finite() {
+            self.opacity = alpha.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    pub fn min_scale(mut self, scale: f32) -> Self {
+        if scale.is_finite() {
+            self.scale = scale.clamp(0.25, 1.0);
+        }
+        self
+    }
+
+    pub fn text_style(mut self, font: TextStyle) -> Self {
+        self.font = Some(font);
+        self
+    }
+
+    pub fn render_item(mut self, f: impl Fn(&WheelOption<T>, RowLook) -> El<S> + 'a) -> Self {
+        self.render = Some(Box::new(f));
+        self
+    }
+
+    pub fn on_change(self, change: impl Fn(&mut S, T) + 'static) -> Self {
+        self.on_change_tx(move |s, value, _| change(s, value))
+    }
+
+    pub fn on_change_tx(mut self, change: impl Fn(&mut S, T, &mut Tx) + 'static) -> Self {
+        self.binding.change = Some(Box::new(change));
+        self
+    }
+
+    pub fn on_live_change(mut self, change: impl Fn(&mut S, T) + 'static) -> Self {
+        self.binding.live = Some(Box::new(move |s, value, _| change(s, value)));
+        self
+    }
+
+    pub(super) fn neighbors(mut self, keys: &[String], i: usize) -> Self {
+        self.binding.before = i.checked_sub(1).and_then(|p| keys.get(p)).cloned();
+        self.binding.after = keys.get(i + 1).cloned();
+        self
+    }
+
+    /// Animate the visual glide to the chosen target. The change callback
+    /// runs once at release so the chosen value is immediately usable.
+    pub fn animate(mut self, cx: &mut Cx<S>) -> Self {
+        if cx.reduced_motion() {
+            return self;
+        }
+        self.binding.animated = true;
+        if self.state.is_settling() {
+            let delay = Duration::from_millis(16);
+            let now = cx.time() + delay.as_secs_f64();
+            let access = Rc::downgrade(&self.binding.access);
+            cx.after(format!("wheel:{}", self.key), delay, move |s| {
+                if let Some(get) = access.upgrade() {
+                    get(s).step_motion(now);
+                }
+            });
+        }
+        self
+    }
+
+    fn position(&self) -> (Option<usize>, f64) {
+        let options = &self.binding.items;
+        let n = options.len();
+        let disabled = |i: usize| options[i].disabled;
+        if n == 0 {
+            return (None, 0.0);
+        }
+        let raw = self.state.offset();
+        let offset = if self.binding.looping {
+            wrap_offset(raw, n)
+        } else {
+            raw.clamp(-2.0, n as f64 + 1.0)
+        };
+        if self.state.is_dragging()
+            || self.state.is_settling() && self.binding.animated
+            || self.state.is_initialized()
+                && (offset - offset.round()).abs() > 0.001
+                && !self.state.is_settling()
+        {
+            return (
+                snap_nearest_index(offset, n, self.binding.looping, disabled),
+                offset,
+            )
+        }
+        let value = self.value.as_ref().and_then(|value| options
+            .iter()
+            .position(|o| !o.disabled && &o.value == value));
+        let active = value
+            .or_else(|| self.state.target_index().filter(|&i| i < n && !disabled(i)))
+            .or_else(|| if self.state.is_initialized() {
+                snap_nearest_index(offset, n, self.binding.looping, disabled)
+            } else {
+                edge_enabled_index(false, n, disabled)
+            });
+        (active, active.unwrap_or(0) as f64)
+    }
+
+    pub fn build(self, k: &Kit) -> El<S> {
+        let (active, offset) = self.position();
+        let style = self.style;
+        let binding = Rc::new(self.binding);
+        let half = style.visible / 2;
+        let height = style.height;
+        let mid = (half as f32 + 0.5) * height;
+        let mut root = style.band(k, mid);
+        let current = self
+            .state
+            .target_index()
+            .filter(|&i| self.state.is_settling()
+                && i < binding.items.len()
+                && !binding.items[i].disabled)
+            .or(active);
+        let count = binding.items.len() as i128;
+        let span = half as i128 + 1;
+        for slot in -span..=span {
+            let index = offset.round() as i128 + slot;
+            let logical = if binding.looping {
+                index.rem_euclid(count)
+            } else {
+                index
+            };
+            if logical < 0 || logical >= count {
+                continue;
+            }
+            let i = logical as usize;
+            let item = &binding.items[i];
+            let dist = (index as f64 - offset) as f32;
+            let selected = active == Some(i) && dist.abs() <= 0.5;
+            let (look, position) = compute_row_look(
+                dist,
+                half,
+                selected,
+                item.disabled,
+                self.opacity,
+                self.scale,
+                style.tilt,
+                style.contrast,
+                false,
+            );
+            let h = (height * look.vertical_scale).max(1.0);
+            let top = mid + position * height - h / 2.0;
+            let child = if let Some(render) = &self.render {
+                render(item, look)
+            } else {
+                let font = if selected {
+                    k.ty.body_medium
+                } else {
+                    k.ty.body
+                };
+                text(&item.label)
+                    .font(self.font.unwrap_or(font))
+                    .max_lines(1)
+                    .min_w(0.0)
+                    .shrink()
+                    .color(if selected || style.contrast {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    })
+            };
+            let key = if logical == index {
+                format!("{}-row-{i}", self.key)
+            } else {
+                format!("{}-wrap-{index}", self.key)
+            };
+            let visible = top + h > 0.0 && top < 2.0 * mid;
+            let label = row()
+                .key(key)
+                .w_full()
+                .h(h)
+                .absolute(0.0, top)
+                .center()
+                .opacity(look.opacity)
+                .scale(look.scale)
+                .pointer_passthrough(true)
+                .when(
+                    style.role == WheelRole::ListBox && visible,
+                    |r| r
+                        .role("option")
+                        .label(&item.label)
+                        .selected(selected)
+                        .disabled(item.disabled)
+                        .when(!item.disabled, |r| {
+                            let pick = binding.clone();
+                            r.on_accessible_press(move |s, tx| pick.choose(s, tx, current, Some(i)))
+                        }),
+                )
+                .aria_hidden(style.role == WheelRole::SpinButton || !visible)
+                .child(child.aria_hidden(true));
+            root = root.child(label);
+        }
+        let entries = &binding.items;
+        let disabled = style.disabled || active.is_none();
+        let role = if style.role == WheelRole::SpinButton {
+            "spinbutton"
+        } else {
+            "listbox"
+        };
+        root = root
+            .key(self.key)
+            .label(self.label)
+            .role(role)
+            .description(self.description)
+            .value(active.map_or("", |i| entries[i].label.as_str()))
+            .h(style.height * style.visible as f32)
+            .min_w(0.0)
+            .radius(k.radius.md)
+            .clip(true)
+            .focus_ring(k.focus_width(2.0), k.c.border_focus)
+            .disabled(disabled)
+            .focusable(!disabled)
+            .when(disabled, |e| e.opacity(0.52).cursor(Cursor::NotAllowed))
+            .when(!disabled, |e| e.cursor(Cursor::Grab));
+        root = if let Some(width) = self.width {
+            root.w(width)
+        } else {
+            root.w_full()
+        };
+        if let Some(i) = active
+            && style.role == WheelRole::SpinButton
+        {
+            root = root.value_range(0.0, (entries.len() - 1) as f32, 1.0, i as f32);
+        }
+        if disabled {
+            return root;
+        }
+        Binding::attach(binding, root, current, offset, style)
+    }
+}
+
+macro_rules! composite {
+    ($value:ty) => {
+        appearance!();
+
+        pub fn label(mut self, value: impl Into<String>) -> Self {
+            self.label = value.into();
+            self
+        }
+
+        pub fn range(mut self, range: std::ops::RangeInclusive<$value>) -> Self {
+            self.min = Some(*range.start());
+            self.max = Some(*range.end());
+            self
+        }
+
+        pub fn min(mut self, value: $value) -> Self {
+            self.min = Some(value);
+            self
+        }
+
+        pub fn max(mut self, value: $value) -> Self {
+            self.max = Some(value);
+            self
+        }
+
+        pub fn gap(mut self, points: f32) -> Self {
+            if points.is_finite() { self.gap = points.max(0.0); }
+            self
+        }
+
+        pub fn on_change(self, f: impl Fn(&mut S, $value) + 'static) -> Self {
+            self.on_change_tx(move |s, value, _| f(s, value))
+        }
+
+        pub fn on_change_tx(mut self, f: impl Fn(&mut S, $value, &mut Tx) + 'static) -> Self {
+            self.change = Some(Rc::new(f));
+            self
+        }
+    };
+}
+
+pub(super) use composite;

@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn small_window_padding_and_released_credit() -> Result<()> {
+    let config = Config {
+        initial_window_size: 8,
+        ..Config::default()
+    };
+    let (mut c, mut s) = pair(Config::default(), config);
+    let id = open(&mut c, &mut s, false);
+    assert_eq!(c.send_capacity(id), 8);
+    assert_eq!(c.send_data(id, b"abcdefghij", true)?, 8);
+    assert_eq!(c.send_data(id, b"ij", true)?, 0);
+    let events = s.receive(&c.take_output())?;
+    assert_eq!(events, vec![Event::Data { stream_id: id, data: b"abcdefgh".to_vec(), end_stream: false }]);
+    assert_eq!(s.release_capacity(id, 9), Err(Error::InvalidCapacity));
+    s.release_capacity(id, 2)?;
+    c.receive(&s.take_output())?;
+    assert_eq!(c.send_capacity(id), 2);
+    assert_eq!(c.send_data(id, b"ij", true)?, 2);
+    s.receive(&c.take_output())?;
+    s.release_capacity(id, 8)?;
+    assert_eq!(c.send_data(id, b"again", false), Err(Error::StreamClosed));
+
+    let id = open(&mut c, &mut s, false);
+    let padded = wire(DATA, frame::PADDED, id, b"\x03text\0\0\0");
+    assert_eq!(s.receive(&padded)?, vec![Event::Data { stream_id: id, data: b"text".to_vec(), end_stream: false }]);
+    assert_eq!(s.take_output(), wire(WINDOW_UPDATE, 0, id, &4u32.to_be_bytes()));
+    s.release_capacity(id, 4)?;
+    assert_eq!(s.take_output(), wire(WINDOW_UPDATE, 0, id, &4u32.to_be_bytes()));
+    Ok(())
+}
+
+#[test]
+fn early_connection_credit_never_unblocks_stalled_stream() -> Result<()> {
+    let config = Config {
+        connection_window_size: 65_535,
+        ..Config::default()
+    };
+    let (mut c, mut s) = pair(Config::default(), config);
+    let a = open(&mut c, &mut s, false);
+    let b = open(&mut c, &mut s, false);
+    let bytes = vec![1; 65_535];
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = c.send_data(a, &bytes[sent..], false)?;
+        assert_ne!(n, 0);
+        sent += n;
+    }
+    s.receive(&c.take_output())?;
+    assert_eq!(c.send_capacity(a) + c.send_capacity(b), 0);
+    s.release_connection_capacity(a, sent)?;
+    assert_eq!(s.release_connection_capacity(a, 1), Err(Error::InvalidCapacity));
+    c.receive(&s.take_output())?;
+    assert_eq!(c.send_capacity(a), 0);
+    assert!(c.send_capacity(b) > 0);
+    s.release_capacity(a, sent)?;
+    assert_eq!(s.take_output(), wire(WINDOW_UPDATE, 0, a, &65_535u32.to_be_bytes()));
+    s.reset(a, Code::CANCEL)?;
+    assert_eq!(c.receive(&s.take_output())?, vec![Event::Reset { stream_id: a, code: Code::CANCEL }]);
+    assert!(!c.is_open(a));
+    c.send_data(b, &[42], true)?;
+    s.receive(&c.take_output())?;
+    Ok(())
+}
+
+#[test]
+fn zero_credit_still_allows_end_and_ping() -> Result<()> {
+    let config = Config {
+        initial_window_size: 0,
+        ..Config::default()
+    };
+    let (mut c, mut s) = pair(Config::default(), config);
+    let a = open(&mut c, &mut s, false);
+    let b = open(&mut c, &mut s, false);
+    assert_eq!(c.send_data(a, b"x", true)?, 0);
+    c.send_data(b, &[], true)?;
+    c.ping(*b"abcdefgh")?;
+    assert_eq!(s.receive(&c.take_output())?, vec![Event::Data { stream_id: b, data: vec![], end_stream: true }]);
+    s.increase_window(a, 10)?;
+    let events = c.receive(&s.take_output())?;
+    assert_eq!(events, vec![Event::Pong(*b"abcdefgh"), Event::WindowUpdate { stream_id: a }]);
+    assert_eq!(c.send_capacity(a), 10);
+    Ok(())
+}
+
+#[test]
+fn active_window_can_become_negative_then_recover() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, false);
+    c.send_data(id, b"123456", false)?;
+    c.receive(&wire(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 1]))?;
+    assert_eq!(c.send_capacity(id), 0);
+    c.receive(&wire(WINDOW_UPDATE, 0, id, &5u32.to_be_bytes()))?;
+    assert_eq!(c.send_capacity(id), 0);
+    c.receive(&wire(WINDOW_UPDATE, 0, id, &3u32.to_be_bytes()))?;
+    assert_eq!(c.send_capacity(id), 3);
+    Ok(())
+}
+
+#[test]
+fn invalid_windows_distinguish_stream_and_connection() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, false);
+    let too_big = 0x7fff_ffffu32.to_be_bytes();
+    assert_eq!(c.receive(&wire(WINDOW_UPDATE, 0, id, &too_big))?, vec![Event::Reset {
+        stream_id: id, code: Code::FLOW_CONTROL_ERROR,
+    }]);
+    assert_eq!(c.receive(&wire(WINDOW_UPDATE, 0, 0, &too_big)), Err(Error::Connection(Code::FLOW_CONTROL_ERROR)));
+    assert_eq!(c.receive(&[]), Err(Error::Closed));
+    let (mut c, mut s) = pair(
+        Config::default(),
+        Config {
+            initial_window_size: 1,
+            ..Config::default()
+        },
+    );
+    let id = open(&mut c, &mut s, false);
+    assert_eq!(s.receive(&wire(DATA, 0, id, &[1, 2]))?, vec![Event::Reset {
+        stream_id: id, code: Code::FLOW_CONTROL_ERROR,
+    }]);
+    Ok(())
+}
+
+#[test]
+fn binary_transfers_can_exceed_both_windows() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, false);
+    let bytes: Vec<u8> = (0..2_100_000usize).map(|i| i as u8).collect();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let n = c.send_data(id, &bytes[offset..], true)?;
+        assert!(n > 0);
+        let packet = c.take_output();
+        let mut events = Vec::new();
+        for piece in packet.chunks(777) {
+            events.extend(s.receive(piece)?);
+        }
+        assert_eq!(events, vec![Event::Data {
+            stream_id: id, data: bytes[offset..offset+n].to_vec(), end_stream: offset+n == bytes.len(),
+        }]);
+        s.release_capacity(id, n)?;
+        c.receive(&s.take_output())?;
+        offset += n;
+    }
+    Ok(())
+}
+
+#[test]
+fn undrained_output_is_bounded_even_with_large_peer_windows() -> Result<()> {
+    let large = Config {
+        initial_window_size: 0x7fff_ffff,
+        connection_window_size: 0x7fff_ffff,
+        ..Config::default()
+    };
+    let (mut c, mut s) = pair(Config::default(), large);
+    let id = open(&mut c, &mut s, false);
+    let bytes = vec![1; 16_384];
+    for _ in 0..100 {
+        c.send_data(id, &bytes, false)?;
+    }
+    assert_eq!(c.send_capacity(id), 0);
+    assert!(c.pending_output() <= 256 * 1024);
+    c.ping(*b"12345678")?;
+    c.reset(id, Code::CANCEL)?;
+    s.receive(&c.take_output())?;
+    assert!(!s.is_open(id));
+    Ok(())
+}

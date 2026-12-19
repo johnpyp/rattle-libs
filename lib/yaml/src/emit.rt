@@ -1,0 +1,537 @@
+#![dialect(Rust)]
+
+//! A single-pass Serde serializer. The output buffer is private until the
+//! document validates, so a failed conversion writes nothing to the sink.
+
+use crate::{DEPTH_CEILING, Error, ErrorKind, Limits, Result, scalar};
+use rattle_encoding::base64;
+use rattle_serde::{
+    Error as DataError, Map, Result as DataResult, Sequence, Serialize, Serializer,
+};
+use std::{collections::BTreeSet, io::Write};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Emitter {
+    limits: Limits,
+    indent: usize,
+    flow: bool,
+    explicit: bool,
+    tagged_enums: bool,
+}
+
+impl Default for Emitter {
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            indent: 2,
+            flow: false,
+            explicit: false,
+            tagged_enums: false,
+        }
+    }
+}
+
+impl Emitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn indent(mut self, width: usize) -> Self {
+        self.indent = width;
+        self
+    }
+
+    pub fn flow(mut self, enabled: bool) -> Self {
+        self.flow = enabled;
+        self
+    }
+    /// Use !Variant payloads for compatibility with serde_yaml and serde_norway.
+    pub fn tagged_enums(mut self, enabled: bool) -> Self {
+        self.tagged_enums = enabled;
+        self
+    }
+
+    pub fn explicit_start(mut self, enabled: bool) -> Self {
+        self.explicit = enabled;
+        self
+    }
+
+    pub fn to_string<T: Serialize>(&self, value: &T) -> Result<String> {
+        self.render(std::slice::from_ref(value), self.explicit)
+    }
+
+    pub fn to_documents<T: Serialize>(&self, values: &[T]) -> Result<String> {
+        self.render(values, true)
+    }
+
+    fn render<T: Serialize>(&self, values: &[T], explicit: bool) -> Result<String> {
+        if !(1..=9).contains(&self.indent) {
+            return Err(Error::new(ErrorKind::Representation(
+                "Choose an indentation width from 1 to 9.",
+            )));
+        }
+        if values.len() > self.limits.max_documents {
+            return Err(Error::new(ErrorKind::Limit("document")));
+        }
+        let mut encoder = Encoder {
+            options: *self,
+            output: String::new(),
+            nodes: 0,
+            lines: 0,
+            expanded: 0,
+            failure: None,
+        };
+        for value in values {
+            let result = encoder.document(value, explicit);
+            if let Some(kind) = encoder.failure {
+                return Err(Error::new(kind));
+            }
+            result?;
+        }
+        Ok(encoder.output)
+    }
+
+    pub fn to_writer<T: Serialize>(&self, mut writer: impl Write, value: &T) -> Result<()> {
+        let text = self.to_string(value)?;
+        writer
+            .write_all(text.as_bytes())
+            .map_err(|err| Error::new(ErrorKind::Write(err.kind())))
+    }
+}
+
+pub fn to_string<T: Serialize>(value: &T) -> Result<String> {
+    Emitter::new().to_string(value)
+}
+
+pub fn to_documents<T: Serialize>(values: &[T]) -> Result<String> {
+    Emitter::new().to_documents(values)
+}
+
+pub fn to_writer<T: Serialize>(writer: impl Write, value: &T) -> Result<()> {
+    Emitter::new().to_writer(writer, value)
+}
+
+struct Encoder {
+    options: Emitter,
+    output: String,
+    nodes: usize,
+    lines: usize,
+    expanded: usize,
+    failure: Option<ErrorKind>,
+}
+
+struct Slot<'a> {
+    tagged: bool,
+    encoder: &'a mut Encoder,
+    depth: usize,
+}
+
+struct Items<'a> {
+    slot: Slot<'a>,
+    written: usize,
+}
+
+struct Fields<'a> {
+    slot: Slot<'a>,
+    keys: BTreeSet<String>,
+}
+
+fn control(c: char) -> bool {
+    c < ' '
+        || matches!(
+            c,
+            '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+        )
+}
+
+fn plain(text: &str) -> bool {
+    // Some readers infer dates, underscores in numbers and legacy booleans
+    // beyond YAML Core. Leave no room for reinterpretation on their side.
+    !text.is_empty()
+        && !text.as_bytes()[0].is_ascii_digit()
+        && !text.starts_with([
+            '-', '+', '.', '?', '@', '!', '*', '|', '>', '&', '%', '\'', '"', '`',
+        ])
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+        && !text.contains([':', ',', '{', '}', '[', ']', '#', '\'', '"', '\\'])
+        && !text.chars().any(control)
+        && !matches!(
+            text,
+            "<<" | "="
+                | "y"
+                | "Y"
+                | "n"
+                | "N"
+                | "yes"
+                | "no"
+                | "Yes"
+                | "No"
+                | "YES"
+                | "NO"
+                | "on"
+                | "off"
+                | "On"
+                | "Off"
+                | "ON"
+                | "OFF"
+        )
+        && !scalar::ambiguous(text)
+}
+
+fn encoded_key_chars(key: &str) -> usize {
+    if plain(key) {
+        return key.chars().count();
+    }
+    let mut count = 2;
+    for c in key.chars() {
+        count += match c {
+            '\n' | '\t' | '\r' | '"' | '\\' => 2,
+            _ if control(c) => 6,
+            _ => 1,
+        };
+        if count > 1024 {
+            break;
+        }
+    }
+    count
+}
+
+impl Encoder {
+    fn document<T: Serialize>(&mut self, value: &T, explicit: bool) -> DataResult<()> {
+        if explicit {
+            self.push("---")?;
+            self.newline()?;
+        }
+        value.serialize(Slot {
+            tagged: false,
+            encoder: self,
+            depth: 0,
+        })?;
+        self.newline()
+    }
+
+    fn fail<T>(&mut self, kind: ErrorKind) -> DataResult<T> {
+        self.failure = Some(kind);
+        Err(DataError::custom("Cannot represent this value as YAML."))
+    }
+
+    fn reserve(&mut self, n: usize) -> DataResult<()> {
+        if n > self
+            .options
+            .limits
+            .max_bytes
+            .saturating_sub(self.output.len())
+        {
+            return self.fail(ErrorKind::Limit("output byte"));
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, depth: usize, len: usize) -> DataResult<()> {
+        let limits = self.options.limits;
+        if depth > limits.max_depth.min(DEPTH_CEILING) {
+            return self.fail(ErrorKind::Limit("nesting"));
+        }
+        if self.nodes >= limits.max_nodes {
+            return self.fail(ErrorKind::Limit("node"));
+        }
+        if len > limits.max_expanded_bytes.saturating_sub(self.expanded) {
+            return self.fail(ErrorKind::Limit("expanded byte"));
+        }
+        self.nodes += 1;
+        self.expanded += len;
+        Ok(())
+    }
+
+    fn push(&mut self, text: &str) -> DataResult<()> {
+        self.reserve(text.len())?;
+        self.output.push_str(text);
+        Ok(())
+    }
+
+    fn newline(&mut self) -> DataResult<()> {
+        if self.lines >= self.options.limits.max_lines {
+            return self.fail(ErrorKind::Limit("line"));
+        }
+        self.lines += 1;
+        self.push("\n")
+    }
+
+    fn indent(&mut self, level: usize) -> DataResult<()> {
+        self.push(&" ".repeat(self.options.indent * level))
+    }
+
+    fn quoted(&mut self, text: &str) -> DataResult<()> {
+        self.push("\"")?;
+        let mut offset = 0;
+        for (index, ch) in text.char_indices() {
+            if ch != '"' && ch != '\\' && !control(ch) {
+                continue;
+            }
+            self.push(&text[offset..index])?;
+            match ch {
+                '\n' => self.push("\\n")?,
+                '\t' => self.push("\\t")?,
+                '\r' => self.push("\\r")?,
+                '"' => self.push("\\\"")?,
+                '\\' => self.push("\\\\")?,
+                _ => self.push(&format!("\\u{:04X}", ch as u32))?,
+            }
+            offset = index + ch.len_utf8();
+        }
+        self.push(&text[offset..])?;
+        self.push("\"")
+    }
+
+    fn text(&mut self, text: &str) -> DataResult<()> {
+        if plain(text) {
+            self.push(text)
+        } else {
+            self.quoted(text)
+        }
+    }
+
+    fn literal(&mut self, text: &str, depth: usize) -> DataResult<()> {
+        let chomp = if !text.ends_with('\n') {
+            "-"
+        } else if text == "\n" || text.ends_with("\n\n") {
+            "+"
+        } else {
+            ""
+        };
+        self.push(&format!("|{}{chomp}", self.options.indent))?;
+        for line in text.split_terminator('\n') {
+            self.newline()?;
+            self.indent(depth.max(1))?;
+            self.push(line)?;
+        }
+        Ok(())
+    }
+}
+
+impl Slot<'_> {
+    fn prefix(&mut self, bytes: usize) -> DataResult<()> {
+        self.encoder.visit(self.depth, bytes)?;
+        if self.tagged || !self.encoder.options.flow && self.depth > 0 {
+            self.encoder.push(" ")?;
+        }
+        Ok(())
+    }
+
+    fn separator(&mut self, first: bool) -> DataResult<()> {
+        if self.encoder.options.flow {
+            if !first {
+                self.encoder.push(", ")?;
+            }
+        } else {
+            if !first || self.depth != 0 {
+                self.encoder.newline()?;
+            }
+            self.encoder.indent(self.depth)?;
+        }
+        Ok(())
+    }
+
+    fn child(&mut self) -> Slot<'_> {
+        Slot {
+            tagged: false,
+            encoder: self.encoder,
+            depth: self.depth + 1,
+        }
+    }
+}
+
+impl<'a> Serializer for Slot<'a> {
+    type Output = ();
+    type Sequence = Items<'a>;
+    type Map = Fields<'a>;
+
+    fn null(mut self) -> DataResult<()> {
+        self.prefix(4)?;
+        self.encoder.push("null")
+    }
+
+    fn boolean(mut self, value: bool) -> DataResult<()> {
+        let text = if value { "true" } else { "false" };
+        self.prefix(text.len())?;
+        self.encoder.push(text)
+    }
+
+    fn number(mut self, text: &str) -> DataResult<()> {
+        let Some(spelling) = scalar::number(text) else {
+            return self.encoder.fail(ErrorKind::Representation(
+                "Supply a decimal number or named nonfinite float.",
+            ));
+        };
+        self.prefix(spelling.len())?;
+        self.encoder.push(spelling)
+    }
+
+    fn string(mut self, text: &str) -> DataResult<()> {
+        self.prefix(text.len())?;
+        if !self.encoder.options.flow
+            && text.contains('\n')
+            && !text.chars().any(|c| c != '\n' && control(c))
+        {
+            self.encoder.literal(text, self.depth)
+        } else {
+            self.encoder.text(text)
+        }
+    }
+
+    fn bytes(mut self, bytes: &[u8]) -> DataResult<()> {
+        if self.tagged {
+            return self.sequence(bytes.len(), |items| {
+                for n in bytes {
+                    items.element(n)?;
+                }
+                Ok(())
+            });
+        }
+        let len = base64::STANDARD
+            .encoded_len(bytes.len())
+            .unwrap_or(usize::MAX);
+        self.prefix(len.saturating_add("tag:yaml.org,2002:binary".len()))?;
+        self.encoder.push("!!binary \"")?;
+        self.encoder.reserve(len)?;
+        base64::append(&mut self.encoder.output, bytes);
+        self.encoder.push("\"")
+    }
+
+    fn newtype_variant<T: Serialize>(
+        mut self,
+        _name: &'static str,
+        tag: &'static str,
+        id: Option<u32>,
+        value: &T,
+    ) -> DataResult<()> {
+        if !self.encoder.options.tagged_enums {
+            return self.map(|fields| fields.field(tag, id, value));
+        }
+        if self.tagged || tag.is_empty() {
+            return self.encoder.fail(ErrorKind::Representation(
+                "Use named, unnested payload variants for local tags.",
+            ));
+        }
+        self.prefix(0)?;
+        self.encoder.visit(self.depth + 1, tag.len() + 1)?;
+        self.encoder.push("!")?;
+        // Percent-escape tag bytes that could start a handle or terminate a
+        // node. Spaces and Unicode names round-trip through the same API.
+        for b in tag.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+                self.encoder.push(&(b as char).to_string())?;
+            } else {
+                self.encoder.push(&format!("%{b:02X}"))?;
+            }
+        }
+        value
+            .serialize(Slot {
+                tagged: true,
+                encoder: self.encoder,
+                depth: self.depth + 1,
+            })
+            .map_err(|e| e.field(tag))
+    }
+
+    fn sequence(
+        mut self,
+        len: usize,
+        write: impl FnOnce(&mut Self::Sequence) -> DataResult<()>,
+    ) -> DataResult<()> {
+        let bracketed = self.encoder.options.flow || len == 0;
+        if bracketed {
+            self.prefix(0)?;
+            self.encoder.push("[")?;
+        } else {
+            self.encoder.visit(self.depth, 0)?;
+        }
+        let mut list = Items {
+            slot: self,
+            written: 0,
+        };
+        write(&mut list)?;
+        if len != list.written {
+            return Err(DataError::custom("Sequence length disagrees with its declaration."));
+        }
+        if bracketed {
+            list.slot.encoder.push("]")?;
+        }
+        Ok(())
+    }
+
+    fn map(mut self, write: impl FnOnce(&mut Self::Map) -> DataResult<()>) -> DataResult<()> {
+        let flow = self.encoder.options.flow;
+        if flow {
+            self.prefix(0)?;
+            self.encoder.push("{")?;
+        } else {
+            self.encoder.visit(self.depth, 0)?;
+        }
+        let mut map = Fields {
+            slot: self,
+            keys: BTreeSet::new(),
+        };
+        write(&mut map)?;
+        if flow {
+            map.slot.encoder.push("}")?;
+        } else if map.keys.is_empty() {
+            if map.slot.depth > 0 {
+                map.slot.encoder.push(" ")?;
+            }
+            map.slot.encoder.push("{}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Sequence for Items<'_> {
+    fn element<T: Serialize>(&mut self, value: &T) -> DataResult<()> {
+        self.slot.separator(self.written == 0)?;
+        if !self.slot.encoder.options.flow {
+            self.slot.encoder.push("-")?;
+        }
+        value
+            .serialize(self.slot.child())
+            .map_err(|e| e.index(self.written))?;
+        self.written += 1;
+        Ok(())
+    }
+}
+
+impl Map for Fields<'_> {
+    fn entry<T: Serialize>(&mut self, key: &str, value: &T) -> DataResult<()> {
+        self.slot.separator(self.keys.is_empty())?;
+        let depth = self.slot.depth;
+        let encoder = &mut self.slot.encoder;
+        encoder.visit(depth + 1, key.len())?;
+        encoder.reserve(key.len())?;
+        if !self.keys.insert(key.to_owned()) {
+            return Err(DataError::custom("Duplicate mapping key.").field(key));
+        }
+        let flow = encoder.options.flow;
+        // Keep short implicit keys under the YAML 1,024-character limit,
+        // including any expansion needed to escape controls.
+        let explicit = key.len() > 170 && encoded_key_chars(key) > 1024;
+        if explicit {
+            encoder.push("? ")?;
+        }
+        encoder.text(key)?;
+        if explicit {
+            if flow {
+                encoder.push(" ")?;
+            } else {
+                encoder.newline()?;
+                encoder.indent(depth)?;
+            }
+        }
+        encoder.push(if flow { ": " } else { ":" })?;
+        value.serialize(self.slot.child()).map_err(|e| e.field(key))
+    }
+}

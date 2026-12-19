@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+use super::{CompileOptions, Limits, Op, compile, flow};
+use crate::{DiagnosticKind, Runtime, Step};
+use rattle_json::json;
+
+#[test]
+fn typed_async_closures_preserve_input_order_after_out_of_order_host_replies() {
+    let source = "
+        interface Input { path: string; branch?: string }
+        type Row = { title?: string };
+        const pending: Input[] = [{ path: 'src' }, { path: 'lib', branch: 'work' }];
+        const select = <T,>(xs: T[]): T | undefined => xs[0];
+        async function summarize({ path, branch = 'main' }: Input): Promise<string> {
+            const { rows = [] } = await tools.lookup({ path, branch });
+            return select<Row>(rows)?.title ?? path;
+        }
+        await Promise.all(pending.map(summarize))
+        type End = string[];
+    ";
+    let runtime = Runtime::new()
+        .compile_options(CompileOptions::new().typescript(true).last_expression(true))
+        .function("tools.lookup");
+    let code = runtime.compile(source).unwrap();
+    let mut run = runtime.program(&code).unwrap();
+    let Step::Waiting(calls) = run.advance(|| false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].args, vec![json!({"path":"src","branch":"main"})]);
+    assert_eq!(calls[1].args, vec![json!({"path":"lib","branch":"work"})]);
+    run.resolve(calls[1].id, json!({})).unwrap();
+    run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+    run.resolve(calls[0].id, json!({"rows":[{"title":"Sources"}]}))
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!(["Sources","lib"])));
+    assert!(Runtime::new().compile(source).is_err());
+}
+
+#[test]
+fn labeled_control_flow_closes_active_iterators_and_keeps_loop_bindings() {
+    let mut run = Runtime::new()
+        .start(
+            "
+        const tasks = [], log = [];
+        function* numbers() {
+            try { yield 7; yield 8; }
+            finally { log.push('close'); }
+        }
+        outer: for (let i = 0; i < 3; ++i) {
+            for (const n of numbers()) {
+                try {
+                    tasks.push(() => i + n);
+                    if (i === 1) break outer;
+                    continue outer;
+                } finally { log.push(i); }
+            }
+        }
+        return [tasks.map(run => run()), log];
+    ",
+        )
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([[7,8],[0,"close",1,"close"]])));
+}
+
+#[test]
+fn computed_destructuring_keys_and_defaults_are_evaluated_once() {
+    let mut run = Runtime::new()
+        .start(
+            "
+        const events = [];
+        function* rows() {
+            try { yield { tag: 2, extra: 4 }; yield 0; }
+            finally { events.push('closed'); }
+        }
+        const [{ [(events.push('key'), 'tag')]: tag,
+            missing = (events.push('default'), 3), ...other }] = rows();
+        return [tag, missing, other, events];
+    ",
+        )
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([2,3,{"extra":4},["key","default","closed"]])));
+}
+
+#[test]
+fn default_parameters_see_the_outer_environment_and_hoisted_reads_honor_the_tdz() {
+    let mut run = Runtime::new()
+        .start(
+            "
+        const prior = 8;
+        function value(read = () => prior) { var prior = 12; return read(); }
+        const early = (() => {
+            try { return lookup(); } catch (e) { return e.name; }
+        })();
+        const later = 3;
+        function lookup() { return later; }
+        return [value(), early, lookup()];
+    ",
+        )
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([8,"ReferenceError",3])));
+}
+
+#[test]
+fn import_lists_share_a_module_value_and_keep_the_namespace_projection() {
+    let bindings = (0..128)
+        .map(|i| format!("value as v{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source =
+        format!("import record, {{ {bindings} }} from 'catalog'; return [record.value, v0, v127];");
+    let program = compile(&source, &CompileOptions::new(), &Limits::default(), super::Goal::Cell).unwrap();
+    assert_eq!(program.functions[0].ops.iter().filter(|op| matches!(op, Op::Import(_, _))).count(), 1);
+
+    let runtime = Runtime::new()
+        .modules(true)
+        .global("catalog", json!({"value":7}));
+    let mut run = runtime.start(&source).unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([7,7,7])));
+    let mut run = runtime
+        .start(
+            "
+        import record, * as ns from 'catalog';
+        return [ns.value, ns.default === record, ns !== record];
+    ",
+        )
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([7,true,true])));
+}
+
+#[test]
+fn compilation_bounds_cover_nested_bodies_and_generated_initializers() {
+    let source = "class C { x = 1; y = () => this.x; } return new C().y();";
+    for limits in [
+        Limits {
+            max_functions: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_instructions: 8,
+            ..Limits::default()
+        },
+    ] {
+        let Err(error) = compile(source, &CompileOptions::new(), &limits, super::Goal::Cell) else {
+            panic!()
+        };
+        assert_eq!(error.kind, DiagnosticKind::ParseError);
+        assert!(error.offset < source.len());
+    }
+    let output = compile(source, &CompileOptions::new(), &Limits::default(), super::Goal::Cell).unwrap();
+    for function in &output.functions {
+        assert_eq!(function.ops.len(), function.offsets.len());
+        assert!(function.offsets.iter().all(|offset| source.is_char_boundary(*offset)));
+    }
+}
+
+#[test]
+fn compiler_rejects_inconsistent_locations_call_labels_and_closure_ownership() {
+    let source = "const title = '🏕'; const make = () => lookup(title); make()";
+    let code = compile(source, &CompileOptions::new(), &Limits::default(), super::Goal::Cell).unwrap();
+    let mut invalid = code.clone();
+    invalid.functions[0].offsets[0] = source.find('🏕').unwrap() + 1;
+    assert!(flow::check_sources(&invalid, source).is_err());
+    let mut invalid = code.clone();
+    invalid.functions[0].calls.insert(0, "missing".into());
+    assert!(flow::check_sources(&invalid, source).is_err());
+    let mut invalid = code;
+    let body = &mut invalid.functions[0];
+    let closure = body
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::Closure(_)))
+        .unwrap();
+    body.ops[closure] = Op::Closure(0);
+    assert!(flow::check_sources(&invalid, source).is_err());
+}

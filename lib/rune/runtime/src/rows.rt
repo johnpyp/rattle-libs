@@ -1,0 +1,659 @@
+#![dialect(Rust)]
+
+//! Virtual lists use a wide camera over a sparse extent index. The layout
+//! engine only sees the rows around the viewport, rebased into local points.
+
+mod headers;
+
+pub(crate) use headers::{Headers, Section};
+use headers::Stack;
+use crate::{El, Point, Runtime, Size};
+use crate::tree::{Id, Node, Retained, Tree};
+use rune_row_bounds::window;
+use rune_rows::RowExtentIndex;
+use std::borrow::Cow;
+use std::ops::Range;
+use std::mem;
+use std::rc::Rc;
+
+pub(crate) type RowHover<S> = Rc<dyn Fn(&mut S, Option<usize>, &mut crate::Tx)>;
+
+pub(crate) struct Source<S> {
+    pub count: usize,
+    estimate: f32,
+    horizontal: bool,
+    overscan: usize,
+    version: u64,
+    pub hover: Option<RowHover<S>>,
+    reveal: Option<usize>,
+    hints: Option<Box<dyn Fn(usize) -> Option<f32>>>,
+    pub label: Option<Box<dyn Fn(&S, usize) -> Cow<'_, str>>>,
+    key: Box<dyn Fn(&S, usize) -> String>,
+    build: Box<dyn Fn(&S, usize) -> El<S>>,
+}
+
+impl<S> Source<S> {
+    pub(crate) fn item(&self, state: &S, index: usize) -> El<S> {
+        (self.build)(state, index).key((self.key)(state, index))
+    }
+}
+
+impl<S> El<S> {
+    /// Supply stable row keys and construct only the visible band. Give the
+    /// list a height or let it fill its parent. Each row can choose its own
+    /// height, and unmeasured rows start with `estimate`.
+    pub fn virtual_rows(
+        self,
+        count: usize,
+        estimate: f32,
+        key: impl Fn(&S, usize) -> String + 'static,
+        build: impl Fn(&S, usize) -> Self + 'static,
+    ) -> Self {
+        self.virtual_axis(false, count, estimate, key, build)
+    }
+
+    pub fn virtual_columns(
+        self,
+        count: usize,
+        estimate: f32,
+        key: impl Fn(&S, usize) -> String + 'static,
+        build: impl Fn(&S, usize) -> Self + 'static,
+    ) -> Self {
+        self.virtual_axis(true, count, estimate, key, build)
+    }
+
+    fn virtual_axis(
+        mut self,
+        horizontal: bool,
+        count: usize,
+        estimate: f32,
+        key: impl Fn(&S, usize) -> String + 'static,
+        build: impl Fn(&S, usize) -> Self + 'static,
+    ) -> Self {
+        self.source = Some(Box::new(Source {
+            count,
+            estimate,
+            horizontal,
+            overscan: 3,
+            version: 0,
+            hover: None,
+            reveal: None,
+            hints: None,
+            label: None,
+            key: Box::new(key),
+            build: Box::new(build),
+        }));
+        if horizontal && self.layout.size().width.is_auto() {
+            self = self.w_full()
+        }
+        if !horizontal && self.layout.size().height.is_auto() {
+            self = self.h_full()
+        }
+        let mut spec = self.scroll;
+        if horizontal {
+            spec.x = true
+        } else {
+            spec.y = true
+        }
+        self.scroll(spec)
+    }
+
+    /// Search labels without building every row during keyboard type-select.
+    /// Without this callback only mounted labels are searched.
+    pub fn virtual_row_labels(mut self, label: impl Fn(&S, usize) -> Cow<'_, str> + 'static) -> Self {
+        if let Some(source) = &mut self.source {
+            source.label = Some(Box::new(label));
+        }
+        self
+    }
+
+    pub fn virtual_overscan(mut self, extra: usize) -> Self {
+        if let Some(source) = &mut self.source {
+            source.overscan = extra;
+        }
+        self
+    }
+    /// Track enabled rows crossed by the pointer. Scrolling, layout changes
+    /// and remounts under a stationary pointer do not activate a different row.
+    /// The callback receives None on leave or when the viewport disappears.
+    pub fn on_virtual_hover(
+        mut self,
+        f: impl Fn(&mut S, Option<usize>, &mut crate::Tx) + 'static,
+    ) -> Self {
+        if let Some(source) = &mut self.source {
+            source.hover = Some(Rc::new(f));
+        }
+        self
+    }
+
+    /// Reveal the active index on first mount, when it changes, or after a
+    /// version change. Unrelated redraws preserve manual scrolling.
+    pub fn virtual_reveal(mut self, active: Option<usize>) -> Self {
+        if let Some(source) = &mut self.source {
+            source.reveal = active;
+        }
+        self
+    }
+
+    /// Seed measured row sizes without constructing off-screen elements.
+    /// Called once per index, including appended rows. Missing hints inherit
+    /// the uniform estimate. Bump virtual_rows_version when hints change.
+    pub fn virtual_row_extents(mut self, hint: impl Fn(usize) -> Option<f32> + 'static) -> Self {
+        if let Some(source) = &mut self.source {
+            source.hints = Some(Box::new(hint));
+        }
+        self
+    }
+
+    /// Change this version when an arbitrary reordering invalidates old measurements.
+    pub fn virtual_rows_version(mut self, version: u64) -> Self {
+        if let Some(source) = &mut self.source {
+            source.version = version;
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Request {
+    pub index: usize,
+    pub reveal: bool,
+}
+
+pub(crate) struct Rows {
+    request: Option<Request>,
+    focus_request: Option<usize>,
+    request_origin: f64,
+    revealed: Option<usize>,
+    seeded: bool,
+    extents: RowExtentIndex,
+    horizontal: bool,
+    version: u64,
+    origin: f64,
+    viewport: f64,
+    first_child: usize,
+    mounted: Range<usize>,
+    pinned: Vec<usize>,
+    headers: Vec<(usize, f32, f32)>,
+    previous_len: usize,
+    anchor: Option<(Id, f64)>,
+}
+
+impl Rows {
+    fn new<S>(source: &Source<S>, estimate: f64, gap: f64) -> Self {
+        Self {
+            request: None,
+            focus_request: None,
+            request_origin: 0.0,
+            revealed: None,
+            seeded: source.hints.is_some(),
+            extents: RowExtentIndex::with_gap(0, estimate, gap),
+            horizontal: source.horizontal,
+            version: source.version,
+            origin: 0.0,
+            viewport: 0.0,
+            first_child: 0,
+            mounted: 0..0,
+            pinned: Vec::new(),
+            headers: Vec::new(),
+            previous_len: 0,
+            anchor: None,
+        }
+    }
+    /// A recycled item must not animate in as a new message on a scroll.
+    pub(crate) fn appended(&self, position: usize) -> Option<bool> {
+        if self.horizontal {
+            return None
+        }
+        let offset = position.checked_sub(self.first_child)?;
+        let Some(offset) = offset.checked_sub(self.pinned.len()) else {
+            return Some(false)
+        };
+        (offset < self.mounted.len()).then(|| self.mounted.start + offset >= self.previous_len)
+    }
+
+    /// Translate a mounted child to its source index, including pinned
+    /// section headers which may precede the overscan range.
+    pub(crate) fn logical_row(&self, position: usize) -> Option<usize> {
+        let offset = position.checked_sub(self.first_child)?;
+        if let Some(&index) = self.pinned.get(offset) {
+            return Some(index)
+        }
+        let offset = offset - self.pinned.len();
+        (offset < self.mounted.len()).then(|| self.mounted.start + offset)
+    }
+
+    pub(crate) fn page_row(&self, current: usize, forward: bool) -> usize {
+        let origin = self.extents.offset_of(current);
+        let distance = if forward { self.viewport } else { -self.viewport };
+        let (index, _) = self.extents.index_at_offset(origin + distance);
+        if forward {
+            index.max(current + 1).min(self.extents.len() - 1)
+        } else {
+            index.min(current.saturating_sub(1))
+        }
+    }
+
+    pub(crate) fn focus_row(&mut self, index: usize) {
+        self.focus_request = Some(index);
+    }
+
+    fn max(&self) -> f64 {
+        (self.extents.total_extent() - self.viewport).max(0.0)
+    }
+
+    // Positions on the virtual axis already include the wide camera.
+    // The other axis uses ordinary viewport overflow and layout offsets.
+    pub(super) fn cross(&self, p: Point) -> Point {
+        self.project(0.0, p)
+    }
+
+    fn project(&self, value: f64, other: Point) -> Point {
+        if self.horizontal {
+            Point::new(value as f32, other.y)
+        } else {
+            Point::new(other.x, value as f32)
+        }
+    }
+
+    pub fn position(&mut self, target: f64) -> bool {
+        let target = target.max(0.0).min(self.max());
+        let changed = self.origin != target;
+        self.origin = target;
+        changed
+    }
+
+    fn requested_offset(&self, headers: Option<&Headers>, correction: f64) -> Option<f64> {
+        let request = self.request?;
+        let extent = self.extents.extent_of(request.index)?;
+        let start = self.extents.offset_of(request.index);
+        if !request.reveal {
+            return Some(start)
+        }
+        // Solve both the initial estimate and the measured request from
+        // the original camera, so a changing header never overscrolls.
+        let covered = headers.map_or(0.0, |h| h.coverage(self, request.index) + correction);
+        let top = start - covered.max(0.0);
+        let bottom = start + extent - self.viewport;
+        Some(self.request_origin.max(bottom).min(top))
+    }
+
+    pub(super) fn report(&self) -> (u64, Range<usize>) {
+        (self.version, self.visible())
+    }
+
+    pub(super) fn at(&self, local: Point, rtl: bool) -> Option<usize> {
+        let axis = if !self.horizontal {
+            f64::from(local.y)
+        } else if rtl {
+            (self.viewport - f64::from(local.x)).next_down()
+        } else {
+            f64::from(local.x)
+        };
+        if !(0.0..self.viewport).contains(&axis) {
+            return None
+        }
+        for &(index, top, bottom) in self.headers.iter().rev() {
+            if (top..bottom).contains(&(axis as f32)) {
+                return Some(index)
+            }
+        }
+        let (index, within) = self.extents.index_at_offset(self.origin + axis);
+        (within < self.extents.extent_of(index)?).then_some(index)
+    }
+
+    fn visible(&self) -> Range<usize> {
+        self.extents.visible_range(self.origin, self.viewport)
+    }
+}
+
+pub(super) fn mount<S>(
+    el: &mut El<S>,
+    retained: &mut Retained,
+    state: &S,
+    viewport: Size,
+    request: Option<Request>,
+) {
+    let Some(source) = &el.source else {
+        retained.rows = None;
+        return
+    };
+    let horizontal = source.horizontal;
+    let size = el.layout.size();
+    let gap = el.layout.gap();
+    let (axis, context, gap) = if horizontal {
+        (size.width, viewport.w, gap.width)
+    } else {
+        (size.height, viewport.h, gap.height)
+    };
+    let extent = axis
+        .into_raw()
+        .resolve_to_option(Some(context))
+        .unwrap_or(context)
+        .max(0.0) as f64;
+    let gap = gap.resolve_to_option(Some(context)).unwrap_or(0.0).max(0.0) as f64;
+    let estimate = if source.estimate.is_finite() {
+        source.estimate.max(1.0) as f64
+    } else {
+        1.0
+    };
+    let estimate = if !horizontal && el.layout.whole_rows_column() {
+        estimate.round()
+    } else {
+        estimate
+    };
+    if retained
+        .rows
+        .as_ref()
+        .is_some_and(|rows| rows.horizontal != horizontal)
+    {
+        retained.rows = None;
+    }
+    let fresh = retained.rows.is_none();
+    let rows = retained
+        .rows
+        .get_or_insert_with(|| Box::new(Rows::new(source, estimate, gap)));
+    let stick = el.scroll.stick_bottom && (fresh || rows.max() - rows.origin <= 0.5);
+    let reset = rows.version != source.version || rows.seeded != source.hints.is_some();
+    if reset {
+        // Invalidate positional measurements without resetting the camera.
+        rows.extents = RowExtentIndex::with_gap(0, estimate, gap);
+        rows.version = source.version;
+        rows.seeded = source.hints.is_some();
+    }
+    let active = source.reveal.filter(|&index| index < source.count);
+    rows.request_origin = rows.origin;
+    let focus = rows.focus_request.take().filter(|&index| index < source.count);
+    rows.request = request.or_else(|| focus.map(|index| Request { index, reveal: true }));
+    if rows.request.is_none() && (reset || rows.revealed != active) {
+        rows.request = active.map(|index| Request {
+            index,
+            reveal: true,
+        });
+    }
+    rows.revealed = active;
+    if rows.request.is_some() {
+        rows.anchor = None;
+    }
+    let previous = rows.extents.len();
+    rows.previous_len = if fresh || reset {
+        source.count
+    } else {
+        previous
+    };
+    if source.count > previous {
+        if let Some(hint) = &source.hints {
+            rows.extents.append(
+                (previous..source.count).map(|i| {
+                    hint(i).filter(|h| h.is_finite() && *h > 0.0).map(f64::from)
+                }),
+            );
+        } else {
+            rows.extents.append_default(source.count - previous);
+        }
+    }
+    if source.count < previous {
+        rows.extents.splice_default(source.count..previous, 0);
+    }
+    rows.extents.set_default_extent(estimate);
+    rows.extents.set_gap(gap);
+    // After the first measurement, flex, grid and max-size constraints
+    // determine the viewport. A literal zero with flex-grow is a basis.
+    if fresh {
+        rows.viewport = if extent == 0.0 && el.layout.flex_grow() > 0.0 {
+            context.max(0.0) as f64
+        } else {
+            extent
+        };
+    }
+    let target = if stick { rows.max() } else { rows.origin };
+    let headers = el
+        .sticky
+        .as_ref()
+        .filter(|_| !horizontal)
+        .map(|s| &s.headers);
+    rows.position(rows.requested_offset(headers, 0.0).unwrap_or(target));
+    let visible = rows.visible();
+    let (lo, hi) = window(visible.start, visible.end, source.count, source.overscan);
+    rows.first_child = el.children.len();
+    rows.mounted = lo..hi;
+    rows.pinned.clear();
+    if let Some(headers) = headers
+        && lo < hi
+    {
+        headers.mount_ancestors(lo, &mut rows.pinned);
+    }
+    for i in rows.pinned.iter().copied().chain(lo..hi) {
+        let child = source.item(state, i);
+        let at = (rows.extents.offset_of(i) - rows.origin) as f32;
+        let mut child = if horizontal {
+            child.absolute(at, 0.0)
+        } else {
+            child.absolute(0.0, at)
+        };
+        if horizontal && child.layout.size().height.is_auto() {
+            child = child.h_full()
+        }
+        if !horizontal && child.layout.size().width.is_auto() {
+            child = child.w_full()
+        }
+        if let Some(headers) = headers {
+            headers.pin(i, &mut child);
+        }
+        el.children.push(child);
+    }
+}
+
+/// Refine estimates with the measured row sizes. Keep the first visible
+/// row at the same point if measurements changed just above the viewport.
+pub(super) fn measure<S>(nodes: &mut [Node<S>]) -> bool {
+    let mut remount = false;
+    for i in 0..nodes.len() {
+        if nodes[i].retained.rows.is_none() {
+            continue
+        }
+        let (before, after) = nodes.split_at_mut(i + 1);
+        let n = &mut before[i];
+        let rows = n.retained.rows.as_mut().unwrap();
+        let follow = n.el.scroll.stick_bottom && rows.max() - rows.origin <= 0.5;
+        let keep = !n.el.anchor.disabled && !(n.el.anchor.off_top && rows.origin <= 0.5);
+        let mut keyed = None;
+        let anchor = rows.visible().start;
+        let before = rows.extents.offset_of(anchor);
+        rows.viewport = if rows.horizontal {
+            n.local.w
+        } else {
+            n.local.h
+        } as f64;
+        let mut cursor = 0;
+        for _ in 0..rows.first_child {
+            cursor = after[cursor].end - i - 1;
+        }
+        let headers = n
+            .el
+            .sticky
+            .as_ref()
+            .filter(|_| !rows.horizontal)
+            .map(|s| &s.headers);
+        let reveal = rows.request.filter(|r| r.reveal);
+        let mut correction = 0.0;
+        let pinned = mem::take(&mut rows.pinned);
+        let mounted = pinned.iter().copied().chain(rows.mounted.clone());
+        for index in mounted.clone() {
+            let child = &after[cursor];
+            if let (Some(headers), Some(request)) = (headers, reveal) {
+                correction += headers.correction(index, request.index, child);
+            }
+            if let Some((id, at)) = rows.anchor {
+                if child.id == id && !child.el.anchor.disabled {
+                    keyed = Some(rows.extents.offset_of(index) - at);
+                }
+            }
+            let extent = if rows.horizontal {
+                child.local.w
+            } else {
+                child.local.h
+            };
+            if extent.is_finite() && (extent > 0.0 || child.growing()) {
+                rows.extents.set_extent(index, extent as f64);
+            }
+            cursor = child.end - i - 1;
+        }
+        let next = if follow {
+            rows.max()
+        } else if keep {
+            keyed.unwrap_or_else(|| rows.origin + rows.extents.offset_of(anchor) - before)
+        } else {
+            rows.origin
+        };
+        rows.position(rows.requested_offset(headers, correction).unwrap_or(next));
+        rows.request = None;
+        let visible = rows.visible();
+        remount |= visible.start < rows.mounted.start || visible.end > rows.mounted.end;
+        rows.anchor = None;
+        n.retained.limit = rows.project(rows.max(), n.retained.limit);
+        n.retained.offset = rows.project(rows.origin, n.retained.offset);
+        let mut cursor = 0;
+        for _ in 0..rows.first_child {
+            cursor = after[cursor].end - i - 1;
+        }
+        rows.headers.clear();
+        let mut stack = Stack::default();
+        for index in mounted {
+            let child = &mut after[cursor];
+            let precise = rows.extents.offset_of(index) - rows.origin;
+            if rows.anchor.is_none() && visible.contains(&index) && !child.el.anchor.disabled {
+                rows.anchor = Some((child.id, precise));
+            }
+            let local = precise as f32;
+            if rows.horizontal {
+                child.local.x = if n.el.layout.direction().is_rtl() {
+                    n.local.w - local - child.local.w
+                } else {
+                    local
+                };
+            } else {
+                child.local.y = local;
+                if let Some(sticky) = &n.el.sticky {
+                    stack.measure(&sticky.headers, rows, index, child, precise);
+                }
+            }
+            cursor = child.end - i - 1;
+        }
+        rows.pinned = pinned;
+    }
+    remount
+}
+
+impl<S> Node<S> {
+    pub(super) fn update_cross_scroll(&mut self, limit: Point) {
+        let Some(rows) = &self.retained.rows else {
+            return
+        };
+        let spec = self.el.scroll;
+        let other = Point::new(
+            if spec.x { limit.x } else { 0.0 },
+            if spec.y { limit.y } else { 0.0 },
+        );
+        let limit = rows.project(rows.max(), other);
+        self.retained.limit = limit;
+        self.retained.offset.x = self.retained.offset.x.min(limit.x);
+        self.retained.offset.y = self.retained.offset.y.min(limit.y);
+    }
+
+    pub(super) fn scroll_rows(&mut self, x: f64, y: f64, relative: bool) -> bool {
+        let Some(rows) = &mut self.retained.rows else {
+            return false
+        };
+        let axis = if rows.horizontal { x } else { y };
+        let target = if relative { rows.origin + axis } else { axis };
+        let changed = rows.position(target);
+        if changed {
+            rows.anchor = None;
+        }
+        let before = self.retained.offset;
+        let mut other = Point::new(x as f32, y as f32);
+        if relative {
+            other.x += before.x;
+            other.y += before.y;
+        }
+        other.x = other.x.max(0.0).min(self.retained.limit.x);
+        other.y = other.y.max(0.0).min(self.retained.limit.y);
+        self.retained.offset = rows.project(rows.origin, other);
+        changed || self.retained.offset != before
+    }
+}
+
+impl<S> Runtime<S> {
+    pub fn visible_rows(&self, key: &str) -> Option<Range<usize>> {
+        let rows = self.tree.nodes[self.tree.named(key)?]
+            .retained
+            .rows
+            .as_ref()?;
+        Some(rows.visible())
+    }
+
+    pub fn scroll_to_row(&mut self, key: &str, index: usize) -> bool {
+        let Some(i) = self.tree.named(key) else {
+            return false
+        };
+        let Some(rows) = &mut self.tree.nodes[i].retained.rows else {
+            return false
+        };
+        if index >= rows.extents.len() {
+            return false
+        }
+        let target = rows.extents.offset_of(index);
+        let horizontal = rows.horizontal;
+        let offset = self.tree.nodes[i].retained.offset;
+        let (x, y) = if horizontal {
+            (target, f64::from(offset.y))
+        } else {
+            (f64::from(offset.x), target)
+        };
+        if self.tree.nodes[i].scroll_rows(x, y, false) {
+            self.remount = true;
+            self.observe_scroll();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+impl<S> Tree<S> {
+    /// Move the authored elements back into their original shape. Reusing
+    /// callbacks avoids cloning application captures or re-running the view
+    /// when the only change is a new range of lazy rows.
+    pub(crate) fn take_view(&mut self) -> El<S> {
+        let nodes = &mut self.nodes;
+        let mut authored = vec![true;nodes.len()];
+        for i in 0..nodes.len() {
+            if !authored[i] {
+                continue
+            }
+            if let Some(rows) = &nodes[i].retained.rows {
+                let mut first = i + 1;
+                for _ in 0..rows.first_child {
+                    first = nodes[first].end;
+                }
+                authored[first..nodes[i].end].fill(false);
+            }
+        }
+        for i in (0..nodes.len()).rev() {
+            if !authored[i] {
+                continue
+            }
+            nodes[i].reused = true;
+            let mut el = mem::take(&mut nodes[i].el);
+            el.children.reverse();
+            if let Some(parent) = nodes[i].parent {
+                nodes[parent].el.children.push(el);
+            } else {
+                return el
+            }
+        }
+        unreachable!("a mounted surface has a root")
+    }
+}

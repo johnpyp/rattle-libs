@@ -1,0 +1,363 @@
+#![dialect(Rust)]
+
+//! A flat snapshot keeps host ids independent of menu order. An id denotes
+//! the same kind of item, occurrence, and parent across adjacent revisions.
+
+use std::collections::{HashMap, HashSet};
+use rattle_dbus::{Signature, Value, VarDict};
+use crate::{Shortcut, TrayItem};
+
+pub(super) const ROOT: i32 = 0;
+const MAX_DEPTH: usize = 16;
+pub(super) type Layout = (i32, VarDict, Vec<Value>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Kind {
+    Action(String),
+    Check(String),
+    Submenu(String),
+    Separator,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Key {
+    parent: i32,
+    kind: Kind,
+    occurrence: usize,
+}
+
+#[derive(PartialEq, Eq)]
+struct Node {
+    key: Key,
+    label: String,
+    enabled: bool,
+    checked: bool,
+    shortcut: Option<Shortcut>,
+    children: Vec<i32>,
+}
+
+pub(super) struct Menu {
+    nodes: HashMap<i32, Node>,
+    order: Vec<i32>,
+    roots: Vec<i32>,
+    next: i32,
+    pub revision: u32,
+}
+
+// Reserving all previous ids prevents a new item from taking an id
+// that will be reused later in the same update, even at integer wrap.
+struct Ids {
+    previous: HashMap<Key, i32>,
+    reserved: HashSet<i32>,
+    next: i32,
+}
+
+impl Ids {
+    fn assign(&mut self, key: &Key) -> i32 {
+        if let Some(id) = self.previous.remove(key) {
+            return id
+        }
+        loop {
+            let id = self.next;
+            self.next = id.checked_add(1).unwrap_or(1);
+            if self.reserved.insert(id) {
+                return id
+            }
+        }
+    }
+}
+
+impl Menu {
+    pub fn new(items: Vec<TrayItem>) -> Self {
+        Self::resolve(
+            items,
+            Ids {
+                previous: HashMap::new(),
+                reserved: HashSet::new(),
+                next: 1,
+            },
+            1,
+        )
+    }
+
+    fn resolve(items: Vec<TrayItem>, mut ids: Ids, revision: u32) -> Self {
+        let mut menu = Self {
+            nodes: HashMap::new(),
+            order: Vec::new(),
+            roots: Vec::new(),
+            next: 1,
+            revision,
+        };
+        menu.roots = menu.build(ROOT, items, true, 0, &mut ids);
+        menu.next = ids.next;
+        menu
+    }
+
+    pub fn update(&mut self, items: Vec<TrayItem>) -> bool {
+        let ids = Ids {
+            previous: self
+                .nodes
+                .iter()
+                .map(|(&id, node)| (node.key.clone(), id))
+                .collect(),
+            reserved: self.nodes.keys().copied().collect(),
+            next: self.next,
+        };
+        let next = Self::resolve(items, ids, self.revision.wrapping_add(1).max(1));
+        if next.order == self.order && next.nodes == self.nodes {
+            return false
+        }
+        *self = next;
+        true
+    }
+
+    fn build(
+        &mut self,
+        parent: i32,
+        items: Vec<TrayItem>,
+        ancestors_enabled: bool,
+        depth: usize,
+        ids: &mut Ids,
+    ) -> Vec<i32> {
+        let mut occurrences = HashMap::new();
+        let mut siblings = Vec::with_capacity(items.len());
+        for item in items {
+            let (kind, label, enabled, checked, shortcut, children) = match item {
+                TrayItem::Action {
+                    id,
+                    label,
+                    enabled,
+                    shortcut,
+                } => (
+                    Kind::Action(id),
+                    label,
+                    enabled,
+                    false,
+                    shortcut,
+                    Vec::new(),
+                ),
+                TrayItem::Check {
+                    id,
+                    label,
+                    enabled,
+                    checked,
+                    shortcut,
+                } => (
+                    Kind::Check(id),
+                    label,
+                    enabled,
+                    checked,
+                    shortcut,
+                    Vec::new(),
+                ),
+                TrayItem::Submenu {
+                    label,
+                    enabled,
+                    items,
+                } => (
+                    Kind::Submenu(label.clone()),
+                    label,
+                    enabled,
+                    false,
+                    None,
+                    items,
+                ),
+                TrayItem::Separator => (
+                    Kind::Separator,
+                    String::new(),
+                    false,
+                    false,
+                    None,
+                    Vec::new(),
+                ),
+            };
+            let count = occurrences.entry(kind.clone()).or_insert(0usize);
+            let key = Key {
+                parent,
+                kind,
+                occurrence: *count,
+            };
+            *count += 1;
+            let id = ids.assign(&key);
+            let enabled = ancestors_enabled && enabled;
+            let label = label.replace('\0', "").replace('_', "__");
+            self.order.push(id);
+            let descendants = if depth < MAX_DEPTH && !children.is_empty() {
+                self.build(id, children, enabled, depth + 1, ids)
+            } else {
+                Vec::new()
+            };
+            self.nodes.insert(
+                id,
+                Node {
+                    key,
+                    label,
+                    enabled,
+                    checked,
+                    shortcut,
+                    children: descendants,
+                },
+            );
+            siblings.push(id);
+        }
+        siblings
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    pub fn ids(&self) -> &[i32] {
+        &self.order
+    }
+
+    pub fn action(&self, id: i32) -> Option<&str> {
+        let node = self.nodes.get(&id)?;
+        if !node.enabled {
+            return None
+        }
+        match &node.key.kind {
+            Kind::Action(value) | Kind::Check(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn properties(&self, id: i32, names: &[String]) -> VarDict {
+        let mut result = VarDict::new();
+        let mut put = |name: &str, value: Value| {
+            if names.is_empty() || names.iter().any(|s| s == name) {
+                result.insert(name.to_owned(), value);
+            }
+        };
+        if id == ROOT {
+            put("children-display", Value::from("submenu"));
+        } else if let Some(node) = self.nodes.get(&id) {
+            if matches!(node.key.kind, Kind::Separator) {
+                put("type", Value::from("separator"));
+            } else {
+                put("type", Value::from("standard"));
+                put("label", Value::from(node.label.clone()));
+                put("enabled", Value::Bool(node.enabled));
+                match node.key.kind {
+                    Kind::Check(_) => {
+                        put("toggle-type", Value::from("checkmark"));
+                        put("toggle-state", Value::I32(i32::from(node.checked)));
+                    }
+                    Kind::Submenu(_) => put("children-display", Value::from("submenu")),
+                    _ => {}
+                }
+                if let Some(key) = &node.shortcut {
+                    put("shortcut", shortcut(key));
+                }
+            }
+        }
+        result
+    }
+
+    pub fn layout(&self, id: i32, depth: i32, names: &[String]) -> Layout {
+        let children = if depth == 0 {
+            &[][..]
+        } else if id == ROOT {
+            self.roots.as_slice()
+        } else {
+            self.nodes
+                .get(&id)
+                .map(|n| n.children.as_slice())
+                .unwrap_or_default()
+        };
+        let next = if depth < 0 { -1 } else { depth - 1 };
+        let nodes = children
+            .iter()
+            .map(|&child| {
+                let (key, properties, descendants) = self.layout(child, next, names);
+                Value::Struct(vec![
+                Value::I32(key), Value::from(properties),
+                Value::Array(Signature::from_static("v"), descendants),
+            ])
+            })
+            .collect();
+        (id, self.properties(id, names), nodes)
+    }
+}
+
+fn shortcut(key: &Shortcut) -> Value {
+    let mods = key.modifiers();
+    let mut chord = Vec::new();
+    for (pressed, label) in [
+        (mods.ctrl, "Control"),
+        (mods.alt, "Alt"),
+        (mods.shift, "Shift"),
+        (mods.logo, "Super"),
+    ] {
+        if pressed {
+            chord.push(label.to_owned());
+        }
+    }
+    let symbol = match key.key_name() {
+        "escape" => "Escape",
+        "enter" => "Return",
+        "tab" => "Tab",
+        "backspace" => "BackSpace",
+        "delete" => "Delete",
+        "insert" => "Insert",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "Prior",
+        "pagedown" => "Next",
+        "left" => "Left",
+        "right" => "Right",
+        "up" => "Up",
+        "down" => "Down",
+        "printscreen" => "Print",
+        "quote" => "apostrophe",
+        "backquote" => "grave",
+        other => other,
+    };
+    chord.push(if symbol.len() > 1 && symbol.starts_with('f') {
+        symbol.to_ascii_uppercase()
+    } else {
+        symbol.to_owned()
+    });
+    Value::Array(Signature::from_static("as"), vec![Value::from(chord)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DEPTH, Menu, TrayItem};
+    use rattle_dbus::EncodedBody;
+
+    #[test]
+    fn duplicate_action_ids_remain_distinct_and_moves_change_identity() {
+        let mut menu = Menu::new(vec![TrayItem::action("a", "One"), TrayItem::action("a", "Two")]);
+        assert_eq!(menu.ids(), &[1, 2]);
+        menu.update(vec![
+            TrayItem::action("a", "Renamed"),
+            TrayItem::submenu("Nested", [TrayItem::action("a", "Two")]),
+        ]);
+        assert_eq!(menu.ids(), &[1, 3, 4]);
+        assert_eq!(menu.action(2), None);
+        assert_eq!(menu.action(4), Some("a"));
+        menu.revision = u32::MAX;
+        menu.next = i32::MAX;
+        menu.update(vec![
+            TrayItem::Separator,
+            TrayItem::action("b", "Three"),
+            TrayItem::action("a", "Renamed"),
+        ]);
+        assert_eq!(menu.ids(), &[i32::MAX, 2, 1]);
+        assert_eq!(menu.revision, 1);
+    }
+
+    #[test]
+    fn nested_submenus_stop_at_the_wire_depth_limit() {
+        let mut leaf = TrayItem::action("deep", "Deep");
+        for _ in 0..MAX_DEPTH + 10 {
+            leaf = TrayItem::submenu("level", [leaf]);
+        }
+        let menu = Menu::new(vec![leaf]);
+        assert_eq!(menu.ids().len(), MAX_DEPTH + 1);
+        assert!(menu.ids().iter().all(|&id| menu.action(id).is_none()));
+        let full = menu.layout(0, -1, &[]);
+        EncodedBody::encode(&(menu.revision, full)).unwrap();
+    }
+}

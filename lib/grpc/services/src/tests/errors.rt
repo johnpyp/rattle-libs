@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_grpc::{Connection, Event};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[test]
+fn method_schema_and_route_conflicts_are_detected_early() {
+    for path in [
+        "", "a/b", "/a", "//b", "/1test/B", "/a./b", "/a.b/c/d", "/a.b/c?x", "/a.b/0",
+    ] {
+        assert!(matches!(Method::<Number, Text>::new(path, Kind::Unary), Err(Error::InvalidPath(_))));
+    }
+    let method = Method::<Number, Text>::new("/pkg.Foo/Get1", Kind::Unary).unwrap();
+    assert_eq!(method.service(), "pkg.Foo");
+    assert_eq!(method.name(), "Get1");
+    let mut a = Router::new();
+    let mut b = Router::new();
+    assert!(matches!(a.bidi(&method, |_, n| Ok(text(n.value))), Err(Error::WrongKind)));
+    a.unary(&method, |_, n| Ok(text(n.value))).unwrap();
+    b.unary(&method, |_, n| Ok(text(n.value))).unwrap();
+    let other = Method::<Number, Text>::new("/a.First/Earlier", Kind::Unary).unwrap();
+    b.unary(&other, |_, n| Ok(text(n.value))).unwrap();
+    assert!(matches!(a.merge(b), Err(Error::DuplicateMethod(_))));
+    assert_eq!(a.services().into_iter().collect::<Vec<_>>(), vec!["pkg.Foo".to_owned()]);
+    assert_eq!(a.methods().count(), 1);
+    let mut client = Client::new("test");
+    assert!(matches!(client.stream(&method), Err(Error::WrongKind)));
+    let wrong = client.prepare(&other);
+    assert!(matches!(client.request_with(&method, &number(1), wrong), Err(Error::InvalidPath(_))));
+}
+
+#[test]
+fn handles_cannot_cross_connections_with_same_stream_id() {
+    let method = Method::<Number, Text>::new("/pkg.Foo/Listen", Kind::Bidi).unwrap();
+    let mut first = Client::new("first");
+    let mut second = Client::new("second");
+    let one = first.stream(&method).unwrap();
+    let two = second.stream(&method).unwrap();
+    assert_eq!(one.id(), two.id());
+    assert!(!one.can_send(&second));
+    assert_eq!(one.send(&mut second, &number(3)), Err(Error::WrongCall));
+    assert_eq!(one.next(&mut second), Err(Error::WrongCall));
+    assert_eq!(one.half_close(&mut second), Err(Error::WrongCall));
+    assert_eq!(one.cancel(&mut second), Err(Error::WrongCall));
+    assert!(two.can_send(&second));
+}
+
+fn raw_request(server: &mut Server, path: &str, frames: &[&[u8]]) -> Status {
+    let mut raw = Connection::client();
+    let id = raw.open(&Request::new("localhost", path)).unwrap();
+    for frame in frames {
+        raw.send(id, frame.to_vec()).unwrap();
+    }
+    raw.half_close(id).unwrap();
+    server.receive(&mut &raw.take_output()[..]).unwrap();
+    let events = raw.receive(&server.take_output()).unwrap();
+    events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Finished { status, .. } => Some(status),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn invalid_requests_have_no_application_side_effects() {
+    let method = Method::<Number, Number>::new("/example.Service/Read", Kind::Unary).unwrap();
+    let invoked = Arc::new(AtomicUsize::new(0));
+    let observed = invoked.clone();
+    let mut routes = Router::new();
+    routes
+        .unary(&method, move |_, n| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(n)
+        })
+        .unwrap();
+    for frames in [vec![], vec![&b""[..], &b""[..]], vec![&b"\x08\x80"[..]]] {
+        assert_eq!(raw_request(&mut routes.server(), method.path(), &frames).code, Code::Internal);
+    }
+    assert_eq!(raw_request(&mut routes.server(), "/missing.Service/Read", &[]).code, Code::Unimplemented);
+    assert_eq!(invoked.load(Ordering::Relaxed), 0);
+    assert_eq!(raw_request(&mut routes.server(), method.path(), &[b""]).code, Code::Ok);
+    assert_eq!(invoked.load(Ordering::Relaxed), 1);
+}
+
+fn raw_response(frames: &[&[u8]], status: Status) -> Result<Option<Response<Number>>> {
+    let method = Method::<Number, Number>::new("/pkg.Foo/Get", Kind::Unary).unwrap();
+    let mut client = Client::new("test");
+    let mut server = Connection::server();
+    let call = client.request(&method, &number(0)).unwrap();
+    server.receive(&client.take_output()).unwrap();
+    for frame in frames {
+        server.send(call.id(), frame.to_vec()).unwrap();
+    }
+    server.finish(call.id(), status).unwrap();
+    client.receive(&mut &server.take_output()[..]).unwrap();
+    call.response(&mut client)
+}
+
+#[test]
+fn malformed_responses_and_late_failure() {
+    for frames in [vec![], vec![&b""[..], &b""[..]]] {
+        let Err(Error::Status(status)) = raw_response(&frames, Status::ok()) else {
+            panic!("expected error")
+        };
+        assert_eq!(status.code, Code::Internal);
+    }
+    assert!(matches!(raw_response(&[b"\x08\x80"], Status::ok()), Err(Error::Codec(_))));
+    let failure = Status::new(Code::Aborted, "lost lock");
+    assert_eq!(raw_response(&[b"\x08\x03"], failure.clone()), Err(Error::Status(failure)));
+}
+
+#[test]
+fn local_message_limits_affect_only_one_call() {
+    let method = Method::<Number, Text>::new("/pkg.Foo/Expand", Kind::Unary).unwrap();
+    let mut routes = Router::new();
+    routes
+        .unary(
+            &method,
+            |_, n| Ok(Text {
+                text: "Z".repeat(n.value as usize),
+            }),
+        )
+        .unwrap();
+    let mut server = routes
+        .server_with(Config {
+            max_message_size: 32,
+            ..Config::default()
+        })
+        .unwrap();
+    let mut client = Client::new("test");
+    let large = client.request(&method, &number(100)).unwrap();
+    let small = client.request(&method, &number(4)).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(large.status(&client).unwrap().code, Code::ResourceExhausted);
+    assert_eq!(small.response(&mut client).unwrap().unwrap().message.text, "ZZZZ");
+}
+
+#[test]
+fn partial_stream_preserves_failure_and_binary_trailers() {
+    let method = Method::<Number, Text>::new("/pkg.Foo/Scan", Kind::ServerStreaming).unwrap();
+    let mut routes = Router::new();
+    routes
+        .server_streaming(&method, |ctx, n| {
+            ctx.trailing_metadata()
+                .append_bin("cursor-bin", &[255, 34])
+                .unwrap();
+            let mut status = Status::new(Code::Aborted, "Retry later");
+            status.metadata.append("retry", "yes").unwrap();
+            Ok(vec![Ok(text(n.value)), Err(status), Ok(text(100))].into_iter())
+        })
+        .unwrap();
+    let mut client = Client::new("test");
+    let mut server = routes.server();
+    let call = client.request(&method, &number(30)).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(call.next(&mut client).unwrap(), Some(text(30)));
+    pump(&mut client, &mut server);
+    assert_eq!(call.next(&mut client).unwrap(), None);
+    let status = call.status(&client).unwrap();
+    assert_eq!(status.code, Code::Aborted);
+    assert_eq!(status.metadata.get_bin("cursor-bin"), Some(&[255, 34][..]));
+    assert_eq!(status.metadata.get("retry"), Some("yes"));
+}
+
+#[test]
+fn oversized_requests_and_rejected_hooks_do_not_open_streams() {
+    let method = Method::<Text, Text>::new("/demo.Accept/Message", Kind::Unary).unwrap();
+    let mut client = Client::with_config(
+        "test",
+        Config {
+            max_message_size: 8,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let initial = client.pending_output();
+    let too_large = Text {
+        text: "x".repeat(10),
+    };
+    assert!(matches!(client.request(&method, &too_large),
+        Err(Error::Transport(rattle_grpc::Error::MessageTooLarge { .. }))));
+    assert_eq!(client.pending_output(), initial);
+    client.intercept(|_| Err(Status::new(Code::Unauthenticated, "User required").into()));
+    assert!(matches!(client.request(&method, &text(1)), Err(Error::Status(_))));
+    assert_eq!(client.pending_output(), initial);
+    assert_eq!(client.active_calls(), 0);
+}

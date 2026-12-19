@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+
+//! Linux event counters for pollable notifications and semaphore permits.
+//! All descriptors are nonblocking and close on exec from creation.
+
+use std::io::{self, Error, ErrorKind};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::linux;
+use std::sync::Arc;
+use std::task::Wake;
+
+const EFD_SEMAPHORE: u32 = 1;
+const EFD_NONBLOCK: u32 = 0x800;
+const EFD_CLOEXEC: u32 = 0x80000;
+
+fn retry(mut call: impl FnMut() -> isize) -> io::Result<usize> {
+    loop {
+        let result = call();
+        if result >= 0 {
+            return Ok(result as usize)
+        }
+        let error = Error::from_raw_os_error((-result) as i32);
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error)
+        }
+    }
+}
+
+/// An owned, pollable Linux counter. Share it with `Arc` when a producer
+/// should keep the event alive while another thread waits on its descriptor.
+#[derive(Debug)]
+pub struct EventFd(OwnedFd);
+
+impl EventFd {
+    /// Largest value userspace can place in an event counter.
+    pub const MAX: u64 = u64::MAX - 1;
+
+    /// An empty counter whose reads take all outstanding notifications.
+    pub fn new() -> io::Result<Self> {
+        Self::counter(0)
+    }
+
+    /// A counter whose reads return the entire value and reset it to zero.
+    pub fn counter(initial: u32) -> io::Result<Self> {
+        Self::open(initial, 0)
+    }
+
+    /// A counting semaphore whose reads take one permit at a time.
+    pub fn semaphore(permits: u32) -> io::Result<Self> {
+        Self::open(permits, EFD_SEMAPHORE)
+    }
+
+    fn open(initial: u32, mode: u32) -> io::Result<Self> {
+        let fd = retry(|| linux::eventfd2(initial, mode | EFD_CLOEXEC | EFD_NONBLOCK))?;
+        // eventfd2 returned a new descriptor, and retry excluded errno values.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+    }
+
+    /// A separate close-on-exec descriptor sharing the same kernel counter.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self(self.0.try_clone()?))
+    }
+
+    /// Make the descriptor readable. An already full counter is sufficient
+    /// for a wakeup. For exact accounting use `add` instead.
+    pub fn notify(&self) -> io::Result<()> {
+        match self.add(1) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Add exactly `amount` or change nothing. Exceeding `MAX` returns
+    /// `WouldBlock` and Linux reserves `u64::MAX` as an invalid argument.
+    pub fn add(&self, amount: u64) -> io::Result<()> {
+        let bytes = amount.to_ne_bytes();
+        match retry(|| linux::write(self.as_raw_fd() as u32, &bytes))? {
+            8 => Ok(()),
+            _ => Err(Error::from(ErrorKind::WriteZero)),
+        }
+    }
+
+    /// Return zero immediately when empty. Otherwise atomically take the
+    /// whole counter, or one permit in semaphore mode.
+    pub fn take(&self) -> io::Result<u64> {
+        let mut bytes = [0u8; 8];
+        match retry(|| linux::read(self.as_raw_fd() as u32, &mut bytes)) {
+            Ok(8) => Ok(u64::from_ne_bytes(bytes)),
+            Ok(_) => Err(Error::from(ErrorKind::UnexpectedEof)),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Wakers hold the descriptor alive. Use `notify` directly when syscall
+/// errors need to reach the caller.
+impl Wake for EventFd {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let _ = self.notify();
+    }
+}
+
+impl AsFd for EventFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl AsRawFd for EventFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl IntoRawFd for EventFd {
+    fn into_raw_fd(self) -> RawFd {
+        self.0.into_raw_fd()
+    }
+}
+
+impl From<EventFd> for OwnedFd {
+    fn from(event: EventFd) -> Self {
+        event.0
+    }
+}
+
+#[cfg(test)]
+mod tests;

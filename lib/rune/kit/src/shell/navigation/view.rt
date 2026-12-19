@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+
+use super::*;
+use super::super::{ChromeInsets, WindowTitlebar};
+use super::input::Handlers;
+use super::state::MIN_SETTLE_FRACTION;
+use crate::{Button, Icon, Kit};
+use rune_runtime::col;
+use std::time::Duration;
+
+impl<S: 'static, Id: Clone + 'static> NavigationStack<'_, S, Id> {
+    /// A bound stack completes on its own window clock. The attempt
+    /// token fences timers left by an interrupted push or swipe.
+    fn progress(&mut self) -> Option<f32> {
+        if self.state.is_swiping() {
+            return Some(self.state.swipe_progress())
+        }
+        let (attempt, due) = self.state.due()?;
+        let cx = self.cx.as_mut()?;
+        let remaining = if self.reduced || self.state.reduced_motion() {
+            0.
+        } else {
+            (due - cx.time()).max(0.)
+        };
+        if let Some(access) = self.access.clone() {
+            let delay = Duration::try_from_secs_f64(remaining).unwrap_or(Duration::MAX);
+            cx.after(format!("{}-transition", self.key), delay, move |s| {
+                access(s).finish_transition(attempt);
+            });
+        }
+        if remaining == 0. {
+            return None
+        }
+        cx.request_frame();
+        let (start, end, velocity) = match self.state.phase() {
+            NavigationPhase::Pushing { .. } => (1., 0., 0.),
+            NavigationPhase::Popping {
+                start_progress,
+                velocity,
+                ..
+            } => (*start_progress, 1., *velocity),
+            NavigationPhase::CancellingSwipe {
+                from_progress,
+                velocity,
+                ..
+            } => (*from_progress, 0., *velocity),
+            _ => return None,
+        };
+        let duration = self.state.transition_duration()
+            * f64::from((end - start).abs()).max(MIN_SETTLE_FRACTION);
+        let elapsed = (duration - remaining).max(0.) as f32;
+        let spring = self
+            .motion
+            .unwrap_or_else(|| Spring::smooth(duration as f32, 0.));
+        let speed = velocity / self.width.unwrap_or(1.).max(1.);
+        Some(spring.sample(start, speed, end, elapsed).0.clamp(0., 1.))
+    }
+
+    pub fn build(mut self, k: &Kit) -> El<S> {
+        if self.width.is_none() {
+            self.width = self.cx.as_ref().map(|cx| cx.size.w);
+        }
+        self.reduced |= self.cx.as_ref().is_some_and(|cx| cx.reduced_motion());
+        let width = self.width.unwrap_or(0.);
+        let rtl = self.direction.is_rtl();
+        let config = self.state.swipe_config();
+        let moving = self.progress();
+        let offsets = page_offsets(moving.unwrap_or(0.), width, config, rtl);
+        let mut pages: Vec<_> = self
+            .state
+            .entries()
+            .iter()
+            .map(|id| (self.render)(id))
+            .collect();
+        let active = pages.len() - 1;
+        let restore = pages[active].focus_return.take().map(|target| {
+            // Resolve a container before the covered page becomes active.
+            // The runtime will apply focus after that page is enabled again.
+            if active == 0 {
+                return target
+            }
+            let previous = &mut pages[active - 1];
+            let mut resolved = focus_target(&mut previous.content, &target);
+            if resolved.is_none()
+                && let Some(fallback) = previous.initial_focus.as_deref()
+            {
+                resolved = focus_target(&mut previous.content, fallback);
+            }
+            resolved
+                .map(|control| control.key_ref().to_owned())
+                .filter(|key| !key.is_empty())
+                .unwrap_or(target)
+        });
+        let handlers = Handlers::get(&self, restore);
+        if moving.is_some()
+            && let NavigationPhase::Popping { removed, .. } = self.state.phase()
+        {
+            pages.push((self.render)(removed));
+        }
+        let front = pages.len() - 1;
+        let mut root = col()
+            .key(&self.key)
+            .role("navigation")
+            .label(&self.label)
+            .w_full()
+            .min_w(0.)
+            .clip(true)
+            .when(
+                self.sizing == NavigationSizing::Fill,
+                |e| e.h_full().min_h(0.),
+            );
+        for (index, page) in pages.into_iter().enumerate() {
+            let is_active = index == active;
+            let behind = moving.is_some() && index + 1 == front;
+            let mut layer = self.layer(k, index, page, is_active, handlers.as_ref());
+            if !is_active {
+                layer = layer
+                    .disabled(true)
+                    .aria_hidden(true)
+                    .pointer_passthrough(true);
+            }
+            if behind {
+                layer = layer.offset(offsets.underlay_x, 0.).child(
+                    el().inset(0.)
+                        .fill(Color::BLACK.alpha(offsets.scrim_opacity))
+                        .pointer_passthrough(true)
+                        .aria_hidden(true),
+                );
+            } else if index == front {
+                layer = layer.offset(offsets.top_x, 0.);
+            } else {
+                layer = layer.opacity(0.);
+            }
+            root = root.child(layer);
+        }
+
+        if let Some(actions) = handlers {
+            root = actions.listen(root, self.escape_pops);
+            let right = self.swipe_edge.map_or(rtl, |edge| edge == SwipeEdge::Right);
+            let band = config.edge_width + self.safe_area[if right { 1 } else { 3 }];
+            if self.pointer_edge_swipe && width > 0. && band > 0. {
+                let x = if right { (width - band).max(0.) } else { 0. };
+                let strip = el()
+                    .key(format!("{}-edge-strip",self.key))
+                    .absolute(x, 0.)
+                    .w(band.min(width))
+                    .h_full()
+                    .aria_hidden(true);
+                root = root.child(actions.attach_swipe(strip, right, band, Some(width)));
+            } else if self.edge_swipe && band > 0. {
+                root = actions.attach_swipe(root, right, band, None);
+            }
+        }
+        root
+    }
+
+    fn layer(
+        &self,
+        k: &Kit,
+        index: usize,
+        page: NavigationPage<S>,
+        active: bool,
+        actions: Option<&Rc<Handlers<S, Id>>>,
+    ) -> El<S> {
+        let [top, right, bottom, left] = self.safe_area;
+        let slot = format!("{}-page-{index}-{}", self.key, page.key);
+        let prefix = if active { &self.key } else { &slot };
+        let fit = active && self.sizing == NavigationSizing::FitContent;
+        let mut layer = col()
+            .key(&slot)
+            .min_w(0.)
+            .min_h(0.)
+            .fill(page.background.unwrap_or(k.c.page));
+        layer = if fit {
+            layer.w_full().shrink()
+        } else {
+            layer.inset(0.)
+        };
+        if !page.hide_bar {
+            let color = page.bar_fill.unwrap_or(k.c.bg_base);
+            let mut bar = WindowTitlebar::from_insets(ChromeInsets::new(
+                left,
+                right,
+                self.bar_height,
+            )).key(prefix)
+                .fill(color)
+                .title(page.title)
+                .direction(self.direction)
+                .leading_padding(8.)
+                .trailing_padding(8.)
+                .gap(4.);
+            if index > 0 && !page.hide_back_button {
+                let icon = if self.direction.is_rtl() {
+                    Icon::Right
+                } else {
+                    Icon::Left
+                };
+                let label = page.back_label.unwrap_or_else(|| self.back_label.clone());
+                let mut button = Button::new(label)
+                    .key(format!("{prefix}-back"))
+                    .quiet()
+                    .compact(true)
+                    .leading(icon.build(14., k.c.text_base));
+                if let Some(handler) = actions.filter(|_| active).cloned() {
+                    button = button.on_press_tx(move |s, tx| handler.back(s, tx));
+                } else {
+                    button = button.disabled(true);
+                }
+                bar = bar.leading(button.build(k));
+            }
+            for item in page.leading {
+                bar = bar.leading(item);
+            }
+            for item in page.trailing {
+                bar = bar.trailing(item);
+            }
+            layer = layer.child(
+                col()
+                    .key(format!("{prefix}-bar"))
+                    .w_full()
+                    .pad_top(top)
+                    .fill(color)
+                    .child(bar.build(k).window_drag(false))
+                    .child(el().w_full().h(1.).fill(k.c.border_muted).aria_hidden(true)),
+            );
+        }
+        let mut body = col()
+            .key(format!("{slot}-body"))
+            .w_full()
+            .min_h(0.)
+            .pad_left(left)
+            .pad_right(right)
+            .when(self.pad_bottom, |e| e.pad_bottom(bottom));
+        body = if fit { body.shrink() } else { body.grow(1.) };
+        let mut page_view = layer.child(body.child(page.content));
+        if active
+            && let Some(target) = &page.initial_focus
+            && let Some(control) = focus_target(&mut page_view, target)
+        {
+            control.semantics.autofocus = true;
+        }
+        page_view
+    }
+}
+
+// Use the same order as keyboard traversal and skip whole inert branches.
+// Labelling a container must never turn it into a new tab stop.
+fn focus_target<'a, S>(root: &'a mut El<S>, target: &str) -> Option<&'a mut El<S>> {
+    let mut pending = vec![(root,false)];
+    while let Some((control, within)) = pending.pop() {
+        if control.semantics.disabled || control.semantics.hidden {
+            continue
+        }
+        let inside = within || control.key_ref() == target;
+        if inside && control.semantics.focusable {
+            return Some(control)
+        }
+        pending.extend(
+            control
+                .children
+                .iter_mut()
+                .rev()
+                .map(|child| (child, inside)),
+        );
+    }
+    None
+}

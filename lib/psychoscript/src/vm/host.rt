@@ -1,0 +1,269 @@
+#![dialect(Rust)]
+
+//! A request always has a single durable address. Async replies schedule
+//! promise reactions, while a synchronous reply continues the parked call.
+
+use super::{Vm, engine::Turn, stack::invalid};
+use crate::error::{Diagnostic, DiagnosticKind, Fault, Result};
+use crate::host::{Call, Reply};
+use crate::promise::{Job, Listener, Outcome};
+use crate::runtime::Host;
+use crate::strings;
+use crate::state::{Pending, Target, Timer};
+use crate::task::{Action, Task};
+use crate::value::Value;
+use super::boundary::Budget;
+
+impl Vm<'_> {
+    pub(super) fn host_call(
+        &mut self,
+        id: usize,
+        task: &mut Task,
+        name: String,
+        args: Vec<Value>,
+    ) -> Result<Turn> {
+        let call = Call {
+            id: 0,
+            name,
+            args: Vec::new(),
+            binary: Default::default(),
+            undefined: Vec::new(),
+            delay_ms: None,
+            random_bytes: None,
+        };
+        if args.is_empty() {
+            Budget::new(self.limits().max_result_bytes).sequence(0)?;
+            return self.submit(id, task, call, None);
+        }
+        self.export_arguments(task, call, args)
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        id: usize,
+        task: &mut Task,
+        mut call: Call,
+        promise: Option<usize>,
+    ) -> Result<Turn> {
+        call.id = self.state.next_id;
+        let trace = self.call_trace(task);
+        match self.profile.globals.get(&call.name) {
+            Some(Host::Sync(_)) => {
+                self.enqueue(call.clone(), Target::Sync(id), trace)?;
+                task.action = Action::Parked;
+                Ok(Turn::Sync(call))
+            }
+            Some(Host::Async(_)) => {
+                if let Some(promise) = promise {
+                    self.enqueue(call, Target::Promise(promise), trace)?;
+                    task.finish = crate::task::Finish::Ignore;
+                    return Ok(Turn::Complete(Outcome::Fulfilled(Value::Undefined)));
+                }
+                let promise = self.new_promise()?;
+                self.enqueue(call, Target::Promise(promise), trace)?;
+                task.action = Action::Return(Value::Object(promise));
+                Ok(Turn::Continue)
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) fn enqueue(&mut self, call: Call, target: Target, trace: String) -> Result<()> {
+        if self.state.pending.len() >= self.limits().max_pending_calls
+            || self.state.host_calls >= self.limits().max_host_calls
+        {
+            return Err(Fault::limit(
+                DiagnosticKind::HostCallLimitExceeded,
+                "Host call budget exceeded.",
+            ));
+        }
+        let pending = Pending {
+            call,
+            target,
+            trace,
+        };
+        self.reserve(pending.bytes())?;
+        self.state.next_id = self.state.next_id.checked_add(1).ok_or_else(invalid)?;
+        self.state.host_calls += 1;
+        self.state.pending.push(pending);
+        Ok(())
+    }
+
+    fn take_pending(&mut self, index: usize) -> Pending {
+        let pending = self.state.pending.remove(index);
+        self.state.heap_bytes = self.state.heap_bytes.saturating_sub(pending.bytes());
+        pending
+    }
+
+    pub(super) fn timer(&mut self, name: &str, args: Vec<Value>) -> Result<Value> {
+        if !self.profile.timers {
+            return Err(invalid());
+        }
+        let mut args = args.into_iter();
+        let first = args.next().unwrap_or_default();
+        if name == "clearTimeout" {
+            let id = self.number(&first)?;
+            if let Some(index) = self.state.pending.iter().position(|p| p.call.id as f64 == id
+                && matches!(p.target, Target::Timer(_)))
+            {
+                self.take_pending(index);
+            }
+            return Ok(Value::Undefined);
+        }
+        if !self.is_callable(&first) {
+            return Err(Fault::type_error("setTimeout expects a callback."));
+        }
+        let delay = self.number(&args.next().unwrap_or_default())?;
+        let delay_ms = Some((delay as u64).min(i32::MAX as u64));
+        let id = self.state.next_id;
+        let call = Call {
+            id,
+            name: name.to_owned(),
+            args: Vec::new(),
+            binary: Default::default(),
+            undefined: Vec::new(),
+            delay_ms,
+            random_bytes: None,
+        };
+        let timer = Timer {
+            callback: first,
+            args: args.collect(),
+        };
+        self.enqueue(call, Target::Timer(timer), String::new())?;
+        Ok(Value::Number(id as f64))
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        id: u64,
+        result: Reply<'_>,
+    ) -> std::result::Result<(), Diagnostic> {
+        let Some(index) = self.state.pending.iter().position(|p| p.call.id == id) else {
+            return Err(Diagnostic::new(
+                DiagnosticKind::InvalidDataValue,
+                format!("No pending call with id {id}."),
+            ));
+        };
+        let expected = self.state.pending[index].call.random_bytes;
+        let valid = match &result {
+            Reply::Random(bytes) => Some(bytes.len()) == expected,
+            Reply::Binary(data) => expected.is_none()
+                && self.profile.translate.binary
+                && data.as_bytes().len() <= self.limits().max_result_bytes
+                && data.as_bytes().len() <= self.limits().max_array_length
+                && crate::builtins::buffer::valid_bytes(&data.kind, data.as_bytes().len()),
+            Reply::Return(_) => expected.is_none(),
+            Reply::Reject(_) | Reply::Error(_) => true,
+        };
+        if !valid {
+            return Err(Diagnostic::new(
+                DiagnosticKind::InvalidDataValue,
+                "Reply type or byte count does not match the pending request.",
+            ));
+        }
+        self.reply(index, result)
+            .map_err(|fault| self.stop_run(fault, None))
+    }
+
+    fn reply(&mut self, index: usize, result: Reply<'_>) -> Result<()> {
+        let Pending { target, trace, .. } = self.take_pending(index);
+        let outcome = match result {
+            Reply::Random(bytes) => {
+                let Target::Random(request) = &target else {
+                    return Err(invalid());
+                };
+                Outcome::Fulfilled(self.fill_random(request, bytes)?)
+            }
+            Reply::Binary(data) => {
+                Outcome::Fulfilled(crate::builtins::buffer::from_bytes(
+                    self,
+                    &data.kind,
+                    data.bytes.0,
+                )?)
+            }
+            Reply::Reject(json) => Outcome::Rejected(self.from_json(&json)?),
+            Reply::Return(Some(json)) => Outcome::Fulfilled(self.from_json(&json)?),
+            Reply::Return(None) => Outcome::Fulfilled(Value::Undefined),
+            Reply::Error(message) => {
+                self.check_string_length(message.len())?;
+                let message = strings::external_text(message.to_owned());
+                self.check_string_length(message.len())?;
+                let error = self.failure("Error", message, DiagnosticKind::HostFailure)?;
+                self.attach_trace(trace)?;
+                Outcome::Rejected(error)
+            }
+        };
+        match target {
+            Target::Sync(id) | Target::Random(crate::state::Random { task: id, .. }) => {
+                let task = self
+                    .state
+                    .tasks
+                    .get_mut(id)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(invalid)?;
+                if !matches!(task.action, Action::Parked) {
+                    return Err(invalid());
+                }
+                task.action = Action::from(outcome);
+                Ok(())
+            }
+            Target::Promise(promise) => self.settle(promise, outcome),
+            Target::Timer(timer) => self.schedule(Job {
+                listener: Listener::Timer(timer),
+                outcome,
+            }),
+        }
+    }
+
+    /// Closed imports can name explicitly supplied host bindings only.
+    pub(super) fn import(&mut self, name: &str, namespace: bool) -> Result<Value> {
+        let unavailable = || Fault::type_error(
+            format!("Cannot import \"{name}\": this runtime doesn't provide it."),
+        );
+        if !self.profile.modules {
+            return Err(unavailable());
+        }
+        if !strings::well_formed(name) {
+            return Err(unavailable());
+        }
+        let module = strings::to_unicode_lossy(name.strip_prefix("node:").unwrap_or(name));
+        let module = module.as_ref();
+        let value = if self.profile.globals.keys().any(|key| key == module
+            || key
+                .strip_prefix(module)
+                .is_some_and(|suffix| suffix.starts_with('.')))
+        {
+            let mut path = module.split('.');
+            let mut value = self.global(path.next().unwrap_or_default())?;
+            for part in path {
+                value = self.get(
+                    &value,
+                    &super::keys::string_key(&strings::external_text(part.to_owned())),
+                )?;
+            }
+            value
+        } else {
+            let names: &[&str] = match module {
+                "url" => &["URL", "URLSearchParams"],
+                "util" => &["TextDecoder", "TextEncoder"],
+                "buffer" => &["Buffer"],
+                _ => return Err(unavailable()),
+            };
+            let mut entries = Vec::new();
+            for &key in names {
+                entries.push((key.to_owned(), self.global(key)?));
+            }
+            self.object(entries)?
+        };
+        if !namespace {
+            return Ok(value);
+        }
+        let target = self.create(Value::Null)?;
+        if !value.is_nullish() {
+            self.copy_properties(&value, &target, &["default".into()])?;
+        }
+        self.define(&target, "default", crate::object::Descriptor::data(value))?;
+        self.record_mut(&target)?.locked = true;
+        Ok(target)
+    }
+}

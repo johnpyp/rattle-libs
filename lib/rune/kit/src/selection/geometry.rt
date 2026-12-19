@@ -1,0 +1,279 @@
+#![dialect(Rust)]
+
+//! Pointer and keyboard navigation over shaped labels. A layout clone references
+//! the measured glyphs. The document owns the actual selection, including rows
+//! that are absent from the current frame.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use rune_runtime::{Color, DisplayList, Drag, KeyEvent, Phase, Point, Rect, TextLayout};
+use super::{DocumentSelection, Position};
+
+struct Row {
+    origin: Point,
+    layout: TextLayout,
+}
+
+impl Row {
+    fn point(&self, point: Point) -> Point {
+        Point::new(point.x - self.origin.x, point.y - self.origin.y)
+    }
+
+    // Prefer a row in the same horizontal band. If two cells share a band,
+    // the nearest horizontal edge chooses between them.
+    fn distance(&self, point: Point) -> (f32, f32) {
+        let point = self.point(point);
+        let x = point.x.clamp(0.0, self.layout.width());
+        let y = point.y.clamp(0.0, self.layout.height());
+        ((point.y - y).abs(), (point.x - x).abs())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Unit {
+    Grapheme,
+    Word,
+    Line,
+}
+
+#[derive(Clone, Copy)]
+struct Gesture {
+    before: DocumentSelection,
+    unit: Unit,
+    first: Position,
+    last: Position,
+}
+
+/// Hit regions for one mounted selection group. Keep the instance for the life
+/// of the view. The row index denotes logical reading order, even in a grid.
+#[derive(Default)]
+pub struct SelectionGeometry {
+    rows: BTreeMap<usize, Row>,
+    gesture: Option<Gesture>,
+    goal: Cell<Option<(Position, f32)>>,
+}
+
+impl SelectionGeometry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Begin recording a fresh set of layouts. Retain the active gesture and
+    /// vertical navigation goal across scroll remounts.
+    pub fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    pub fn record(&mut self, row: usize, origin: Point, layout: &TextLayout) {
+        self.rows.insert(
+            row,
+            Row {
+                origin,
+                layout: layout.clone(),
+            },
+        );
+    }
+
+    pub fn bounds(&self, row: usize) -> Option<Rect> {
+        let r = self.rows.get(&row)?;
+        Some(Rect::new(r.origin.x, r.origin.y, r.layout.width(), r.layout.height()))
+    }
+
+    /// Return the nearest caret, including when the pointer crosses padding.
+    /// Pass the pointer in the same coordinates as the recorded text origins.
+    pub fn hit_test(&self, point: Point) -> Option<Position> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let mut best = None;
+        let mut distance = (f32::INFINITY, f32::INFINITY);
+        for (&index, row) in &self.rows {
+            let d = row.distance(point);
+            if d < distance {
+                distance = d;
+                best = Some((index, row));
+            }
+        }
+        let (index, row) = best?;
+        let byte = row.layout.hit_test(row.point(point));
+        Some(Position::new(index, byte))
+    }
+
+    fn span(&self, at: Position, unit: Unit) -> (Position, Position) {
+        let layout = &self.rows[&at.row].layout;
+        let range = match unit {
+            Unit::Grapheme => at.byte..at.byte,
+            Unit::Word => layout.word_at(at.byte),
+            Unit::Line => layout.visual_line(at.byte),
+        };
+        (
+            Position::new(at.row, range.start),
+            Position::new(at.row, range.end),
+        )
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    /// A double click extends in words and a triple click in visual lines.
+    /// Reversing a drag keeps the original word or line selected. Cancellation
+    /// restores the exact pre-press selection, including its direction.
+    pub fn drag(&mut self, selection: &mut DocumentSelection, drag: &Drag, point: Point) -> bool {
+        if drag.cancelled() {
+            if let Some(active) = self.gesture.take() {
+                *selection = active.before;
+                return true;
+            }
+            return false;
+        }
+        if drag.phase == Phase::Down {
+            let Some(at) = self.hit_test(point) else {
+                return false
+            };
+            self.goal.set(None);
+            let unit = match drag.clicks.saturating_sub(1) % 3 {
+                1 => Unit::Word,
+                2 => Unit::Line,
+                _ => Unit::Grapheme,
+            };
+            let (mut first, mut last) = self.span(at, unit);
+            if drag.press_mods().shift {
+                if let Some(anchor) = selection.anchor() {
+                    first = anchor;
+                    last = anchor;
+                }
+            }
+            self.gesture = Some(Gesture {
+                before: *selection,
+                unit,
+                first,
+                last,
+            });
+        }
+        let Some(active) = self.gesture else {
+            return false
+        };
+        if let Some(at) = self.hit_test(point) {
+            let (first, last) = self.span(at, active.unit);
+            if at < active.first {
+                selection.begin(active.last);
+                selection.extend(first);
+            } else {
+                selection.begin(active.first);
+                selection.extend(last.max(active.last));
+            }
+        }
+        if drag.phase == Phase::Up {
+            self.gesture = None;
+        }
+        true
+    }
+
+    /// Paint a selection background before the row's glyphs.
+    pub fn paint(
+        &self,
+        list: &mut DisplayList,
+        selection: &DocumentSelection,
+        row: usize,
+        bg: Color,
+    ) {
+        let Some(entry) = self.rows.get(&row) else {
+            return
+        };
+        let Some(range) = selection.row_range(row, entry.layout.text()) else {
+            return
+        };
+        for rect in entry.layout.selection(range) {
+            list.rect(rect.translated(entry.origin.x, entry.origin.y), 0.0, bg);
+        }
+    }
+
+    pub fn move_focus(&self, selection: &mut DocumentSelection, key: &KeyEvent) -> bool {
+        self.move_focus_with(selection, key, |_| None)
+    }
+
+    /// Use retained layouts first. Ask the caller to shape a row only when
+    /// movement needs its text and the row has scrolled out of the mounted set.
+    pub fn move_focus_with(
+        &self,
+        selection: &mut DocumentSelection,
+        key: &KeyEvent,
+        mut offscreen: impl FnMut(usize) -> Option<TextLayout>,
+    ) -> bool {
+        if key.mods.alt || key.mods.ctrl || key.mods.cmd || key.mods.logo {
+            return false;
+        }
+        let Some(at) = selection.focus() else {
+            return false
+        };
+        let mut layout = |row: usize| self
+            .rows
+            .get(&row)
+            .map(|r| r.layout.clone())
+            .or_else(|| offscreen(row));
+        let Some(current) = layout(at.row) else {
+            return false
+        };
+        let command = key.key.as_str();
+        let next = match command {
+            "Home" | "End" => {
+                self.goal.set(None);
+                Position::new(at.row, current.line_edge(at.byte, command == "End"))
+            }
+            "ArrowLeft" | "ArrowRight" => {
+                self.goal.set(None);
+                let right = command == "ArrowRight";
+                let byte = current.visual_move(at.byte, right);
+                if byte != at.byte {
+                    Position::new(at.row, byte)
+                } else if let Some(row) = adjacent(at.row, right) {
+                    if let Some(other) = layout(row) {
+                        Position::new(row, if right { 0 } else { other.text().len() })
+                    } else {
+                        at
+                    }
+                } else {
+                    at
+                }
+            }
+            "ArrowUp" | "ArrowDown" => {
+                let down = command == "ArrowDown";
+                let goal = self
+                    .goal
+                    .get()
+                    .filter(|(last, _)| *last == at)
+                    .map_or_else(|| current.caret(at.byte).x, |(_, x)| x);
+                let next = if let Some((byte, _)) = current.move_line(at.byte, down, Some(goal)) {
+                    Position::new(at.row, byte)
+                } else if let Some(row) = adjacent(at.row, down) {
+                    if let Some(other) = layout(row) {
+                        let y = if down { 0.0 } else { other.height() };
+                        Position::new(row, other.hit_test(Point::new(goal, y)))
+                    } else {
+                        at
+                    }
+                } else {
+                    at
+                };
+                self.goal.set(Some((next, goal)));
+                next
+            }
+            _ => return false,
+        };
+        if key.mods.shift {
+            selection.extend(next);
+        } else {
+            selection.begin(next);
+        }
+        true
+    }
+}
+
+fn adjacent(row: usize, forward: bool) -> Option<usize> {
+    if forward {
+        row.checked_add(1)
+    } else {
+        row.checked_sub(1)
+    }
+}

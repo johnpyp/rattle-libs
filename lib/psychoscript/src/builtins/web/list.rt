@@ -1,0 +1,437 @@
+#![dialect(Rust)]
+
+//! Query pairs retain insertion order and duplicates. Headers normalize
+//! names and combine values, except for independent Set-Cookie values.
+
+use super::encoding::{Component, encode, form_decode};
+use super::{
+    Check, Checked, Continuation, Data, Fault, Kind, Result, Serde, Step, Value, Vm, arg,
+    incompatible, require, unknown,
+};
+use crate::builtins::{callback, index_value, iterators};
+use crate::strings::{
+    canonical, external_text, to_unicode_lossy, to_well_formed, units, well_formed,
+};
+use std::mem::size_of;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Pair {
+    name: String,
+    value: String,
+}
+
+impl Pair {
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.name.len() + self.value.len()
+    }
+
+    fn validate(&self, check: &Check<'_>, pending_headers: bool) -> Checked {
+        let valid = |text: &str| {
+            text.len() <= check.limits().max_string_bytes
+                && canonical(text)
+                && (pending_headers || well_formed(text))
+        };
+        require(valid(&self.name) && valid(&self.value), "name/value pair")
+    }
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct List {
+    headers: bool,
+    pub(super) owner: Option<Value>,
+    items: Vec<Pair>,
+}
+
+fn header_name(key: &str) -> Result<String> {
+    if key.is_empty()
+        || !key.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&c))
+    {
+        return Err(Fault::type_error(format!("Invalid header name: '{key}'")));
+    }
+    Ok(key.to_ascii_lowercase())
+}
+
+fn header_value(key: &str, text: &str) -> Result<String> {
+    let text = text.trim_matches(|c| matches!(c,' '|'\t'|'\r'|'\n'));
+    if text
+        .chars()
+        .any(|c| matches!(c,'\0'|'\r'|'\n') || c as u32 > 255)
+    {
+        return Err(Fault::type_error(format!("Header '{key}' has invalid value")));
+    }
+    Ok(text.to_owned())
+}
+
+impl List {
+    pub(super) fn empty(headers: bool) -> Self {
+        Self {
+            headers,
+            owner: None,
+            items: Vec::new(),
+        }
+    }
+
+    pub(super) fn query(vm: &mut Vm, text: &str) -> Result<Self> {
+        let mut list = Self::empty(false);
+        for field in text.split('&').filter(|s| !s.is_empty()) {
+            let (key, value) = field.split_once('=').unwrap_or((field, ""));
+            let name = external_text(form_decode(key));
+            let value = external_text(form_decode(value));
+            vm.check_string_length(name.len())?;
+            vm.check_string_length(value.len())?;
+            list.append(vm, name, value)?;
+        }
+        Ok(list)
+    }
+
+    pub(super) fn link(&mut self, url: Value) {
+        self.owner = Some(url);
+    }
+
+    pub(super) fn append(
+        &mut self,
+        vm: &mut Vm,
+        mut name: String,
+        mut value: String,
+    ) -> Result<()> {
+        vm.charge(1 + name.len() + value.len())?;
+        if self.headers {
+            let normalized = header_name(&name)?;
+            value = header_value(&name, &value)?;
+            name = normalized;
+        }
+        if self.headers && name != "set-cookie" {
+            let pos = self
+                .items
+                .partition_point(|p| p.name != "set-cookie" && p.name < name);
+            if let Some(pair) = self.items.get_mut(pos)
+                && pair.name == name
+            {
+                vm.check_string_length(pair.value.len() + 2 + value.len())?;
+                vm.reserve(2 + value.len())?;
+                pair.value.push_str(", ");
+                pair.value.push_str(&value);
+                return Ok(());
+            }
+            vm.charge(self.items.len() - pos)?;
+            vm.check_array_length(self.items.len() + 1)?;
+            let pair = Pair { name, value };
+            vm.reserve(pair.bytes())?;
+            self.items.insert(pos, pair);
+        } else {
+            vm.check_array_length(self.items.len() + 1)?;
+            let pair = Pair { name, value };
+            vm.reserve(pair.bytes())?;
+            self.items.push(pair);
+        }
+        Ok(())
+    }
+
+    // Validate names and normalize values only after consuming the input.
+    pub(super) fn into_headers(self, vm: &mut Vm) -> Result<Self> {
+        let mut headers = Self::empty(true);
+        for pair in self.items {
+            headers.append(vm, pair.name, pair.value)?;
+        }
+        Ok(headers)
+    }
+
+    pub(super) fn finish(self, vm: &mut Vm) -> Result<Value> {
+        let class = if self.headers {
+            "Headers"
+        } else {
+            "URLSearchParams"
+        };
+        vm.builtin(class, Data::List(self))
+    }
+
+    pub(crate) fn text(&self) -> Option<String> {
+        if self.headers {
+            return None;
+        }
+        let mut out = String::new();
+        for pair in &self.items {
+            if !out.is_empty() {
+                out.push('&');
+            }
+            out.push_str(&encode(&to_unicode_lossy(&pair.name), Component::Form));
+            out.push('=');
+            out.push_str(&encode(&to_unicode_lossy(&pair.value), Component::Form));
+        }
+        Some(out)
+    }
+
+    pub(crate) fn pair(&self, at: &mut usize) -> Option<(Value, Value)> {
+        let pair = self.items.get(*at)?;
+        *at += 1;
+        Some((
+            Value::String(pair.name.clone()),
+            Value::String(pair.value.clone()),
+        ))
+    }
+
+    pub(super) fn display(&self) -> String {
+        if let Some(text) = self.text() {
+            return text;
+        }
+        let mut out = String::from("Headers {");
+        for (i, pair) in self.items.iter().enumerate() {
+            if pair.name == "set-cookie" && i + 1 < self.items.len() {
+                continue;
+            }
+            if i != 0 {
+                out.push(',');
+            }
+            out.push_str(&rattle_json::Json::String(pair.name.clone()).encode());
+            out.push(':');
+            out.push_str(&rattle_json::Json::String(pair.value.clone()).encode());
+        }
+        out.push('}');
+        out
+    }
+
+    pub(super) fn as_object(&self, vm: &mut Vm) -> Result<Value> {
+        let items = self
+            .items
+            .iter()
+            .map(|p| (p.name.clone(), Value::String(p.value.clone())))
+            .collect();
+        vm.object(items)
+    }
+
+    pub(crate) fn is_headers(&self) -> bool {
+        self.headers
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        self.validate_rows(check, false)
+    }
+
+    pub(super) fn validate_rows(&self, check: &Check<'_>, pending_headers: bool) -> Checked {
+        require(
+            self.items.len() <= check.limits().max_array_length,
+            "pair count",
+        )?;
+        if let Some(owner) = &self.owner {
+            let url = check.object(owner)?;
+            require(
+                !self.headers && matches!(url.kind,Kind::Builtin(Data::Url(_))),
+                "query owner",
+            )?;
+        }
+        for pair in &self.items {
+            pair.validate(check, pending_headers)?;
+            if self.headers {
+                require(
+                    header_name(&pair.name).is_ok_and(|n| n == pair.name)
+                        && header_value(&pair.name, &pair.value).is_ok_and(|v| v == pair.value),
+                    "header",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&self, vm: &mut Vm) -> Result<()> {
+        let Some(owner) = &self.owner else {
+            return Ok(());
+        };
+        let Some(Data::Url(location)) = vm.data(owner) else {
+            return Err(incompatible(vm, "URL", owner));
+        };
+        let previous = location.address.query.as_ref().map_or(0, |q| q.len() + 1);
+        let base = location.text().len().saturating_sub(previous);
+        let text = self.text().unwrap_or_default();
+        let size = if text.is_empty() { 0 } else { text.len() + 1 };
+        vm.charge(base + size)?;
+        vm.check_string_length(base + size)?;
+        vm.reserve(size.saturating_sub(previous))?;
+        if let Some(Data::Url(location)) = vm.data_mut(owner) {
+            location.address.query = (!text.is_empty()).then_some(text);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn call(vm: &mut Vm, name: &str, this: Value, args: &[Value]) -> Result<Value> {
+    let Some((class, op)) = name.split_once(".prototype.") else {
+        return Err(unknown(name));
+    };
+    let headers = class == "Headers";
+    let required = match op {
+        "append" | "set" => 2,
+        "delete" | "get" | "getAll" | "has" | "forEach" => 1,
+        _ => 0,
+    };
+    if args.len() < required {
+        let suffix = if required == 1 { "" } else { "s" };
+        return Err(Fault::type_error(
+            format!("{class}.{op} requires {required} argument{suffix}."),
+        ));
+    }
+    let Some(Data::List(list)) = vm.data(&this) else {
+        return Err(incompatible(vm, name, &this));
+    };
+    if headers != list.headers {
+        return Err(incompatible(vm, name, &this));
+    }
+    match op {
+        "size" => return Ok(index_value(list.items.len())),
+        "keys" | "values" | "entries" => return iterators::position(vm, this, op),
+        "forEach" => {
+            let mut pairs = list.items.clone();
+            callback(vm, arg(args, 0), &format!("{class}.forEach"))?;
+            vm.reserve(pairs.iter().map(Pair::bytes).sum())?;
+            pairs.reverse();
+            return Visit {
+                pairs,
+                this,
+                callback: args[0].clone(),
+                receiver: arg(args, 1).clone(),
+            }
+            .advance(vm);
+        }
+        "toString" => {
+            let text = list.text().unwrap_or_default();
+            vm.check_string_length(text.len())?;
+            vm.charge(text.len())?;
+            return Ok(Value::String(text));
+        }
+        _ => {}
+    }
+    let count = list.items.len();
+    vm.charge(count)?;
+    let key = match op {
+        "getSetCookie" => String::from("set-cookie"),
+        "sort" => String::new(),
+        _ => vm.string(arg(args, 0))?,
+    };
+    let key = if headers {
+        header_name(&key)?
+    } else {
+        to_well_formed(key)
+    };
+    let filter = if !headers
+        && matches!(op,"has"|"delete")
+        && !matches!(arg(args,1),Value::Undefined)
+    {
+        Some(to_well_formed(vm.string(&args[1])?))
+    } else {
+        None
+    };
+    let matches = |p: &Pair| p.name == key && filter.as_ref().is_none_or(|value| value == &p.value);
+    let Some(Data::List(list)) = vm.data(&this) else {
+        return Err(incompatible(vm, name, &this));
+    };
+    match op {
+        "has" => return Ok(Value::Bool(list.items.iter().any(matches))),
+        "get" if headers && key == "set-cookie" => {
+            let values = list
+                .items
+                .iter()
+                .filter(|p| matches(p))
+                .map(|p| p.value.as_str())
+                .collect::<Vec<_>>();
+            if values.is_empty() {
+                return Ok(Value::Null);
+            }
+            let combined = values.join(", ");
+            vm.check_string_length(combined.len())?;
+            return Ok(Value::String(combined));
+        }
+        "get" => return Ok(
+            list.items
+                .iter()
+                .find(|p| matches(p))
+                .map_or(Value::Null, |p| Value::String(p.value.clone())),
+        ),
+        "getAll" | "getSetCookie" => {
+            let values = list
+                .items
+                .iter()
+                .filter(|p| matches(p))
+                .map(|p| Value::String(p.value.clone()))
+                .collect();
+            return vm.array(values);
+        }
+        _ => {}
+    }
+    let mut updated = list.clone();
+    match op {
+        "append" | "set" => {
+            let value = vm.string(arg(args, 1))?;
+            let value = if headers {
+                value
+            } else {
+                to_well_formed(value)
+            };
+            if op == "set"
+                && let Some(first) = updated.items.iter_mut().find(|p| p.name == key)
+            {
+                let value = if headers {
+                    header_value(&key, &value)?
+                } else {
+                    value
+                };
+                vm.reserve(value.len().saturating_sub(first.value.len()))?;
+                first.value = value;
+                let mut keep = true;
+                updated
+                    .items
+                    .retain(|p| p.name != key || std::mem::take(&mut keep));
+            } else {
+                updated.append(vm, key, value)?;
+            }
+        }
+        "delete" => updated.items.retain(|p| !matches(p)),
+        "sort" => {
+            vm.charge(count.saturating_mul(count.max(1).ilog2() as usize))?;
+            updated
+                .items
+                .sort_by(|a, b| units(&a.name).cmp(units(&b.name)));
+        }
+        _ => return Err(unknown(name)),
+    }
+    updated.update(vm)?;
+    if let Some(Data::List(list)) = vm.data_mut(&this) {
+        *list = updated;
+    }
+    Ok(Value::Undefined)
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Visit {
+    pairs: Vec<Pair>,
+    this: Value,
+    callback: Value,
+    receiver: Value,
+}
+
+impl Visit {
+    pub(super) fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        let Some(pair) = self.pairs.pop() else {
+            return Ok(Value::Undefined);
+        };
+        let args = vec![Value::String(pair.value),Value::String(pair.name),self.this.clone()];
+        vm.invoke(
+            self.callback.clone(),
+            self.receiver.clone(),
+            args,
+            Continuation::Web(Step::Visit(self)),
+        )
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.this)?;
+        check.object(&self.callback)?;
+        check.value(&self.receiver)?;
+        require(
+            self.pairs.len() <= check.limits().max_array_length,
+            "pair iteration",
+        )?;
+        for pair in &self.pairs {
+            pair.validate(check, false)?;
+        }
+        Ok(())
+    }
+}

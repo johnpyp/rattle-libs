@@ -1,0 +1,378 @@
+#![dialect(Rust)]
+
+//! Filter, disclosure and the cached row order used by all navigation.
+//! The inverse map and sibling positions are built in the same walk.
+
+use super::{TreeModel, Visibility, Filter};
+use std::cell::OnceCell;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeRow<'a> {
+    pub id: &'a str,
+    pub depth: u32,
+    pub expanded: Option<bool>,
+    pub selected: bool,
+    pub cursor: bool,
+    pub matched: bool,
+    pub position: usize,
+    pub siblings: usize,
+    multi: bool,
+    editing: bool,
+    disabled: bool,
+}
+
+impl<'a> TreeRow<'a> {
+    pub fn new(id: &'a str, depth: u32) -> Self {
+        Self {
+            id,
+            depth,
+            expanded: None,
+            selected: false,
+            cursor: false,
+            matched: false,
+            position: 1,
+            siblings: 1,
+            multi: false,
+            editing: false,
+            disabled: false,
+        }
+    }
+
+    pub fn expanded(mut self, open: Option<bool>) -> Self {
+        self.expanded = open;
+        self
+    }
+
+    pub fn selected(mut self, yes: bool) -> Self {
+        self.selected = yes;
+        self
+    }
+
+    pub fn multi(mut self, yes: bool) -> Self {
+        self.multi = yes;
+        self
+    }
+
+    pub fn editing(mut self, yes: bool) -> Self {
+        self.editing = yes;
+        self
+    }
+
+    pub fn disabled(mut self, yes: bool) -> Self {
+        self.disabled = yes;
+        self
+    }
+
+    pub fn is_multi(&self) -> bool {
+        self.multi
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
+pub(super) struct Visible {
+    pub(super) ids: Vec<usize>,
+    pub(super) row_of: Vec<usize>,
+    siblings: Vec<(usize, usize)>,
+    version: u64,
+}
+
+impl<T> TreeModel<T> {
+    pub(super) fn shown(&self, i: usize) -> bool {
+        self.filter
+            .as_ref()
+            .is_none_or(|f| f.shown[i] != Visibility::Hidden)
+    }
+
+    pub(super) fn openable(&self, i: usize) -> bool {
+        if self.filter.is_some() {
+            self.nodes[i].children.iter().any(|&c| self.shown(c))
+        } else {
+            self.branch(i)
+        }
+    }
+
+    pub(super) fn open(&self, i: usize) -> bool {
+        self.filter
+            .as_ref()
+            .map_or(self.nodes[i].expanded, |f| !f.closed.contains(&i))
+    }
+
+    pub fn is_expanded(&self, id: &str) -> bool {
+        self.index
+            .get(id)
+            .is_some_and(|&i| self.openable(i) && self.open(i))
+    }
+
+    pub fn set_expanded(&mut self, id: &str, open: bool) {
+        let Some(&i) = self.index.get(id) else { return };
+        if !self.branch(i) {
+            return
+        }
+        let changed = self.open(i) != open;
+        if let Some(filter) = &mut self.filter {
+            if open {
+                filter.closed.remove(&i);
+            } else {
+                filter.closed.insert(i);
+            }
+        } else {
+            self.nodes[i].expanded = open;
+        }
+        if !open {
+            if let Some(cursor) = self.cursor
+                && self.under(cursor, i)
+            {
+                self.collapse_cursor(i, cursor);
+            }
+            if self.anchor.is_some_and(|a| self.under(a, i)) {
+                self.anchor = Some(i);
+            }
+            if self.editing.is_some_and(|e| self.under(e, i)) {
+                self.cancel_edit();
+            }
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    pub fn toggle(&mut self, id: &str) {
+        self.set_expanded(id, !self.is_expanded(id));
+    }
+
+    pub fn expand_all(&mut self) {
+        if let Some(f) = &mut self.filter {
+            f.closed.clear();
+        } else {
+            for i in 0..self.nodes.len() {
+                self.nodes[i].expanded = self.branch(i);
+            }
+        }
+        self.invalidate();
+    }
+
+    fn root(&self, mut node: usize) -> usize {
+        while let Some(p) = self.nodes[node].parent {
+            node = p;
+        }
+        node
+    }
+
+    pub fn collapse_all(&mut self) {
+        if let Some(f) = &mut self.filter {
+            f.closed.extend(0..self.nodes.len());
+        } else {
+            for node in &mut self.nodes {
+                node.expanded = false;
+            }
+        }
+        if let Some(c) = self.cursor {
+            let root = self.root(c);
+            if root != c {
+                self.collapse_cursor(root, c);
+            }
+        }
+        self.anchor = self.anchor.map(|a| self.root(a));
+        if self.editing.is_some_and(|e| self.nodes[e].parent.is_some()) {
+            self.cancel_edit();
+        }
+        self.invalidate();
+    }
+
+    pub fn expand_to(&mut self, id: &str) {
+        let Some(&i) = self.index.get(id) else { return };
+        let mut changed = false;
+        if let Some(f) = &mut self.filter
+            && f.shown[i] == Visibility::Hidden
+        {
+            f.shown[i] = Visibility::Match;
+            changed = true;
+        }
+        let mut cursor = self.nodes[i].parent;
+        while let Some(p) = cursor {
+            if let Some(f) = &mut self.filter {
+                if f.shown[p] == Visibility::Hidden {
+                    f.shown[p] = Visibility::Ancestor;
+                    changed = true;
+                }
+                changed |= f.closed.remove(&p);
+            } else {
+                changed |= !self.nodes[p].expanded;
+            }
+            self.nodes[p].expanded = true;
+            cursor = self.nodes[p].parent;
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    /// A filter preserves regular expansion and selection. The reverse pass
+    /// finds every ancestor in linear time, including on a deep single chain.
+    pub fn filter(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut shown: Vec<_> = self
+            .data
+            .iter()
+            .map(|d| if keep(d) {
+                Visibility::Match
+            } else {
+                Visibility::Hidden
+            })
+            .collect();
+        self.mark_ancestors(&mut shown);
+        self.filter = Some(Filter {
+            shown,
+            closed: HashSet::new(),
+        });
+        self.check_visible();
+    }
+
+    pub(super) fn mark_ancestors(&self, shown: &mut [Visibility]) {
+        // Reparenting can put a node under a later insertion. Walk in
+        // postorder so every child is visited before its current parent.
+        let order: Vec<_> = self
+            .walk(self.roots.iter().rev().copied().collect())
+            .collect();
+        for i in order.into_iter().rev() {
+            if shown[i] != Visibility::Hidden
+                && let Some(p) = self.nodes[i].parent
+                && shown[p] == Visibility::Hidden
+            {
+                shown[p] = Visibility::Ancestor;
+            }
+        }
+    }
+
+    pub fn clear_filter(&mut self) {
+        if self.filter.take().is_some() {
+            self.check_visible();
+        }
+    }
+
+    pub fn is_filtering(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    pub fn is_match(&self, id: &str) -> bool {
+        self.index.get(id).is_some_and(|&i| self
+            .filter
+            .as_ref()
+            .is_none_or(|f| f.shown[i] == Visibility::Match))
+    }
+
+    fn check_visible(&mut self) {
+        self.invalidate();
+        self.cursor = self
+            .cursor
+            .filter(|&i| self.visible().row_of[i] != usize::MAX);
+        self.anchor = self
+            .anchor
+            .filter(|&i| self.visible().row_of[i] != usize::MAX)
+            .or(self.cursor);
+        if self
+            .editing
+            .is_some_and(|i| self.visible().row_of[i] == usize::MAX)
+        {
+            self.cancel_edit();
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.visible = OnceCell::new();
+        self.transfer = None;
+    }
+
+    fn enqueue(&self, indices: &[usize], stack: &mut Vec<(usize, usize, usize)>) {
+        let total = if self.is_filtering() {
+            indices.iter().filter(|&&i| self.shown(i)).count()
+        } else {
+            indices.len()
+        };
+        let mut position = total;
+        for &i in indices.iter().rev() {
+            if self.shown(i) {
+                stack.push((i, position, total));
+                position -= 1;
+            }
+        }
+    }
+
+    pub(super) fn visible(&self) -> &Visible {
+        self.visible.get_or_init(|| {
+            static NEXT:AtomicU64=AtomicU64::new(1);
+            let mut result = Visible {
+                ids: Vec::new(),
+                row_of: vec![usize::MAX;self.nodes.len()],
+                siblings: Vec::new(),
+                version: NEXT.fetch_add(1, AtomicOrdering::Relaxed),
+            };
+            let mut stack = Vec::new();
+            self.enqueue(&self.roots, &mut stack);
+            while let Some((i, pos, total)) = stack.pop() {
+                result.row_of[i] = result.ids.len();
+                result.ids.push(i);
+                result.siblings.push((pos, total));
+                if self.open(i) {
+                    self.enqueue(&self.nodes[i].children, &mut stack);
+                }
+            }
+            result
+        })
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible().ids.len()
+    }
+
+    pub fn visible_version(&self) -> u64 {
+        self.visible().version
+    }
+
+    pub fn visible_id(&self, row: usize) -> Option<&str> {
+        Some(&self.nodes[*self.visible().ids.get(row)?].id)
+    }
+
+    pub fn visible_row(&self, id: &str) -> Option<usize> {
+        let i = self.visible().row_of[*self.index.get(id)?];
+        (i != usize::MAX).then_some(i)
+    }
+
+    pub fn sibling_position(&self, row: usize) -> Option<(usize, usize)> {
+        self.visible().siblings.get(row).copied()
+    }
+
+    pub fn row(&self, row: usize) -> Option<(&T, TreeRow<'_>)> {
+        let visible = self.visible();
+        let i = *visible.ids.get(row)?;
+        let node = &self.nodes[i];
+        let (position, siblings) = visible.siblings[row];
+        Some((
+            &self.data[i],
+            TreeRow {
+                id: &node.id,
+                depth: node.depth,
+                expanded: self.openable(i).then(|| self.open(i)),
+                selected: self.selected.contains(&i),
+                cursor: self.cursor == Some(i),
+                matched: self
+                    .filter
+                    .as_ref()
+                    .is_some_and(|f| f.shown[i] == Visibility::Match),
+                position,
+                siblings,
+                multi: self.multi,
+                editing: self.editing == Some(i),
+                disabled: node.disabled,
+            },
+        ))
+    }
+}

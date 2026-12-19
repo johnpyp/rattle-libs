@@ -1,0 +1,387 @@
+#![dialect(Rust)]
+
+//! Per-target paint history. The comparison and scissored redraw follow
+//! Rune's retained paint and damage arming model, adapted to portable
+//! display commands. See lib/rune/LICENSE for the upstream MIT notice.
+
+mod bounds;
+mod command;
+#[cfg(test)]
+mod tests;
+
+use super::{Damage, buffer::Bounds};
+use crate::{Color, Command, DisplayList, Transform, image::area};
+use bounds::Space;
+use std::mem::size_of;
+
+const MAX_HISTORY: usize = 32 * 1024 * 1024;
+const MAX_REGIONS: usize = 8;
+
+/// Work required to bring the previous presentation up to date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Repaint {
+    /// No draw commands need to run.
+    #[default]
+    Reused,
+    /// Rebuild only the listed regions, including their backgrounds.
+    Partial,
+    /// Clear and render the entire target.
+    Full,
+}
+
+/// Raster work for one frame. Pixel count excludes compositing and uploads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaintStats {
+    pub mode: Repaint,
+    pub pixels: u64,
+    pub regions: usize,
+    /// Unchanged drawing commands whose prior geometry could be reused.
+    pub reused_commands: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Target {
+    width: u32,
+    height: u32,
+    scale: f32,
+    background: Color,
+}
+
+impl PaintStats {
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            mode: Repaint::Full,
+            pixels: u64::from(width) * u64::from(height),
+            regions: 1,
+            reused_commands: 0,
+        }
+    }
+}
+
+struct Record {
+    command: Command,
+    bounds: Bounds,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    Clip,
+    Transform,
+    Layer,
+}
+
+fn opening(cmd: &Command) -> Option<Scope> {
+    match cmd {
+        Command::PushClip { .. } | Command::PushPathClip { .. } => Some(Scope::Clip),
+        Command::PushTransform(_) => Some(Scope::Transform),
+        Command::PushLayer(_) => Some(Scope::Layer),
+        _ => None,
+    }
+}
+
+fn closing(cmd: &Command) -> Option<Scope> {
+    match cmd {
+        Command::PopClip => Some(Scope::Clip),
+        Command::PopTransform => Some(Scope::Transform),
+        Command::PopLayer => Some(Scope::Layer),
+        _ => None,
+    }
+}
+
+/// A bounded recording for one presentation target. Advance by value, draw
+/// the resulting plan, then store it only on success. Discard it on external
+/// writes, context loss or a failed draw. Regions are disjoint, in physical
+/// pixels, with a top-left origin.
+#[derive(Default)]
+pub struct RetainedScene {
+    target: Option<Target>,
+    whole_only: bool,
+    same_recording: bool,
+    records: Vec<Option<Record>>,
+    regions: Vec<Damage>,
+    stats: PaintStats,
+}
+
+impl RetainedScene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn statistics(&self) -> PaintStats {
+        self.stats
+    }
+
+    pub fn regions(&self) -> &[Damage] {
+        &self.regions
+    }
+
+    /// The previous target and all command inputs matched. An empty damage
+    /// list alone may also mean that the changed commands are fully clipped.
+    pub fn same_recording(&self) -> bool {
+        self.same_recording
+    }
+
+    /// Derive a redraw plan for a display list. An unsupported or ambiguous
+    /// comparison always requests full rendering and leaves validation to the
+    /// renderer. No previously used pixels are assumed on the first frame.
+    pub fn advance(
+        mut self,
+        list: &DisplayList,
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+    ) -> Self {
+        let target = Target {
+            width,
+            height,
+            scale,
+            background,
+        };
+        self.regions.clear();
+        self.stats = PaintStats::default();
+        // A backdrop can sample outside a patch and a color transform
+        // can change transparent pixels. It is still safe to present the
+        // previous complete target when the whole recording is identical.
+        let global = list.commands.iter().any(|cmd| match cmd {
+            Command::PushLayer(l) => l.blur != 0.0 || l.filter.is_some() || !l.blend.is_normal(),
+            Command::BackdropBlur { .. } => true,
+            _ => false,
+        });
+        if global
+            && self.whole_only
+            && self.target == Some(target)
+            && list.len() == self.records.len()
+            && self.records.iter().zip(&list.commands).all(|(cell, cmd)| cell
+                .as_ref()
+                .is_some_and(|r| cmd.same_recording(&r.command)))
+        {
+            self.same_recording = true;
+            self.stats.reused_commands = self
+                .records
+                .iter()
+                .flatten()
+                .filter(|r| opening(&r.command).is_none() && closing(&r.command).is_none())
+                .count();
+            return self;
+        }
+        if self.whole_only || global {
+            self.target = None;
+        }
+        self.whole_only = global;
+        if self.scan(target, list).is_none() {
+            self = Self::default();
+            self.full(target);
+        }
+        self
+    }
+
+    fn full(&mut self, t: Target) {
+        self.regions.clear();
+        self.regions.push(Damage {
+            x: 0,
+            y: 0,
+            width: t.width,
+            height: t.height,
+        });
+        self.stats = PaintStats::full(t.width, t.height);
+    }
+
+    pub(super) fn visits(&self, index: usize, region: Bounds) -> bool {
+        let Some(record) = self.records.get(index).and_then(Option::as_ref) else {
+            return true
+        };
+        opening(&record.command).is_some()
+            || closing(&record.command).is_some()
+            || !record.bounds.intersect(region).empty()
+    }
+
+    // Keep equal tails aligned for inserted or removed runs of primitives.
+    // If scopes straddle a changed run, the prior transform and clip at the
+    // matching tail are ambiguous. Fall back before touching the framebuffer.
+    fn align(&mut self, list: &DisplayList) -> Option<()> {
+        if self.records.len() == list.len() {
+            return Some(())
+        }
+        let n = list.len().min(self.records.len());
+        let matches = |i: usize, j: usize| self.records[i]
+            .as_ref()
+            .is_some_and(|old| list.commands[j].same_recording(&old.command));
+        let first = (0..n).take_while(|&i| matches(i, i)).count();
+        let tail = (0..n - first)
+            .take_while(|&i| matches(self.records.len() - 1 - i, list.len() - 1 - i))
+            .count();
+        let end = self.records.len() - tail;
+        if !balanced(
+            self.records[first..end]
+                .iter()
+                .flatten()
+                .map(|r| &r.command),
+        ) || !balanced(list.commands[first..list.len() - tail].iter())
+        {
+            return None
+        }
+        let insert = (first..list.len() - tail).map(|_| None);
+        for old in self.records.splice(first..end, insert).flatten() {
+            if opening(&old.command).is_none() && closing(&old.command).is_none() {
+                include(&mut self.regions, old.bounds)?;
+            }
+        }
+        Some(())
+    }
+
+    fn scan(&mut self, target: Target, list: &DisplayList) -> Option<()> {
+        let Target {
+            width,
+            height,
+            scale,
+            ..
+        } = target;
+        let pixels = area(width, height).ok()?;
+        if !scale.is_finite() || scale <= 0. || !(1. / scale).is_finite() {
+            return None
+        }
+        let mut budget = MAX_HISTORY.checked_sub(
+            list.len().checked_mul(size_of::<Option<Record>>())?,
+        )?;
+        let fresh = self.target != Some(target);
+        self.same_recording = !fresh && self.records.len() == list.len();
+        if fresh {
+            self.records.clear();
+            self.records.resize_with(list.len(), || None);
+            self.full(target);
+        } else {
+            self.align(list)?;
+        }
+        let frame = Bounds {
+            x0: 0,
+            y0: 0,
+            x1: width as i32,
+            y1: height as i32,
+        };
+        let mut space = Space {
+            transform: Transform::scale(scale, scale),
+            scale,
+            clip: frame,
+            changed: false,
+            bytes: pixels * 4,
+        };
+        let mut stack = Vec::new();
+        for (cell, cmd) in self.records.iter_mut().zip(&list.commands) {
+            budget = budget.checked_sub(cmd.copied_bytes())?;
+            if self.whole_only {
+                *cell = Some(Record {
+                    command: cmd.clone(),
+                    bounds: Bounds::default(),
+                });
+                continue;
+            }
+            let old = cell.as_ref();
+            let same = old.is_some_and(|r| cmd.same_recording(&r.command));
+            self.same_recording &= same;
+            let open = opening(cmd);
+            let close = closing(cmd);
+            if !same
+                && let Some(r) = old
+                && (open != opening(&r.command) || close != closing(&r.command))
+            {
+                return None
+            }
+            let changed = space.changed || !same;
+            let bounds = if let Some(kind) = open {
+                if stack.len() >= 256 {
+                    return None
+                }
+                stack.push((kind, space));
+                space.changed = changed;
+                space.enter(cmd, frame, old.map(|r| r.bounds))?
+            } else if let Some(kind) = close {
+                let (expected, previous) = stack.pop()?;
+                if expected != kind {
+                    return None
+                }
+                space = previous;
+                Bounds::default()
+            } else if changed {
+                let bounds = space.footprint(cmd, frame)?;
+                if !fresh {
+                    if let Some(old) = old {
+                        include(&mut self.regions, old.bounds)?;
+                    }
+                    include(&mut self.regions, bounds)?;
+                }
+                bounds
+            } else {
+                self.stats.reused_commands += 1;
+                continue;
+            };
+            if !same {
+                *cell = Some(Record {
+                    command: cmd.clone(),
+                    bounds,
+                });
+            } else if changed {
+                cell.as_mut()?.bounds = bounds;
+            }
+        }
+        if !stack.is_empty() {
+            return None
+        }
+        self.target = Some(target);
+        if !fresh && !self.regions.is_empty() {
+            let total = self
+                .regions
+                .iter()
+                .map(|r| u64::from(r.width) * u64::from(r.height))
+                .sum::<u64>();
+            if total * 4 >= pixels as u64 * 3 {
+                self.full(target);
+            } else {
+                self.stats.mode = Repaint::Partial;
+                self.stats.regions = self.regions.len();
+                self.stats.pixels = total;
+            }
+        }
+        Some(())
+    }
+}
+
+// Coalesce touching rectangles. On fragmentation, prefer an exact full
+// render to an unbounded number of draw passes.
+fn include(regions: &mut Vec<Damage>, mut area: Bounds) -> Option<()> {
+    if area.empty() {
+        return Some(())
+    }
+    let mut i = 0;
+    while i < regions.len() {
+        let old = regions[i].bounds();
+        if old.x1 < area.x0 || old.y1 < area.y0 || area.x1 < old.x0 || area.y1 < old.y0 {
+            i += 1;
+        } else {
+            area = old.union(area);
+            regions.swap_remove(i);
+            i = 0;
+        }
+    }
+    if regions.len() == MAX_REGIONS {
+        return None
+    }
+    regions.push(area.damage());
+    Some(())
+}
+
+fn balanced<'a>(commands: impl Iterator<Item = &'a Command>) -> bool {
+    let mut depth = 0;
+    for command in commands {
+        if opening(command).is_some() {
+            depth += 1;
+        }
+        if closing(command).is_some() {
+            depth -= 1;
+        }
+        if depth < 0 {
+            return false
+        }
+    }
+    depth == 0
+}

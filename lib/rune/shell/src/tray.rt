@@ -1,0 +1,336 @@
+#![dialect(Rust)]
+
+//! A Linux StatusNotifierItem with an optional dbusmenu menu. Adapted
+//! from Rune (MIT). The session bus and worker belong to the Tray.
+
+mod icon;
+mod item;
+mod menu;
+mod protocol;
+mod worker;
+
+pub use icon::TrayIcon;
+pub use item::TrayItem;
+pub use worker::remove_all;
+use icon::Pixmaps;
+use menu::Menu;
+use rattle_dbus::{Connection, Wakeup};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use worker::Worker;
+
+#[derive(Debug)]
+pub enum TrayError {
+    InvalidIcon(&'static str),
+    Image(rattle_png::Error),
+    Bus(rattle_dbus::Error),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for TrayError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidIcon(message) => out.write_str(message),
+            Self::Image(err) => write!(out, "unable to decode tray icon ({err})"),
+            Self::Bus(err) => write!(out, "tray bus error ({err})"),
+            Self::Io(err) => write!(out, "tray worker error ({err})"),
+        }
+    }
+}
+
+impl std::error::Error for TrayError {}
+
+impl From<rattle_png::Error> for TrayError {
+    fn from(error: rattle_png::Error) -> Self {
+        Self::Image(error)
+    }
+}
+
+impl From<rattle_dbus::Error> for TrayError {
+    fn from(error: rattle_dbus::Error) -> Self {
+        Self::Bus(error)
+    }
+}
+
+impl From<std::io::Error> for TrayError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayEvent {
+    /// The next Activate consumes the supplied Wayland token exactly once.
+    Activate { token: Option<String> },
+    /// A synchronous update here is reflected in the root AboutToShow reply.
+    MenuOpened,
+    /// Application id of an enabled action or check item.
+    Menu(String),
+    /// Initial resolution or a change of the panel's availability.
+    HostChanged(bool),
+}
+
+#[derive(Clone, Debug)]
+pub struct TraySpec {
+    id: String,
+    title: String,
+    tooltip: String,
+    icon_name: String,
+    icon: TrayIcon,
+    menu: Vec<TrayItem>,
+    menu_on_primary_click: bool,
+    address: Option<String>,
+}
+
+fn text(input: impl Into<String>) -> String {
+    let mut value = input.into();
+    value.retain(|c| c != '\0');
+    value
+}
+
+impl TraySpec {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, icon: TrayIcon) -> Self {
+        Self {
+            id: text(id),
+            title: text(title),
+            icon,
+            icon_name: String::new(),
+            tooltip: String::new(),
+            menu: Vec::new(),
+            menu_on_primary_click: false,
+            address: None,
+        }
+    }
+
+    pub fn tooltip(mut self, value: impl Into<String>) -> Self {
+        self.tooltip = text(value);
+        self
+    }
+
+    pub fn icon_name(mut self, value: impl Into<String>) -> Self {
+        self.icon_name = text(value);
+        self
+    }
+
+    pub fn menu(mut self, items: impl IntoIterator<Item = TrayItem>) -> Self {
+        self.menu = items.into_iter().collect();
+        self
+    }
+
+    pub fn menu_on_primary_click(mut self, value: bool) -> Self {
+        self.menu_on_primary_click = value;
+        self
+    }
+
+    /// Use only this Unix bus address. Errors never fall back to a desktop bus.
+    pub fn bus_address(mut self, address: impl Into<String>) -> Self {
+        self.address = Some(address.into());
+        self
+    }
+}
+
+/// Coalesce repeated updates while a remote host or callback is busy.
+#[derive(Default)]
+struct Changes {
+    menu: bool,
+    item_is_menu: bool,
+    tooltip: bool,
+    title: bool,
+    icon: bool,
+}
+
+struct Model {
+    id: String,
+    title: String,
+    tooltip: String,
+    icon_name: String,
+    pixmaps: Pixmaps,
+    menu: Menu,
+    menu_on_primary_click: bool,
+    host: Option<bool>,
+    token: Option<String>,
+    changes: Changes,
+}
+
+impl Model {
+    fn item_is_menu(&self) -> bool {
+        self.menu_on_primary_click && !self.menu.is_empty()
+    }
+}
+
+struct Shared {
+    connected: AtomicBool,
+    model: Mutex<Model>,
+    changed: Wakeup,
+}
+
+type Handler = Arc<dyn Fn(&TrayHandle, TrayEvent) + Send + Sync>;
+
+#[derive(Clone)]
+struct Service {
+    handle: TrayHandle,
+    handler: Handler,
+}
+
+impl Service {
+    fn event(&self, event: TrayEvent) {
+        // Callbacks may edit the model. All guards must be gone before dispatch.
+        let _ = catch_unwind(AssertUnwindSafe(|| (self.handler)(&self.handle, event)));
+    }
+
+    fn host(&self, shown: bool) {
+        let old = self.handle.lock().host.replace(shown);
+        if old != Some(shown) {
+            self.event(TrayEvent::HostChanged(shown));
+        }
+    }
+}
+
+/// A clonable update handle. Holding a handle does not keep the item registered.
+#[derive(Clone)]
+pub struct TrayHandle(Arc<Shared>);
+
+impl TrayHandle {
+    fn lock(&self) -> MutexGuard<'_, Model> {
+        self.0.model.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// False once the owner drops the tray or the bus disconnects.
+    pub fn is_connected(&self) -> bool {
+        self.0.connected.load(Ordering::Acquire)
+    }
+
+    pub fn host_shown(&self) -> Option<bool> {
+        if self.is_connected() {
+            self.lock().host
+        } else {
+            Some(false)
+        }
+    }
+
+    pub fn set_menu(&self, items: impl IntoIterator<Item = TrayItem>) {
+        let items = items.into_iter().collect();
+        let mut model = self.lock();
+        let previous = model.item_is_menu();
+        if model.menu.update(items) {
+            model.changes.menu = true;
+            model.changes.item_is_menu |= previous != model.item_is_menu();
+            self.0.changed.wake();
+        }
+    }
+
+    pub fn set_icon(&self, icon: TrayIcon) -> Result<(), TrayError> {
+        let pixmaps = icon.into_pixmaps()?;
+        let mut model = self.lock();
+        if model.pixmaps != pixmaps {
+            model.pixmaps = pixmaps;
+            model.changes.icon = true;
+            self.0.changed.wake();
+        }
+        Ok(())
+    }
+
+    pub fn set_icon_name(&self, name: impl Into<String>) {
+        let value = text(name);
+        let mut model = self.lock();
+        if model.icon_name != value {
+            model.icon_name = value;
+            model.changes.icon = true;
+            self.0.changed.wake();
+        }
+    }
+
+    pub fn set_title(&self, title: impl Into<String>) {
+        let value = text(title);
+        let mut model = self.lock();
+        if model.title != value {
+            model.title = value;
+            model.changes.title = true;
+            self.0.changed.wake();
+        }
+    }
+
+    pub fn set_tooltip(&self, tooltip: impl Into<String>) {
+        let value = text(tooltip);
+        let mut model = self.lock();
+        if model.tooltip != value {
+            model.tooltip = value;
+            model.changes.tooltip = true;
+            self.0.changed.wake();
+        }
+    }
+}
+
+/// Drop to unregister. Each tray owns a dedicated bus connection and worker.
+#[must_use]
+pub struct Tray {
+    handle: TrayHandle,
+    worker: Worker,
+}
+
+impl Deref for Tray {
+    type Target = TrayHandle;
+
+    fn deref(&self) -> &TrayHandle {
+        &self.handle
+    }
+}
+
+impl Tray {
+    pub fn new(
+        spec: TraySpec,
+        on_event: impl Fn(TrayEvent) + Send + Sync + 'static,
+    ) -> Result<Self, TrayError> {
+        Self::with_handle(spec, move |_, event| on_event(event))
+    }
+
+    /// Receive an update handle directly in the worker-thread callback,
+    /// including during the initial watcher probe.
+    pub fn with_handle(
+        spec: TraySpec,
+        on_event: impl Fn(&TrayHandle, TrayEvent) + Send + Sync + 'static,
+    ) -> Result<Self, TrayError> {
+        let model = Model {
+            id: spec.id,
+            title: spec.title,
+            tooltip: spec.tooltip,
+            icon_name: spec.icon_name,
+            pixmaps: spec.icon.into_pixmaps()?,
+            menu: Menu::new(spec.menu),
+            menu_on_primary_click: spec.menu_on_primary_click,
+            host: None,
+            token: None,
+            changes: Changes::default(),
+        };
+        let handle = TrayHandle(Arc::new(Shared {
+            connected: AtomicBool::new(true),
+            model: Mutex::new(model),
+            changed: Wakeup::new()?,
+        }));
+        let connection = match spec.address {
+            Some(address) => Connection::connect_address(&address, worker::TIMEOUT)?,
+            None => Connection::session_timeout(worker::TIMEOUT)?,
+        };
+        let service = Service {
+            handle: handle.clone(),
+            handler: Arc::new(on_event),
+        };
+        let worker = Worker::start(connection, service)?;
+        Ok(Self { handle, worker })
+    }
+
+    pub fn handle(&self) -> TrayHandle {
+        self.handle.clone()
+    }
+
+    /// Unique D-Bus name registered for this StatusNotifierItem.
+    pub fn bus_name(&self) -> &str {
+        self.worker.bus_name()
+    }
+}
+
+#[cfg(test)]
+mod tests;

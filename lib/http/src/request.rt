@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+
+use std::time::Duration;
+use std::io::{self, ErrorKind, Read};
+use rattle_http1::{field_name, Request as Message};
+use crate::{Client, Limits, Response, Result, url::Target};
+
+fn millis(duration: Duration) -> u64 {
+    duration
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u64::MAX as u128) as u64
+}
+
+/// Keep reader errors distinct from transport interruptions. A retry using a
+/// partially consumed file or pipe could send different bytes.
+pub(super) struct Upload<'a> {
+    pub source: &'a mut dyn Read,
+    pub remaining: Option<usize>,
+    pub failed: &'a mut bool,
+}
+
+impl Read for Upload<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self.source.read(bytes) {
+            Ok(n) if n <= bytes.len() && (n > 0 || self.remaining.unwrap_or(0) == 0) => {
+                if let Some(remaining) = &mut self.remaining {
+                    *remaining -= n;
+                }
+                Ok(n)
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => Err(error),
+            _ => {
+                *self.failed = true;
+                Err(ErrorKind::InvalidData.into())
+            }
+        }
+    }
+}
+
+/// A borrowed message. Reusable across calls, including on different clients.
+#[derive(Clone)]
+pub struct Request<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: Vec<(&'a str, &'a str)>,
+    pub body: &'a [u8],
+    pub timeout_ms: u64,
+    pub connect_ms: u64,
+}
+
+impl<'a> Request<'a> {
+    pub fn new(method: &'a str, url: &'a str) -> Self {
+        Self {
+            method,
+            url,
+            headers: Vec::new(),
+            body: &[],
+            timeout_ms: 30_000,
+            connect_ms: 10_000,
+        }
+    }
+
+    pub fn get(url: &'a str) -> Self {
+        Self::new("GET", url)
+    }
+
+    pub fn post(url: &'a str) -> Self {
+        Self::new("POST", url)
+    }
+
+    /// Append one borrowed field. All fields are validated together before dialing.
+    pub fn header(mut self, name: &'a str, value: &'a str) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    /// Append fields in order, borrowing both strings. Mixed calls to
+    /// `header` and `headers` share the same duplicate checks when sent.
+    pub fn headers(mut self, headers: &'a [(String, String)]) -> Self {
+        self.headers.extend(
+            headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+        self
+    }
+
+    pub fn body(mut self, body: &'a [u8]) -> Self {
+        self.body = body;
+        self
+    }
+
+    pub fn timeout(mut self, total: Duration) -> Self {
+        self.timeout_ms = millis(total);
+        self
+    }
+
+    pub fn connect_timeout(mut self, duration: Duration) -> Self {
+        self.connect_ms = millis(duration);
+        self
+    }
+
+    /// One buffered exchange with the default client.
+    pub fn execute(&self) -> Result<Response> {
+        Client::new().execute(self)
+    }
+
+    /// Execute a single request and collect up to 32 MiB.
+    pub fn send(&self, stop: &dyn Fn() -> bool) -> Result<Response> {
+        Client::new().send(self, stop)
+    }
+
+    /// The first callback has the complete response head and an empty slice.
+    /// Then each chunk arrives after transfer decoding. Return false to stop
+    /// early. The callback must enforce its own byte or record limits.
+    pub fn read(
+        &self,
+        stop: &dyn Fn() -> bool,
+        receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+    ) -> Result<Response> {
+        Client::new().read(self, stop, receive)
+    }
+
+    pub(super) fn prepare(
+        &self,
+        target: &Target,
+        upload: bool,
+        limits: &Limits,
+    ) -> Result<Message> {
+        // Reject oversized borrowed values before cloning them. The codec
+        // checks the exact wire size including generated fields and framing.
+        let mut size = self.method.len().saturating_add(target.path.len());
+        if size > limits.max_header_bytes || self.headers.len() >= limits.max_headers {
+            return Err("HTTP request head exceeds the configured field or byte limit.".into());
+        }
+        let mut request = Message::new(self.method, &target.path).with_header(
+            "Host",
+            &target.authority,
+        );
+        for &(key, value) in &self.headers {
+            size = size
+                .saturating_add(key.len())
+                .saturating_add(value.trim_matches([' ', '\t']).len());
+            if size > limits.max_header_bytes {
+                return Err("HTTP request head exceeds the configured byte limit.".into());
+            }
+            if matches!(key.to_ascii_lowercase().as_str(), "host" | "content-length" | "transfer-encoding"
+                | "connection" | "upgrade")
+                || (!upload && key.eq_ignore_ascii_case("expect"))
+                || !field_name(key)
+                || request.headers.get(key).is_some()
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
+            {
+                return Err("Invalid or repeated HTTP header. Check the request settings.".into());
+            }
+            request.headers.append(key, value);
+        }
+        Ok(request)
+    }
+}

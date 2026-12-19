@@ -1,0 +1,311 @@
+#![dialect(Rust)]
+
+//! Reserve capacity before dialing. The registry never holds its lock across
+//! DNS, a handshake, request I/O or an application callback.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use crate::{Result, Socket, cancelled};
+use crate::exchange::Budget;
+use crate::h2::Shared;
+
+/// Limits shared by all clones. An HTTP/2 connection can carry multiple
+/// outstanding requests, up to both its local and peer stream limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolConfig {
+    pub max_connections: usize,
+    pub max_connections_per_origin: usize,
+    pub max_idle: usize,
+    pub idle_timeout: Duration,
+    pub max_http2_streams: usize,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 64,
+            max_connections_per_origin: 8,
+            max_idle: 16,
+            idle_timeout: Duration::from_secs(20),
+            max_http2_streams: 64,
+        }
+    }
+}
+
+pub(super) enum Transport {
+    Http1(Socket),
+    Http2(Arc<Shared>),
+}
+
+impl Transport {
+    fn ready(&self) -> bool {
+        match self {
+            Self::Http1(socket) => match socket.pending() {
+                Ok(false) => true,
+                // TLS can receive post-handshake control records.
+                Ok(true) => matches!(socket, Socket::Secure(_)),
+                Err(_) => false,
+            },
+            Self::Http2(session) => session.ready_to_reuse(),
+        }
+    }
+}
+
+enum Reservation {
+    Dial,
+    Check(Transport),
+    Join(Arc<Shared>),
+}
+
+enum State {
+    Connecting,
+    Busy,
+    Idle(Transport),
+    Multiplex(Arc<Shared>),
+}
+
+struct Entry {
+    id: u64,
+    origin: String,
+    state: State,
+    users: usize,
+    since: Instant,
+}
+
+impl Entry {
+    fn stale(&self, config: PoolConfig) -> bool {
+        self.users == 0
+            && (self.since.elapsed() >= config.idle_timeout
+                || !matches!(self.state, State::Idle(_)))
+    }
+
+    fn acquire(&mut self, limit: usize) -> Option<Reservation> {
+        let reservation = match &self.state {
+            State::Idle(_) => {
+                // Check for EOF and pending HTTP/2 control frames before
+                // exposing this connection to other callers again.
+                let State::Idle(transport) = std::mem::replace(&mut self.state, State::Connecting)
+                else {
+                    unreachable!()
+                };
+                Reservation::Check(transport)
+            }
+            State::Multiplex(shared) if self.users < limit.min(shared.capacity()) => {
+                Reservation::Join(shared.clone())
+            }
+            _ => return None,
+        };
+        self.users += 1;
+        Some(reservation)
+    }
+
+    fn release(&mut self, socket: Option<Socket>) {
+        self.users -= 1;
+        if self.users != 0 {
+            return;
+        }
+        self.since = Instant::now();
+        if let Some(socket) = socket {
+            self.state = State::Idle(Transport::Http1(socket));
+        } else if let State::Multiplex(shared) = &self.state
+            && !shared.draining()
+        {
+            self.state = State::Idle(Transport::Http2(shared.clone()));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    entries: Vec<Entry>,
+    next: u64,
+}
+
+impl Registry {
+    fn evict(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.users == 0)
+            .min_by_key(|(_, entry)| entry.since)
+            .map(|(index, _)| index);
+        let Some(index) = oldest else { return false };
+        self.entries.swap_remove(index);
+        true
+    }
+
+    fn reserve(
+        &mut self,
+        origin: &str,
+        config: PoolConfig,
+        negotiate: bool,
+    ) -> Option<(u64, Reservation)> {
+        self.entries.retain(|entry| !entry.stale(config));
+        let mut count = 0;
+        let mut dialing = false;
+        for entry in &mut self.entries {
+            if entry.origin == origin {
+                count += 1;
+                if let Some(reservation) = entry.acquire(config.max_http2_streams) {
+                    return Some((entry.id, reservation));
+                }
+                dialing |= matches!(entry.state, State::Connecting);
+            }
+        }
+        // Let the first handshake reveal whether one connection can serve
+        // the concurrent callers instead of starting a TLS handshake per call.
+        if count >= config.max_connections_per_origin
+            || (negotiate && dialing)
+            || (self.entries.len() >= config.max_connections && !self.evict())
+        {
+            return None;
+        }
+        self.next += 1;
+        self.entries.push(Entry {
+            id: self.next,
+            origin: origin.to_owned(),
+            state: State::Connecting,
+            users: 1,
+            since: Instant::now(),
+        });
+        Some((self.next, Reservation::Dial))
+    }
+}
+
+pub(super) struct Pool {
+    pub config: PoolConfig,
+    closed: AtomicBool,
+    registry: Mutex<Registry>,
+    changed: Condvar,
+}
+
+impl Pool {
+    pub fn new(config: PoolConfig) -> Self {
+        Self {
+            config,
+            closed: AtomicBool::new(false),
+            registry: Mutex::new(Registry::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.close_idle();
+    }
+
+    pub fn close_idle(&self) {
+        self.registry
+            .lock()
+            .unwrap()
+            .entries
+            .retain(|entry| entry.users > 0);
+        self.changed.notify_all();
+    }
+
+    pub fn idle(&self) -> usize {
+        let mut state = self.registry.lock().unwrap();
+        state.entries.retain(|entry| !entry.stale(self.config));
+        state
+            .entries
+            .iter()
+            .filter(|entry| entry.users == 0)
+            .count()
+    }
+
+    pub fn checkout(
+        &self,
+        origin: &str,
+        budget: &Budget,
+        negotiate: bool,
+        open: impl FnOnce() -> Result<Transport>,
+    ) -> Result<(Lease<'_>, Transport)> {
+        if self.config.max_connections == 0
+            || self.config.max_connections_per_origin == 0
+            || self.config.max_http2_streams == 0
+        {
+            return Err("Set positive HTTP connection and stream limits.".into());
+        }
+        loop {
+            let left = budget.left()?;
+            let mut state = self.registry.lock().unwrap();
+            if self.closed() {
+                return Err(cancelled());
+            }
+            let Some((id, reservation)) = state.reserve(origin, self.config, negotiate) else {
+                let _wait = self
+                    .changed
+                    .wait_timeout(state, left.min(Duration::from_millis(25)))
+                    .unwrap();
+                continue;
+            };
+            drop(state);
+            let lease = Lease {
+                pool: self,
+                id,
+                idle: None,
+            };
+            let transport = match reservation {
+                Reservation::Join(shared) => return Ok((lease, Transport::Http2(shared))),
+                Reservation::Check(transport) => {
+                    if !transport.ready() {
+                        // No request bytes were queued on this stale connection.
+                        continue;
+                    }
+                    transport
+                }
+                Reservation::Dial => open()?,
+            };
+            budget.left()?;
+            let mut registry = self.registry.lock().unwrap();
+            let entry = registry
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .unwrap();
+            entry.state = match &transport {
+                Transport::Http1(_) => State::Busy,
+                Transport::Http2(shared) => State::Multiplex(shared.clone()),
+            };
+            self.changed.notify_all();
+            return Ok((lease, transport));
+        }
+    }
+}
+
+/// A failed dial, timeout or unwinding callback releases its reservation.
+/// A borrowed HTTP/1 connection is reusable only on explicit codec success.
+pub(super) struct Lease<'a> {
+    pool: &'a Pool,
+    id: u64,
+    pub idle: Option<Socket>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pool.registry.lock().unwrap();
+        let index = state
+            .entries
+            .iter()
+            .position(|entry| entry.id == self.id)
+            .unwrap();
+        let entry = &mut state.entries[index];
+        entry.release(self.idle.take());
+        if entry.users == 0 {
+            if self.pool.closed() || entry.stale(self.pool.config) {
+                state.entries.swap_remove(index);
+            } else if state.entries.iter().filter(|slot| slot.users == 0).count()
+                > self.pool.config.max_idle
+            {
+                state.evict();
+            }
+        }
+        self.pool.changed.notify_all();
+    }
+}

@@ -1,0 +1,313 @@
+#![dialect(Rust)]
+
+//! Iterative layout of balanced block events. Only list and quote
+//! ancestors occupy the stack, regardless of the number of siblings.
+
+use super::{Margin, Tail, fence, prepend};
+use super::super::{Row, Style, Terminal, math, table};
+use super::super::inline::Inline;
+use crate::{Event, Tag, TagEnd};
+
+pub(super) fn render(
+    term: &Terminal,
+    rows: &mut Vec<Row>,
+    events: &[Event],
+    from: usize,
+    stack: Vec<Frame>,
+) -> Tail {
+    Layout { term, rows, stack }.events(events, from)
+}
+
+#[derive(Clone)]
+pub(super) struct Frame {
+    kind: Container,
+    tight: bool,
+    seen: bool,
+}
+
+#[derive(Clone)]
+enum Container {
+    Quote,
+    List(Option<u64>),
+    Item {
+        marker: String,
+        style: Style,
+        width: usize,
+        first: bool,
+    },
+}
+
+struct Layout<'a> {
+    term: &'a Terminal,
+    rows: &'a mut Vec<Row>,
+    stack: Vec<Frame>,
+}
+
+impl Layout<'_> {
+    fn events(&mut self, events: &[Event], mut i: usize) -> Tail {
+        // The last speculative line can introduce an item and a paragraph
+        // together. Keep the stack just before the preceding leaf, and use
+        // it only if the parser certifies that entire prefix as unchanged.
+        let checkpoint = events[i..]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, e)| matches!(e, Event::Rule | Event::Start(
+                Tag::Item | Tag::Paragraph | Tag::Heading(_) | Tag::CodeBlock { .. } | Tag::HtmlBlock | Tag::Table(_)
+            )))
+            .nth(2)
+            .map_or(i, |(offset, _)| i + offset);
+        let mut tail = Tail::None;
+        while i < events.len() {
+            if i == checkpoint && !self.stack.is_empty() {
+                tail = Tail::Group {
+                    event: i,
+                    row: self.rows.len(),
+                    stack: self.stack.clone(),
+                };
+            }
+            let event = &events[i];
+            i += 1;
+            match event {
+                Event::Start(Tag::BlockQuote) => self.open(Container::Quote, false),
+                Event::Start(Tag::List { start, tight }) => self.open(
+                    Container::List(*start),
+                    *tight,
+                ),
+                Event::Start(Tag::Item) => self.item(),
+                Event::End(TagEnd::BlockQuote | TagEnd::List | TagEnd::Item) => {
+                    if self.stack.last().is_some_and(|f| !f.seen) {
+                        self.emit(Row::new());
+                    }
+                    self.stack.pop();
+                }
+                Event::Start(tag) => {
+                    self.begin();
+                    let start = i;
+                    let end = tag.end();
+                    while i < events.len() && events[i] != Event::End(end) {
+                        i += 1;
+                    }
+                    let body = &events[start..i];
+                    i += 1;
+                    match tag {
+                        Tag::CodeBlock { .. } => {
+                            let margin = Margin {
+                                start: self.rows.len(),
+                                first: self.margin(false),
+                                rest: self.margin(false),
+                            };
+                            let next = fence(
+                                self.term,
+                                self.rows,
+                                events,
+                                start,
+                                Some(Box::new(margin)),
+                            );
+                            if matches!(next,Tail::Code { .. }) {
+                                tail = next;
+                            }
+                        }
+                        Tag::Table(align) => {
+                            let table = table::render(&self.inner(), align, body);
+                            for row in table {
+                                self.emit(row);
+                            }
+                        }
+                        Tag::Heading(level) => {
+                            let style = self
+                                .base()
+                                .overlay(
+                                    self.term.theme.heading[(*level as usize).clamp(1, 6) - 1],
+                                );
+                            self.prose(body, style);
+                        }
+                        _ => self.prose(body, self.base()),
+                    }
+                }
+                Event::Rule => {
+                    self.begin();
+                    let mut row = Row {
+                        decorative: true,
+                        ..Row::new()
+                    };
+                    row.decor(&"─".repeat(self.inner().columns()), self.term.theme.rule);
+                    self.emit(row);
+                }
+                Event::End(_) => {}
+                _ => {
+                    self.begin();
+                    self.prose(&events[i - 1..i], self.base());
+                }
+            }
+        }
+        tail
+    }
+
+    fn base(&self) -> Style {
+        let theme = &self.term.theme;
+        if self.stack.iter().any(|f| matches!(f.kind,Container::Quote)) {
+            theme.text.overlay(theme.quote)
+        } else {
+            theme.text
+        }
+    }
+
+    fn open(&mut self, kind: Container, tight: bool) {
+        self.begin();
+        self.stack.push(Frame {
+            kind,
+            tight,
+            seen: false,
+        });
+    }
+
+    fn item(&mut self) {
+        let mut marker = "• ".to_owned();
+        let mut tight = false;
+        if let Some(frame) = self.stack.last_mut() {
+            tight = frame.tight;
+            if let Container::List(Some(n)) = &mut frame.kind {
+                marker = format!("{n}. ");
+                *n = n.saturating_add(1);
+            }
+        }
+        let width = rattle_width::width(&marker);
+        self.open(
+            Container::Item {
+                marker,
+                style: self.term.theme.marker,
+                width,
+                first: true,
+            },
+            tight,
+        );
+    }
+
+    fn begin(&mut self) {
+        if let Some(parent) = self.stack.last_mut() {
+            let gap = parent.seen && !parent.tight;
+            parent.seen = true;
+            if gap {
+                self.emit(Row::new());
+            }
+        }
+    }
+
+    fn prose(&mut self, mut events: &[Event], style: Style) {
+        let theme = &self.term.theme;
+        if let Some(Event::TaskListMarker(done)) = events.first()
+            && let Some(frame) = self.stack.last_mut()
+            && let Container::Item {
+                marker,
+                style,
+                width,
+                ..
+            } = &mut frame.kind
+        {
+            if marker == "• " {
+                marker.clear();
+                *width = 0;
+            }
+            marker.push_str(if *done { "☑ " } else { "☐ " });
+            *style = if *done { theme.checked } else { theme.marker };
+            *width += 2;
+            events = &events[1..];
+        }
+        let mut start = 0;
+        for (i, event) in events.iter().enumerate() {
+            if let Some((source, live)) = math::block(event) {
+                let mut end = i;
+                if end > start && matches!(events[end-1],Event::SoftBreak|Event::HardBreak) {
+                    end -= 1;
+                }
+                if start < end {
+                    self.inline(&events[start..end], style);
+                }
+                for row in math::display(&self.inner(), source, live) {
+                    self.emit(row);
+                }
+                start = i + 1;
+                if matches!(events.get(start),Some(Event::SoftBreak|Event::HardBreak)) {
+                    start += 1;
+                }
+            }
+        }
+        if start < events.len() || events.is_empty() {
+            self.inline(&events[start..], style);
+        }
+    }
+
+    fn inline(&mut self, events: &[Event], style: Style) {
+        let line = Inline::from_events(events, &self.term.theme, style, self.term.soft_lines);
+        if line.text.is_empty() {
+            self.emit(Row::new());
+        }
+        for row in line.rows(self.inner().columns()) {
+            self.emit(row);
+        }
+    }
+
+    fn inner(&self) -> Terminal {
+        let mut columns = self.term.columns();
+        for frame in &self.stack {
+            let n = match &frame.kind {
+                Container::List(_) => 0,
+                Container::Item { width, .. } => *width,
+                Container::Quote => 2,
+            };
+            columns -= n.min(columns.saturating_sub(2));
+        }
+        let mut term = self.term.with_width(columns);
+        term.theme.text = self.base();
+        term
+    }
+
+    fn margin(&mut self, blank: bool) -> Row {
+        let mut available = self.term.columns().saturating_sub(2);
+        let mut margin = Row::new();
+        for frame in &mut self.stack {
+            match &mut frame.kind {
+                Container::Quote if available > 0 => {
+                    let n = 2.min(available);
+                    margin.decor(if n == 2 { "│ " } else { "│" }, self.term.theme.rule);
+                    available -= n;
+                }
+                Container::Item {
+                    marker,
+                    style,
+                    width,
+                    first,
+                } => {
+                    let n = (*width).min(available);
+                    if *first && n == *width {
+                        margin.decor(marker, *style);
+                    } else {
+                        margin.pad(n, Style::default());
+                    }
+                    *first = false;
+                    available -= n;
+                }
+                _ => {}
+            }
+        }
+        if blank {
+            while let Some(last) = margin.spans.last_mut() {
+                last.text.truncate(last.text.trim_end().len());
+                if !last.text.is_empty() {
+                    break
+                }
+                margin.spans.pop();
+            }
+        }
+        margin
+    }
+
+    fn emit(&mut self, mut row: Row) {
+        if !self.stack.is_empty() {
+            let prefix = self.margin(row.spans.is_empty());
+            prepend(&mut row, prefix);
+        }
+        self.rows.push(row);
+    }
+}

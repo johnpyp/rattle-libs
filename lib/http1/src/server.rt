@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+//! Readiness-driven HTTP/1.1. A fixed set of handlers processes requests,
+//! while the reactor owns all idle, partially read and queued-write sockets.
+
+mod buffer;
+mod connection;
+mod dispatch;
+mod exchange;
+mod input;
+mod output;
+mod reactor;
+mod ready;
+mod workers;
+
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+pub use crate::{Error, Headers, Limits, Request, RequestHead, Response, Result, Upgraded};
+pub use exchange::{Chunks, Exchange};
+pub use ready::StreamWake;
+
+/// A decision made over the original parsed headers, before accepting any
+/// body or sending 100 Continue. Context carries the verified route into
+/// the application without having to repeat authentication.
+pub enum Admission<C> {
+    Reject(Response),
+    Read { limit: usize, context: C },
+    Upgrade(C),
+}
+
+type Authorize<C> = dyn Fn(&RequestHead) -> Admission<C> + Send + Sync;
+
+// Only custom admission needs to leave the reactor before reading the
+// body. The other routes have a fixed policy and a unit context.
+enum Routing<C> {
+    Buffered(fn() -> C),
+    Direct(fn() -> C),
+    Inspect(Arc<Authorize<C>>),
+}
+
+/// Each poll returns one chunk, yields until notified or due, or completes.
+/// Last carries a final chunk and the HTTP terminator in the same write.
+pub enum StreamStep {
+    Data(Vec<u8>),
+    Wait(Duration),
+    End,
+    Last(Vec<u8>),
+}
+
+pub struct Server {
+    listener: TcpListener,
+    limits: Limits,
+    allow_upgrade: bool,
+    workers: usize,
+    stream_workers: usize,
+    max_upgrades: usize,
+    buffer_bytes: usize,
+}
+
+impl Server {
+    pub fn bind(addr: impl ToSocketAddrs, limits: Limits) -> Result<Self> {
+        if limits.max_connections == 0 || limits.max_requests_per_connection == 0 {
+            return Err(Error::Io(ErrorKind::InvalidInput));
+        }
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            limits,
+            allow_upgrade: false,
+            workers: 4,
+            stream_workers: 2,
+            max_upgrades: 8,
+            buffer_bytes: limits
+                .max_body_bytes
+                .saturating_mul(2)
+                .max(64 * 1024 * 1024),
+        })
+    }
+
+    /// Permit verified bodyless Upgrade requests. Only Exchange::upgrade
+    /// can send HTTP 101. A rejection closes the connection.
+    pub fn allow_upgrade(mut self) -> Self {
+        self.allow_upgrade = true;
+        self
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Fixed threads for admission and ordinary application callbacks.
+    pub fn workers(mut self, n: usize) -> Self {
+        self.workers = n;
+        self
+    }
+
+    /// Separate fixed threads for nonblocking response source polls.
+    pub fn stream_workers(mut self, n: usize) -> Self {
+        self.stream_workers = n;
+        self
+    }
+
+    /// Explicit upgrade handlers own a socket until they return and run
+    /// separately so a long-lived protocol cannot occupy the regular pool.
+    pub fn max_upgrades(mut self, n: usize) -> Self {
+        self.max_upgrades = n;
+        self
+    }
+
+    /// Bound all decoded request payloads and queued response payloads in
+    /// addition to the per-message limits. Application storage is separate.
+    pub fn buffer_bytes(mut self, n: usize) -> Self {
+        self.buffer_bytes = n;
+        self
+    }
+
+    pub fn serve(self, handle: impl Fn(Request) -> Response + Send + Sync + 'static) -> Result<()> {
+        self.serve_until(|| false, handle)
+    }
+
+    pub fn serve_until(
+        self,
+        stopping: impl Fn() -> bool,
+        handle: impl Fn(Request) -> Response + Send + Sync + 'static,
+    ) -> Result<()> {
+        let limit = self.limits.max_body_bytes;
+        reactor::serve(
+            self,
+            stopping,
+            |error| Response::text(error.status(), error.message()),
+            Routing::Buffered(|| ()),
+            move |(), exchange, head| {
+                let request = exchange.receive(head, limit)?;
+                exchange.send(handle(request))
+            },
+        )
+    }
+
+    /// Authenticate the head and choose a route limit. The reactor reads
+    /// the body incrementally. A worker runs handle when the body is complete,
+    /// and Exchange::receive transfers those bytes to the application.
+    /// Error rendering and the stop predicate must return promptly.
+    pub fn serve_dispatch<C: Send + 'static>(
+        self,
+        stopping: impl Fn() -> bool,
+        errors: impl Fn(Error) -> Response + Send + Sync + 'static,
+        admit: impl Fn(&RequestHead) -> Admission<C> + Send + Sync + 'static,
+        handle: impl Fn(C, &mut Exchange, RequestHead) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
+        reactor::serve(
+            self,
+            stopping,
+            errors,
+            Routing::Inspect(Arc::new(admit)),
+            handle,
+        )
+    }
+
+    /// Inspect a request head and directly stream its body into a sink.
+    /// This handler owns a worker during synchronous body I/O. Use
+    /// serve_dispatch for incremental reactor-managed body reads.
+    pub fn serve_with(
+        self,
+        stopping: impl Fn() -> bool,
+        errors: impl Fn(Error) -> Response + Send + Sync + 'static,
+        handle: impl Fn(&mut Exchange, RequestHead) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
+        reactor::serve(
+            self,
+            stopping,
+            errors,
+            Routing::Direct(|| ()),
+            move |(), exchange, head| handle(exchange, head),
+        )
+    }
+}
+
+fn bounded_error(reply: Response, limits: &Limits) -> Response {
+    if reply.body.len() > limits.max_body_bytes {
+        return Response::new(reply.status);
+    }
+    reply
+}
+
+#[cfg(test)]
+mod tests;

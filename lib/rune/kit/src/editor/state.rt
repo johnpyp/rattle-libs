@@ -1,0 +1,321 @@
+#![dialect(Rust)]
+
+//! One handle per mounted surface. A handle shares a viewport with code that
+//! needs to place overlays or restore source anchors. It owns no edit lens
+//! and no window state outside its own editor.
+
+use super::{
+    CodeLayoutOptions,
+    CodeLayoutSnapshot,
+    FoldRange,
+    SourceAnchor,
+    VisualRow,
+    layout::{Glyphs, finite},
+};
+use rune_runtime::{Cx, Easing, Caret, Size, TextEdit, TextStyle, Tx};
+use std::{cell::RefCell, fmt, rc::Rc, sync::Arc};
+
+/// The editable document and its private viewport live in application state.
+pub struct CodeEditorState {
+    pub edit: TextEdit,
+    pub layout: CodeLayoutHandle,
+}
+
+impl Default for CodeEditorState {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+impl From<&str> for CodeEditorState {
+    fn from(source: &str) -> Self {
+        Self::new(source)
+    }
+}
+
+impl From<String> for CodeEditorState {
+    fn from(source: String) -> Self {
+        Self::new(source)
+    }
+}
+
+impl CodeEditorState {
+    pub fn new(source: impl Into<String>) -> Self {
+        Self {
+            edit: TextEdit::from(source.into()).multiline(true),
+            layout: CodeLayoutHandle::new(),
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct CodeLayoutHandle(pub(super) Rc<RefCell<Viewport>>);
+
+impl fmt::Debug for CodeLayoutHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let v = self.0.borrow();
+        f.debug_struct("CodeLayoutHandle")
+            .field("size", &v.size)
+            .field("scroll", &v.scroll)
+            .field("laid_out", &v.snapshot.is_some())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Glide {
+    start: f64,
+    from: SourceAnchor,
+    to: SourceAnchor,
+}
+
+#[derive(Default)]
+pub(super) struct Viewport {
+    pub text: Glyphs,
+    pub highlight: Rc<RefCell<super::highlight::HighlightCache>>,
+    pub snapshot: Option<Rc<CodeLayoutSnapshot>>,
+    geometry: Option<Geometry>,
+    glide: Option<Glide>,
+    pub rect: Option<[f32;4]>,
+    pub size: Size,
+    pub scroll: [f32;2],
+    pub max_scroll: [f32;2],
+    pub focused: bool,
+    pub last_action: f64,
+    pub reveal: bool,
+    pub column: Option<f32>,
+    pub gesture: Option<super::input::Gesture>,
+    pub indicators: super::scroll::Indicators,
+    pub hover: Option<Option<usize>>,
+    pub selection: Caret,
+}
+
+#[derive(PartialEq)]
+pub(super) struct Geometry {
+    pub style: TextStyle,
+    pub first: usize,
+    pub pad: f32,
+    pub width: Option<f32>,
+    pub anywhere: bool,
+    pub starts: Option<Arc<[usize]>>,
+    pub folds: Arc<[FoldRange]>,
+}
+
+impl Viewport {
+    pub fn measure(
+        &mut self,
+        source: Arc<str>,
+        key: Geometry,
+        by_line: bool,
+    ) -> Rc<CodeLayoutSnapshot> {
+        let prior = self.snapshot.as_deref();
+        if self.geometry.as_ref() == Some(&key)
+            && let Some(previous) = &self.snapshot
+            && previous.accepts(&source)
+        {
+            return previous.clone();
+        }
+        let opts = CodeLayoutOptions {
+            style: key.style,
+            first_line: key.first,
+            pad_y: key.pad,
+            wrap_width: key.width,
+            wrap_anywhere: key.anywhere,
+            line_starts: key.starts.as_deref(),
+        };
+        let snapshot = Rc::new(CodeLayoutSnapshot::measure(
+            source,
+            &key.folds,
+            opts,
+            self.text.clone(),
+            prior.filter(|_| by_line),
+        ));
+        if let Some(previous) = prior {
+            // A fold, font or width change should preserve the visible source,
+            // even when the number of rows above it changes.
+            if previous.source() != snapshot.source() {
+                self.glide = None;
+            } else if self.scroll[1] > 0. {
+                let anchor = previous.anchor_at_scroll_y(self.scroll[1]);
+                self.scroll[1] = snapshot.scroll_y_for_anchor(anchor);
+            }
+            self.max_scroll = [0.; 2];
+        }
+        self.snapshot = Some(snapshot.clone());
+        self.geometry = Some(key);
+        snapshot
+    }
+
+    pub fn stop_glide(&mut self) {
+        self.glide = None;
+    }
+
+    pub fn advance<S>(&mut self, cx: Option<&mut Cx<S>>) {
+        let Some(glide) = self.glide else {
+            return;
+        };
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let progress = if let Some(cx) = cx
+            && !cx.reduced_motion()
+        {
+            let t = ((cx.time() - glide.start) / 0.18).clamp(0., 1.) as f32;
+            if t < 1. {
+                cx.request_frame();
+            }
+            Easing::EASE_OUT.eval(t)
+        } else {
+            1.
+        };
+        let start = snapshot.scroll_y_for_anchor(glide.from);
+        let end = snapshot.scroll_y_for_anchor(glide.to);
+        let y = if progress >= 1. {
+            self.glide = None;
+            end
+        } else {
+            start + (end - start) * progress
+        };
+        self.move_to(self.scroll[0], y);
+    }
+
+    pub fn move_to(&mut self, x: f32, y: f32) -> bool {
+        let offset = [
+            finite(x).clamp(0., self.max_scroll[0]),
+            finite(y).clamp(0., self.max_scroll[1]),
+        ];
+        let changed = offset != self.scroll;
+        self.scroll = offset;
+        changed
+    }
+
+    pub fn bring_into_view(&mut self, caret: usize, w: f32, h: f32) {
+        self.stop_glide();
+        let Some(snap) = self.snapshot.as_ref() else {
+            return;
+        };
+        let [x, y] = snap.position_for_byte(caret);
+        let left = (x + 4. - w).max(self.scroll[0].min(x));
+        let top = (y + snap.line_height() - h).max(self.scroll[1].min(y));
+        self.max_scroll[0] = self.max_scroll[0].max(left);
+        self.move_to(left, top);
+    }
+}
+
+impl CodeLayoutHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> Option<Rc<CodeLayoutSnapshot>> {
+        self.0.borrow().snapshot.clone()
+    }
+
+    pub fn is_wrap_settled(&self) -> bool {
+        self.0.borrow().rect.is_some()
+    }
+
+    pub fn text_rect(&self) -> Option<[f32; 4]> {
+        self.0.borrow().rect
+    }
+
+    pub fn scroll_offset(&self) -> [f32; 2] {
+        self.0.borrow().scroll
+    }
+
+    pub fn set_scroll_offset(&self, [x, y]: [f32; 2]) {
+        let mut view = self.0.borrow_mut();
+        view.scroll = [finite(x).max(0.), finite(y).max(0.)];
+        view.reveal = false;
+        view.stop_glide();
+    }
+    /// Applies an anchor to the built-in viewport during the next view build.
+    pub fn set_anchor(&self, anchor: SourceAnchor) -> Option<f32> {
+        let y = self.scroll_y_for_anchor(anchor)?;
+        self.set_scroll_offset([self.scroll_offset()[0], y]);
+        Some(y)
+    }
+    /// Ease the internal viewport to a source row. Use build_with for a
+    /// running clock. A steady or reduced-motion view jumps to the target.
+    pub fn glide_to_anchor(&self, tx: &mut Tx, anchor: SourceAnchor) -> Option<f32> {
+        let mut v = self.0.borrow_mut();
+        let snapshot = v.snapshot.as_ref()?;
+        let y = snapshot.scroll_y_for_anchor(anchor);
+        let from = snapshot.anchor_at_scroll_y(v.scroll[1]);
+        v.glide = Some(Glide {
+            start: tx.time,
+            from,
+            to: anchor,
+        });
+        v.reveal = false;
+        tx.invalidate();
+        Some(y)
+    }
+    /// Forward the same anchor to an enclosing Rune scroll container.
+    pub fn scroll_to_anchor(
+        &self,
+        tx: &mut Tx,
+        scroll_key: impl Into<String>,
+        anchor: SourceAnchor,
+    ) -> Option<f32> {
+        let y = self.set_anchor(anchor)?;
+        tx.scroll_to(scroll_key, self.scroll_offset()[0], y);
+        Some(y)
+    }
+
+    pub fn read_anchor(&self) -> Option<SourceAnchor> {
+        self.read_anchor_at(self.scroll_offset()[1])
+    }
+
+    pub fn read_anchor_at(&self, y: f32) -> Option<SourceAnchor> {
+        Some(self.snapshot()?.anchor_at_scroll_y(y))
+    }
+
+    pub fn scroll_y_for_anchor(&self, anchor: SourceAnchor) -> Option<f32> {
+        Some(self.snapshot()?.scroll_y_for_anchor(anchor))
+    }
+
+    pub fn position_for_byte(&self, byte: usize) -> Option<[f32; 2]> {
+        Some(self.snapshot()?.position_for_byte(byte))
+    }
+
+    pub fn position_for_line_col(&self, line: usize, col: usize) -> Option<[f32; 2]> {
+        Some(self.snapshot()?.position_for_line_col(line, col))
+    }
+
+    pub fn x_for_byte(&self, byte: usize) -> Option<f32> {
+        Some(self.snapshot()?.x_for_byte(byte))
+    }
+
+    pub fn x_for_line_col(&self, line: usize, col: usize) -> Option<f32> {
+        Some(self.snapshot()?.x_for_line_col(line, col))
+    }
+
+    pub fn y_for_byte(&self, byte: usize) -> Option<f32> {
+        Some(self.snapshot()?.y_for_byte(byte))
+    }
+
+    pub fn y_for_line_col(&self, line: usize, col: usize) -> Option<f32> {
+        Some(self.snapshot()?.y_for_line_col(line, col))
+    }
+
+    pub fn visual_row_at_y(&self, y: f32) -> Option<VisualRow> {
+        self.snapshot()?.visual_row_at_y(y)
+    }
+
+    pub fn visual_row_for_byte(&self, byte: usize) -> Option<VisualRow> {
+        self.snapshot()?.visual_row_for_byte(byte)
+    }
+
+    pub fn visual_row_for_line_col(&self, line: usize, col: usize) -> Option<VisualRow> {
+        self.snapshot()?.visual_row_for_line_col(line, col)
+    }
+
+    pub fn selection(&self) -> Caret {
+        self.0.borrow().selection
+    }
+
+    pub fn set_selection(&self, anchor: usize, focus: usize) {
+        self.0.borrow_mut().selection = Caret::selection(anchor, focus);
+    }
+}

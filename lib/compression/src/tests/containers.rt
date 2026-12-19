@@ -1,0 +1,145 @@
+#![dialect(Rust)]
+
+use super::hex;
+use crate::{Error, Format, Level, Result, checksum, gzip, zlib};
+use std::io::BufReader;
+
+fn metadata() -> gzip::Header {
+    gzip::Header {
+        text: true,
+        header_crc: true,
+        mtime: u32::MAX,
+        extra_flags: 4,
+        os: 3,
+        name: Some(b"name".to_vec()),
+        comment: Some(vec![0xf0, 0xf1]),
+        extra: Some(b"AB\x02\x00ok".to_vec()),
+    }
+}
+
+#[test]
+fn bounded_metadata_and_header_crc() -> Result<()> {
+    let header = metadata();
+    let mut stream = header.encoder(Vec::new(), Level::Fast)?;
+    stream.push(b"one")?;
+    let mut wire = stream.finish()?;
+    for capacity in 1..=wire.len() {
+        let source = BufReader::with_capacity(capacity, wire.as_slice());
+        let (parsed, decoder) = gzip::decoder_with_header(source, 3, 12)?;
+        assert_eq!(parsed, header);
+        assert_eq!(decoder.collect()?, b"one");
+    }
+    assert!(matches!(
+        gzip::decoder_with_header(wire.as_slice(), 3, 11),
+        Err(Error::MetadataLimitExceeded)
+    ));
+    wire[5] ^= 1;
+    assert_eq!(gzip::decompress(&wire, 3), Err(Error::ChecksumMismatch));
+    wire[3] |= 0x80;
+    assert_eq!(gzip::decompress(&wire, 3), Err(Error::InvalidHeader));
+
+    let mut bytes = Vec::new();
+    let mut bad = metadata();
+    bad.name = Some(b"bad\0name".to_vec());
+    assert!(matches!(bad.encoder(&mut bytes, Level::Fast), Err(Error::InvalidHeader)));
+    bad.name = None;
+    bad.extra = Some(vec![0; 65536]);
+    assert!(matches!(bad.encoder(&mut bytes, Level::Fast), Err(Error::InvalidHeader)));
+    assert!(bytes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn concatenation_and_member_boundaries() -> Result<()> {
+    let mut wire = gzip::compress(b"abc")?;
+    let first = wire.len();
+    wire.extend_from_slice(&gzip::compress(b"")?);
+    wire.extend_from_slice(&gzip::compress(b"def")?);
+    assert_eq!(gzip::decompress(&wire, 6)?, b"abcdef");
+    assert_eq!(gzip::decompress(&wire, 5), Err(Error::LimitExceeded));
+    assert_eq!(gzip::decompress_single(&wire, 6), Err(Error::TrailingData));
+    let member = gzip::decompress_member(&wire, 3)?;
+    assert_eq!(member.header, gzip::Header::default());
+    assert_eq!(member.data, b"abc");
+    assert_eq!(member.rest, &wire[first..]);
+    let size = wire.len() - 4;
+    wire[size] ^= 1;
+    assert_eq!(gzip::decompress(&wire, 6), Err(Error::SizeMismatch));
+    wire[size - 4] ^= 1;
+    assert_eq!(gzip::decompress(&wire, 6), Err(Error::ChecksumMismatch));
+    Ok(())
+}
+
+#[test]
+fn zlib_header_dictionary_and_integrity() -> Result<()> {
+    let dictionary = b"preset words".repeat(4500);
+    let mut stream = zlib::encoder_with_dictionary(Vec::new(), Level::Best, &dictionary)?;
+    stream.push(b"preset words")?;
+    let wire = stream.finish()?;
+    let id = checksum::adler32(1, &dictionary);
+    assert_eq!(zlib::decompress(&wire, 12), Err(Error::DictionaryRequired(id)));
+    assert!(matches!(
+        zlib::decoder_with_dictionary(wire.as_slice(), 12, &dictionary[1..]),
+        Err(Error::DictionaryMismatch)
+    ));
+    let decoder = zlib::decoder_with_dictionary(wire.as_slice(), 12, &dictionary)?;
+    assert_eq!(decoder.collect()?, b"preset words");
+    let mut plain = zlib::compress(b"text")?;
+    let last = plain.len() - 1;
+    plain[last] ^= 1;
+    assert_eq!(zlib::decompress(&plain, 4), Err(Error::ChecksumMismatch));
+    for header in ["789d", "8800", "7700"] {
+        assert_eq!(zlib::decompress(&hex(header), 0), Err(Error::InvalidHeader));
+    }
+    Ok(())
+}
+
+#[test]
+fn zlib_window_in_header_limits_distances() -> Result<()> {
+    let mut plain = vec![0u8; 257];
+    plain[..3].copy_from_slice(b"abc");
+    let mut stream = hex("081d000101fefe");
+    stream.extend_from_slice(&plain);
+    stream.extend_from_slice(&hex("03060000"));
+    plain.extend_from_slice(b"abc");
+    stream.extend_from_slice(&checksum::adler32(1, &plain).to_be_bytes());
+    assert_eq!(zlib::decompress(&stream, 260), Err(Error::InvalidDistance));
+    stream[..2].copy_from_slice(&hex("1819"));
+    assert_eq!(zlib::decompress(&stream, 260)?, plain);
+    Ok(())
+}
+
+#[test]
+fn skip_large_metadata_without_retaining_it() -> Result<()> {
+    let mut wire = hex("1f8b08180000000000ff");
+    wire.extend_with_copies(b'n', 262144);
+    wire.push(0);
+    wire.push(0);
+    wire.extend_from_slice(&hex("03000000000000000000"));
+    let source = BufReader::with_capacity(17, wire.as_slice());
+    assert_eq!(gzip::decoder(source, 0)?.collect()?, b"");
+    assert!(matches!(
+        gzip::decoder_with_header(wire.as_slice(), 0, 4096),
+        Err(Error::MetadataLimitExceeded)
+    ));
+    Ok(())
+}
+
+#[test]
+fn exact_payloads_reject_short_output_excess_output_and_extra_streams() -> Result<()> {
+    for format in [Format::Gzip, Format::Zlib, Format::Deflate] {
+        let wire = format.compress(b"abc")?;
+        assert_eq!(format.decompress_exact(&wire, 3)?, b"abc");
+        assert_eq!(format.decompress_exact(&wire, 4), Err(Error::SizeMismatch));
+        assert_eq!(format.decompress_exact(&wire, 2), Err(Error::LimitExceeded));
+        let mut joined = wire;
+        joined.extend_from_slice(&format.compress(b"")?);
+        assert_eq!(format.decompress_exact(&joined, 3), Err(Error::TrailingData));
+        if format == Format::Gzip {
+            assert_eq!(format.decompress(&joined, 3)?, b"abc");
+        } else {
+            assert_eq!(format.decompress(&joined, 3), Err(Error::TrailingData));
+        }
+    }
+    Ok(())
+}

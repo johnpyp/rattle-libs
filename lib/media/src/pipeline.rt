@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+
+//! Fixed transform order. Every setter replaces its stage, except for
+//! composite layers which are applied in insertion order.
+
+use crate::{
+    Blend, Filter, Fit, Format, Image, Limits, Modulate, Orientation, Output, Pixels, Rect, Resize,
+    Result, Retain, composite, crop, flatten,
+};
+use crate::{Error, Metadata, bmp, gif, jpeg, png, sniff, tiff, webp};
+
+// Keep enough JPEG samples for the requested upright region. Resolve the
+// aspect ratio before IDCT block rounding alters the source dimensions.
+fn jpeg_scale(options: &mut Resize, width: u32, height: u32, limits: &Limits) -> Result<u8> {
+    if options.linear || options.filter == Filter::Nearest {
+        return Ok(8)
+    }
+    let plan = options.plan(width, height, limits)?;
+    let (w, h) = plan.dimensions();
+    let (x, y) = plan.source_extent();
+    for factor in 1..8 {
+        if x * factor as f64 >= w as f64 * 8.0 && y * factor as f64 >= h as f64 * 8.0 {
+            options.width = w;
+            options.height = h;
+            if options.fit == Fit::Inside {
+                options.fit = Fit::Fill;
+            }
+            return Ok(factor);
+        }
+    }
+    Ok(8)
+}
+
+enum Source<'a> {
+    Encoded(&'a [u8]),
+    Decoded(Image),
+}
+
+struct Layer<'a> {
+    source: &'a Pixels,
+    x: i32,
+    y: i32,
+    blend: Blend,
+}
+
+#[must_use]
+pub struct Pipeline<'a> {
+    source: Source<'a>,
+    limits: Limits,
+    auto_orient: bool,
+    srgb: bool,
+    rotation: i32,
+    flip: bool,
+    flop: bool,
+    crop: Option<Rect>,
+    resize: Option<Resize>,
+    adjust: Modulate,
+    layers: Vec<Layer<'a>>,
+    background: Option<[u8; 3]>,
+    retain: Retain,
+}
+
+impl<'a> Pipeline<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self::start(Source::Encoded(bytes))
+    }
+
+    pub fn from_image(image: Image) -> Self {
+        Self::start(Source::Decoded(image))
+    }
+
+    fn start(source: Source<'a>) -> Self {
+        Self {
+            source,
+            limits: Limits::default(),
+            auto_orient: true,
+            srgb: false,
+            rotation: 0,
+            flip: false,
+            flop: false,
+            crop: None,
+            resize: None,
+            adjust: Modulate::default(),
+            layers: Vec::new(),
+            background: None,
+            retain: Retain::Color,
+        }
+    }
+
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn auto_orient(mut self, enabled: bool) -> Self {
+        self.auto_orient = enabled;
+        self
+    }
+
+    /// Convert tagged pixels to sRGB after geometry and before resizing.
+    /// Untagged pixels are assumed to be sRGB. Unsupported profiles fail
+    /// explicitly. Conversion removes the old color tags from the result.
+    pub fn to_srgb(mut self) -> Self {
+        self.srgb = true;
+        self
+    }
+
+    pub fn rotate(mut self, clockwise: i32) -> Self {
+        self.rotation = clockwise;
+        self
+    }
+    /// Mirror top to bottom.
+    pub fn flip(mut self) -> Self {
+        self.flip = true;
+        self
+    }
+    /// Mirror left to right.
+    pub fn flop(mut self) -> Self {
+        self.flop = true;
+        self
+    }
+
+    pub fn crop(mut self, area: Rect) -> Self {
+        self.crop = Some(area);
+        self
+    }
+
+    pub fn resize(self, width: u32, height: u32) -> Self {
+        self.resize_with(Resize::new(width, height))
+    }
+
+    pub fn resize_with(mut self, options: Resize) -> Self {
+        self.resize = Some(options);
+        self
+    }
+
+    pub fn thumbnail(self, width: u32, height: u32) -> Self {
+        self.resize_with(Resize::thumbnail(width, height))
+    }
+
+    pub fn modulate(mut self, options: Modulate) -> Self {
+        self.adjust = options;
+        self
+    }
+
+    pub fn grayscale(mut self) -> Self {
+        self.adjust.saturation = 0.0;
+        self
+    }
+
+    pub fn composite(mut self, source: &'a Pixels, x: i32, y: i32, blend: Blend) -> Self {
+        self.layers.push(Layer {
+            source,
+            x,
+            y,
+            blend,
+        });
+        self
+    }
+
+    pub fn flatten(mut self, background: [u8; 3]) -> Self {
+        self.background = Some(background);
+        self
+    }
+
+    pub fn retain(mut self, keep: Retain) -> Self {
+        self.retain = keep;
+        self
+    }
+
+    /// The image retains metadata for inspection. The retention policy
+    /// controls which metadata is emitted by encode and encode_with.
+    pub fn render(self) -> Result<Image> {
+        let explicit = Orientation::clockwise(self.rotation)?;
+        let mut resize = self.resize;
+        let mut image = match self.source {
+            Source::Decoded(image) => image,
+            Source::Encoded(bytes) => {
+                self.limits.check_input(bytes.len())?;
+                let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
+                let metadata = Metadata::read(bytes, &self.limits)?;
+                let pixels = match format {
+                    Format::Png => png::decode(bytes, &self.limits)?,
+                    Format::Bmp => bmp::decode(bytes, &self.limits)?,
+                    Format::Gif => gif::decode(bytes, &self.limits)?,
+                    Format::Tiff => tiff::decode(bytes, &self.limits)?,
+                    Format::Webp => webp::decode(bytes, &self.limits)?,
+                    Format::Jpeg => {
+                        let mut eighths = 8;
+                        // Reduced DCT samples already mix encoded colors.
+                        if !self.srgb
+                            && self.crop.is_none()
+                            && let Some(options) = &mut resize
+                        {
+                            let raw = jpeg::probe(bytes, &self.limits)?;
+                            let swapped = explicit.swaps_axes()
+                                != (self.auto_orient && metadata.orientation().swaps_axes());
+                            let (width, height) = if swapped {
+                                (raw.height, raw.width)
+                            } else {
+                                (raw.width, raw.height)
+                            };
+                            eighths = jpeg_scale(options, width, height, &self.limits)?;
+                        }
+                        jpeg::decode_eighths(bytes, &self.limits, eighths)?
+                    }
+                    _ => return Err(Error::Unsupported("input format")),
+                };
+                Image { pixels, metadata }
+            }
+        };
+        let mut orient = if self.auto_orient {
+            image.metadata.orient()
+        } else {
+            Orientation::Normal
+        };
+        orient = orient.then(explicit);
+        if self.flip {
+            orient = orient.then(Orientation::MirrorVertical)
+        }
+        if self.flop {
+            orient = orient.then(Orientation::MirrorHorizontal)
+        }
+        let mut frame = orient.apply(image.pixels, &self.limits)?;
+        if let Some(area) = self.crop {
+            frame = crop(&frame, area, &self.limits)?;
+        }
+        if self.srgb {
+            image.metadata.convert_to_srgb(&mut frame)?;
+        }
+        if let Some(options) = resize {
+            frame = options.apply_owned(frame, &self.limits)?;
+        }
+        self.adjust.apply(&mut frame)?;
+        for layer in self.layers {
+            composite(&mut frame, layer.source, layer.x, layer.y, layer.blend);
+        }
+        if let Some(color) = self.background {
+            flatten(&mut frame, color);
+        }
+        image.pixels = frame;
+        Ok(image)
+    }
+
+    pub fn encode(self, format: Format) -> Result<Vec<u8>> {
+        self.encode_with(&Output::new(format)?)
+    }
+
+    pub fn encode_with(self, output: &Output) -> Result<Vec<u8>> {
+        let keep = self.retain;
+        let limits = self.limits;
+        self.render()?.encode_with(output, keep, &limits)
+    }
+}

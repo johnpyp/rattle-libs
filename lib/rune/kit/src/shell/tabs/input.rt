@@ -1,0 +1,527 @@
+#![dialect(Rust)]
+
+//! Closures retain one immutable snapshot per strip. A rebuilt handler
+//! reconciles the captured drag by stable ID before accepting a release.
+
+use super::drag::{self, Lane, Release};
+use super::group::{GroupLane, Snapshot};
+use super::layout::Positions;
+use super::{Handlers, TabTearMove, TabGroupTearMove, TearOutSpec};
+use rune_runtime::{Drag, El, Event, Key, KeyEvent, Phase, Rect, Tx};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+pub(super) struct Input<S> {
+    pub handlers: Handlers<S>,
+    pub snap: Snapshot,
+    pub positions: Positions,
+    pub key: String,
+    pub viewport: Cell<Rect>,
+    pub offset: Cell<f32>,
+    pub vertical: bool,
+    pub rtl: bool,
+    pub wheel: bool,
+    pub active: Option<usize>,
+    pub keyboard_reorder: bool,
+    pub early: bool,
+    pub tear: Option<TearOutSpec>,
+    pub dwell: Duration,
+    pub threshold: f32,
+    pub gap: f32,
+    pub lock_width: bool,
+    pub origin: Option<([i32; 2], f32)>,
+}
+
+enum Target {
+    Tab(Lane),
+    Group(Rc<GroupLane>),
+}
+
+impl<S: 'static> Input<S> {
+    fn screen_point(&self, d: &Drag) -> Option<(i32, i32)> {
+        let (origin, scale) = self.origin?;
+        let [x, y] = d.window_point();
+        Some((
+            origin[0].saturating_add((x * scale).round() as i32),
+            origin[1].saturating_add((y * scale).round() as i32),
+        ))
+    }
+
+    fn len(&self) -> f32 {
+        if self.vertical {
+            self.viewport.get().h
+        } else {
+            self.viewport.get().w
+        }
+    }
+
+    fn scroll_to(&self, tx: &mut Tx, to: f32) -> bool {
+        if !to.is_finite() {
+            return false
+        }
+        let offset = to.clamp(0., (self.positions.total - self.len()).max(0.));
+        if (offset - self.offset.get()).abs() <= f32::EPSILON {
+            return false
+        }
+        self.offset.set(offset);
+        let (x, y) = if self.vertical {
+            (0., offset)
+        } else {
+            (offset, 0.)
+        };
+        tx.scroll_to(&self.key, x, y);
+        true
+    }
+
+    pub fn page(&self, tx: &mut Tx, sign: f32) {
+        self.scroll_to(tx, self.offset.get() + sign * self.len() * 0.75);
+    }
+
+    fn reveal(&self, tx: &mut Tx, i: usize) {
+        let width = self.positions.length(i, self.gap);
+        let start = self.positions.starts[i];
+        let offset = self.offset.get();
+        let span = self.len();
+        if start < offset || width >= span {
+            self.scroll_to(tx, start);
+        } else if start + width > offset + span {
+            self.scroll_to(tx, start + width - span);
+        }
+    }
+
+    pub fn scroll(self: &Rc<Self>, view: El<S>) -> El<S> {
+        let input = self.clone();
+        let placed = self.clone();
+        view.paint(move |_, r| placed.viewport.set(r))
+            .on_preview(move |_, tx, event| {
+                let p = tx.scroll_offset();
+                input.offset.set(if input.vertical { p.y } else { p.x });
+                tx.live_only();
+                if !input.vertical
+                    && input.wheel
+                    && let Event::Scroll { dx, dy, .. } = event
+                    && dx.abs() <= f32::EPSILON
+                    && dy.abs() > 0.
+                {
+                    return input.scroll_to(tx, p.x + dy)
+                }
+                false
+            })
+    }
+
+    fn autoscroll(&self, d: &mut Drag, tx: &mut Tx) -> bool {
+        let [x, y] = d.window_point();
+        let r = self.viewport.get();
+        let (pos, cross, size) = if self.vertical {
+            (y - r.y, x - r.x, r.w)
+        } else if self.rtl {
+            (r.right() - x, y - r.y, r.h)
+        } else {
+            (x - r.x, y - r.y, r.h)
+        };
+        if cross < -10. || cross > size + 10. {
+            return false
+        }
+        let length = self.len();
+        let edge = length * 0.05;
+        if edge <= 0. {
+            return false
+        }
+        let speed = if pos < edge {
+            -8. * (edge - pos) / edge
+        } else if pos > length - edge {
+            8. * (pos - length + edge) / edge
+        } else {
+            0.
+        };
+        speed != 0. && self.scroll_to(tx, self.offset.get() + speed)
+    }
+
+    fn select(&self, s: &mut S, tx: &mut Tx, index: usize) {
+        if let Some(select) = &self.handlers.select {
+            select(s, &self.snap.ids[index], tx);
+            self.reveal(tx, index);
+        }
+    }
+
+    pub fn close(&self, s: &mut S, tx: &mut Tx, index: usize, pointer: bool) {
+        if let Some(close) = &self.handlers.close {
+            if pointer
+                && self.lock_width
+                && let Some(access) = &self.handlers.access
+            {
+                let drag = access(s);
+                drag.width_lock = Some(self.positions.length(index, self.gap));
+                drag.set_ratio_lock(self.positions.ratio);
+            }
+            close(s, &self.snap.ids[index], tx);
+        }
+    }
+
+    fn key(&self, s: &mut S, tx: &mut Tx, index: usize, closable: bool, ev: &KeyEvent) -> bool {
+        let m = ev.mods;
+        if m.cmd || m.ctrl || m.logo {
+            return false
+        }
+        let delta = match (self.vertical, ev.logical()) {
+            (true, Key::Up) => -1,
+            (true, Key::Down) => 1,
+            (false, Key::Left) => if self.rtl { 1 } else { -1 },
+            (false, Key::Right) => if self.rtl { -1 } else { 1 },
+            (_, Key::Home | Key::End) if !m.alt => 0,
+            (_, Key::Delete) if !m.alt && closable && !ev.repeat => {
+                self.close(s, tx, index, false);
+                return true
+            }
+            _ => return false,
+        };
+        if m.alt {
+            let Some(reorder) = &self.handlers.reorder else {
+                return false
+            };
+            if !self.keyboard_reorder {
+                return false
+            }
+            let to = index.saturating_add_signed(delta);
+            if let Some(change) = drag::validate_tab_reorder(&self.snap, &self.snap.ids[index], to)
+            {
+                reorder(s, change, tx);
+                tx.focus(format!("t-{}",self.snap.ids[index]));
+                self.reveal(tx, to);
+            }
+            return true
+        }
+        let hidden = &self.snap.hidden;
+        let next = match ev.logical() {
+            Key::Home => hidden.iter().position(|v| !*v),
+            Key::End => hidden.iter().rposition(|v| !*v),
+            _ => (1..=hidden.len())
+                .map(|d| {
+                    if delta < 0 {
+                        (index + hidden.len() - d) % hidden.len()
+                    } else {
+                        (index + d) % hidden.len()
+                    }
+                })
+                .find(|&i| !hidden[i]),
+        };
+        if let Some(i) = next {
+            self.select(s, tx, i);
+            tx.focus(format!("t-{}",self.snap.ids[i]));
+        }
+        true
+    }
+
+    pub fn tab(
+        self: &Rc<Self>,
+        mut slot: El<S>,
+        i: usize,
+        closable: bool,
+        drag_out: bool,
+    ) -> El<S> {
+        if closable {
+            let input = self.clone();
+            slot = slot.on_middle_press(move |s, tx| input.close(s, tx, i, true));
+        }
+        if self.handlers.hover.is_some() || self.handlers.access.is_some() {
+            let input = self.clone();
+            slot = slot.on_hover_change(move |s, inside, tx| {
+                let id = &input.snap.ids[i];
+                if let Some(access) = &input.handlers.access {
+                    access(s).set_hovered(id, inside);
+                }
+                if let Some(f) = &input.handlers.hover {
+                    f(s, id, inside, tx);
+                }
+            });
+        }
+        let click = self.clone();
+        let keys = self.clone();
+        slot = slot
+            .on_press_tx(move |s, tx| {
+                if let Some(access) = &click.handlers.access
+                    && access(s).take_swallowed_click()
+                {
+                    tx.live_only();
+                    return
+                }
+                click.select(s, tx, i);
+            })
+            .on_event(move |s, tx, event| match event {
+                Event::KeyDown(key) => keys.key(s, tx, i, closable, key),
+                _ => {
+                    tx.live_only();
+                    false
+                }
+            });
+        if self.handlers.double.is_some() {
+            let input = self.clone();
+            slot = slot.on_double_press_tx(move |s, tx| {
+                if let Some(f) = &input.handlers.double {
+                    f(s, &input.snap.ids[i], tx);
+                }
+            });
+        }
+        if drag_out || self.handlers.access.is_none() {
+            return slot
+        }
+        let (lo, hi) = self.snap.partitions[i];
+        let lane = Lane {
+            index: i,
+            lo,
+            hi,
+            pitch: self.positions.pitches[i],
+            gap: self.gap,
+            pitches: self.positions.pitches.clone(),
+            drop_onto_dwell: self.dwell,
+            pinned: self.snap.pinned[i],
+            tear: self.tear.filter(|t| t.lone || self.snap.ids.len() > 1),
+            slop: self.threshold,
+        };
+        self.gesture(slot, Target::Tab(lane))
+    }
+
+    pub fn group(self: &Rc<Self>, mut header: El<S>, lane: Rc<GroupLane>) -> El<S> {
+        if self.handlers.group_press.is_some() {
+            let input = self.clone();
+            let id = lane.id.clone();
+            header = header.on_press_tx(move |s, tx| {
+                if let Some(access) = &input.handlers.access
+                    && access(s).take_swallowed_click()
+                {
+                    return
+                }
+                if let Some(f) = &input.handlers.group_press {
+                    f(s, &id, tx);
+                }
+            });
+        }
+        if self.handlers.access.is_some() {
+            self.gesture(header, Target::Group(lane))
+        } else {
+            header
+        }
+    }
+
+    fn gesture(self: &Rc<Self>, slot: El<S>, target: Target) -> El<S> {
+        let input = self.clone();
+        slot.click_slop(self.threshold).on_drag(move |s, d, tx| {
+            let Some(access) = &input.handlers.access else {
+                return
+            };
+            let drag = access(s);
+            drag.reconcile_snapshot(&input.snap);
+            match d.phase {
+                Phase::Down => {
+                    let offset = input.offset.get();
+                    match &target {
+                        Target::Tab(lane) => {
+                            let along = if input.vertical {
+                                d.y
+                            } else if input.rtl {
+                                d.w - d.x
+                            } else {
+                                d.x
+                            };
+                            drag.press(
+                                &input.snap.ids[lane.index],
+                                lane,
+                                [d.x, d.y],
+                                along,
+                                offset,
+                                input.rtl,
+                            );
+                            if input.early && Some(lane.index) != input.active {
+                                input.select(s, tx, lane.index);
+                            }
+                        }
+                        Target::Group(lane) => drag.press_group(
+                            lane,
+                            [d.x, d.y],
+                            offset,
+                            input.rtl,
+                        ),
+                    }
+                }
+                Phase::Move => input.moved(&target, s, d, tx),
+                Phase::Up => {
+                    drag.note_travel([d.dx, d.dy]);
+                    let inside = d.x >= 0. && d.x <= d.w && d.y >= 0. && d.y <= d.h;
+                    let early = input.early && matches!(target,Target::Tab(_));
+                    let release = drag.release(d.cancelled(), inside, early && inside);
+                    input.release(&target, s, d, tx, release);
+                    access(s).dropped();
+                }
+            }
+        })
+    }
+}
+
+impl<S: 'static> Input<S> {
+    fn moved(&self, target: &Target, s: &mut S, d: &mut Drag, tx: &mut Tx) {
+        let Some(access) = &self.handlers.access else {
+            return
+        };
+        let drag = access(s);
+        let offset = [d.dx, d.dy];
+        drag.note_travel(offset);
+        let scrolling = drag.reordering() && self.autoscroll(d, tx);
+        let frame = Duration::from_micros(16_667);
+        if scrolling {
+            d.repeat_after(frame);
+        }
+        let scroll = drag.scrolled_since(self.offset.get());
+        let (along, across) = if self.vertical {
+            (d.dy + scroll, d.dx)
+        } else if drag.is_rtl_x() {
+            (-d.dx + scroll, d.dy)
+        } else {
+            (d.dx + scroll, d.dy)
+        };
+        let was_torn = drag.torn_out();
+        let altered = match target {
+            Target::Tab(lane) => {
+                if self.handlers.reorder.is_none()
+                    && lane.tear.is_none()
+                    && self.handlers.drop_onto.is_none()
+                {
+                    tx.live_only();
+                    return
+                }
+                let in_bounds = drag::cross_axis_contains(
+                    self.viewport.get().into(),
+                    d.window_point(),
+                    self.vertical,
+                );
+                let result = drag.follow(
+                    lane,
+                    &self.snap.ids[lane.index],
+                    along,
+                    across,
+                    offset,
+                    in_bounds,
+                    tx.time,
+                    &self.snap,
+                );
+                if let Some(wait) = result.dwell_wait
+                    && (!scrolling || wait < frame)
+                {
+                    d.repeat_after(wait);
+                }
+                result.changed
+            }
+            Target::Group(lane) => {
+                if self.handlers.group_reorder.is_none() && lane.tear.is_none() {
+                    tx.live_only();
+                    return
+                }
+                drag.follow_group(lane, along, across, offset)
+            }
+        };
+        let torn = drag.torn_out();
+        if torn && !was_torn {
+            let [x, y] = d.window_point();
+            let [gx, gy] = drag.grab();
+            drag.report_rect([x - d.dx - gx, y - d.dy - gy, d.w, d.h]);
+        }
+        if !was_torn && !torn {
+            if !altered && !scrolling {
+                tx.live_only();
+            }
+            return
+        }
+        let grab = drag.grab();
+        let window_point = d.window_point();
+        let screen_point = self.screen_point(d);
+        match target {
+            Target::Tab(lane) => if let Some(f) = &self.handlers.tear_move {
+                f(
+                    s,
+                    TabTearMove {
+                        id: self.snap.ids[lane.index].clone(),
+                        index: lane.index,
+                        torn,
+                        grab,
+                        window_point,
+                        screen_point,
+                    },
+                    tx,
+                );
+            },
+            Target::Group(lane) => if let Some(f) = &self.handlers.group_tear_move {
+                f(
+                    s,
+                    TabGroupTearMove {
+                        id: lane.id.clone(),
+                        range: lane.range.clone(),
+                        tab_ids: lane.tab_ids.clone(),
+                        torn,
+                        grab,
+                        window_point,
+                        screen_point,
+                    },
+                    tx,
+                );
+            },
+        }
+    }
+
+    fn release(&self, target: &Target, s: &mut S, d: &Drag, tx: &mut Tx, release: Release) {
+        let h = &self.handlers;
+        let snap = &self.snap;
+        match (target, release) {
+            (Target::Tab(lane), Release::Reorder { to }) => {
+                if let Some(f) = &h.reorder
+                    && let Some(change) = drag::validate_tab_reorder(
+                        snap,
+                        &snap.ids[lane.index],
+                        to,
+                    )
+                {
+                    f(s, change, tx);
+                }
+            }
+            (Target::Tab(lane), Release::DropOnto(id)) => {
+                if let Some(f) = &h.drop_onto
+                    && let Some(change) = drag::validate_drop_onto(snap, &snap.ids[lane.index], &id)
+                {
+                    f(s, change, tx);
+                }
+            }
+            (Target::Tab(lane), Release::TearOut { offset }) => {
+                if let Some(f) = &h.tear_out
+                    && let Some(change) = drag::validate_tab_tear_out(
+                        snap,
+                        &snap.ids[lane.index],
+                        offset,
+                        Some(d.window_point()),
+                        self.screen_point(d),
+                    )
+                {
+                    f(s, change, tx);
+                }
+            }
+            (Target::Group(_), Release::GroupReorder(reorder)) => {
+                if let Some(f) = &h.group_reorder
+                    && let Some(change) = drag::validate_group_reorder(snap, *reorder)
+                {
+                    f(s, change, tx);
+                }
+            }
+            (Target::Group(_), Release::GroupTearOut(tear)) => {
+                if let Some(f) = &h.group_tear_out
+                    && let Some(change) = drag::validate_group_tear_out(
+                        snap,
+                        *tear,
+                        Some(d.window_point()),
+                        self.screen_point(d),
+                    )
+                {
+                    f(s, change, tx);
+                }
+            }
+            _ => {}
+        }
+    }
+}

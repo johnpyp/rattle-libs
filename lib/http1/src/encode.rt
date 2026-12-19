@@ -1,0 +1,298 @@
+#![dialect(Rust)]
+
+//! Validate the complete message before sending any bytes. The body stays
+//! borrowed, including for large fixed-length responses.
+
+use std::io::{ErrorKind, Read, Write};
+use crate::head::{self, Length, Plan};
+use crate::{Error, Headers, Limits, Request, Response, Result, body};
+
+pub(crate) struct Frame {
+    pub head: Vec<u8>,
+    pub plan: Plan,
+    pub(crate) ending: Vec<u8>,
+}
+
+impl Frame {
+    pub fn write(&self, output: &mut impl Write, bytes: &[u8]) -> Result<()> {
+        output.write_all(&self.head)?;
+        self.write_body(output, bytes)
+    }
+
+    pub fn write_body(&self, output: &mut impl Write, bytes: &[u8]) -> Result<()> {
+        match self.plan.length {
+            Length::Fixed(0) => {}
+            Length::Fixed(_) => output.write_all(bytes)?,
+            Length::Chunked => {
+                body::chunk(output, bytes)?;
+                output.write_all(&self.ending)?;
+            }
+            Length::UntilClose => return Err(Error::InvalidState),
+        }
+        output.flush()?;
+        Ok(())
+    }
+
+    pub fn write_upload(
+        &self,
+        output: &mut impl Write,
+        source: &mut impl Read,
+        length: Option<usize>,
+        limits: &Limits,
+    ) -> Result<()> {
+        let mut remaining = length.unwrap_or(limits.max_body_bytes);
+        let mut metadata = limits
+            .max_chunk_metadata_bytes
+            .checked_sub(self.ending.len())
+            .ok_or(Error::ChunkLimit)?;
+        let mut buffer = [0u8; 8192];
+        loop {
+            // A known length is an exact prefix. For an unknown length,
+            // probe one extra byte to distinguish the limit from clean EOF.
+            let wanted = if length.is_some() {
+                remaining
+            } else {
+                remaining.saturating_add(1)
+            };
+            if wanted == 0 {
+                break;
+            }
+            let cap = wanted.min(buffer.len());
+            let n = match source.read(&mut buffer[..cap]) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Ok(0) if length.is_some() => return Err(Error::Truncated),
+                Ok(0) => break,
+                result => result?,
+            };
+            if n > remaining {
+                return Err(Error::BodyLimit);
+            }
+            remaining -= n;
+            let bytes = buffer.get(..n).ok_or(Error::Io(ErrorKind::InvalidData))?;
+            if self.plan.length == Length::Chunked {
+                metadata = metadata
+                    .checked_sub(chunk_overhead(n))
+                    .ok_or(Error::ChunkLimit)?;
+                body::chunk(output, bytes)?;
+            } else {
+                output.write_all(bytes)?;
+            }
+        }
+        // A read failure must never produce a successful chunk terminator.
+        output.write_all(&self.ending)?;
+        output.flush()?;
+        Ok(())
+    }
+}
+
+fn chunk_overhead(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        format!("{len:x}").len() + 4
+    }
+}
+
+fn framed_headers(
+    source: &Headers,
+    trailers: &Headers,
+    length: Option<usize>,
+    limits: &Limits,
+) -> Result<Headers> {
+    let mut headers = source.clone();
+    if !trailers.is_empty() {
+        if headers.get("transfer-encoding").is_none() {
+            headers.append("transfer-encoding", "chunked");
+        }
+        if headers.get("trailer").is_none() {
+            let mut names = String::new();
+            for (name, _) in trailers.fields() {
+                if !names.is_empty() {
+                    names.push_str(", ");
+                }
+                names.push_str(name);
+            }
+            headers.append("trailer", &names);
+        }
+    } else if let Some(len) = length
+        && headers.get("content-length").is_none()
+        && headers.get("transfer-encoding").is_none()
+    {
+        headers.append("content-length", &len.to_string());
+    }
+    head::validate_fields(&headers, limits, false)?;
+    Ok(headers)
+}
+
+pub(crate) fn request(req: &Request, len: usize, limits: &Limits) -> Result<Frame> {
+    let declare = len > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH");
+    let headers = framed_headers(&req.headers, &req.trailers, declare.then_some(len), limits)?;
+    let plan = head::request(&req.method, &req.target, &headers)?;
+    let start = format!("{} {} HTTP/1.1\r\n", req.method, req.target);
+    frame(start, &headers, plan, len, &req.trailers, limits)
+}
+
+pub(crate) fn permits_body(status: u16) -> bool {
+    status >= 200 && !matches!(status, 204 | 205 | 304)
+}
+
+pub(crate) fn response(
+    method: &str,
+    reply: &Response,
+    len: usize,
+    limits: &Limits,
+) -> Result<Frame> {
+    let status = reply.status;
+    if !permits_body(status) && (len > 0 || !reply.trailers.is_empty()) {
+        return Err(Error::UnexpectedBody);
+    }
+    if method == "HEAD" && !reply.trailers.is_empty() {
+        // Validate the same metadata as GET, then suppress the body and
+        // trailers together. Neither belongs on the wire after a HEAD.
+        head::validate_fields(&reply.trailers, limits, true)?;
+    }
+    // An empty HEAD need not imply an empty GET. Preserve explicit metadata
+    // and derive a length only when the caller supplied a representation.
+    let declare = status == 205 || permits_body(status) && (method != "HEAD" || len > 0);
+    let headers = framed_headers(
+        &reply.headers,
+        &reply.trailers,
+        declare.then_some(len),
+        limits,
+    )?;
+    let plan = head::response(method, status, &headers)?;
+    if method == "HEAD"
+        && len > 0
+        && headers
+            .get("content-length")
+            .is_some_and(|raw| raw.parse::<usize>().ok() != Some(len))
+    {
+        return Err(Error::ContentLength);
+    }
+    let start = format!("HTTP/1.1 {status} {}\r\n", reason(status));
+    let sent = if method == "HEAD" { 0 } else { len };
+    frame(start, &headers, plan, sent, &reply.trailers, limits)
+}
+
+fn frame(
+    start: String,
+    headers: &Headers,
+    plan: Plan,
+    len: usize,
+    trailers: &Headers,
+    limits: &Limits,
+) -> Result<Frame> {
+    if len > limits.max_body_bytes {
+        return Err(Error::BodyLimit);
+    }
+    let head = section(start, headers, limits.max_header_bytes, Error::HeaderLimit)?;
+    let mut ending = Vec::new();
+    match plan.length {
+        Length::Fixed(count) if count != len => return Err(Error::ContentLength),
+        Length::Chunked => {
+            let mut budget = *limits;
+            budget.max_chunk_metadata_bytes = budget
+                .max_chunk_metadata_bytes
+                .checked_sub(chunk_overhead(len))
+                .ok_or(Error::ChunkLimit)?;
+            ending = finish(trailers, &budget)?;
+        }
+        _ => {}
+    }
+    Ok(Frame { head, plan, ending })
+}
+
+pub(crate) fn finish(trailers: &Headers, limits: &Limits) -> Result<Vec<u8>> {
+    head::validate_fields(trailers, limits, true)?;
+    section(
+        String::from("0\r\n"),
+        trailers,
+        limits.max_chunk_metadata_bytes,
+        Error::ChunkLimit,
+    )
+}
+
+pub(crate) fn section(
+    mut start: String,
+    fields: &Headers,
+    budget: usize,
+    overflow: Error,
+) -> Result<Vec<u8>> {
+    for (name, value) in fields.fields() {
+        start.push_str(name);
+        start.push_str(": ");
+        start.push_str(value);
+        start.push_str("\r\n");
+    }
+    start.push_str("\r\n");
+    if start.len() > budget {
+        return Err(overflow);
+    }
+    Ok(start.into_bytes())
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        102 => "Processing",
+        103 => "Early Hints",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "",
+    }
+}

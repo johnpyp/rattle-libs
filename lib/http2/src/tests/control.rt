@@ -1,0 +1,378 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn fatal(s: &mut Connection, input: &[u8], code: Code) {
+    assert_eq!(s.receive(input), Err(Error::Connection(code)));
+    let out = s.take_output();
+    let goaway = &out[out.len() - 17..];
+    assert_eq!(goaway[3], GOAWAY);
+    assert_eq!(goaway[13..], code.0.to_be_bytes());
+    assert_eq!(s.receive(&[]), Err(Error::Closed));
+    assert_eq!(s.ping(*b"12345678"), Err(Error::Closed));
+    assert_eq!(s.pending_output(), 0);
+}
+
+#[test]
+fn prefaces_at_every_split_and_consecutive_control_frames() -> Result<()> {
+    let mut c = Connection::client();
+    c.ping(*b"12345678")?;
+    let preface = c.take_output();
+    assert!(preface.starts_with(frame::PREFACE));
+    for i in 0..=preface.len() {
+        let mut s = Connection::server();
+        s.take_output();
+        let mut events = s.receive(&preface[..i])?;
+        events.extend(s.receive(&preface[i..])?);
+        assert_eq!(events, vec![Event::Settings, Event::WindowUpdate { stream_id: 0 }]);
+        let mut expected = wire(SETTINGS, ACK, 0, &[]);
+        expected.extend(wire(PING, ACK, 0, b"12345678"));
+        assert_eq!(s.take_output(), expected);
+        s.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wrong_or_partial_preface_and_partial_frame() -> Result<()> {
+    fatal(&mut Connection::server(), b"GET /", Code::PROTOCOL_ERROR);
+    fatal(
+        &mut Connection::client(),
+        &wire(PING, 0, 0, b"12345678"),
+        Code::PROTOCOL_ERROR,
+    );
+    fatal(
+        &mut Connection::client(),
+        &wire(SETTINGS, ACK, 0, &[]),
+        Code::PROTOCOL_ERROR,
+    );
+    let mut s = Connection::server();
+    s.receive(b"PRI * HTTP")?;
+    assert_eq!(s.finish(), Err(Error::Truncated));
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    c.receive(&wire(PING, 0, 0, b"12345678")[..10])?;
+    assert_eq!(c.finish(), Err(Error::Truncated));
+    s.receive(&wire(HEADERS, 0, 1, &[]))?;
+    assert_eq!(s.finish(), Err(Error::Truncated));
+    Ok(())
+}
+
+#[test]
+fn invalid_control_shapes_and_stream_numbers() {
+    let protocol = Code::PROTOCOL_ERROR;
+    let size = Code::FRAME_SIZE_ERROR;
+    for (frame, expected) in [
+        (wire(SETTINGS, 0, 1, &[]), protocol),
+        (wire(SETTINGS, ACK, 0, &[0; 6]), size),
+        (wire(SETTINGS, 0, 0, &[0; 5]), size),
+        (wire(SETTINGS, 0, 0, &[0, 2, 0, 0, 0, 2]), protocol),
+        (
+            wire(SETTINGS, 0, 0, &[0, 4, 128, 0, 0, 0]),
+            Code::FLOW_CONTROL_ERROR,
+        ),
+        (
+            wire(SETTINGS, 0, 0, &[0, 5, 0, 0, 64, 0, 0, 5, 0, 0, 63, 255]),
+            protocol,
+        ),
+        (wire(SETTINGS, 0, 0, &[0, 5, 1, 0, 0, 0]), protocol),
+        (
+            wire(SETTINGS, 0, 0, &[0, 8, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0]),
+            protocol,
+        ),
+        (wire(PING, 0, 0, &[1; 7]), size),
+        (wire(PING, 0, 1, &[1; 8]), protocol),
+        (wire(GOAWAY, 0, 0, &[0; 7]), size),
+        (wire(GOAWAY, 0, 1, &[0; 8]), protocol),
+        (wire(WINDOW_UPDATE, 0, 0, &[0; 4]), protocol),
+        (wire(WINDOW_UPDATE, 0, 0, &[0; 5]), size),
+        (wire(WINDOW_UPDATE, 0, 1, &[1; 4]), protocol),
+        (wire(RST_STREAM, 0, 0, &[0; 4]), protocol),
+        (wire(RST_STREAM, 0, 1, &[0; 4]), protocol),
+        (wire(RST_STREAM, 0, 1, &[0; 3]), size),
+        (wire(DATA, 0, 0, &[]), protocol),
+        (wire(DATA, 0, 1, &[]), protocol),
+        (wire(HEADERS, END_HEADERS, 0, &[]), protocol),
+        (wire(HEADERS, END_HEADERS, 2, &[]), protocol),
+        (wire(HEADERS, frame::PADDED, 1, &[1]), protocol),
+        (wire(HEADERS, frame::HAS_PRIORITY, 1, &[0; 4]), size),
+        (wire(frame::PRIORITY, 0, 0, &[0; 5]), protocol),
+        (wire(frame::CONTINUATION, END_HEADERS, 1, &[]), protocol),
+        (wire(frame::PUSH_PROMISE, END_HEADERS, 1, &[0; 4]), protocol),
+        (
+            wire(HEADERS, END_HEADERS, 1, &[128]),
+            Code::COMPRESSION_ERROR,
+        ),
+        (vec![0, 64, 1, DATA, 0, 0, 0, 0, 1], size),
+    ] {
+        let (_, mut s) = pair(Config::default(), Config::default());
+        fatal(&mut s, &frame, expected);
+    }
+}
+
+#[test]
+fn consecutive_settings_are_atomic_and_unknown_extensions_ignored() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, false);
+    let changes = [
+        0, 4, 0, 0, 0, 5, 0, 4, 0, 0, 0, 8, 0, 3, 0, 0, 0, 1, 0xab, 0xcd, 0, 0, 0, 2,
+    ];
+    c.receive(&wire(SETTINGS, 0, 0, &changes))?;
+    assert_eq!(c.take_output(), wire(SETTINGS, ACK, 0, &[]));
+    assert_eq!(c.send_capacity(id), 8);
+    assert_eq!(c.open(&request(), false), Err(Error::TooManyStreams));
+    assert!(c.receive(&wire(200, 255, 222, &[3; 20]))?.is_empty());
+    assert!(s.receive(&wire(frame::PRIORITY, 0, 9, &[0; 5]))?.is_empty());
+    c.receive(&wire(
+        WINDOW_UPDATE,
+        0,
+        id | 0x8000_0000,
+        &0x8000_0001u32.to_be_bytes(),
+    ))?;
+    assert_eq!(c.send_capacity(id), 9);
+    c.reset(id, Code(0x1234_5678))?;
+    assert_eq!(s.receive(&c.take_output())?, vec![Event::Reset { stream_id: id, code: Code(0x1234_5678) }]);
+    assert_eq!(c.open(&request(), true)?, 3);
+    Ok(())
+}
+
+#[test]
+fn shutdown_preserves_in_flight_streams_and_excludes_unprocessed_ones() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let a = open(&mut c, &mut s, true);
+    let b = c.open(&request(), false)?;
+    c.send_data(b, b"racing", true)?;
+    s.goaway(Code::NO_ERROR)?;
+    assert!(s.receive(&c.take_output())?.is_empty());
+    assert_eq!(c.receive(&s.take_output())?, vec![Event::Goaway { last_stream_id: a, code: Code::NO_ERROR }]);
+    assert!(c.is_open(a));
+    assert!(!c.is_open(b));
+    assert_eq!(c.open(&request(), true), Err(Error::Draining));
+    s.send_headers(a, &Headers::response(200), true)?;
+    c.receive(&s.take_output())?;
+    assert!(!c.is_open(a));
+    fatal(
+        &mut c,
+        &wire(GOAWAY, 0, 0, &[0, 0, 0, 3, 0, 0, 0, 0]),
+        Code::PROTOCOL_ERROR,
+    );
+    Ok(())
+}
+
+#[test]
+fn reset_races_do_not_break_later_streams() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let a = open(&mut c, &mut s, false);
+    c.send_data(a, b"racing", false)?;
+    c.reset(a, Code::CANCEL)?;
+    s.send_headers(a, &Headers::response(403), true)?;
+    s.reset(a, Code::NO_ERROR)?;
+    assert!(s.receive(&c.take_output())?.is_empty());
+    assert!(c.receive(&s.take_output())?.is_empty());
+    open(&mut c, &mut s, true);
+    Ok(())
+}
+
+#[test]
+fn invalid_configuration_is_rejected() {
+    for config in [
+        Config {
+            initial_window_size: 0x8000_0000,
+            ..Config::default()
+        },
+        Config {
+            connection_window_size: 65_534,
+            ..Config::default()
+        },
+        Config {
+            max_frame_size: 16_383,
+            ..Config::default()
+        },
+        Config {
+            max_frame_size: 0x100_0000,
+            ..Config::default()
+        },
+        Config {
+            max_header_list_size: u32::MAX,
+            ..Config::default()
+        },
+        Config {
+            header_table_size: u32::MAX,
+            ..Config::default()
+        },
+    ] {
+        assert!(matches!(Connection::new(Role::Client, config), Err(Error::InvalidConfig)));
+    }
+}
+
+#[test]
+fn skipped_reused_and_cancelled_ids_are_distinct() -> Result<()> {
+    let (_, mut s) = pair(Config::default(), Config::default());
+    let mut encoder = rattle_hpack::Encoder::new(4096);
+    let raw = encoder.encode(&request().0);
+    s.receive(&wire(HEADERS, END_HEADERS, 5, &raw))?;
+    let next = encoder.encode(&request().0);
+    fatal(
+        &mut s,
+        &wire(HEADERS, END_HEADERS, 3, &next),
+        Code::PROTOCOL_ERROR,
+    );
+
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, true);
+    s.send_headers(id, &Headers::response(200), true)?;
+    fatal(
+        &mut s,
+        &wire(DATA, END_STREAM, id, b"late"),
+        Code::STREAM_CLOSED,
+    );
+
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, false);
+    c.reset(id, Code::CANCEL)?;
+    s.receive(&c.take_output())?;
+    fatal(&mut s, &wire(DATA, 0, id, b"late"), Code::STREAM_CLOSED);
+    Ok(())
+}
+
+#[test]
+fn ping_rate_and_bounded_local_goaway_diagnostic() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    c.ping(*b"12345678")?;
+    c.ping(*b"abcdefgh")?;
+    s.receive(&c.take_output())?;
+    assert_eq!(s.received_pings(), 2);
+    c.receive(&s.take_output())?;
+    assert_eq!(c.received_pings(), 0);
+    assert_eq!(s.goaway_with_debug(Code::NO_ERROR, &[0; 16_377]), Err(Error::FrameTooLarge));
+    s.goaway_with_debug(Code::ENHANCE_YOUR_CALM, b"too_many_pings")?;
+    let bytes = s.take_output();
+    assert_eq!(&bytes[17..], b"too_many_pings");
+    assert_eq!(c.receive(&bytes)?, vec![Event::Goaway { last_stream_id: 0, code: Code::ENHANCE_YOUR_CALM }]);
+    assert_eq!(s.receive(&[]), Err(Error::Closed));
+    Ok(())
+}
+
+#[test]
+fn invalid_priority_dependency_does_not_desynchronize_compression() -> Result<()> {
+    let (_, mut s) = pair(Config::default(), Config::default());
+    let mut encoder = rattle_hpack::Encoder::new(4096);
+    let mut payload = vec![128, 0, 0, 1, 255];
+    payload.extend(encoder.encode(&request().0));
+    let raw = wire(HEADERS, END_HEADERS | frame::HAS_PRIORITY, 1, &payload);
+    assert_eq!(s.receive(&raw)?, vec![Event::Reset { stream_id: 1, code: Code::PROTOCOL_ERROR }]);
+    let next = wire(HEADERS, END_HEADERS, 3, &encoder.encode(&request().0));
+    assert_eq!(s.receive(&next)?, vec![Event::Headers { stream_id: 3, headers: request(), end_stream: false }]);
+    Ok(())
+}
+
+#[test]
+fn receive_limits_change_at_ack_after_data_already_in_flight() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, false);
+    let next = Config {
+        initial_window_size: 3,
+        header_table_size: 0,
+        max_concurrent_streams: 1,
+        max_frame_size: 32_768,
+        max_header_list_size: 8192,
+        enable_connect_protocol: true,
+        ..s.config()
+    };
+    c.send_data(id, b"twelve bytes", false)?;
+    s.update_settings(next)?;
+    assert!(s.settings_pending());
+    assert_eq!(s.update_settings(next), Err(Error::SettingsPending));
+    assert_eq!(s.increase_window(id, 1), Err(Error::SettingsPending));
+    assert_eq!(s.config().initial_window_size, 65_535);
+    c.receive(&s.take_output())?;
+    let peer = c.peer_settings().unwrap();
+    assert_eq!(peer.initial_window_size, 3);
+    assert!(peer.enable_connect_protocol);
+    assert_eq!(peer.max_frame_size, 32_768);
+    assert_eq!(peer.header_table_size, 0);
+    assert_eq!(c.open(&request(), false), Err(Error::TooManyStreams));
+    assert_eq!(c.send_capacity(id), 0);
+    let bytes = c.take_output();
+    let mut input = bytes.as_slice();
+    assert_eq!(s.next_event(&mut input)?, Some(Event::Data {
+        stream_id: id, data: b"twelve bytes".to_vec(), end_stream: false
+    }));
+    assert!(s.settings_pending());
+    assert_eq!(s.next_event(&mut input)?, None);
+    assert!(!s.settings_pending());
+    assert_eq!(s.config().initial_window_size, 3);
+    s.release_capacity(id, 8)?;
+    c.receive(&s.take_output())?;
+    assert_eq!(c.send_capacity(id), 0);
+    s.release_capacity(id, 4)?;
+    c.receive(&s.take_output())?;
+    assert_eq!(c.send_capacity(id), 3);
+    c.send_data(id, b"end", true)?;
+    s.receive(&c.take_output())?;
+    s.send_headers(id, &Headers::response(200), true)?;
+    c.receive(&s.take_output())?;
+    open(&mut c, &mut s, true);
+    assert_eq!(s.update_settings(Config::default()), Err(Error::InvalidConfig));
+    Ok(())
+}
+
+#[test]
+fn update_limits_preserves_stream_specific_grants_and_rejects_overflow() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, false);
+    s.increase_window(id, 4)?;
+    c.receive(&s.take_output())?;
+    let next = Config {
+        initial_window_size: 0x7fff_ffff,
+        ..s.config()
+    };
+    assert_eq!(s.update_settings(next), Err(Error::InvalidConfig));
+    assert_eq!(s.pending_output(), 0);
+    s.update_settings(Config {
+        initial_window_size: 0,
+        ..s.config()
+    })?;
+    c.receive(&s.take_output())?;
+    s.receive(&c.take_output())?;
+    assert_eq!(c.send_capacity(id), 4);
+    let other = open(&mut c, &mut s, false);
+    assert_eq!(c.send_capacity(other), 0);
+    Ok(())
+}
+
+#[test]
+fn stream_state_tracks_each_direction_and_reserved_pushes() -> Result<()> {
+    use crate::StreamState::*;
+    let (mut c, mut s) = pair(
+        Config {
+            enable_push: true,
+            ..Config::default()
+        },
+        Config::default(),
+    );
+    assert_eq!(c.stream_state(0), None);
+    assert_eq!(c.stream_state(1), Some(Idle));
+    let a = open(&mut c, &mut s, false);
+    assert_eq!(s.stream_state(a), Some(Open));
+    let b = s.push(
+        a,
+        &Headers::request("GET", "https", "example.test", "/asset"),
+    )?;
+    assert_eq!(s.stream_state(b), Some(ReservedLocal));
+    c.receive(&s.take_output())?;
+    assert_eq!(c.stream_state(b), Some(ReservedRemote));
+    s.send_headers(b, &Headers::response(200), false)?;
+    assert_eq!(s.stream_state(b), Some(HalfClosedRemote));
+    c.receive(&s.take_output())?;
+    assert_eq!(c.stream_state(b), Some(HalfClosedLocal));
+    c.send_data(a, b"ok", true)?;
+    s.receive(&c.take_output())?;
+    assert_eq!(c.stream_state(a), Some(HalfClosedLocal));
+    assert_eq!(s.stream_state(a), Some(HalfClosedRemote));
+    s.send_headers(a, &Headers::response(200), true)?;
+    s.send_data(b, b"ok", true)?;
+    c.receive(&s.take_output())?;
+    assert_eq!(c.stream_state(a), Some(Closed));
+    assert_eq!(c.stream_state(b), Some(Closed));
+    Ok(())
+}

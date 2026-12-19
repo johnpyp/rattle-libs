@@ -1,0 +1,250 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_http2::{self as h2, Headers};
+
+fn response() -> Headers {
+    let mut headers = Headers::response(200);
+    headers.append("content-type", "application/grpc+proto");
+    headers
+}
+
+fn raw_client() -> Result<(Connection, h2::Connection, CallId)> {
+    let mut client = Connection::client();
+    let mut server = h2::Connection::server();
+    let id = client.open(&req())?;
+    client.half_close(id)?;
+    server.receive(&client.take_output())?;
+    Ok((client, server, id))
+}
+
+#[test]
+fn every_transport_split_and_empty_message() -> Result<()> {
+    let mut client = Connection::client();
+    let id = client.open(&req())?;
+    client.send(id, Vec::new())?;
+    client.send(id, vec![0, 1, 2])?;
+    client.half_close(id)?;
+    let bytes = client.take_output();
+    let expected = vec![Event::Request { id, request: req() },
+        Event::Message { id, data: vec![] },
+        Event::Message { id, data: vec![0,1,2] },
+        Event::HalfClosed { id }];
+    for split in 0..=bytes.len() {
+        let mut server = Connection::server();
+        let mut events = server.receive(&bytes[..split])?;
+        events.extend(server.receive(&bytes[split..])?);
+        assert_eq!(events, expected, "split {split}");
+    }
+    let mut server = Connection::server();
+    let mut events = Vec::new();
+    for byte in bytes.chunks(1) {
+        events.extend(server.receive(byte)?);
+    }
+    assert_eq!(events, expected);
+    Ok(())
+}
+
+#[test]
+fn data_boundaries_are_independent_of_message_boundaries() -> Result<()> {
+    let frames = [0, 0, 0, 0, 2, 8, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+    for chunk in 1..=frames.len() {
+        let (mut client, mut server, id) = raw_client()?;
+        server.send_headers(id, &Headers::response(103), false)?;
+        server.send_headers(id, &response(), false)?;
+        for part in frames.chunks(chunk) {
+            assert_eq!(server.send_data(id, part, false)?, part.len());
+        }
+        let mut trailers = Headers::new();
+        Status::ok().write(&mut trailers)?;
+        server.send_trailers(id, &trailers)?;
+        assert_eq!(client.receive(&server.take_output())?, vec![
+            Event::Metadata { id, metadata: Metadata::new() },
+            Event::Message { id, data: vec![8,42] },
+            Event::Message { id, data: vec![] },
+            Event::Message { id, data: vec![1] },
+            Event::Finished { id, status: Status::ok() },
+        ]);
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_request_prefix_and_terminal_data() -> Result<()> {
+    let mut client = Connection::client();
+    let id = client.open(&req())?;
+    client.send(id, vec![0, 255, 1])?;
+    client.half_close(id)?;
+    let mut server = h2::Connection::server();
+    let frames = server.receive(&client.take_output())?;
+    assert!(frames.contains(&h2::Event::Data { stream_id: id, data: vec![0,0,0,0,3,0,255,1], end_stream: false }));
+    assert!(frames.contains(&h2::Event::Data { stream_id: id, data: vec![], end_stream: true }));
+    Ok(())
+}
+
+#[test]
+fn server_distinguishes_http_rejections_and_grpc_failures() -> Result<()> {
+    for (method, media, te, http) in [
+        ("GET", "application/grpc", true, 405),
+        ("POST", "text/plain", true, 415),
+        ("POST", "application/grpc-web", true, 415),
+        ("POST", "application/grpc", false, 400),
+    ] {
+        let mut client = h2::Connection::client();
+        let mut server = Connection::server();
+        let mut headers = Headers::request(method, "http", "host", "/A/B");
+        headers.append("content-type", media);
+        if te {
+            headers.append("te", "trailers");
+        }
+        let id = client.open(&headers, false)?;
+        assert!(server.receive(&client.take_output())?.is_empty());
+        let frames = client.receive(&server.take_output())?;
+        assert!(frames.contains(&h2::Event::Headers { stream_id: id, headers: Headers::response(http), end_stream: true }));
+        assert_eq!(server.active_calls(), 0);
+    }
+    for (key, value, code) in [
+        ("grpc-timeout", "123456789m", "3"),
+        ("blob-bin", "#", "3"),
+        ("grpc-encoding", "unknown", "12"),
+    ] {
+        let mut client = h2::Connection::client();
+        let mut server = Connection::server();
+        let mut headers = req().headers(Config::default())?;
+        headers.append(key, value);
+        let id = client.open(&headers, true)?;
+        assert!(server.receive(&client.take_output())?.is_empty());
+        let events = client.receive(&server.take_output())?;
+        let Some(
+            h2::Event::Headers {
+                stream_id,
+                headers,
+                end_stream,
+            },
+        ) = events.last()
+        else {
+            panic!()
+        };
+        assert_eq!(*stream_id, id);
+        assert!(*end_stream);
+        assert_eq!(headers.get("grpc-status"), Some(code));
+        assert_eq!(headers.get("grpc-accept-encoding"), Some("identity,gzip,deflate"));
+    }
+    Ok(())
+}
+
+#[test]
+fn bad_frames_fail_one_rpc_without_breaking_the_next() -> Result<()> {
+    for (bad, code) in [
+        (vec![2,0,0,0,0], Code::Internal),
+        (vec![1,0,0,0,0], Code::Internal),
+        (vec![0], Code::Internal),
+        (vec![0,0,0,0,3,1], Code::Internal),
+        (vec![0,255,255,255,255], Code::ResourceExhausted),
+    ] {
+        let mut client = h2::Connection::client();
+        let mut server = Connection::server();
+        let headers = req().headers(Config::default())?;
+        let broken = client.open(&headers, false)?;
+        client.send_data(broken, &bad, true)?;
+        let valid = client.open(&headers, false)?;
+        client.send_data(valid, &[0; 5], true)?;
+        let events = server.receive(&client.take_output())?;
+        assert_eq!(events.len(), 5);
+        assert_eq!(outcome(&events[..2], broken).code, code);
+        assert_eq!(events[3], Event::Message { id: valid, data: vec![] });
+        assert_eq!(events[4], Event::HalfClosed { id: valid });
+        server.finish(valid, Status::ok())?;
+        assert_eq!(server.active_calls(), 0);
+        let mut statuses = Vec::new();
+        for frame in client.receive(&server.take_output())? {
+            if let h2::Event::Headers { headers, .. } = frame {
+                statuses.push(Status::read(&headers, 200, 8192).code);
+            }
+        }
+        assert_eq!(statuses, vec![code, Code::Ok]);
+    }
+    Ok(())
+}
+
+#[test]
+fn status_is_mandatory_and_final() -> Result<()> {
+    let (mut client, mut server, id) = raw_client()?;
+    server.send_headers(id, &response(), false)?;
+    server.send_data(id, &[0; 5], true)?;
+    let events = client.receive(&server.take_output())?;
+    assert_eq!(outcome(&events, id).code, Code::Unknown);
+    let (mut client, mut server, id) = raw_client()?;
+    let mut headers = response();
+    Status::ok().write(&mut headers)?;
+    server.send_headers(id, &headers, false)?;
+    assert_eq!(outcome(&client.receive(&server.take_output())?, id).code, Code::Internal);
+    let (mut client, mut server, id) = raw_client()?;
+    server.send_headers(id, &response(), false)?;
+    server.send_data(id, &[0, 0, 0, 0, 9, 8], false)?;
+    let mut end = Headers::new();
+    Status::ok().write(&mut end)?;
+    server.send_trailers(id, &end)?;
+    assert_eq!(outcome(&client.receive(&server.take_output())?, id).code, Code::Internal);
+    Ok(())
+}
+
+#[test]
+fn intermediary_body_is_discarded_and_explicit_status_wins() -> Result<()> {
+    for explicit in [true, false] {
+        let (mut client, mut server, id) = raw_client()?;
+        let mut headers = Headers::response(503);
+        headers.append("content-type", "text/html");
+        server.send_headers(id, &headers, false)?;
+        server.send_data(id, b"not a gRPC response", !explicit)?;
+        if explicit {
+            let mut end = Headers::new();
+            Status::new(Code::NotFound, "not here").write(&mut end)?;
+            server.send_trailers(id, &end)?;
+        }
+        let events = client.receive(&server.take_output())?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(outcome(&events,id).code, if explicit { Code::NotFound } else { Code::Unavailable });
+    }
+    Ok(())
+}
+
+#[test]
+fn requests_cannot_carry_trailers() -> Result<()> {
+    let mut client = h2::Connection::client();
+    let mut server = Connection::server();
+    let id = client.open(&req().headers(Config::default())?, false)?;
+    client.send_trailers(id, &Headers::new())?;
+    let events = server.receive(&client.take_output())?;
+    assert_eq!(outcome(&events,id).code, Code::Internal);
+    Ok(())
+}
+
+#[test]
+fn oversized_or_invalid_local_trailers_are_transactional() -> Result<()> {
+    let (mut client, mut server, id) = pair();
+    let mut status = Status::ok();
+    status.details = vec![8, 0];
+    let before = server.pending_output();
+    assert_eq!(server.finish(id, status), Err(Error::InvalidDetails));
+    assert_eq!(server.finish(id, Status::new(Code::DataLoss, "x".repeat(9000))),
+        Err(Error::Http2(Http2Error::HeaderListTooLarge)));
+    assert_eq!(server.pending_output(), before);
+    server.finish(id, Status::ok())?;
+    assert!(outcome(&client.receive(&server.take_output())?, id).is_ok());
+    Ok(())
+}
+
+#[test]
+fn non_grpc_content_cannot_claim_success_for_a_discarded_body() -> Result<()> {
+    let (mut client, mut server, id) = raw_client()?;
+    let mut headers = Headers::response(200);
+    headers.append("content-type", "text/plain");
+    server.send_headers(id, &headers, false)?;
+    server.send_data(id, b"hello", false)?;
+    let mut trailers = Headers::new();
+    Status::ok().write(&mut trailers)?;
+    server.send_trailers(id, &trailers)?;
+    assert_eq!(outcome(&client.receive(&server.take_output())?, id).code, Code::Internal);
+    Ok(())
+}

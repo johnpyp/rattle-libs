@@ -1,0 +1,241 @@
+#![dialect(Rust)]
+
+//! All coordinates are relative to one aspect-locked project. The same
+//! transform drives media pixels, normalized marks, hit tests and export.
+
+use super::{
+    AnnotationKind, AnnotationStroke, DEFAULT_STROKE_WIDTH, GhostFrameLayer, GhostVisibility,
+    MediaRect, MediaSlot, MediaViewerState, NormPoint, PaneLayout, ViewerMode, WipeOrientation,
+    annotation::sample_ellipse_norm, media_to_screen, slot_matches, visible_annotations_for_frame,
+};
+use crate::Kit;
+use rune_paint::{Cap, Join, Path, Stroke, SurfaceFit, ImageFilter};
+use rune_runtime::{Color, DisplayList, Image, ImageStyle, Point, Rect, Transform};
+
+fn rect(r: MediaRect) -> Rect {
+    Rect::new(r.x, r.y, r.width, r.height)
+}
+
+fn point([x, y]: [f32; 2]) -> Point {
+    Point::new(x, y)
+}
+
+#[derive(Default)]
+pub(super) struct Frames{
+    pub primary:Option<Image>,
+    pub secondary:Option<Image>,
+    pub ghosts:Vec<GhostFrameLayer>,
+    pub pixelated:bool,
+}
+
+impl Frames {
+    fn image(&self, list: &mut DisplayList, bounds: Rect, frame: &Image) {
+        let filter = if self.pixelated {
+            ImageFilter::Nearest
+        } else {
+            ImageFilter::Linear
+        };
+        list.image_with(
+            bounds,
+            0.0,
+            frame.clone(),
+            ImageStyle {
+                fit: SurfaceFit::Stretch,
+                filter,
+                ..ImageStyle::default()
+            },
+        );
+    }
+
+    fn pane(&self, list: &mut DisplayList, pane: &PaneLayout, state: &MediaViewerState, k: &Kit) {
+        if pane.clip.is_empty() {
+            return
+        }
+        list.push_clip(rect(pane.clip), 0.0);
+        list.rect(rect(pane.stage), 0.0, k.c.bg_base);
+        let secondary = pane.slot == MediaSlot::Secondary;
+        let image = if secondary {
+            self.secondary.as_ref()
+        } else {
+            self.primary.as_ref()
+        };
+        if let Some(frame) = image {
+            self.image(list, rect(pane.media), frame);
+        }
+        if !secondary && state.ghosts.enabled {
+            for layer in &self.ghosts {
+                let n = layer.frame_offset;
+                if n == 0
+                    || n < -i64::from(state.ghosts.frames_before)
+                    || n > i64::from(state.ghosts.frames_after)
+                {
+                    continue
+                }
+                list.push_opacity(layer.opacity);
+                self.image(list, rect(pane.media), &layer.content);
+                list.pop_layer();
+            }
+        }
+        let frame = if secondary && state.mode == ViewerMode::TwoUp {
+            state.secondary_frame()
+        } else {
+            state.playhead
+        };
+        for (stroke, visibility) in visible_annotations_for_frame(
+            &state.annotations,
+            frame,
+            &state.ghosts,
+        ) {
+            if slot_matches(stroke.slot, pane.slot) {
+                mark(list, pane.media, stroke, Some(visibility));
+            }
+        }
+        if let Some(active) = &state.active_stroke {
+            if slot_matches(active.slot, pane.slot) && active.frame == frame {
+                mark(list, pane.media, active, None);
+            }
+        }
+        if let Some((slot, p)) = state.eraser_preview
+            && slot == pane.slot
+        {
+            let [x, y] = media_to_screen(p.xy(), pane.stage, state.camera);
+            let radius = (state.eraser_radius * pane.media.height).max(3.0);
+            let r = Rect::new(x - radius, y - radius, radius * 2.0, radius * 2.0);
+            list.border(r, radius, 3.0, Color::BLACK.alpha(0.6));
+            list.border(r, radius, 1.5, Color::WHITE);
+        }
+        list.pop_clip();
+    }
+
+    pub fn draw(&self, list: &mut DisplayList, bounds: Rect, state: &MediaViewerState, k: &Kit) {
+        state.set_viewport_size([bounds.w, bounds.h]);
+        let layout = state.layout();
+        list.push_clip(bounds, k.radius.md);
+        list.rect(bounds, 0.0, k.c.track);
+        list.push_transform(Transform::translation(bounds.x, bounds.y));
+        self.pane(list, &layout.primary, state, k);
+        if let Some(other) = layout.secondary {
+            self.pane(list, &other, state, k);
+        }
+        if let Some((start, end)) = layout.wipe_divider {
+            let ink = if state.wipe_hovered || state.phase.is_dragging_wipe() {
+                k.c.bg_accent
+            } else {
+                Color::WHITE
+            };
+            let a = point(start);
+            let b = point(end);
+            list.line(a, b, 4.0, Color::BLACK.alpha(0.38));
+            list.line(a, b, 1.5, ink);
+            let c = Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+            list.circle(c, 11.0, Color::BLACK.alpha(0.45));
+            list.circle(c, 10.0, ink);
+            for sign in [-1.0, 1.0] {
+                let tip = |u: f32, v: f32| match state.wipe_orientation {
+                    WipeOrientation::Vertical => Point::new(c.x + sign * u, c.y + v),
+                    WipeOrientation::Horizontal => Point::new(c.x + v, c.y + sign * u),
+                };
+                for edge in [-3.0, 3.0] {
+                    list.line(tip(2.0, edge), tip(5.0, 0.0), 1.5, Color::BLACK.alpha(0.76));
+                }
+            }
+        }
+        list.pop_transform();
+        list.pop_clip();
+    }
+}
+
+fn mark(
+    list: &mut DisplayList,
+    bounds: MediaRect,
+    stroke: &AnnotationStroke,
+    visibility: Option<GhostVisibility>,
+) {
+    let mut ink = stroke.color;
+    if !ink.a.is_finite() || !stroke.opacity.is_finite() {
+        return
+    }
+    if let Some(v) = visibility {
+        if let Some(tint) = v.tint {
+            ink = tint.alpha(ink.a);
+        }
+        ink.a *= v.opacity_scale;
+    }
+    ink.a *= stroke.opacity.clamp(0.0, 1.0);
+    if ink.a <= 0.0 {
+        return
+    }
+    let width = if stroke.stroke_width.is_finite() {
+        stroke.stroke_width
+    } else {
+        DEFAULT_STROKE_WIDTH
+    };
+    let width = (width * bounds.height).clamp(0.7, 1024.0);
+    let map = |p: NormPoint| Point::new(
+        bounds.x + p.x * bounds.width,
+        bounds.y + p.y * bounds.height,
+    );
+    let mut path = Path::new();
+    match &stroke.kind {
+        AnnotationKind::Freehand(points) => {
+            let Some((head, tail)) = points.split_first() else {
+                return
+            };
+            let start = map(*head);
+            if tail.is_empty() {
+                list.circle(start, width * 0.5, ink);
+                return
+            }
+            path.move_to(start.x, start.y);
+            for p in tail {
+                let q = map(*p);
+                path.line_to(q.x, q.y);
+            }
+        }
+        AnnotationKind::Line { start, end } | AnnotationKind::Arrow { start, end } => {
+            let a = map(*start);
+            let b = map(*end);
+            path.move_to(a.x, a.y).line_to(b.x, b.y);
+            if matches!(&stroke.kind,AnnotationKind::Arrow{..}) {
+                let angle = (b.y - a.y).atan2(b.x - a.x);
+                let len = (width * 4.0).max(6.0);
+                for rad in [angle - 0.55, angle + 0.55] {
+                    path.move_to(b.x, b.y)
+                        .line_to(b.x - len * rad.cos(), b.y - len * rad.sin());
+                }
+            }
+        }
+        AnnotationKind::Rect { min, max } => {
+            let a = map(*min);
+            let b = map(*max);
+            path.move_to(a.x, a.y)
+                .line_to(b.x, a.y)
+                .line_to(b.x, b.y)
+                .line_to(a.x, b.y)
+                .close();
+        }
+        AnnotationKind::Ellipse { center, radius } => {
+            for (i, [x, y]) in sample_ellipse_norm(*center, *radius, 72)
+                .into_iter()
+                .enumerate()
+            {
+                let p = map(NormPoint::new(x, y));
+                if i == 0 {
+                    path.move_to(p.x, p.y);
+                } else {
+                    path.line_to(p.x, p.y);
+                }
+            }
+            path.close();
+        }
+    }
+    list.stroke_path(
+        path,
+        Stroke {
+            cap: Cap::Round,
+            join: Join::Round,
+            ..Stroke::new(width)
+        },
+        ink,
+    );
+}

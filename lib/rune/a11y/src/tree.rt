@@ -1,0 +1,319 @@
+#![dialect(Rust)]
+
+//! A projected application, its one native frame and the public Rune
+//! nodes. The worker never has access to Runtime, state or raw elements.
+
+mod role;
+mod text;
+
+pub(super) use role::{ACTIVE, FOCUSED, STATES, action_name};
+pub(super) use text::Text;
+use role::Role;
+use std::collections::BTreeMap;
+use rune_runtime::{Accessible, AccessibleLayout, Action, Point, Rect, ValueRange};
+use crate::exchange::{Frame, Window};
+use crate::protocol::{
+    self, ACCESSIBLE, APPLICATION, COMPONENT, ACTION, EDITABLE, TEXT, VALUE, SELECTION,
+};
+
+pub(super) const APP: usize = 0;
+pub(super) const WINDOW: usize = 1;
+pub(super) const ROOT: &str = "/org/a11y/atspi/accessible/root";
+const FRAME: &str = "/org/a11y/atspi/accessible/window";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Key { Application, Window, Element(u64) }
+
+pub(super) struct Node {
+    pub key: Key,
+    pub path: String,
+    pub parent: Option<usize>,
+    pub index: i32,
+    pub children: Vec<usize>,
+    pub role: Role,
+    pub semantic: String,
+    pub name: String,
+    pub description: String,
+    pub value: Option<String>,
+    pub states: u64,
+    pub logical: Rect,
+    pub actions: Vec<Action>,
+    pub selected: Option<bool>,
+    pub range: Option<ValueRange>,
+    pub text: Option<Text>,
+    pub selectable: bool,
+    pub disabled: bool,
+}
+
+fn clean(value: String) -> String {
+    if value.contains('\0') {
+        value.replace('\0', "�")
+    } else {
+        value
+    }
+}
+
+impl Node {
+    fn root(key: Key, name: String, bounds: Rect) -> Self {
+        let frame = key == Key::Window;
+        Self {
+            key,
+            path: if frame { FRAME.into() } else { ROOT.into() },
+            parent: frame.then_some(APP),
+            index: if frame { 0 } else { -1 },
+            children: Vec::new(),
+            role: if frame {
+                role::FRAME
+            } else {
+                role::APPLICATION
+            },
+            semantic: String::new(),
+            name,
+            description: String::new(),
+            value: None,
+            states: role::ROOT_STATES,
+            logical: bounds,
+            actions: Vec::new(),
+            selected: None,
+            range: None,
+            text: None,
+            selectable: false,
+            disabled: false,
+        }
+    }
+
+    fn element(
+        mut item: Accessible,
+        parent: usize,
+        index: i32,
+        viewport: Rect,
+        layout: Option<AccessibleLayout>,
+    ) -> Self {
+        let [x, y, w, h] = item.rect;
+        let logical = Rect::new(x, y, w, h);
+        let showing = logical.intersection(viewport).is_some();
+        if item.password {
+            item.selection = None;
+            item.value = None;
+            item.range = None;
+        }
+        let role = role::of(&item);
+        let states = role::states(&item, showing);
+        let actions = role::actions(&item);
+        let text = Text::from_item(&mut item, layout);
+        let range = item.range.filter(|r| {
+            [r.value, r.min, r.max, r.step]
+                .into_iter()
+                .all(f32::is_finite)
+                && r.min <= r.value
+                && r.value <= r.max
+                && r.step >= 0.0
+        });
+        Self {
+            key: Key::Element(item.id),
+            path: format!("/org/a11y/atspi/accessible/{}", item.id),
+            parent: Some(parent),
+            index,
+            children: Vec::new(),
+            role,
+            semantic: clean(item.role),
+            name: clean(item.label),
+            description: clean(item.description.unwrap_or_default()),
+            value: item.value.map(clean),
+            states,
+            logical,
+            actions,
+            selected: item.selected,
+            range,
+            text,
+            selectable: false,
+            disabled: item.disabled,
+        }
+    }
+
+    pub fn id(&self) -> Option<u64> {
+        match self.key {
+            Key::Element(id) => Some(id),
+            _ => None
+        }
+    }
+
+    pub fn supports(&self, interface: &str) -> bool {
+        match interface {
+            ACCESSIBLE => true,
+            APPLICATION => self.key == Key::Application,
+            COMPONENT => self.key != Key::Application,
+            // Focus and reveal are Component operations. Advertising
+            // Action for them alone would make static text seem clickable.
+            ACTION => self
+                .actions
+                .iter()
+                .any(|a| !matches!(a, Action::Focus | Action::Show)),
+            TEXT => self.text.is_some(),
+            EDITABLE => self.text.as_ref().is_some_and(|text| text.editable),
+            SELECTION => self.selectable,
+            VALUE => self.range.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn interfaces(&self) -> impl Iterator<Item = &'static str> {
+        protocol::INTERFACES
+            .iter()
+            .copied()
+            .filter(|name| self.supports(name))
+    }
+
+    pub fn focus(&mut self, focused: bool) {
+        if focused {
+            self.states |= role::ACTIVE;
+        } else {
+            self.states &= !role::ACTIVE;
+        }
+    }
+}
+
+/// Same-window portals appear once, under their physical host. Only the
+/// endpoints of a logical ownership edge need extra storage.
+#[derive(Default)]
+pub(super) struct Ownership {
+    pub owner: Option<usize>,
+    pub portals: Vec<usize>,
+}
+
+pub(super) struct Tree {
+    pub nodes: Vec<Node>,
+    indices: BTreeMap<Key, usize>,
+    pub ownership: BTreeMap<Key, Ownership>,
+    pub origin: Option<[i32; 2]>,
+    pub scale: f32,
+}
+
+impl Tree {
+    pub fn build(application: &str, window: Window, frame: Frame) -> Self {
+        let bounds = Rect::new(0.0, 0.0, frame.size.w, frame.size.h);
+        let mut root = Node::root(Key::Application, application.to_owned(), bounds);
+        root.children.push(WINDOW);
+        let mut host = Node::root(Key::Window, clean(window.title), bounds);
+        host.focus(window.focused);
+        let mut nodes = vec![root, host];
+        let mut indices = BTreeMap::new();
+        indices.insert(Key::Application, APP);
+        indices.insert(Key::Window, WINDOW);
+        let mut layouts: BTreeMap<_, _> = frame.layouts.into_iter().collect();
+        let mut portals = Vec::new();
+        for item in frame.nodes {
+            let key = Key::Element(item.id);
+            if indices.contains_key(&key) {
+                continue;
+            }
+            let parent = match item.parent {
+                Some(id) => match indices.get(&Key::Element(id)) {
+                    Some(&index) => index,
+                    None => continue
+                },
+                None => WINDOW,
+            };
+            let position = nodes.len();
+            if let Some(author) = item.owner
+                && author != item.id
+                && Some(author) != item.parent
+            {
+                portals.push((position, Key::Element(author)));
+            }
+            let host = &mut nodes[parent];
+            let index = host.children.len() as i32;
+            host.children.push(position);
+            host.selectable |= item.selected.is_some();
+            let layout = layouts.remove(&item.id);
+            let mut node = Node::element(item, parent, index, bounds, layout);
+            if parent == WINDOW && matches!(node.semantic.as_str(), "dialog" | "alertdialog") {
+                node.states |= role::MODAL;
+            }
+            indices.insert(key, position);
+            nodes.push(node);
+        }
+        // An owner can follow its portal in physical tree order. Resolve
+        // only against exposed nodes in this frame, never against stale IDs.
+        let mut ownership: BTreeMap<Key, Ownership> = BTreeMap::new();
+        for (portal, key) in portals {
+            if let Some(&author) = indices.get(&key) {
+                ownership.entry(nodes[portal].key).or_default().owner = Some(author);
+                ownership.entry(key).or_default().portals.push(portal);
+            }
+        }
+        let scale = if frame.scale.is_finite() && frame.scale > 0.0 {
+            frame.scale
+        } else {
+            1.0
+        };
+        Self {
+            nodes,
+            indices,
+            ownership,
+            origin: window.origin,
+            scale,
+        }
+    }
+
+    pub fn index(&self, key: Key) -> Option<usize> {
+        self.indices.get(&key).copied()
+    }
+
+    pub fn lookup(&self, path: &str) -> Option<usize> {
+        match path {
+            ROOT => Some(APP),
+            FRAME => Some(WINDOW),
+            _ => {
+                let id = path
+                    .strip_prefix("/org/a11y/atspi/accessible/")?
+                    .parse::<u64>()
+                    .ok()?;
+                self.index(Key::Element(id))
+                    .filter(|&index| self.nodes[index].path == path)
+            }
+        }
+    }
+
+    pub fn offset(&self, node: &Node, coordinates: u32) -> Option<[i32; 2]> {
+        match coordinates {
+            0 => self.origin,
+            1 => Some([0, 0]),
+            2 => {
+                let parent = &self.nodes[node.parent?];
+                Some([
+                    (-(parent.logical.x * self.scale)).round() as i32,
+                    (-(parent.logical.y * self.scale)).round() as i32,
+                ])
+            }
+            _ => None,
+        }
+    }
+
+    pub fn physical(&self, rect: Rect, [x, y]: [i32; 2]) -> [i32; 4] {
+        let left = (rect.x * self.scale).round() as i32;
+        let top = (rect.y * self.scale).round() as i32;
+        let right = (rect.right() * self.scale).round() as i32;
+        let bottom = (rect.bottom() * self.scale).round() as i32;
+        [
+            left.saturating_add(x),
+            top.saturating_add(y),
+            right.saturating_sub(left).max(0),
+            bottom.saturating_sub(top).max(0),
+        ]
+    }
+
+    pub fn logical(&self, x: i32, y: i32, [dx, dy]: [i32; 2]) -> Point {
+        Point::new(
+            x.saturating_sub(dx) as f32 / self.scale,
+            y.saturating_sub(dy) as f32 / self.scale,
+        )
+    }
+
+    pub fn hit(&self, node: &Node, point: Point) -> Option<usize> {
+        node.children.iter().rev().copied().find(|&i| {
+            let child = &self.nodes[i];
+            child.states & role::SHOWING != 0 && child.logical.contains(point.x, point.y)
+        })
+    }
+}

@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! One dedicated ES 3 context per window. SDL may change the current
+//! context on switches between windows, including a switch during Drop.
+
+use std::ffi::c_void;
+use std::mem;
+use rune_core::Color;
+use rune_gpu::Renderer;
+use rune_paint::{Damage as Region, DisplayList};
+use crate::pixels::Upload;
+use crate::Damage;
+use super::{abi, check, last_error};
+
+pub(super) fn configure() -> Result<(), String> {
+    // SDL_GLattr IDs from SDL_video.h. The retained RGBA8 framebuffer is
+    // blitted to a single-sampled double-buffered window.
+    for (key, value) in [
+        (0, 8),
+        (1, 8),
+        (2, 8),
+        (3, 8),
+        (5, 1),
+        (13, 0),
+        (14, 0),
+        (17, 3),
+        (18, 0),
+        (21, 4),
+    ] {
+        check(
+            unsafe { abi::SDL_GL_SetAttribute(key, value) },
+            "set ES 3 window attributes",
+        )?;
+    }
+    Ok(())
+}
+
+struct Context {
+    window: *mut abi::NativeWindow,
+    handle: *mut c_void,
+}
+
+impl Context {
+    fn bind(&self) -> Result<(), String> {
+        check(
+            unsafe { abi::SDL_GL_MakeCurrent(self.window, self.handle) },
+            "activate graphics context",
+        )
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        unsafe { abi::SDL_GL_DeleteContext(self.handle) }
+    }
+}
+
+pub(super) struct Graphics {
+    context: Context,
+    device: Option<Renderer>,
+    last: Option<(u32, u32)>,
+}
+
+impl Graphics {
+    pub fn open(window: *mut abi::NativeWindow, vsync: bool) -> Result<Self, String> {
+        let handle = unsafe { abi::SDL_GL_CreateContext(window) };
+        if handle.is_null() {
+            return Err(format!("create ES 3 context: {}", last_error()));
+        }
+        let context = Context { window, handle };
+        context.bind()?;
+        // Adaptive pacing is optional on some window managers.
+        unsafe {
+            abi::SDL_GL_SetSwapInterval(if vsync { 1 } else { 0 });
+        }
+        let device = unsafe { Renderer::current() }.map_err(|error| error.to_string())?;
+        Ok(Self {
+            context,
+            device: Some(device),
+            last: None,
+        })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        let (mut w, mut h) = (0, 0);
+        unsafe { abi::SDL_GL_GetDrawableSize(self.context.window, &mut w, &mut h) }
+        (w.max(0) as u32, h.max(0) as u32)
+    }
+
+    fn render(
+        &mut self,
+        width: u32,
+        height: u32,
+        paint: impl FnOnce(&mut Renderer) -> Result<(), rune_gpu::Error>,
+    ) -> Result<(), String> {
+        self.context.bind()?;
+        self.last = None;
+        paint(self.device.as_mut().expect("live device")).map_err(|error| error.to_string())?;
+        unsafe {
+            abi::SDL_GL_SwapWindow(self.context.window);
+        }
+        self.last = Some((width, height));
+        Ok(())
+    }
+
+    pub fn upload(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        damage: Option<Damage>,
+    ) -> Result<(), String> {
+        let update = Upload::new(w, h, rgba, damage, self.last != Some((w, h)))?;
+        let region = update.map(|upload| {
+            let (x, y, width, height) = upload.area;
+            Region {
+                x,
+                y,
+                width,
+                height,
+            }
+        });
+        self.render(w, h, |renderer| renderer.upload_region(w, h, rgba, region))
+    }
+
+    pub fn draw(
+        &mut self,
+        list: &DisplayList,
+        w: u32,
+        h: u32,
+        scale: f32,
+        bg: Color,
+    ) -> Result<(), String> {
+        self.render(
+            w,
+            h,
+            |renderer| renderer.draw_retained(list, w, h, scale, bg).map(|_| ()),
+        )
+    }
+
+    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        self.context.bind()?;
+        let (w, h) = self.last.ok_or("there is no presented frame")?;
+        let frame = self
+            .device
+            .as_ref()
+            .expect("live device")
+            .readback(w, h)
+            .map_err(|error| error.to_string())?;
+        Ok((w, h, frame.rgba))
+    }
+}
+
+impl Drop for Graphics {
+    fn drop(&mut self) {
+        if let Some(device) = self.device.take() {
+            if self.context.bind().is_ok() {
+                drop(device);
+            } else {
+                // Running the GL destructors in another window's context
+                // would release unrelated objects. Destroy this context
+                // and let the driver reclaim its objects instead.
+                mem::forget(device);
+            }
+        }
+    }
+}

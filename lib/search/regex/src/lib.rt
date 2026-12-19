@@ -1,0 +1,287 @@
+#![dialect(Rust)]
+
+//! Native regular expressions for rattle_search. Matcher builder semantics
+//! adapted from ripgrep's grep-regex. See LICENSE-MIT.
+
+pub use rattle_regex::Error;
+use rattle_regex::bytes::{Regex, RegexBuilder};
+use rattle_search::{ByteSet, LineTerminator, Match, Matcher};
+
+/// Compile one regex, several alternatives or a collection of literal strings.
+/// Individual patterns get separate scopes so inline flags stay local.
+#[derive(Clone, Debug)]
+pub struct RegexMatcherBuilder {
+    engine: RegexBuilder,
+    term: Option<LineTerminator>,
+    word: bool,
+    whole_line: bool,
+    fixed_strings: bool,
+}
+
+macro_rules! option {
+    ($name:ident, $kind:ty) => {
+        pub fn $name(&mut self, value: $kind) -> &mut Self {
+            self.engine.$name(value);
+            self
+        }
+    };
+}
+
+impl Default for RegexMatcherBuilder {
+    fn default() -> Self {
+        let mut engine = RegexBuilder::new("");
+        engine
+            .size_limit(100 * (1 << 20))
+            .dfa_size_limit(1000 * (1 << 20));
+        Self {
+            engine,
+            term: None,
+            word: false,
+            whole_line: false,
+            fixed_strings: false,
+        }
+    }
+}
+
+impl RegexMatcherBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    option!(case_insensitive, bool);
+    option!(case_smart, bool);
+    option!(multi_line, bool);
+    option!(dot_matches_new_line, bool);
+    option!(dot_terminator, u8);
+    option!(swap_greed, bool);
+    option!(ignore_whitespace, bool);
+    option!(unicode, bool);
+    option!(octal, bool);
+    option!(size_limit, usize);
+    option!(dfa_size_limit, usize);
+    option!(nest_limit, u32);
+    option!(ban_byte, Option<u8>);
+
+    /// Treat CR, LF and CRLF as line breaks for anchors and dot.
+    /// This never changes which bytes a record may contain.
+    pub fn crlf(&mut self, yes: bool) -> &mut Self {
+        self.engine.crlf(yes);
+        self
+    }
+
+    /// Exclude one byte from matches. None allows cross-record matches.
+    pub fn line_terminator(&mut self, byte: Option<u8>) -> &mut Self {
+        self.term = byte.map(LineTerminator::byte);
+        self
+    }
+
+    /// Exclude the searcher's record terminator from all matches. A CRLF
+    /// terminator excludes both bytes, including from explicit literals.
+    pub fn exclude_line_terminator(&mut self, term: LineTerminator) -> &mut Self {
+        self.term = Some(term);
+        self
+    }
+
+    /// Require the absence of adjacent word characters. This also works
+    /// with punctuation at either end of the expression.
+    pub fn word(&mut self, yes: bool) -> &mut Self {
+        self.word = yes;
+        self
+    }
+
+    pub fn whole_line(&mut self, yes: bool) -> &mut Self {
+        self.whole_line = yes;
+        self
+    }
+
+    pub fn fixed_strings(&mut self, yes: bool) -> &mut Self {
+        self.fixed_strings = yes;
+        self
+    }
+
+    pub fn build(&self, pattern: &str) -> Result<RegexMatcher, Error> {
+        self.build_many(&[pattern])
+    }
+
+    pub fn build_literals<P: AsRef<str>>(&self, patterns: &[P]) -> Result<RegexMatcher, Error> {
+        self.clone().fixed_strings(true).build_many(patterns)
+    }
+
+    pub fn build_many<P: AsRef<str>>(&self, patterns: &[P]) -> Result<RegexMatcher, Error> {
+        let mut source = String::new();
+        if patterns.is_empty() {
+            source.push_str(r"[^\S\s]");
+        }
+        for pattern in patterns {
+            if !source.is_empty() {
+                source.push('|');
+            }
+            source.push_str("(?:");
+            if self.fixed_strings {
+                source.push_str(&rattle_regex::escape(pattern.as_ref()));
+            } else {
+                source.push_str(pattern.as_ref());
+            }
+            source.push(')');
+        }
+        if self.whole_line {
+            source = format!(r"(?m:^)(?:{source})(?m:$)");
+        } else if self.word {
+            source = format!(r"\b{{start-half}}(?:{source})\b{{end-half}}");
+        }
+        let mut engine = self.engine.clone();
+        if let Some(term) = self.term {
+            if !term.as_byte().is_ascii() {
+                return Err(Error::Syntax("Line terminators must be ASCII.".into()));
+            }
+            engine
+                .line_terminator(term.as_byte())
+                .exclude_crlf(term.is_crlf())
+                .exclude_line_terminator(true);
+        }
+        let mut matcher = RegexMatcher::from_regex(engine.build_pattern(&source)?).with_multiline(
+            self.term.is_none(),
+        );
+        if !matcher.haystack_anchor {
+            matcher.term = self.term;
+        }
+        Ok(matcher)
+    }
+}
+
+/// A search matcher backed by a compiled native byte regex. Clones share
+/// the compiled program.
+#[derive(Clone, Debug)]
+pub struct RegexMatcher {
+    regex: Regex,
+    term: Option<LineTerminator>,
+    haystack_anchor: bool,
+    line_anchor: bool,
+    multiline: bool,
+    captures: bool,
+}
+
+impl RegexMatcher {
+    pub fn new(pattern: &str) -> Result<Self, Error> {
+        RegexMatcherBuilder::new().build(pattern)
+    }
+
+    pub fn new_line_matcher(pattern: &str) -> Result<Self, Error> {
+        RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .build(pattern)
+    }
+
+    pub fn from_regex(regex: Regex) -> Self {
+        Self {
+            haystack_anchor: regex.has_haystack_anchor(),
+            line_anchor: regex.has_line_anchor(),
+            captures: regex.captures_len() > 1,
+            regex,
+            term: None,
+            multiline: true,
+        }
+    }
+
+    pub fn as_regex(&self) -> &Regex {
+        &self.regex
+    }
+
+    pub fn into_regex(self) -> Regex {
+        self.regex
+    }
+
+    /// Skip per-match group allocation when only whole match offsets matter.
+    pub fn with_captures(mut self, yes: bool) -> Self {
+        self.captures = yes && self.regex.captures_len() > 1;
+        self
+    }
+
+    /// Preserve line anchors in their original context when searching
+    /// across lines. This does not change the regex's own m flag.
+    pub fn with_multiline(mut self, yes: bool) -> Self {
+        self.multiline = yes;
+        self
+    }
+}
+
+impl From<Regex> for RegexMatcher {
+    fn from(regex: Regex) -> Self {
+        Self::from_regex(regex)
+    }
+}
+
+impl std::str::FromStr for RegexMatcher {
+    type Err = Error;
+
+    fn from_str(pattern: &str) -> Result<Self, Error> {
+        Self::new(pattern)
+    }
+}
+
+impl Matcher for RegexMatcher {
+    fn find(&self, hay: &[u8], start: usize) -> Result<Option<Match>, String> {
+        if !self.captures {
+            return Ok(
+                self.regex
+                    .find_at(hay, start)
+                    .map(|m| Match::new(m.start(), m.end())),
+            );
+        }
+        Ok(
+            self.regex.captures_at(hay, start).and_then(|groups| {
+                Match::from_captures(groups.len(), |i| {
+                    groups.get(i).map(|m| (m.start(), m.end()))
+                })
+            }),
+        )
+    }
+
+    fn shortest_match_at(&self, hay: &[u8], start: usize) -> Result<Option<usize>, String> {
+        Ok(self.regex.shortest_match_at(hay, start))
+    }
+
+    fn capture_count(&self) -> usize {
+        if self.captures {
+            self.regex.captures_len()
+        } else {
+            1
+        }
+    }
+
+    fn capture_index(&self, name: &str) -> Option<usize> {
+        if !self.captures {
+            return None;
+        }
+        self.regex.capture_names().position(|n| n == Some(name))
+    }
+
+    fn requires_context(&self) -> bool {
+        self.haystack_anchor || self.multiline && self.line_anchor
+    }
+
+    fn line_terminator(&self) -> Option<LineTerminator> {
+        self.term
+    }
+
+    fn non_matching_bytes(&self) -> Option<ByteSet> {
+        let mut bytes = ByteSet::empty();
+        for b in 0..=u8::MAX {
+            if !self.regex.can_consume(b) {
+                bytes.add(b)
+            }
+        }
+        Some(bytes)
+    }
+
+    fn line_independent(&self, term: u8, crlf: bool) -> bool {
+        // In multiline mode ^ and $ refer to the original input. Splitting
+        // at an unrelated byte (for example NUL) would invent new anchors.
+        !self.requires_context()
+            && !self.regex.can_consume(term)
+            && (!crlf || !self.regex.can_consume(b'\r'))
+    }
+}
+
+#[cfg(test)]
+mod tests;

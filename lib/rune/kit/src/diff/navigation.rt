@@ -1,0 +1,314 @@
+#![dialect(Rust)]
+
+//! Selection uses document order, while copying always reads the side where
+//! the gesture started. The layout index skips banners and collapsed folds.
+
+use std::ops::RangeInclusive;
+use rune_runtime::{KeyEvent, Tx};
+use super::{DiffAction, DiffLine, DiffMode, DiffState, Expand, LineRange, LineRef, Side};
+
+impl DiffState {
+    pub fn cursor(&self) -> Option<DiffLine> {
+        self.cursor
+    }
+
+    pub fn set_cursor(&mut self, cursor: Option<DiffLine>) {
+        self.cursor = cursor.filter(|p| self.position(*p).is_some());
+    }
+
+    pub fn cursor_key(&self) -> Option<String> {
+        let cursor = self.cursor?;
+        let row = self.layout.rows[self.cursor_row()?];
+        let key = row.key();
+        if self.mode == DiffMode::Split && self.single_column(cursor.file).is_none() {
+            let side = if cursor.at.side == Side::Old {
+                "old"
+            } else {
+                "new"
+            };
+            Some(format!("{key}/{side}"))
+        } else {
+            Some(key)
+        }
+    }
+
+    pub(super) fn position(&self, p: DiffLine) -> Option<usize> {
+        self.row_of_line(p.file, p.at.side, p.at.line)
+    }
+
+    pub(super) fn cursor_row(&self) -> Option<usize> {
+        self.position(self.cursor?)
+    }
+
+    pub fn selection(&self) -> Option<LineRange> {
+        self.selection.selected().map(LineRange::from)
+    }
+
+    pub fn set_selection(&mut self, range: Option<LineRange>) {
+        self.text.clear();
+        self.selection = crate::selection::LineSelection::Idle {
+            selected: range.map(LineRange::lines),
+        };
+        self.before_drag = None;
+    }
+
+    pub(super) fn selected_rows(&self) -> Option<RangeInclusive<usize>> {
+        let selected = self.selection.selected()?;
+        let a = self.position(selected.start)?;
+        let b = self.position(selected.end)?;
+        Some(a.min(b)..=a.max(b))
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        if let Some(text) = self.selected_code() {
+            return Some(text);
+        }
+        let selection = self.selection()?;
+        let side = selection.start.side;
+        let mut text = String::new();
+        let mut first = true;
+        for i in self.selected_rows()? {
+            let row = self.layout.rows[i];
+            if let Some(value) = row.text(&self.files[row.file], &self.ui[row.file], side) {
+                if !first {
+                    text.push('\n');
+                }
+                text.push_str(value);
+                first = false;
+            }
+        }
+        Some(text)
+    }
+
+    pub(super) fn comment_range(&self, point: DiffLine) -> LineRange {
+        if let Some(sel) = self.selection()
+            && sel.file == point.file
+            && let Some(at) = self.position(point)
+            && self.selected_rows().is_some_and(|r| r.contains(&at))
+        {
+            return sel;
+        }
+        LineRange::line(point.file, point.at)
+    }
+
+    pub fn scroll_to_file(&mut self, file: usize, tx: &mut Tx) {
+        if let Some(range) = self.layout.files.get(file)
+            && !range.is_empty()
+        {
+            tx.scroll_to_row(self.list.borrow().clone(), range.start);
+        }
+    }
+
+    pub fn scroll_to_line(&mut self, file: usize, at: LineRef, tx: &mut Tx) {
+        if self.only.is_some_and(|i| i != file) || file >= self.files.len() {
+            return;
+        }
+        self.set_collapsed(file, false);
+        let point = DiffLine { file, at };
+        if self.position(point).is_none()
+            && let Some(i) = self.ui[file].gaps.iter().position(|gap| {
+                let start = if at.side == Side::Old {
+                    gap.old
+                } else {
+                    gap.new
+                };
+                at.line
+                    .checked_sub(start)
+                    .is_some_and(|delta| gap.len.is_some_and(|n| delta < n))
+            })
+        {
+            self.expand(file, i, Expand::All);
+        }
+        if let Some(i) = self.position(point) {
+            tx.scroll_to_row(self.list.borrow().clone(), i.saturating_sub(2));
+        }
+    }
+
+    fn at(&self, index: usize) -> Option<DiffLine> {
+        let row = self.layout.rows.get(index)?;
+        let side = if self.mode == DiffMode::Split {
+            self.cursor.map_or(Side::New, |point| point.at.side)
+        } else {
+            Side::New
+        };
+        Some(DiffLine {
+            file: row.file,
+            at: row.address(side)?,
+        })
+    }
+
+    pub fn next_hunk(&mut self, forward: bool, tx: &mut Tx) -> bool {
+        let start = self.cursor_row().unwrap_or(self.visible.start);
+        let hunks = &self.layout.hunks;
+        let target = if forward {
+            hunks.get(hunks.partition_point(|&n| n <= start))
+        } else {
+            hunks
+                .partition_point(|&n| n < start)
+                .checked_sub(1)
+                .and_then(|i| hunks.get(i))
+        };
+        let Some(&i) = target else { return false };
+        self.cursor = self.at(i);
+        tx.scroll_to_row(self.list.borrow().clone(), i.saturating_sub(2));
+        true
+    }
+
+    pub fn next_file(&mut self, forward: bool, tx: &mut Tx) -> bool {
+        if self.only.is_some() {
+            return false;
+        }
+        let file = self.cursor.map_or_else(|| self.visible_file(), |p| p.file);
+        let Some(index) = file.checked_add_signed(if forward { 1 } else { -1 }) else {
+            return false
+        };
+        let Some(range) = self.layout.files.get(index) else {
+            return false
+        };
+        self.cursor = self
+            .layout
+            .code
+            .get(self.layout.code.partition_point(|&n| n < range.start))
+            .filter(|i| range.contains(i))
+            .and_then(|&n| self.at(n));
+        self.scroll_to_file(index, tx);
+        true
+    }
+
+    fn move_to(&mut self, index: usize, extend: bool, tx: &mut Tx) -> DiffAction {
+        let Some(&target) = self.layout.code.get(index) else {
+            return DiffAction::Ignored
+        };
+        let Some(next) = self.at(target) else {
+            return DiffAction::Ignored
+        };
+        let previous = self.cursor.replace(next);
+        let reveal = if target < self.visible.start + 2 {
+            target.saturating_sub(2)
+        } else {
+            target
+        };
+        tx.reveal_row(self.list.borrow().clone(), reveal);
+        if !extend {
+            return DiffAction::Handled;
+        }
+        let start = match (self.selection(), previous) {
+            (Some(range), Some(prev))
+                if range.file == next.file && prev.file == next.file && prev.at == range.end =>
+                range.start,
+            (_, Some(prev)) if prev.file == next.file => prev.at,
+            _ => next.at,
+        };
+        let selection = Some(LineRange {
+            file: next.file,
+            start,
+            end: next.at,
+        });
+        self.set_selection(selection);
+        DiffAction::Select(selection)
+    }
+
+    fn movement(&mut self, delta: isize, shift: bool, tx: &mut Tx) -> DiffAction {
+        let index = match self.cursor_row() {
+            Some(n) => self
+                .layout
+                .code
+                .partition_point(|&row| row < n)
+                .saturating_add_signed(delta),
+            None if delta < 0 => self
+                .layout
+                .code
+                .partition_point(|&row| row <= self.visible.start)
+                .saturating_sub(1),
+            None => self
+                .layout
+                .code
+                .partition_point(|&row| row < self.visible.start),
+        };
+        self.move_to(
+            index.min(self.layout.code.len().saturating_sub(1)),
+            shift,
+            tx,
+        )
+    }
+
+    fn switch_side(&mut self, side: Side) -> DiffAction {
+        if self.mode == DiffMode::Split
+            && let Some(point) = self.cursor
+            && side != point.at.side
+            && self.single_column(point.file).is_none()
+            && let Some(i) = self.cursor_row()
+            && let Some(at) = self.layout.rows[i].at(side)
+        {
+            self.cursor = Some(DiffLine {
+                file: point.file,
+                at,
+            });
+            return DiffAction::Handled;
+        }
+        DiffAction::Ignored
+    }
+
+    pub fn handle_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> DiffAction {
+        use DiffAction::*;
+        let mods = event.mods;
+        let key = event.key.as_str();
+        if !mods.alt
+            && !mods.shift
+            && ((mods.ctrl || mods.cmd) && key.eq_ignore_ascii_case("c")
+                || mods.ctrl && key == "Insert")
+        {
+            if let Some(text) = self.selected_text() {
+                tx.copy(text);
+                return Handled;
+            }
+            return Ignored;
+        }
+        if mods.ctrl || mods.cmd || mods.alt {
+            return Ignored;
+        }
+        let page = if self.visible.is_empty() {
+            20
+        } else {
+            self.layout
+                .code
+                .partition_point(|&i| i < self.visible.end)
+                .saturating_sub(
+                    self.layout
+                        .code
+                        .partition_point(|&i| i < self.visible.start)
+                        + 1,
+                )
+                .max(1) as isize
+        };
+        match key {
+            "ArrowDown" => self.movement(1, mods.shift, tx),
+            "ArrowUp" => self.movement(-1, mods.shift, tx),
+            "PageDown" => self.movement(page, mods.shift, tx),
+            "PageUp" => self.movement(-page, mods.shift, tx),
+            "Home" => self.move_to(0, mods.shift, tx),
+            "End" => self.move_to(self.layout.code.len().saturating_sub(1), mods.shift, tx),
+            _ if mods.shift => Ignored,
+            "ArrowLeft" => self.switch_side(Side::Old),
+            "ArrowRight" => self.switch_side(Side::New),
+            "j" | "k" if self.next_hunk(key == "j", tx) => Handled,
+            "[" | "]" if self.next_file(key == "]", tx) => Handled,
+            " " if let Some(point) = self.cursor => {
+                let single = LineRange::line(point.file, point.at);
+                let selected = (self.selection() != Some(single)).then_some(single);
+                self.set_selection(selected);
+                Select(selected)
+            }
+            "Escape" if self.selection().is_some() || self.text.document.range().is_some() => {
+                self.set_selection(None);
+                Select(None)
+            }
+            "Enter" if let Some(point) = self.cursor => Comment(self.comment_range(point)),
+            _ => Ignored,
+        }
+    }
+
+    pub fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        matches!(self.handle_key(event, tx), DiffAction::Handled | DiffAction::Select(_))
+    }
+}

@@ -1,0 +1,481 @@
+#![dialect(Rust)]
+
+//! Preserve exact file names for machine output. A terminal may escape
+//! controls or use a canonical, percent-encoded path for an OSC 8 link.
+
+use super::{Buffer, Options, Printer, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::{cell::OnceCell, ffi::OsStr, borrow::Cow, fmt, str::FromStr};
+
+/// Read the local machine name without invoking a shell.
+pub fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HyperlinkAlias{
+    name:&'static str,
+    description:&'static str,
+    format:&'static str,
+    priority:Option<i16>,
+}
+
+impl HyperlinkAlias {
+    pub fn name(&self) -> &str {
+        self.name
+    }
+
+    pub fn description(&self) -> &str {
+        self.description
+    }
+
+    pub fn display_priority(&self) -> Option<i16> {
+        self.priority
+    }
+
+    pub fn format(&self) -> &str {
+        self.format
+    }
+}
+
+macro_rules! aliases {
+    ($($name:literal, $description:literal, $format:literal, $priority:expr;)+)=>{
+        const ALIASES:&[HyperlinkAlias]=&[
+            $(HyperlinkAlias{name:$name,description:$description,format:$format,priority:$priority}),+
+        ];
+    }
+}
+
+aliases! {
+    "cursor","Cursor","cursor://file{path}:{line}:{column}",None;
+    "default","Local files","file://{host}{path}",Some(0);
+    "file","Files on a specified host","file://{host}{path}",None;
+    "grep+","grep+","grep+://{path}:{line}",None;
+    "kitty","Kitty file and line","file://{host}{path}#{line}",None;
+    "macvim","MacVim","mvim://open?url=file://{path}&line={line}&column={column}",None;
+    "none","Disable hyperlinks","",Some(1);
+    "textmate","TextMate","txmt://open?url=file://{path}&line={line}&column={column}",None;
+    "vscode","Visual Studio Code","vscode://file{path}:{line}:{column}",None;
+    "vscode-insiders","Visual Studio Code Insiders","vscode-insiders://file{path}:{line}:{column}",None;
+    "vscodium","VSCodium","vscodium://file{path}:{line}:{column}",None;
+    "zed","Zed","zed://file{path}:{line}:{column}",None;
+}
+
+pub fn hyperlink_aliases() -> Vec<HyperlinkAlias> {
+    ALIASES.to_vec()
+}
+
+fn alias(name: &str) -> &str {
+    ALIASES
+        .iter()
+        .find(|a| a.name == name)
+        .map_or(name, |a| a.format)
+}
+
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct HyperlinkEnvironment{
+    host:Option<String>,
+    wsl_prefix:Option<String>,
+}
+
+impl HyperlinkEnvironment {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn host(&mut self, value: Option<String>) -> &mut Self {
+        self.host = value.map(clean);
+        self
+    }
+
+    pub fn wsl_prefix(&mut self, value: Option<String>) -> &mut Self {
+        self.wsl_prefix = value.map(clean);
+        self
+    }
+}
+
+fn clean(value: String) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
+}
+
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct HyperlinkConfig{
+    env:HyperlinkEnvironment,
+    pub(super) format:HyperlinkFormat,
+}
+
+impl HyperlinkConfig {
+    pub fn new(env: HyperlinkEnvironment, format: HyperlinkFormat) -> Self {
+        Self { env, format }
+    }
+
+    pub fn format(&self) -> &HyperlinkFormat {
+        &self.format
+    }
+
+    pub fn environment(&self) -> &HyperlinkEnvironment {
+        &self.env
+    }
+
+    pub(super) fn parse(options: &Options) -> Result<Self, String> {
+        let format = parse_link(&options.hyperlink_format)?;
+        if !options.color {
+            return Ok(Self::default())
+        }
+        if !format.parts.is_empty() && options.hostname.chars().any(|c| c.is_control()) {
+            return Err("Invalid control character in hyperlink host.".into())
+        }
+        let mut env = HyperlinkEnvironment::new();
+        env.host(Some(options.hostname.clone()));
+        Ok(Self::new(env, format))
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct HyperlinkFormatError(String);
+
+impl fmt::Display for HyperlinkFormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HyperlinkFormatError {}
+
+impl FromStr for HyperlinkFormat {
+    type Err = HyperlinkFormatError;
+
+    fn from_str(template: &str) -> Result<Self, Self::Err> {
+        Self::compile(template).map_err(HyperlinkFormatError)
+    }
+}
+
+impl fmt::Display for HyperlinkFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for part in &self.parts {
+            f.write_str(match part {
+                Part::Text(s) => s,
+                Part::Path => "{path}",
+                Part::Host => "{host}",
+                Part::WslPrefix => "{wslprefix}",
+                Part::Line => "{line}",
+                Part::Column => "{column}",
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Text(String),
+    Path,
+    Line,
+    Column,
+    Host,
+    WslPrefix,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HyperlinkFormat {
+    parts:Vec<Part>,
+    pub(super) line_dependent:bool,
+}
+
+impl HyperlinkFormat {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    pub fn into_config(self, env: HyperlinkEnvironment) -> HyperlinkConfig {
+        HyperlinkConfig::new(env, self)
+    }
+
+    fn compile(template: &str) -> Result<Self, String> {
+        let mut parts = Vec::new();
+        let mut chars = alias(template).chars().peekable();
+        let mut literal = String::new();
+        let mut line = false;
+        let mut column = false;
+        let mut path = false;
+        while let Some(ch) = chars.next() {
+            if (ch == '{' || ch == '}') && chars.peek() == Some(&ch) {
+                chars.next();
+                literal.push(ch);
+                continue
+            }
+            if ch == '}' {
+                return Err(
+                    "unopened variable: found '}' without a corresponding '{' preceding it".into(),
+                )
+            }
+            if ch != '{' {
+                if ch.is_control() {
+                    return Err("control characters are not allowed".into())
+                }
+                literal.push(ch);
+                continue
+            }
+            if !literal.is_empty() {
+                parts.push(Part::Text(std::mem::take(&mut literal)));
+            }
+            let mut name = String::new();
+            loop {
+                match chars.next() {
+                    Some('}') => break,
+                    Some(c) => name.push(c),
+                    None => return Err(
+                        "unclosed variable: found '{' without a corresponding '}' following it".into(),
+                    ),
+                }
+            }
+            parts.push(match name.as_str() {
+                "line" => {
+                    line = true;
+                    Part::Line
+                }
+                "column" => {
+                    column = true;
+                    Part::Column
+                }
+                "path" => {
+                    path = true;
+                    Part::Path
+                }
+                "host" => Part::Host,
+                "wslprefix" => Part::WslPrefix,
+                _ => return Err(
+                    format!("invalid hyperlink format variable: '{name}', choose from: path, line, column, host, wslprefix"),
+                ),
+            });
+        }
+        if !literal.is_empty() {
+            parts.push(Part::Text(literal));
+        }
+        if parts.is_empty() {
+            return Ok(Self::default())
+        }
+        if parts.iter().all(|p| matches!(p,Part::Text(_))) {
+            return Err(
+                "at least a {path} variable is required in a hyperlink format, or otherwise use a valid alias: default, none, cursor, file, grep+, kitty, macvim, textmate, vscode, vscode-insiders, vscodium, zed".into(),
+            )
+        }
+        if !path {
+            return Err("the {path} variable is required in a hyperlink format".into())
+        }
+        if column && !line {
+            return Err(
+                "the hyperlink format contains a {column} variable, but no {line} variable is present".into(),
+            )
+        }
+        if !parts
+            .first()
+            .is_some_and(|p| matches!(p,Part::Text(s) if valid_scheme(s)))
+        {
+            return Err(
+                "the hyperlink format must start with a valid URL scheme, i.e., [0-9A-Za-z+-.]+:".into(),
+            )
+        }
+        Ok(Self {
+            parts,
+            line_dependent: line,
+        })
+    }
+}
+
+fn valid_scheme(s: &str) -> bool {
+    s.split_once(':').is_some_and(|(scheme, _)| !scheme.is_empty()
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'+'|b'-'|b'.')))
+}
+
+fn parse_link(spec: &str) -> Result<HyperlinkFormat, String> {
+    HyperlinkFormat::compile(spec).map_err(|e| format!("invalid hyperlink format: {e}"))
+}
+
+/// Check a format or alias, including its URL scheme and required variables.
+pub fn validate_hyperlink(spec: &str) -> Result<(), String> {
+    parse_link(spec).map(|_| ())
+}
+
+pub(super) struct Location {
+    pub raw: Vec<u8>,
+    displayed: Option<Vec<u8>>,
+    uri: OnceCell<Option<Vec<u8>>>,
+}
+
+impl Location {
+    pub fn new(printer: &Printer, path: &Path) -> Self {
+        let raw = path.as_os_str().as_bytes().to_vec();
+        let opts = &printer.options;
+        let displayed = if opts.escape_path || opts.path_separator.is_some() {
+            let mut bytes = raw.clone();
+            if let Some(sep) = opts.path_separator {
+                for b in &mut bytes {
+                    if *b == b'/' {
+                        *b = sep;
+                    }
+                }
+            }
+            Some(if opts.escape_path {
+                encode(&bytes, false)
+            } else {
+                bytes
+            })
+        } else {
+            None
+        };
+        let uri = OnceCell::new();
+        Self {
+            raw,
+            displayed,
+            uri,
+        }
+    }
+
+    pub fn open(
+        &self,
+        printer: &Printer,
+        out: &mut Buffer,
+        line: Option<u64>,
+        column: Option<u64>,
+    ) -> bool {
+        if printer.link.format.is_empty() {
+            return false
+        }
+        let Some(uri) = self.uri.get_or_init(|| {
+            let path = Path::new(OsStr::from_bytes(&self.raw));
+            std::fs::canonicalize(path)
+                .ok()
+                .map(|p| encode(p.as_os_str().as_bytes(), true))
+        })
+        else {
+            return false
+        };
+        let before = out.len();
+        out.extend_from_slice(b"\x1b]8;;");
+        for part in &printer.link.format.parts {
+            match part {
+                Part::Text(s) => out.extend_from_slice(s.as_bytes()),
+                Part::Host => out.extend_from_slice(
+                    printer.link.env.host.as_deref().unwrap_or("").as_bytes(),
+                ),
+                Part::WslPrefix => out.extend_from_slice(
+                    printer
+                        .link
+                        .env
+                        .wsl_prefix
+                        .as_deref()
+                        .unwrap_or("")
+                        .as_bytes(),
+                ),
+                Part::Line => write!(out,"{}",line.unwrap_or(1)).unwrap(),
+                Part::Column => write!(out,"{}",column.unwrap_or(1)).unwrap(),
+                Part::Path => out.extend_from_slice(uri),
+            }
+        }
+        out.extend_from_slice(b"\x1b\\");
+        out.decoration_since(before);
+        true
+    }
+
+    pub fn paint(&self, printer: &Printer, out: &mut Buffer) {
+        out.style(&printer.palette.path);
+        out.extend_from_slice(self.displayed.as_deref().unwrap_or(&self.raw));
+        out.style(printer.palette.reset);
+    }
+
+    pub fn field(&self, printer: &Printer, out: &mut Buffer, ending: &[u8]) {
+        let linked = self.open(printer, out, None, None);
+        self.paint(printer, out);
+        close(out, linked);
+        if let Some(sep) = printer.options.path_terminator {
+            out.push(sep)
+        } else {
+            out.extend_from_slice(ending)
+        }
+    }
+}
+
+pub(super) fn close(out: &mut Buffer, linked: bool) {
+    if linked {
+        out.style(b"\x1b]8;;\x1b\\");
+    }
+}
+
+impl Printer {
+    pub(super) fn path_line(&self, out: &mut Buffer, p: &Location, term: &[u8]) {
+        p.field(self, out, term);
+    }
+}
+
+/// Replace terminal controls with U+FFFD. Preserve arbitrary non-control bytes.
+pub fn replace_controls(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if !bytes
+        .iter()
+        .any(|&b| b < 0x20 || (0x7f..=0x9f).contains(&b))
+    {
+        return Cow::Borrowed(bytes)
+    }
+    let sanitized = encode(bytes, false);
+    if sanitized == bytes {
+        Cow::Borrowed(bytes)
+    } else {
+        Cow::Owned(sanitized)
+    }
+}
+
+fn encode(bytes: &[u8], uri: bool) -> Vec<u8> {
+    const HEX:&[u8]=b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let len = utf8_width(&bytes[i..]);
+        let control = b < 0x20
+            || b == 0x7f
+            || (b >= 0x80 && b <= 0x9f)
+            || (b == 0xc2 && len == 2 && bytes[i + 1] <= 0x9f);
+        let n = len.max(1);
+        let chunk = &bytes[i..i + n];
+        if uri
+            && (control
+                || len == 0
+                || (b < 0x80 && !b.is_ascii_alphanumeric() && !b"/:-._~".contains(&b)))
+        {
+            for &c in chunk {
+                out.push(b'%');
+                out.push(HEX[(c >> 4) as usize]);
+                out.push(HEX[(c & 15) as usize]);
+            }
+        } else if control {
+            out.extend_from_slice("�".as_bytes());
+        } else {
+            out.extend_from_slice(chunk);
+        }
+        i += n;
+    }
+    out
+}
+
+fn utf8_width(bytes: &[u8]) -> usize {
+    let n = match bytes.first().copied() {
+        Some(0..=0x7f) => return 1,
+        Some(0xc2..=0xdf) => 2,
+        Some(0xe0..=0xef) => 3,
+        Some(0xf0..=0xf4) => 4,
+        _ => return 0,
+    };
+    if bytes.len() >= n && std::str::from_utf8(&bytes[..n]).is_ok() {
+        n
+    } else {
+        0
+    }
+}

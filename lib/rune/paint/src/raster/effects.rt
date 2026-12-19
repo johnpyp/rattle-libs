@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+//! A Gaussian approximation with three separable running-box passes.
+//! Each pass has constant work per pixel, independent of blur radius.
+
+use super::{Canvas, tiles::Rasterizer};
+use super::buffer::{
+    Bounds, Mask, Pixel, Surface, byte, center, composite, fade, mix, pack, unpack,
+};
+use super::shape::{Round, solid};
+use crate::{Color, Error, Layer, Rect};
+
+/// Box filter radii for three horizontal/vertical pairs at a physical sigma.
+pub fn blur_radii(sigma: f32) -> Result<[usize; 3], Error> {
+    if !sigma.is_finite() || sigma > 1024. {
+        return Err(Error::Limit)
+    }
+    if sigma <= 0. {
+        return Ok([0; 3])
+    }
+    let variance = sigma * sigma;
+    let low = (((4. * variance + 1.).sqrt().floor() as i32 - 1) / 2).max(0) as usize;
+    let r = low as f32;
+    let extra = ((variance - r * (r + 1.)) * 1.5 / (r + 1.))
+        .round()
+        .clamp(0., 3.) as usize;
+    Ok(std::array::from_fn(|i| low + usize::from(i < extra)))
+}
+
+fn sweep(
+    src: &[Pixel],
+    dst: &mut [Pixel],
+    width: usize,
+    height: usize,
+    r: usize,
+    vertical: bool,
+    clamp: bool,
+) {
+    let (rows, n, advance, stride) = if vertical {
+        (width, height, 1, width)
+    } else {
+        (height, width, width, 1)
+    };
+    if n == 0 {
+        return
+    }
+    let total = (2 * r + 1) as u32;
+    for line in 0..rows {
+        let base = advance * line;
+        let load = |i: i32| {
+            if !clamp && (i < 0 || i >= n as i32) {
+                [0; 4]
+            } else {
+                src[base + i.clamp(0, n as i32 - 1) as usize * stride]
+            }
+        };
+        let mut sum = [0u32; 4];
+        for j in -(r as i32)..=r as i32 {
+            let p = load(j);
+            for i in 0..4 {
+                sum[i] += p[i] as u32;
+            }
+        }
+        for j in 0..n {
+            dst[base + j * stride] = sum.map(|v| ((v + total / 2) / total) as u8);
+            let left = load(j as i32 - r as i32);
+            let right = load((j + r + 1) as i32);
+            for i in 0..4 {
+                sum[i] = sum[i] + right[i] as u32 - left[i] as u32;
+            }
+        }
+    }
+}
+
+fn blur(surface: &mut Surface, radii: [usize; 3], clamp: bool) {
+    if surface.bounds.empty() || radii == [0; 3] {
+        return
+    }
+    let mut tmp = vec![[0u8;4];surface.pixels.len()];
+    let (w, h) = (surface.bounds.width(), surface.bounds.height());
+    for r in radii {
+        if r == 0 {
+            continue
+        }
+        sweep(&surface.pixels, &mut tmp, w, h, r, false, clamp);
+        sweep(&tmp, &mut surface.pixels, w, h, r, true, clamp);
+    }
+}
+
+impl Canvas {
+    pub fn shadow(
+        &mut self,
+        r: Rect,
+        radii_px: [f32; 4],
+        dx: f32,
+        dy: f32,
+        sigma: f32,
+        spread: f32,
+        color: Color,
+    ) -> Result<(), Error> {
+        if let Some(tmp) = self
+            .rasterizer()
+            .shadow_surface(r.translated(dx, dy), radii_px, sigma, spread, color)?
+        {
+            let b = tmp.bounds;
+            self.surface
+                .paint(b, &self.clip, |x, y| tmp.pixels[b.index(x, y)]);
+        }
+        Ok(())
+    }
+
+    pub fn backdrop(&mut self, r: Rect, corners: [f32; 4], sigma: f32) -> Result<(), Error> {
+        let radii = blur_radii(sigma * self.scale)?;
+        let area = self.region(r);
+        if area.empty() || radii == [0; 3] {
+            return Ok(())
+        }
+        let b = area
+            .expand(radii.iter().sum::<usize>() as i32)
+            .intersect(self.surface.bounds);
+        let mut tmp = Surface::new(b, [0; 4])?;
+        for y in b.y0..b.y1 {
+            let i = self.surface.bounds.index(b.x0, y);
+            let start = b.index(b.x0, y);
+            tmp.pixels[start..start + b.width()].copy_from_slice(
+                &self.surface.pixels[i..i + b.width()],
+            );
+        }
+        blur(&mut tmp, radii, true);
+        let mask = self.rect_mask(r, corners).clipped(&self.clip);
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                let p = &mut self.surface.pixels[self.surface.bounds.index(x, y)];
+                *p = mix(*p, tmp.pixels[b.index(x, y)], mask.at(x, y));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn layer(&mut self, mut source: Surface, layer: Layer) -> Result<(), Error> {
+        blur(&mut source, blur_radii(layer.blur * self.scale)?, false);
+        let b = source.bounds.intersect(self.clip.bounds);
+        let alpha = byte(layer.opacity);
+        for y in b.y0..b.y1 {
+            for x in b.x0..b.x1 {
+                let mut src = source.pixels[source.bounds.index(x, y)];
+                if let Some(matrix) = layer.filter {
+                    src = pack(matrix.apply_premul(unpack(src), true));
+                }
+                let dst = &mut self.surface.pixels[self.surface.bounds.index(x, y)];
+                composite(dst, fade(src, alpha), layer.blend, self.clip.at(x, y));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Rasterizer {
+    pub(super) fn shadow_surface(
+        &self,
+        r: Rect,
+        radii_px: [f32; 4],
+        sigma: f32,
+        spread: f32,
+        color: Color,
+    ) -> Result<Option<Surface>, Error> {
+        let box_ = Round::new(r, radii_px, self.scale).expanded(spread);
+        if box_.rect.is_empty() || color.a <= 0. {
+            return Ok(None)
+        }
+        let radii = blur_radii(sigma * self.scale)?;
+        let padding = radii.iter().sum::<usize>() as i32;
+        let shape = Bounds::from(self.transform.bounds(box_.rect));
+        let b = shape.expand(padding).intersect(self.limit.expand(padding));
+        if b.empty() {
+            return Ok(None)
+        }
+        let mut tmp = Surface::new(b, [0; 4])?;
+        let inverse = self.inverse;
+        let c = solid(color);
+        tmp.paint(
+            shape,
+            &Mask::solid(b),
+            |x, y| fade(c, box_.at(inverse.apply(center(x, y)))),
+        );
+        blur(&mut tmp, radii, false);
+        Ok(Some(tmp))
+    }
+}

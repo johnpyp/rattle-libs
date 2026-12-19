@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+//! Pure ML-DSA (FIPS 204). The verified message operations encode the
+//! context and message. They do not accept a prehash in place of a message.
+
+use std::{fmt, io};
+use rattle_crypto_core::wipe_words;
+
+#[derive(Debug)]
+pub enum Error {
+    Randomness(io::Error),
+    ContextTooLong,
+    LoopBound,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Randomness(err) => write!(out, "could not obtain randomness ({err})"),
+            Self::ContextTooLong => out.write_str("ML-DSA context exceeds 255 bytes"),
+            Self::LoopBound => out.write_str("ML-DSA loop bound reached"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+// The largest message operation needs 142 KiB. Keep it off the caller's
+// stack and destroy intermediate values immediately after the FFI call.
+fn with_scratch<const N: usize, T>(call: impl FnOnce(&mut [u64; N]) -> T) -> T {
+    let mut words = vec![0u64; N];
+    let result = call(words.as_mut_slice().try_into().unwrap());
+    wipe_words(&mut words);
+    result
+}
+
+macro_rules! mldsa {
+    ($module:ident, $pk:literal, $sk:literal, $sig:literal,
+        $key_words:literal, $tr_words:literal, $message_words:literal,
+        $keygen:ident, $pk_tr:ident, $sign:ident, $verify:ident) => {
+        pub mod $module {
+            use super::{Error, with_scratch};
+            use rattle_crypto_core::{Secret, cpu, wipe};
+
+            pub type Signature = [u8; $sig];
+            type Public = [u8; $pk];
+            type Expanded = [u8; $sk];
+            type MessageScratch = [u64; $message_words];
+
+            unsafe extern "C" {
+                fn $keygen(seed: &[u8; 32], pk: &mut Public, sk: &mut Expanded, scratch: &mut [u64; $key_words]) -> u32;
+                fn $pk_tr(pk: &Public, tr: &mut [u8; 64], scratch: &mut [u64; $tr_words]);
+                fn $sign(
+                    sk: &Expanded, msg: &[u8], ctx: &[u8], rnd: &[u8; 32],
+                    signature: &mut Signature, scratch: &mut MessageScratch,
+                ) -> u32;
+                fn $verify(
+                    pk: &Public, msg: &[u8], ctx: &[u8], signature: &Signature,
+                    scratch: &mut MessageScratch, tr: &[u8; 64],
+                ) -> u32;
+            }
+
+            #[derive(Clone)]
+            pub struct VerifyingKey {
+                bytes: Public,
+                tr: [u8; 64],
+            }
+
+            impl VerifyingKey {
+                pub const SIZE: usize = $pk;
+                pub const SIGNATURE_SIZE: usize = $sig;
+
+                pub fn from_bytes(bytes: &Public) -> Self {
+                    let mut tr = [0; 64];
+                    // SAFETY: exact public-key width, separate digest and scratch.
+                    with_scratch(|scratch| unsafe { $pk_tr(bytes, &mut tr, scratch) });
+                    Self { bytes: *bytes, tr }
+                }
+
+                pub fn as_bytes(&self) -> &Public { &self.bytes }
+
+                /// Reject an invalid signature or a context longer than 255 bytes.
+                pub fn verify(&self, message: &[u8], context: &[u8], signature: &Signature) -> bool {
+                    if context.len() > 255 { return false; }
+                    cpu::enter_mcdt();
+                    // SAFETY: tr was computed from this immutable public key.
+                    // All inputs are borrowed and scratch is separate.
+                    let ok = with_scratch(|scratch| unsafe {
+                        $verify(&self.bytes, message, context, signature, scratch, &self.tr)
+                    });
+                    ok == 1
+                }
+            }
+
+            pub struct SigningKey {
+                public: VerifyingKey,
+                expanded: Secret<$sk>,
+            }
+
+            impl SigningKey {
+                pub fn generate() -> Result<Self, Error> {
+                    let seed = Secret::random().map_err(Error::Randomness)?;
+                    Self::from_seed(seed.as_bytes())
+                }
+
+                /// Import a seed from an approved RBG (FIPS 204 §3.6.1).
+                pub fn from_seed(seed: &[u8; 32]) -> Result<Self, Error> {
+                    let mut public = [0; $pk];
+                    let mut expanded = Secret::new([0; $sk]);
+                    cpu::enter_mcdt();
+                    // SAFETY: sizes match this parameter set. The output
+                    // buffers and workspace are exclusive, separate from seed.
+                    let ok = with_scratch(|scratch| unsafe {
+                        $keygen(seed, &mut public, expanded.as_mut_bytes(), scratch)
+                    });
+                    if ok != 1 {
+                        wipe(&mut public);
+                        return Err(Error::LoopBound);
+                    }
+                    Ok(Self { public: VerifyingKey::from_bytes(&public), expanded })
+                }
+
+                pub fn verifying_key(&self) -> &VerifyingKey { &self.public }
+
+                /// Hedged signing. Obtain fresh randomness for every signature.
+                pub fn sign(&self, message: &[u8], context: &[u8]) -> Result<Signature, Error> {
+                    if context.len() > 255 { return Err(Error::ContextTooLong); }
+                    let rnd = Secret::random().map_err(Error::Randomness)?;
+                    self.sign_with(message, context, rnd.as_bytes())
+                }
+
+                /// Deterministic variant of FIPS 204 Algorithm 2.
+                pub fn sign_deterministic(&self, message: &[u8], context: &[u8]) -> Result<Signature, Error> {
+                    self.sign_with(message, context, &[0; 32])
+                }
+
+                fn sign_with(&self, msg: &[u8], ctx: &[u8], rnd: &[u8; 32]) -> Result<Signature, Error> {
+                    cpu::enter_mcdt();
+                    let mut signature = [0; $sig];
+                    // SAFETY: keygen supplied the private key, rnd is either
+                    // fresh or all zero. Only signature and scratch are writable.
+                    let result = with_scratch(|scratch| unsafe {
+                        $sign(self.expanded.as_bytes(), msg, ctx, rnd, &mut signature, scratch)
+                    });
+                    match result {
+                        1 => Ok(signature),
+                        2 => Err(Error::ContextTooLong),
+                        _ => {
+                            wipe(&mut signature);
+                            Err(Error::LoopBound)
+                        }
+                    }
+                }
+
+                #[cfg(test)]
+                pub(super) fn test_key(&self) -> &Expanded { self.expanded.as_bytes() }
+            }
+        }
+    };
+}
+
+mldsa!(mldsa44, 1312, 2560, 2420, 5376, 9728, 9856,
+    vg_mldsa44_keygen_avx2, vg_mldsa44_pk_tr,
+    vg_mldsa44_sign_message_avx2, vg_mldsa44_verify_message_cached_avx2);
+mldsa!(mldsa65, 1952, 4032, 3309, 7552, 12928, 13056,
+    vg_mldsa65_keygen_avx2, vg_mldsa65_pk_tr,
+    vg_mldsa65_sign_message_avx2, vg_mldsa65_verify_message_cached_avx2);
+mldsa!(mldsa87, 2592, 4896, 4627, 11392, 18048, 18176,
+    vg_mldsa87_keygen_avx2, vg_mldsa87_pk_tr,
+    vg_mldsa87_sign_message_avx2, vg_mldsa87_verify_message_cached_avx2);
+
+#[cfg(test)]
+mod tests;

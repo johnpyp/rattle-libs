@@ -1,0 +1,175 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn payload(id: CallId, index: usize) -> Vec<u8> {
+    let size = (id as usize * 23 + index * 71) % 293;
+    (0..size)
+        .map(|n| (n + index * 17 + id as usize) as u8)
+        .collect()
+}
+
+fn pieces(input: &[u8], seed: &mut u32, mut accept: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let mut bytes = input;
+    loop {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let n = (1 + (*seed >> 24) as usize).min(bytes.len());
+        accept(&bytes[..n])?;
+        bytes = &bytes[n..];
+        if bytes.is_empty() {
+            return Ok(());
+        }
+    }
+}
+
+#[test]
+fn multiplexed_duplex_progress_under_arbitrary_fragmentation() -> Result<()> {
+    const CALLS: usize = 8;
+    for window in [1, 7, 31, 1024] {
+        let mut config = Config::default();
+        config.http2.initial_window_size = window;
+        config.response_encoding = Encoding::Deflate;
+        let mut client = Connection::client_with(config)?;
+        let mut server = Connection::server_with(config)?;
+        client.receive(&server.take_output())?;
+        server.receive(&client.take_output())?;
+        let mut ids = Vec::new();
+        let mut sent = [0; CALLS];
+        let mut received = [0; CALLS];
+        let mut echoed = [0; CALLS];
+        let mut finished = [false; CALLS];
+        for i in 0..CALLS {
+            let encoding = [Encoding::Identity, Encoding::Gzip, Encoding::Deflate][i % 3];
+            ids.push(client.open(&req().encoding(encoding))?);
+        }
+        let mut seed = window;
+        for _ in 0..5000 {
+            for (i, &id) in ids.iter().enumerate() {
+                if client.can_send(id) {
+                    if sent[i] < i {
+                        client.send(id, payload(id, sent[i]))?;
+                        sent[i] += 1;
+                    }
+                    if sent[i] == i {
+                        client.half_close(id)?;
+                    }
+                }
+                if server.is_paused(id) && server.can_send(id) {
+                    server.resume(id)?;
+                }
+            }
+            pieces(&client.take_output(), &mut seed, |mut bytes| {
+                while let Some(event) = server.next_event(&mut bytes)? {
+                    match event {
+                        Event::Request { .. } => {}
+                        Event::Message { id, data } => {
+                            let i = (id / 2) as usize;
+                            assert_eq!(data, payload(id, received[i]));
+                            received[i] += 1;
+                            server.send(id, data)?;
+                            if !server.can_send(id) {
+                                server.pause(id)?;
+                            }
+                        }
+                        Event::HalfClosed { id } => server.finish(id, Status::ok())?,
+                        _ => panic!("unexpected server event {event:?}"),
+                    }
+                }
+                Ok(())
+            })?;
+            pieces(&server.take_output(), &mut seed, |mut bytes| {
+                while let Some(event) = client.next_event(&mut bytes)? {
+                    match event {
+                        Event::Metadata { .. } => {}
+                        Event::Message { id, data } => {
+                            let i = (id / 2) as usize;
+                            assert_eq!(data, payload(id, echoed[i]));
+                            echoed[i] += 1;
+                        }
+                        Event::Finished { id, status } => {
+                            let i = (id / 2) as usize;
+                            assert!(status.is_ok());
+                            assert_eq!(echoed[i], i);
+                            assert!(!finished[i]);
+                            finished[i] = true;
+                        }
+                        _ => panic!("unexpected client event {event:?}"),
+                    }
+                }
+                Ok(())
+            })?;
+            if finished.iter().all(|done| *done) {
+                break;
+            }
+        }
+        assert_eq!(finished, [true; CALLS]);
+        assert_eq!(sent, received);
+        assert_eq!(received, echoed);
+        assert_eq!(client.active_calls() + server.active_calls(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn draining_output_restarts_a_write_without_new_input() -> Result<()> {
+    let mut config = Config::default();
+    config.http2.initial_window_size = 1 << 20;
+    let mut client = Connection::client_with(config)?;
+    let mut server = Connection::server_with(config)?;
+    client.receive(&server.take_output())?;
+    server.receive(&client.take_output())?;
+    let id = client.open(&req())?;
+    client.send(id, vec![7; 800_000])?;
+    client.half_close(id)?;
+    let mut events = Vec::new();
+    let mut batches = 0;
+    while client.pending_output() != 0 {
+        let batch = client.take_output();
+        assert!(batch.len() <= 256 * 1024 + 9);
+        events.extend(server.receive(&batch)?);
+        assert!(client.receive(&[])?.is_empty());
+        batches += 1;
+    }
+    assert!(batches > 1);
+    assert_eq!(events.len(), 3);
+    let Event::Message { data, .. } = &events[1] else {
+        panic!()
+    };
+    assert_eq!(data.len(), 800_000);
+    assert!(data.iter().all(|byte| *byte == 7));
+    assert_eq!(events[2], Event::HalfClosed { id });
+    Ok(())
+}
+
+#[test]
+fn large_early_status_commits_once_even_if_the_reset_needs_a_drain() -> Result<()> {
+    let mut config = Config::default();
+    config.http2.max_header_list_size = 1024 * 1024;
+    let mut client = Connection::client_with(config)?;
+    let mut server = Connection::server_with(config)?;
+    let id = client.open(&req())?;
+    server.receive(&client.take_output())?;
+    let large = "~".repeat(600_000);
+    let mut headers = Metadata::new();
+    headers.append("first", &large)?;
+    server.respond(id, &headers)?;
+    let mut status = Status::new(Code::NotFound, "early");
+    status.metadata.append("last", &large)?;
+    server.finish(id, status)?;
+    assert!(!server.is_open(id));
+    let wire = server.take_output();
+    let mut events = Vec::new();
+    for chunk in wire.chunks(16384) {
+        events.extend(client.receive(chunk)?);
+    }
+    let terminal = outcome(&events, id);
+    assert_eq!(terminal.code, Code::NotFound);
+    assert!(terminal.metadata.get("last") == Some(large.as_str()));
+    assert_eq!(events.len(), 2);
+    server.receive(&[])?;
+    server.goaway()?;
+    let events = client.receive(&server.take_output())?;
+    assert!(matches!(events.as_slice(), [Event::Goaway { .. }]));
+    assert!(server.is_drained());
+    Ok(())
+}

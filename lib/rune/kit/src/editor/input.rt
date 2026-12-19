@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+
+//! Key commits, composition and gestures arrive as separate Rune events.
+//! Always resolve the live model through its lens. Painting never drives
+//! editing and a stale coordinate cannot select a different document.
+
+mod keyboard;
+mod pointer;
+
+pub(super) use pointer::Gesture;
+use super::{surface::{Handlers, Kind}, view::View};
+use rune_edit::{Caret, EditResult, TextEdit};
+use rune_runtime::{Event, Tx};
+
+fn handled() -> EditResult {
+    EditResult {
+        handled: true,
+        ..EditResult::default()
+    }
+}
+
+impl<S: 'static> Handlers<S> {
+    fn live<'a>(&self, view: &View, s: &'a mut S) -> Option<&'a mut TextEdit> {
+        let lens = self.edit.as_ref()?;
+        let edit = lens(s);
+        if view.surface.doc.model == Some(edit.model_id()) && !edit.is_password() {
+            Some(edit)
+        } else {
+            None
+        }
+    }
+
+    fn current(&self, view: &View, s: &mut S) -> bool {
+        if self.edit.is_none() {
+            return true;
+        }
+        let doc = &view.surface.doc;
+        let Some(edit) = self.live(view, s) else {
+            return false;
+        };
+        if edit.content_revision() != doc.revision {
+            return false;
+        }
+        if edit.is_direct_display() {
+            edit.text() == doc.source.as_ref()
+        } else {
+            edit.display_text() == doc.source.as_ref()
+        }
+    }
+
+    fn apply(
+        &self,
+        view: &View,
+        s: &mut S,
+        tx: &mut Tx,
+        reveal: bool,
+        operation: impl FnOnce(&mut TextEdit) -> EditResult,
+    ) -> bool {
+        let Some(edit) = self.live(view, s) else {
+            return false;
+        };
+        let revision = edit.content_revision();
+        let before = edit.caret_stamp();
+        let result = operation(edit);
+        let changed = revision != edit.content_revision();
+        let selected = !before.same_carets(&edit.caret_stamp());
+        if result.handled || changed || selected {
+            let mut port = view.surface.handle.0.borrow_mut();
+            port.last_action = tx.time;
+            port.reveal |= reveal;
+            if changed {
+                port.column = None;
+            }
+        }
+        if let Some(content) = result.copy {
+            tx.copy(content);
+        }
+        if changed
+            && let Some(change) = &self.change
+        {
+            change(s, tx);
+        }
+        if selected
+            && let Some(selection) = &self.selection
+        {
+            selection(s, tx);
+        }
+        if result.submitted {
+            if let Some(submit) = &self.submit {
+                submit(s, tx);
+                return true;
+            }
+            // Let an outer default action claim a submitted Enter.
+            return false;
+        }
+        result.handled || changed || selected
+    }
+
+    fn select(
+        &self,
+        view: &View,
+        s: &mut S,
+        tx: &mut Tx,
+        caret: Caret,
+        extra: Vec<Caret>,
+        reveal: bool,
+    ) {
+        let surface = &view.surface;
+        if !surface.behavior.selectable {
+            return;
+        }
+        if surface.doc.kind == Kind::Editor {
+            self.apply(view, s, tx, reveal, |edit| {
+                // Settle a marked run before interpreting a click in its
+                // visible text, consistent with TextEdit::select_at.
+                if edit.is_composing() {
+                    if surface.behavior.read_only || edit.is_read_only() {
+                        edit.cancel_composition();
+                    } else {
+                        edit.finish_composition();
+                    }
+                }
+                let map = |c: Caret| Caret::selection(
+                    edit.model_index_nearest(c.anchor),
+                    edit.model_index_nearest(c.focus),
+                );
+                let primary = map(caret);
+                let more = extra.into_iter().map(map).collect::<Vec<_>>();
+                edit.set_carets(primary, more);
+                handled()
+            });
+        } else if surface.handle.selection() != caret {
+            surface.handle.set_selection(caret.anchor, caret.focus);
+            surface.handle.0.borrow_mut().reveal |= reveal;
+            if let Some(f) = &self.selection {
+                f(s, tx);
+            }
+        }
+    }
+
+    pub(super) fn accessible_selection(
+        &self,
+        view: &View,
+        s: &mut S,
+        tx: &mut Tx,
+        anchor: usize,
+        focus: usize,
+    ) {
+        if self.current(view, s) {
+            self.select(view, s, tx, Caret::selection(anchor, focus), vec![], true);
+        }
+    }
+
+    pub(super) fn focus_changed(&self, view: &View, s: &mut S, tx: &mut Tx, focused: bool) {
+        let surface = &view.surface;
+        {
+            let mut port = surface.handle.0.borrow_mut();
+            port.focused = focused;
+            port.last_action = tx.time;
+            port.reveal |= focused && surface.behavior.reveal_on_focus;
+        }
+        if !focused {
+            if surface.doc.preedit.is_some() {
+                self.apply(view, s, tx, false, |edit| {
+                    if surface.behavior.read_only || edit.is_read_only() {
+                        edit.cancel_composition();
+                    } else {
+                        edit.finish_composition();
+                    }
+                    handled()
+                });
+            }
+            if let Some(blur) = &self.blur {
+                blur(s, tx);
+            }
+        }
+        if let Some(f) = &self.focus {
+            f(s, focused, tx);
+        }
+    }
+
+    pub(super) fn receive(&self, view: &View, s: &mut S, tx: &mut Tx, event: &Event) -> bool {
+        if view.surface.behavior.disabled || view.surface.doc.secure {
+            return false;
+        }
+        match event {
+            Event::KeyDown(_) | Event::Text(_) | Event::Paste(_) | Event::Preedit { .. } =>
+                self.keyboard(view, s, tx, event),
+            Event::PointerMove { .. }
+            | Event::PointerLeave
+            | Event::PointerDown { .. }
+            | Event::DropText { .. }
+            | Event::Scroll { .. } => self.pointer(view, s, tx, event),
+            _ => false,
+        }
+    }
+}

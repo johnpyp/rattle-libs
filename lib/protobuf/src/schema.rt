@@ -1,0 +1,488 @@
+#![dialect(Rust)]
+
+//! Resolve lazy Describe metadata once. Parsing and encoding use indexed field
+//! plans even when the application type is recursive.
+
+use crate::{Error, ErrorKind, Result, wire};
+use rattle_serde::{Child, Describe, Field, Type, Variant};
+use std::collections::BTreeMap;
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Schema, message)
+}
+
+fn number(id: Option<u32>) -> Result<u32> {
+    let tag = id.ok_or_else(|| invalid("Give this field a stable #[serde(id = ...)] number."))?;
+    if tag == 0 || tag > wire::MAX_FIELD_NUMBER || (19000..=19999).contains(&tag) {
+        return Err(invalid("Use a field number in 1..=536870911 outside 19000..=19999.").tag(tag));
+    }
+    Ok(tag)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scalar {
+    Int32,
+    Int64,
+    Uint32,
+    Uint64,
+    Sint32,
+    Sint64,
+    Fixed32,
+    Fixed64,
+    Sfixed32,
+    Sfixed64,
+    Float,
+    Double,
+    Bool,
+    String,
+    Bytes,
+    Message(usize),
+    Enum(usize),
+    Oneof(usize),
+}
+
+impl Scalar {
+    fn named(name: &str) -> Result<Self> {
+        Ok(match name {
+            "int32" => Self::Int32,
+            "int64" => Self::Int64,
+            "uint32" => Self::Uint32,
+            "uint64" => Self::Uint64,
+            "sint32" => Self::Sint32,
+            "sint64" => Self::Sint64,
+            "fixed32" => Self::Fixed32,
+            "fixed64" => Self::Fixed64,
+            "sfixed32" => Self::Sfixed32,
+            "sfixed64" => Self::Sfixed64,
+            "float" => Self::Float,
+            "double" => Self::Double,
+            "bool" => Self::Bool,
+            "string" => Self::String,
+            "bytes" => Self::Bytes,
+            _ => return Err(invalid(format!("Unknown Protobuf hint {name:?}."))),
+        })
+    }
+
+    pub fn wire(self) -> wire::WireType {
+        use wire::WireType::*;
+        match self {
+            Self::Fixed32 | Self::Sfixed32 | Self::Float => Fixed32,
+            Self::Fixed64 | Self::Sfixed64 | Self::Double => Fixed64,
+            Self::String | Self::Bytes | Self::Message(_) | Self::Oneof(_) => LengthDelimited,
+            _ => Varint,
+        }
+    }
+
+    pub fn packable(self) -> bool {
+        self.wire() != wire::WireType::LengthDelimited
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Implicit,
+    Optional,
+    Required,
+    Repeated { packed: bool, len: Option<usize> },
+    Map { key: Scalar },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Plan {
+    pub name: &'static str,
+    pub id: u32,
+    pub ty: Scalar,
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Route {
+    pub field: usize,
+    pub variant: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Message {
+    pub name: &'static str,
+    pub fields: Vec<Plan>,
+    pub by_id: BTreeMap<u32, Route>,
+    pub by_name: BTreeMap<&'static str, usize>,
+    pub strict: bool,
+}
+
+impl Message {
+    fn register(&mut self, tag: u32, route: Route) -> Result<()> {
+        if self.by_id.insert(tag, route).is_some() {
+            return Err(invalid("Duplicate field number, including oneof alternatives.").tag(tag));
+        }
+        Ok(())
+    }
+
+    pub fn route(&self, tag: u32, schema: &Schema) -> Option<(Plan, Option<Plan>)> {
+        let link = self.by_id.get(&tag)?;
+        let parent = self.fields[link.field];
+        let child = match (link.variant, parent.ty) {
+            (Some(index), Scalar::Oneof(group)) => Some(schema.choices[group][index]),
+            _ => None,
+        };
+        Some((parent, child))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Enumeration {
+    pub name: &'static str,
+    pub names: BTreeMap<i32, &'static str>,
+    pub unknown: Option<&'static str>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Schema {
+    pub messages: Vec<Message>,
+    pub enums: Vec<Enumeration>,
+    pub choices: Vec<Vec<Plan>>,
+}
+
+#[derive(Default)]
+struct Hints {
+    scalar: Option<Scalar>,
+    packed: Option<bool>,
+    key: Option<Scalar>,
+    required: bool,
+    oneof: bool,
+}
+
+impl Hints {
+    fn read(hints: &[&str]) -> Result<Self> {
+        let mut options = Self::default();
+        for hint in hints {
+            let Some(h) = hint.strip_prefix("protobuf:") else {
+                continue;
+            };
+            let duplicate = match h {
+                "required" => std::mem::replace(&mut options.required, true),
+                "oneof" => std::mem::replace(&mut options.oneof, true),
+                "packed" | "unpacked" => options.packed.replace(h == "packed").is_some(),
+                _ if h.starts_with("key=") => options.key.replace(Scalar::named(&h[4..])?).is_some(),
+                _ => options.scalar.replace(Scalar::named(h)?).is_some(),
+            };
+            if duplicate {
+                return Err(invalid("Duplicate or contradictory Protobuf hints."));
+            }
+        }
+        Ok(options)
+    }
+}
+
+// Field descriptors distinguish same-named generic instantiations. A pointer
+// identifies the callback only within this compilation of the local schema.
+type Signature = (
+    &'static str,
+    bool,
+    Vec<(&'static str, Option<u32>, Child, &'static [&'static str])>,
+);
+
+#[derive(Default)]
+struct Compiler {
+    schema: Schema,
+    records: BTreeMap<Signature, usize>,
+}
+
+impl Schema {
+    pub fn compile<T: Describe>() -> Result<Self> {
+        let Type::Record {
+            name,
+            fields,
+            additional,
+            deny_unknown_fields,
+        } = T::describe()
+        else {
+            return Err(invalid("A Protobuf message requires a record at its root."));
+        };
+        let mut compiler = Compiler::default();
+        compiler.record(name, fields, additional, deny_unknown_fields, 0)?;
+        Ok(compiler.schema)
+    }
+}
+
+impl Compiler {
+    fn record(
+        &mut self,
+        name: &'static str,
+        fields: Vec<Field>,
+        additional: Option<Child>,
+        strict: bool,
+        depth: usize,
+    ) -> Result<usize> {
+        if additional.is_some() {
+            return Err(invalid(
+                "Protobuf fields need explicit IDs. Use a named map instead of #[serde(flatten)].",
+            ));
+        }
+        let signature = (
+            name,
+            strict,
+            fields
+                .iter()
+                .map(|f| (f.name, f.id, f.ty, f.hints))
+                .collect(),
+        );
+        if let Some(&index) = self.records.get(&signature) {
+            return Ok(index);
+        }
+        if depth > 128 || self.schema.messages.len() >= 4096 {
+            return Err(invalid(
+                "Schema exceeds the maximum number or depth of record types.",
+            ));
+        }
+        let index = self.schema.messages.len();
+        self.records.insert(signature, index);
+        self.schema.messages.push(Message::default());
+        let mut msg = Message {
+            name,
+            strict,
+            ..Message::default()
+        };
+        for field in fields {
+            let plan = self.plan(&field, depth).map_err(|e| e.field(field.name))?;
+            let i = msg.fields.len();
+            if msg.by_name.insert(plan.name, i).is_some() {
+                return Err(invalid("Duplicate field name.").field(plan.name));
+            }
+            if let Scalar::Oneof(group) = plan.ty {
+                for (j, choice) in self.schema.choices[group].iter().enumerate() {
+                    msg.register(
+                        choice.id,
+                        Route {
+                            field: i,
+                            variant: Some(j),
+                        },
+                    )
+                    .map_err(|e| e.field(plan.name))?;
+                }
+            } else {
+                msg.register(
+                    plan.id,
+                    Route {
+                        field: i,
+                        variant: None,
+                    },
+                )
+                .map_err(|e| e.field(plan.name))?;
+            }
+            msg.fields.push(plan);
+        }
+        self.schema.messages[index] = msg;
+        Ok(index)
+    }
+
+    fn plan(&mut self, field: &Field, depth: usize) -> Result<Plan> {
+        let hints = Hints::read(field.hints)?;
+        let name = field.name;
+        let (value, optional) = match (field.ty)() {
+            Type::Optional(ty) | Type::Presence(ty) => (ty(), true),
+            other => (other, false),
+        };
+        if hints.oneof {
+            if !optional
+                || field.id.is_some()
+                || hints.scalar.is_some()
+                || hints.packed.is_some()
+                || hints.key.is_some()
+                || hints.required
+            {
+                return Err(invalid(
+                    "A oneof is an optional payload enum. Its alternatives own the field numbers.",
+                ));
+            }
+            let Type::Enum { variants, .. } = value else {
+                return Err(invalid("A oneof requires an enum with payload variants."));
+            };
+            return Ok(Plan {
+                name,
+                id: 0,
+                ty: self.oneof(variants, depth)?,
+                mode: Mode::Optional,
+            });
+        }
+        let id = number(field.id)?;
+        if hints.key.is_some() && !matches!(value, Type::Map { .. }) {
+            return Err(invalid("Use a key hint only on a map."));
+        }
+        if hints.packed.is_some() && !matches!(value, Type::Sequence { .. }) {
+            return Err(invalid("Packing applies only to repeated fields."));
+        }
+        if hints.required && optional {
+            return Err(invalid("A field cannot be optional and required."));
+        }
+        let (ty, mode) = match value {
+            Type::Sequence { element, len } => {
+                if optional || hints.required {
+                    return Err(invalid("Repeated fields have implicit empty defaults."));
+                }
+                let ty = self.scalar(element(), hints.scalar, depth)?;
+                if hints.packed.is_some() && !ty.packable() {
+                    return Err(invalid(
+                        "Only numeric, boolean and enum elements support packing.",
+                    ));
+                }
+                (
+                    ty,
+                    Mode::Repeated {
+                        packed: hints.packed.unwrap_or(ty.packable()),
+                        len,
+                    },
+                )
+            }
+            Type::Map { value } => {
+                if optional || hints.required {
+                    return Err(invalid("Map fields have implicit empty defaults."));
+                }
+                let key = hints.key.unwrap_or(Scalar::String);
+                if matches!(key, Scalar::Float | Scalar::Double | Scalar::Bytes) {
+                    return Err(invalid("Map keys must be integers, booleans or strings."));
+                }
+                (
+                    self.scalar(value(), hints.scalar, depth)?,
+                    Mode::Map { key },
+                )
+            }
+            _ => {
+                let ty = self.scalar(value, hints.scalar, depth)?;
+                let mode = if optional {
+                    Mode::Optional
+                } else if hints.required {
+                    Mode::Required
+                } else {
+                    Mode::Implicit
+                };
+                (ty, mode)
+            }
+        };
+        Ok(Plan { name, id, ty, mode })
+    }
+
+    fn scalar(&mut self, ty: Type, hint: Option<Scalar>, depth: usize) -> Result<Scalar> {
+        use Scalar::*;
+        let default = match ty {
+            Type::Signed(8 | 16 | 32) => Int32,
+            Type::Signed(64) => Int64,
+            Type::Unsigned(8 | 16 | 32) => Uint32,
+            Type::Unsigned(64) => Uint64,
+            Type::Float(32) => Float,
+            Type::Float(64) => Double,
+            Type::String => String,
+            Type::Bytes => Bytes,
+            Type::Bool => Bool,
+            Type::Record {
+                name,
+                fields,
+                additional,
+                deny_unknown_fields,
+            } => Message(self.record(name, fields, additional, deny_unknown_fields, depth + 1)?),
+            Type::Enum { name, variants } => self.enumeration(name, variants)?,
+            Type::Signed(_) | Type::Unsigned(_) | Type::Float(_) => {
+                return Err(invalid(
+                    "Protobuf supports integers up to 64 bits and binary32 or binary64 floats.",
+                ));
+            }
+            Type::Map { .. } | Type::Sequence { .. } | Type::Optional(_) | Type::Presence(_) => {
+                return Err(invalid(
+                    "Wrap nested collections or nested optional values in a record.",
+                ));
+            }
+            _ => {
+                return Err(invalid(
+                    "Use a concrete Protobuf scalar, record or enum type.",
+                ));
+            }
+        };
+        let Some(requested) = hint else {
+            return Ok(default);
+        };
+        if requested == default
+            || matches!(
+                (default, requested),
+                (Int32, Sint32 | Sfixed32)
+                    | (Int64, Sint64 | Sfixed64)
+                    | (Uint32, Fixed32)
+                    | (Uint64, Fixed64)
+            )
+        {
+            Ok(requested)
+        } else {
+            Err(invalid(format!(
+                "Incompatible Protobuf type. Expected {default:?}, got {requested:?}."
+            )))
+        }
+    }
+
+    fn enumeration(&mut self, name: &'static str, variants: Vec<Variant>) -> Result<Scalar> {
+        let mut enumeration = Enumeration {
+            name,
+            ..Enumeration::default()
+        };
+        for variant in variants {
+            let mut hints = variant.hints.iter().filter(|h| h.starts_with("protobuf:"));
+            if let Some(hint) = hints.next() {
+                if *hint != "protobuf:unknown"
+                    || hints.next().is_some()
+                    || variant.id.is_some()
+                    || !matches!(variant.payload.map(|ty| ty()), Some(Type::Signed(32)))
+                    || enumeration.unknown.replace(variant.name).is_some()
+                {
+                    return Err(invalid("Use one unnumbered #[serde(hint = \"protobuf:unknown\")] variant with an i32 payload.").field(variant.name));
+                }
+            } else {
+                if variant.payload.is_some() {
+                    return Err(invalid("Use protobuf:oneof for payload variants.").field(variant.name));
+                }
+                let Some(id) = variant.id.and_then(|i| i32::try_from(i).ok()) else {
+                    return Err(
+                        invalid("Enum variants require nonnegative i32 numbers.").field(variant.name)
+                    );
+                };
+                if enumeration.names.insert(id, variant.name).is_some() {
+                    return Err(invalid("Duplicate Protobuf enum number.").field(variant.name));
+                }
+            }
+        }
+        if !enumeration.names.contains_key(&0) {
+            return Err(invalid("A proto3 enum requires a zero variant."));
+        }
+        let index = self.schema.enums.len();
+        self.schema.enums.push(enumeration);
+        Ok(Scalar::Enum(index))
+    }
+
+    fn oneof(&mut self, variants: Vec<Variant>, depth: usize) -> Result<Scalar> {
+        if variants.is_empty() {
+            return Err(invalid("An empty oneof has no alternatives."));
+        }
+        let mut plans = Vec::new();
+        for variant in variants {
+            let Some(value) = variant.payload else {
+                return Err(invalid("Each oneof alternative must carry a payload.").field(variant.name));
+            };
+            let hints = Hints::read(variant.hints)?;
+            if hints.packed.is_some() || hints.oneof || hints.key.is_some() || hints.required {
+                return Err(
+                    invalid("Only scalar type hints apply to oneof alternatives.").field(variant.name),
+                );
+            }
+            let ty = self
+                .scalar(value(), hints.scalar, depth)
+                .map_err(|e| e.field(variant.name))?;
+            let id = number(variant.id).map_err(|e| e.field(variant.name))?;
+            plans.push(Plan {
+                name: variant.name,
+                id,
+                ty,
+                mode: Mode::Optional,
+            });
+        }
+        let index = self.schema.choices.len();
+        self.schema.choices.push(plans);
+        Ok(Scalar::Oneof(index))
+    }
+}

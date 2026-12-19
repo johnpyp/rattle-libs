@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+
+//! Erase the type only at the event-loop boundary. Each application
+//! and each of its shared views is still checked against one concrete S.
+
+use super::{Windows, WindowHandle};
+use super::handle::Endpoint;
+use super::driver::{Driver, Owner};
+use crate::{AppSpec, Cx, El, WindowOptions};
+use crate::tooling::Options;
+use std::rc::Rc;
+
+type Callback<S> = Box<dyn FnMut(&mut S)>;
+type Created = Box<dyn FnOnce(WindowHandle)>;
+
+pub(super) struct Lifecycle<S> {
+    pub on_close: Option<Callback<S>>,
+    pub on_show: Option<Callback<S>>,
+    pub on_hide: Option<Callback<S>>,
+    pub keep: bool,
+}
+
+struct Launch<S> {
+    endpoint: Endpoint,
+    created: Option<Created>,
+    life: Lifecycle<S>,
+}
+
+impl<S> Launch<S> {
+    fn new(key: String) -> Self {
+        Self {
+            endpoint: Endpoint::new(key),
+            created: None,
+            life: Lifecycle {
+                on_close: None,
+                on_show: None,
+                on_hide: None,
+                keep: false,
+            },
+        }
+    }
+}
+
+/// A named application with its own state, presentation and children.
+pub struct WindowSpec<S: 'static> {
+    pub app: AppSpec<S>,
+    start: Launch<S>,
+    children: Vec<AnyWindowSpec>,
+    shared: Vec<SharedWindowSpec<S>>,
+}
+
+/// A second view into a primary window's exact application state. Each
+/// view has its own layout, effects, clock, input and background tasks.
+pub struct SharedWindowSpec<S: 'static> {
+    pub app: AppSpec<S, ()>,
+    start: Launch<S>,
+}
+
+macro_rules! lifecycle {
+    ($kind:ident) => {
+        impl<S:'static> $kind<S> {
+            pub fn key(&self)->&str { self.start.endpoint.handle.key() }
+            pub fn handle(&self)->WindowHandle { self.start.endpoint.handle.clone() }
+            pub fn options(mut self,options:WindowOptions)->Self {
+                self.app.window=options; self
+            }
+            pub fn logical_position(mut self,position:(i32,i32))->Self {
+                self.app.window.position=Some(position); self
+            }
+            pub fn centered(mut self)->Self { self.app.window.position=None; self }
+            pub fn visible(mut self,yes:bool)->Self { self.app.window.visible=yes; self }
+            /// An accepted close hides this window and retains its state.
+            pub fn keep_running(mut self)->Self { self.start.life.keep=true; self }
+            pub fn on_created(mut self,f:impl FnOnce(WindowHandle)+'static)->Self {
+                self.start.created=Some(Box::new(f)); self
+            }
+            pub fn on_close(mut self,f:impl FnMut(&mut S)+'static)->Self {
+                self.start.life.on_close=Some(Box::new(f)); self
+            }
+            pub fn on_show(mut self,f:impl FnMut(&mut S)+'static)->Self {
+                self.start.life.on_show=Some(Box::new(f)); self
+            }
+            pub fn on_hide(mut self,f:impl FnMut(&mut S)+'static)->Self {
+                self.start.life.on_hide=Some(Box::new(f)); self
+            }
+        }
+    }
+}
+
+lifecycle!(WindowSpec);
+lifecycle!(SharedWindowSpec);
+
+impl<S: 'static> SharedWindowSpec<S> {
+    pub fn new(
+        key: impl Into<String>,
+        title: impl Into<String>,
+        size: (f32, f32),
+        view: impl Fn(&S, &mut Cx<S>) -> El<S> + 'static,
+    ) -> Self {
+        Self {
+            app: AppSpec::create(title, size, (), view),
+            start: Launch::new(key.into()),
+        }
+    }
+
+    pub fn map_app(mut self, configure: impl FnOnce(AppSpec<S, ()>) -> AppSpec<S, ()>) -> Self {
+        self.app = configure(self.app);
+        self
+    }
+}
+
+impl<S: 'static> WindowSpec<S> {
+    pub fn new(key: impl Into<String>, app: AppSpec<S>) -> Self {
+        Self {
+            app,
+            start: Launch::new(key.into()),
+            children: Vec::new(),
+            shared: Vec::new(),
+        }
+    }
+
+    pub fn map_app(mut self, configure: impl FnOnce(AppSpec<S>) -> AppSpec<S>) -> Self {
+        self.app = configure(self.app);
+        self
+    }
+
+    pub fn boxed(self) -> AnyWindowSpec {
+        self.into()
+    }
+
+    /// A child with independent state. Closing hides it until its owner
+    /// opens it again. It never keeps the application alive by itself.
+    pub fn window<T: 'static>(&mut self, child: WindowSpec<T>) -> WindowHandle {
+        let handle = child.handle();
+        self.children.push(child.keep_running().boxed());
+        handle
+    }
+
+    /// A shared child closes permanently unless it opts into keep_running.
+    pub fn shared_window(&mut self, child: SharedWindowSpec<S>) -> WindowHandle {
+        let handle = child.handle();
+        self.shared.push(child);
+        handle
+    }
+
+    fn capture(mut self, key: &str, options: Options) -> Result<(), String> {
+        if key == self.key() {
+            return options.launch(self.app)
+        }
+        if let Some(shared) = self.shared.into_iter().find(|child| child.key() == key) {
+            // Only the selected view and the owning state initializer are
+            // needed. Headless capture never installs live callbacks.
+            self.app.window = shared.app.window;
+            self.app.view = shared.app.view;
+            self.app.background = shared.app.background;
+            self.app.reduced_motion = shared.app.reduced_motion;
+            self.app.inspector = shared.app.inspector;
+            if !shared.app.scenes.is_empty() {
+                self.app.scenes = shared.app.scenes;
+            }
+            return options.launch(self.app)
+        }
+        let child = self
+            .children
+            .into_iter()
+            .find(|child| child.contains(key))
+            .ok_or_else(|| format!("unknown window {key:?}"))?;
+        child.capture(key, options)
+    }
+
+    fn launch(
+        mut self,
+        windows: &mut Windows,
+        parent: Option<WindowHandle>,
+        options: Option<&Options>,
+    ) -> Result<(), String> {
+        let handle = self.handle();
+        let scene = if let Some(opts) = options {
+            opts.configure(&mut self.app)?;
+            opts.scene.as_deref()
+        } else {
+            None
+        };
+        let visible = self.app.window.visible;
+        let surface = windows.create(self.key(), &self.app.window)?;
+        let app = self.app.attach_scene(surface.as_ref(), scene)?;
+        let owner = Rc::new(Owner::new(app));
+        let Launch {
+            endpoint,
+            created,
+            life,
+        } = self.start;
+        windows.mount(
+            surface,
+            endpoint,
+            created,
+            visible,
+            parent,
+            Driver::primary(owner.clone(), life),
+        );
+        for mut child in self.shared {
+            if let Some(opts) = options {
+                opts.configure(&mut child.app)?;
+            }
+            let visible = child.app.window.visible;
+            let surface = windows.create(child.key(), &child.app.window)?;
+            let reduced = child.app.reduced_motion;
+            let (_, view) = child.app.prepare(surface.env(), true)?;
+            let Launch {
+                endpoint,
+                created,
+                life,
+            } = child.start;
+            let driver = Driver::secondary(owner.clone(), view, life, reduced, surface.waker());
+            windows.mount(
+                surface,
+                endpoint,
+                created,
+                visible,
+                Some(handle.clone()),
+                driver,
+            );
+        }
+        for child in self.children {
+            child.launch(windows, Some(handle.clone()), options)?;
+        }
+        Ok(())
+    }
+}
+
+enum Mode<'a> {
+    Live(&'a mut Windows, Option<WindowHandle>, Option<&'a Options>),
+    Capture(&'a str, Options),
+}
+
+/// Type-erased descriptor for heterogeneous launch lists.
+pub struct AnyWindowSpec {
+    handles: Vec<WindowHandle>,
+    launch: Box<dyn FnOnce(Mode<'_>) -> Result<(), String>>,
+}
+
+impl<S: 'static> From<WindowSpec<S>> for AnyWindowSpec {
+    fn from(spec: WindowSpec<S>) -> Self {
+        let mut handles = vec![spec.handle()];
+        handles.extend(spec.shared.iter().map(|child| child.handle()));
+        for child in &spec.children {
+            handles.extend(child.handles.iter().cloned());
+        }
+        Self {
+            handles,
+            launch: Box::new(move |mode| match mode {
+                Mode::Live(windows, parent, settings) => spec.launch(windows, parent, settings),
+                Mode::Capture(key, settings) => spec.capture(key, settings),
+            }),
+        }
+    }
+}
+
+impl AnyWindowSpec {
+    pub fn key(&self) -> &str {
+        self.handles[0].key()
+    }
+
+    pub fn handle(&self) -> WindowHandle {
+        self.handles[0].clone()
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.handles.iter().map(|h| h.key())
+    }
+
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.handles.iter().any(|h| h.key() == key)
+    }
+
+    pub(crate) fn capture(self, key: &str, options: Options) -> Result<(), String> {
+        (self.launch)(Mode::Capture(key, options))
+    }
+
+    pub(super) fn launch(
+        self,
+        windows: &mut Windows,
+        parent: Option<WindowHandle>,
+        options: Option<&Options>,
+    ) -> Result<(), String> {
+        (self.launch)(Mode::Live(windows, parent, options))
+    }
+}

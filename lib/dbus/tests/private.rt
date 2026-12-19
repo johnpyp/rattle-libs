@@ -1,0 +1,107 @@
+#![dialect(Rust)]
+
+//! A separate, non-activating daemon for each test. No inherited bus,
+//! session, display, environment, or access to another user's socket.
+
+use std::fs::{self, DirBuilder};
+use rattle_process::{Cancel, Command, Stream};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+pub struct PrivateBus {
+    dir: PathBuf,
+    cancel: Cancel,
+    worker: Option<JoinHandle<()>>,
+    address: String,
+}
+
+impl PrivateBus {
+    pub fn start() -> Self {
+        let dir = loop {
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = PathBuf::from(format!("/tmp/rattle-dbus-{}-{number}", process::id()));
+            match DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => break dir,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("cannot create private D-Bus directory: {err}"),
+            }
+        };
+        let address = format!("unix:path={}/bus", dir.display());
+        let mut bus = Self {
+            dir,
+            address,
+            worker: None,
+            cancel: Cancel::new(),
+        };
+        let config = format!(r#"<busconfig>
+          <type>session</type>
+          <listen>{}</listen>
+          <auth>EXTERNAL</auth>
+          <policy context="default">
+            <allow own="*"/>
+            <allow send_destination="*"/>
+            <allow receive_sender="*"/>
+          </policy>
+        </busconfig>"#, bus.address);
+        fs::write(bus.dir.join("session.conf"), config).unwrap();
+        let (ready, started) = mpsc::sync_channel(1);
+        let cancel = bus.cancel.child();
+        let dir = bus.dir.display().to_string();
+        bus.worker = Some(thread::spawn(move || {
+            let mut address = Vec::new();
+            let result = Command::builder("/usr/bin/dbus-daemon")
+                .args([
+                    "--config-file=session.conf",
+                    "--nofork",
+                    "--nopidfile",
+                    "--print-address=1",
+                ])
+                .current_dir(dir.clone())
+                .env_clear()
+                .env("HOME", dir)
+                .run(&cancel, |stream, bytes| {
+                    if stream == Stream::Stderr {
+                        return Err(String::from_utf8_lossy(bytes).into_owned());
+                    }
+                    address.extend_from_slice(bytes);
+                    if address.ends_with(b"\n") {
+                        let _ = ready.try_send(String::from_utf8_lossy(&address).into_owned());
+                    }
+                    Ok(())
+                });
+            if !cancel.cancelled() {
+                eprintln!("private daemon exited early: {result:?}");
+            }
+        }));
+        let announced = started
+            .recv_timeout(Duration::from_secs(4))
+            .expect("private daemon startup");
+        assert_eq!(announced.trim_end().split(',').next(), Some(bus.address.as_str()));
+        bus
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn stop(&mut self) {
+        self.cancel.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}

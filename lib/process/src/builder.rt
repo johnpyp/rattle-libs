@@ -1,0 +1,230 @@
+#![dialect(Rust)]
+
+use super::{
+    Cancel, Command, Environment, Exit, Input, Mode, Program, Secondary, Source, Stream, execute,
+};
+use std::ffi::{AsOsStr, OsString};
+use std::path::Path;
+
+/// Both byte streams are preserved separately, including on nonzero exit,
+/// timeout and cancellation. Nothing is decoded or silently truncated.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Output {
+    pub exit: Exit,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Reusable settings for a synchronous command. Arguments and environment
+/// entries are owned. Cloning copies the settings and borrows the same input
+/// buffers, so each invocation can replace its input without copying the data.
+#[derive(Clone)]
+#[must_use]
+pub struct Builder<'a> {
+    argv: Vec<OsString>,
+    cwd: OsString,
+    timeout_ms: u64,
+    base: Environment,
+    env: Vec<(String, String)>,
+    removed: Vec<String>,
+    stdin: Source<'a>,
+    fd3: Option<&'a [u8]>,
+}
+
+impl<'a> Command<'a> {
+    /// Start with an absolute program path, the current directory, a 30 s
+    /// timeout, empty stdin and the three default environment entries.
+    pub fn builder(program: impl Into<String>) -> Builder<'a> {
+        Self::new_builder(OsString::from(program.into()))
+    }
+
+    /// Start with an executable whose path can contain non-UTF-8 bytes.
+    pub fn builder_os(program: impl AsOsStr) -> Builder<'a> {
+        Self::new_builder(program.as_ref().to_os_string())
+    }
+
+    fn new_builder(program: OsString) -> Builder<'a> {
+        Builder {
+            argv: vec![program],
+            cwd: ".".into(),
+            timeout_ms: 30_000,
+            base: Environment::Minimal,
+            env: Vec::new(),
+            removed: Vec::new(),
+            stdin: Source::Bytes(&[]),
+            fd3: None,
+        }
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// Append one literal argument. No splitting or shell expansion occurs.
+    pub fn arg(mut self, value: impl Into<String>) -> Self {
+        self.argv.push(OsString::from(value.into()));
+        self
+    }
+
+    pub fn args<S: AsRef<str>>(mut self, values: impl IntoIterator<Item = S>) -> Self {
+        self.argv.extend(values.into_iter().map(|item| OsString::from(item.as_ref())));
+        self
+    }
+
+    /// Append an OS-native argument, preserving every byte.
+    pub fn arg_os(mut self, value: impl AsOsStr) -> Self {
+        self.argv.push(value.as_ref().to_os_string());
+        self
+    }
+
+    pub fn args_os<S: AsOsStr>(mut self, values: impl IntoIterator<Item = S>) -> Self {
+        self.argv.extend(values.into_iter().map(|item| item.as_ref().to_os_string()));
+        self
+    }
+
+    pub fn current_dir(mut self, path: impl Into<String>) -> Self {
+        self.cwd = OsString::from(path.into());
+        self
+    }
+
+    pub fn current_dir_os(mut self, path: impl AsOsStr) -> Self {
+        self.cwd = path.as_ref().to_os_string();
+        self
+    }
+
+    /// Set the total runtime budget. Zero skips launch.
+    pub fn timeout_ms(mut self, millis: u64) -> Self {
+        self.timeout_ms = millis;
+        self
+    }
+
+    /// Explicit entries take precedence over the selected environment.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = name.into();
+        let value = value.into();
+        self.removed.retain(|name| *name != key);
+        if let Some((_, old)) = self.env.iter_mut().find(|(name, _)| *name == key) {
+            *old = value;
+        } else {
+            self.env.push((key, value));
+        }
+        self
+    }
+
+    /// Exclude a name from the base environment, including inherited
+    /// values and the terminal's default TERM. A later env sets it again.
+    pub fn env_remove(mut self, name: impl Into<String>) -> Self {
+        let key = name.into();
+        self.env.retain(|(name, _)| *name != key);
+        if !self.removed.contains(&key) {
+            self.removed.push(key);
+        }
+        self
+    }
+
+    /// Use the parent's environment at launch, keeping overrides and exclusions.
+    /// Only use this with a trusted program. It can receive sensitive values.
+    pub fn inherit_env(mut self) -> Self {
+        self.base = Environment::Parent;
+        self
+    }
+
+    /// Remove defaults, inheritance and all previously set entries.
+    pub fn env_clear(mut self) -> Self {
+        self.base = Environment::Empty;
+        self.env.clear();
+        self.removed.clear();
+        self
+    }
+
+    pub fn stdin(mut self, bytes: &'a [u8]) -> Self {
+        self.stdin = Source::Bytes(bytes);
+        self
+    }
+
+    /// Open this file at each launch and pass its descriptor to the child.
+    /// Relative paths resolve in the caller's working directory.
+    pub fn stdin_file(mut self, path: &Path) -> Self {
+        self.stdin = Source::File(path.to_owned());
+        self
+    }
+
+    /// Send exact bytes on a separate pipe at descriptor 3, followed by EOF.
+    /// An empty slice opens the pipe and immediately signals EOF.
+    pub fn fd3(mut self, bytes: &'a [u8]) -> Self {
+        self.fd3 = Some(bytes);
+        self
+    }
+
+    /// Run with a streaming consumer. Returning an error stops the group.
+    pub fn run(
+        &self,
+        cancel: &Cancel,
+        output: impl FnMut(Stream, &[u8]) -> Result<(), String>,
+    ) -> Result<Exit, String> {
+        self.interact(Mode::Plain, cancel, |_| Ok(()), || Ok(Input::Close), output)
+    }
+
+    /// Run a supervised command. On successful launch, `started` receives
+    /// the OS PID once, before any I/O. A pre-cancelled or expired command
+    /// skips all callbacks. Callback errors stop the command and propagate.
+    ///
+    /// `next` supplies input to a pipe or terminal after any initial `stdin`
+    /// bytes. Return `Pending` promptly if the queue is empty. The poll loop
+    /// handles partial writes, drains output and checks cancellation while a
+    /// write is outstanding. Plain mode never polls `next`.
+    pub fn interact(
+        &self,
+        mode: Mode,
+        cancel: &Cancel,
+        started: impl FnOnce(u32) -> Result<(), String>,
+        next: impl FnMut() -> Result<Input, String>,
+        output: impl FnMut(Stream, &[u8]) -> Result<(), String>,
+    ) -> Result<Exit, String> {
+        let program = Program {
+            argv: &self.argv,
+            cwd: self.cwd.as_os_str(),
+            env: &self.env,
+            removed: &self.removed,
+            base: self.base,
+        };
+        execute(
+            program,
+            &self.stdin,
+            self.timeout_ms,
+            self.fd3.map(Secondary::Bytes),
+            mode,
+            cancel,
+            started,
+            next,
+            output,
+        )
+    }
+
+    /// Run and drain both streams without retaining output.
+    pub fn status(&self, cancel: &Cancel) -> Result<Exit, String> {
+        self.run(cancel, |_, _| Ok(()))
+    }
+
+    /// Retain at most max_bytes in total. The first excess byte stops the
+    /// group and returns an error, even if only stderr exceeded the limit.
+    pub fn capture(&self, cancel: &Cancel, max_bytes: usize) -> Result<Output, String> {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut remaining = max_bytes;
+        let exit = self.run(cancel, |stream, bytes| {
+            if bytes.len() > remaining {
+                return Err(format!("Combined process output exceeded {max_bytes} bytes."));
+            }
+            remaining -= bytes.len();
+            match stream {
+                Stream::Stdout => stdout.extend_from_slice(bytes),
+                Stream::Stderr => stderr.extend_from_slice(bytes),
+            }
+            Ok(())
+        })?;
+        Ok(Output {
+            exit,
+            stdout,
+            stderr,
+        })
+    }
+}

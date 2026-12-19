@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+//! The HTTP/1.1 upgrade and HTTP/2 extended CONNECT share a single set of
+//! subprotocol, origin and extension checks. Keys are exclusive to HTTP/1.1.
+
+use std::collections::BTreeSet;
+use rattle_http::{Headers, field_name as token, http1::Limits};
+use rattle_digest_legacy::Sha1;
+use rattle_encoding::base64;
+use crate::{Config, Connection, Deflate, Error, Result, Role};
+
+mod extensions;
+
+const KEY: &str = "sec-websocket-key";
+const ACCEPT: &str = "sec-websocket-accept";
+const VERSION: &str = "sec-websocket-version";
+const PROTOCOL: &str = "sec-websocket-protocol";
+
+fn accept_value(key: &str) -> String {
+    let mut digest = Sha1::new();
+    digest.update(key.as_bytes());
+    digest.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::encode(&digest.finalize())
+}
+
+fn single<'a>(headers: &'a Headers, name: &str) -> Result<Option<&'a str>> {
+    headers
+        .unique(name)
+        .map_err(|_| Error::Handshake("duplicate singleton field"))
+}
+
+fn has_websocket(headers: &Headers, response: bool) -> Result<()> {
+    let mut count = 0;
+    let mut found = false;
+    for field in headers.get_all("upgrade") {
+        for item in field.split(',') {
+            count += 1;
+            found |= item.trim().eq_ignore_ascii_case("websocket");
+        }
+    }
+    if !found || response && count != 1 {
+        return Err(Error::Handshake("expected Upgrade websocket"));
+    }
+    Ok(())
+}
+
+fn clean_connect(headers: &Headers) -> Result<()> {
+    for name in [
+        "host",
+        "upgrade",
+        "connection",
+        KEY,
+        ACCEPT,
+        "content-length",
+        "transfer-encoding",
+    ] {
+        if headers.get(name).is_some() {
+            return Err(Error::Handshake("invalid extended CONNECT field"));
+        }
+    }
+    Ok(())
+}
+
+fn origin(headers: &Headers) -> Result<Option<&str>> {
+    let origin = single(headers, "origin")?;
+    if let Some(value) = origin {
+        if value != "null" {
+            let (scheme, authority) = value.split_once("://").ok_or(Error::Origin)?;
+            if !scheme
+                .as_bytes()
+                .first()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+                || !scheme
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
+                || authority.is_empty()
+                || !authority
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-._:[]".contains(&c))
+            {
+                return Err(Error::Origin);
+            }
+        }
+    }
+    Ok(origin)
+}
+
+#[derive(Clone, Default)]
+struct Preferences {
+    config: Config,
+    protocols: Vec<String>,
+    required: bool,
+    deflate: Option<Deflate>,
+}
+
+impl Preferences {
+    fn validate(&self, headers: &Headers) -> Result<()> {
+        self.config.validate()?;
+        if let Some(policy) = self.deflate {
+            policy.validate()?;
+        }
+        let mut unique = BTreeSet::new();
+        for name in &self.protocols {
+            if !token(name) || !unique.insert(name.as_str()) {
+                return Err(Error::InvalidConfig);
+            }
+        }
+        if self.required && self.protocols.is_empty() {
+            return Err(Error::InvalidConfig);
+        }
+        for (name, value) in headers.fields() {
+            if !token(name)
+                || name.starts_with("sec-websocket-")
+                || matches!(name.as_str(), "host" | "connection" | "upgrade" | "content-length" |
+                    "transfer-encoding" | "expect" | "trailer" | "keep-alive" | "proxy-connection")
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
+            {
+                return Err(Error::InvalidConfig);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify(&self, headers: &Headers) -> Result<Connection> {
+        let protocol = single(headers, PROTOCOL)?;
+        if let Some(name) = protocol {
+            if !self.protocols.iter().any(|p| p == name) {
+                return Err(Error::Handshake("unoffered subprotocol"));
+            }
+        } else if self.required {
+            return Err(Error::Handshake("missing subprotocol"));
+        }
+        let deflate = extensions::verify(headers, self.deflate)?;
+        let mut connection = Connection::negotiated(Role::Client, self.config, deflate)?;
+        connection.protocol = protocol.map(|name| name.to_owned());
+        Ok(connection)
+    }
+
+    fn select(&self, request: &Headers, response: &mut Headers) -> Result<Connection> {
+        let mut offered = BTreeSet::new();
+        for field in request.get_all(PROTOCOL) {
+            for entry in field.split(',') {
+                let name = entry.trim();
+                if !token(name) || !offered.insert(name) {
+                    return Err(Error::Handshake("invalid or duplicate subprotocol"));
+                }
+            }
+        }
+        let selected = self
+            .protocols
+            .iter()
+            .find(|name| offered.contains(name.as_str()));
+        if let Some(protocol) = selected {
+            response.append(PROTOCOL, protocol);
+        } else if self.required {
+            return Err(Error::Handshake("no acceptable subprotocol"));
+        }
+        let deflate = extensions::select(request, response, self.deflate)?;
+        let mut connection = Connection::negotiated(Role::Server, self.config, deflate)?;
+        connection.protocol = selected.cloned();
+        Ok(connection)
+    }
+}
+
+macro_rules! preferences {
+    () => {
+        pub fn new() -> Self { Self::default() }
+
+        pub fn config(mut self, config: Config) -> Self {
+            self.preferences.config = config;
+            self
+        }
+
+        /// HTTP/1.1 handshake budgets, plus network timeouts for URL clients.
+        pub fn limits(mut self, limits: Limits) -> Self {
+            self.limits = limits;
+            self
+        }
+
+        pub fn header(mut self, name: &str, value: &str) -> Self {
+            self.headers.append(name, value);
+            self
+        }
+
+        /// Register subprotocols in descending preference order.
+        pub fn protocol(mut self, name: &str) -> Self {
+            self.preferences.protocols.push(name.to_owned());
+            self
+        }
+
+        pub fn require_protocol(mut self, required: bool) -> Self {
+            self.preferences.required = required;
+            self
+        }
+
+        /// Enable permessage-deflate negotiation for this endpoint.
+        pub fn deflate(mut self, preferences: Deflate) -> Self {
+            self.preferences.deflate = Some(preferences);
+            self
+        }
+    };
+}
+
+mod client;
+mod server;
+
+pub use client::{Client, ClientHandshake};
+pub use server::{Pending, Server};

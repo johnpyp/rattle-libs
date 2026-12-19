@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+
+//! Node's read/write names encode signedness, byte width and byte order.
+//! Variable-width integer accesses accept 1..=6 bytes to keep exact Numbers.
+
+use super::{View, fail};
+use crate::builtins::{arg, buffer::element, index_value, unknown};
+use crate::error::{Fault, Result};
+use crate::strings;
+use crate::value::Value;
+use crate::vm::{Vm, convert::number_string};
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    for op in ["read", "write"] {
+        for kind in ["UInt8", "Uint8", "Int8"] {
+            vm.method("Buffer", &format!("{op}{kind}"), 2)?;
+        }
+        for kind in [
+            "UInt16",
+            "Int16",
+            "UInt32",
+            "Int32",
+            "Float",
+            "Double",
+            "UInt",
+            "Int",
+            "BigInt64",
+            "BigUInt64",
+        ] {
+            for order in ["LE", "BE"] {
+                vm.method("Buffer", &format!("{op}{kind}{order}"), 2)?;
+                if kind.contains("UInt") {
+                    let alias = kind.replace("UInt", "Uint");
+                    vm.method("Buffer", &format!("{op}{alias}{order}"), 2)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn grouped(digits: &str) -> String {
+    let magnitude = digits.strip_prefix('-').unwrap_or(digits);
+    let mut out = String::new();
+    if digits.starts_with('-') {
+        out.push('-');
+    }
+    for (i, ch) in magnitude.char_indices() {
+        if i != 0 && (magnitude.len() - i) % 3 == 0 {
+            out.push('_');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn wrong_type<T>(vm: &mut Vm, field: &str, kind: &str, value: &Value) -> Result<T> {
+    let actual = match value {
+        Value::Undefined | Value::Null => vm.string(value)?,
+        Value::String(text) => {
+            let sample: String = strings::points(text).take(25).collect();
+            let suffix = if sample.len() < text.len() { "..." } else { "" };
+            format!("type string ('{sample}{suffix}')")
+        }
+        Value::BigInt(text) => format!("type bigint ({text}n)"),
+        Value::Object(_) => format!("type number ({})", number_string(vm.number(value)?)),
+        _ => {
+            let name = vm.typeof_value(value);
+            format!("type {name} ({})", vm.string(value)?)
+        }
+    };
+    fail(
+        vm,
+        "TypeError",
+        "ERR_INVALID_ARG_TYPE",
+        format!(
+        "The \"{field}\" argument must be of type {kind}. Received {actual}"
+    ),
+    )
+}
+
+fn range<T>(vm: &mut Vm, field: &str, rule: &str, received: &str) -> Result<T> {
+    fail(
+        vm,
+        "RangeError",
+        "ERR_OUT_OF_RANGE",
+        format!(
+        "The value of \"{field}\" is out of range. It must be {rule}. Received {received}"
+    ),
+    )
+}
+
+pub(super) fn index(
+    vm: &mut Vm,
+    input: &Value,
+    field: &str,
+    low: usize,
+    high: usize,
+) -> Result<usize> {
+    let n = match input {
+        Value::Number(n) => *n,
+        Value::Object(_) => vm.number(input)?,
+        _ => return wrong_type(vm, field, "number", input),
+    };
+    if !n.is_finite() || n.fract() != 0.0 {
+        return range(vm, field, "an integer", &number_string(n));
+    }
+    if n < low as f64 || n > high as f64 {
+        let separator = if high == 9_007_199_254_740_991 {
+            "&&"
+        } else {
+            "and"
+        };
+        let received = number_string(n);
+        let shown = if n.abs() > 4294967296.0 {
+            grouped(&received)
+        } else {
+            received
+        };
+        return range(
+            vm,
+            field,
+            &format!(">= {low} {separator} <= {high}"),
+            &shown,
+        );
+    }
+    Ok(n as usize)
+}
+
+fn big_word(vm: &mut Vm, value: &Value, signed: bool) -> Result<u64> {
+    let Value::BigInt(text) = value else {
+        return wrong_type(vm, "value", "bigint", value);
+    };
+    vm.charge(1 + text.len() / 32)?;
+    if signed {
+        if let Ok(i) = text.parse::<i64>() {
+            return Ok(i as u64);
+        }
+    } else if let Ok(i) = text.parse::<u64>() {
+        return Ok(i);
+    }
+    let rule = if signed {
+        ">= -(2n ** 63n) and < 2n ** 63n"
+    } else {
+        ">= 0n and < 2n ** 64n"
+    };
+    let digits = text.trim_start_matches('-');
+    let shown = if digits.len() > 10 || digits.len() == 10 && digits > "4294967296" {
+        grouped(text)
+    } else {
+        text.clone()
+    };
+    range(vm, "value", rule, &format!("{shown}n"))
+}
+
+fn word(vm: &mut Vm, value: &Value, format: &str, size: usize, signed: bool) -> Result<u64> {
+    if format.starts_with("Big") {
+        return big_word(vm, value, signed);
+    }
+    if matches!(value, Value::BigInt(_)) {
+        return Err(Fault::type_error("Conversion from 'BigInt' to 'number' is not allowed."));
+    }
+    let n = vm.number(value)?;
+    if format == "Float" {
+        return Ok((n as f32).to_bits() as u64);
+    }
+    if format == "Double" {
+        return Ok(n.to_bits());
+    }
+    let magnitude = 1i64 << (8 * size - signed as usize);
+    let lo = if signed { -magnitude } else { 0 };
+    let hi = magnitude - 1;
+    if n < lo as f64 || n > hi as f64 {
+        return range(
+            vm,
+            "value",
+            &format!(">= {lo} and <= {hi}"),
+            &number_string(n),
+        );
+    }
+    Ok(n as i64 as u64)
+}
+
+pub(super) fn call(vm: &mut Vm, method: &str, view: &View, args: &[Value]) -> Result<Value> {
+    let writing = method.starts_with("write");
+    let format = method
+        .strip_prefix("write")
+        .or_else(|| method.strip_prefix("read"))
+        .ok_or_else(|| unknown(method))?;
+    let little = format.ends_with("LE");
+    let format = format
+        .strip_suffix("LE")
+        .or_else(|| format.strip_suffix("BE"))
+        .unwrap_or(format);
+    let signed = format.starts_with("Int") || format == "BigInt64";
+    let slot = writing as usize;
+    let size = match format {
+        "Int" | "Uint" | "UInt" => index(vm, arg(args, slot + 1), "byteLength", 1, 6)?,
+        "Int8" | "Uint8" | "UInt8" => 1,
+        "Int16" | "Uint16" | "UInt16" => 2,
+        "Int32" | "Uint32" | "UInt32" | "Float" => 4,
+        "BigInt64" | "BigUint64" | "BigUInt64" | "Double" => 8,
+        _ => return Err(unknown(method)),
+    };
+    let bits = if writing {
+        word(vm, arg(args, 0), format, size, signed)?
+    } else {
+        0
+    };
+    let Some(max) = view.size.checked_sub(size) else {
+        return fail(
+            vm,
+            "RangeError",
+            "ERR_BUFFER_OUT_OF_BOUNDS",
+            "Attempt to access memory outside buffer bounds",
+        );
+    };
+    let offset = match arg(args, slot) {
+        Value::Undefined => 0,
+        input => index(vm, input, "offset", 0, max)?,
+    };
+    let end = offset + size;
+    if writing {
+        element::write(&mut view.bytes_mut(vm)?[offset..end], bits, little);
+        return Ok(index_value(end));
+    }
+    let bits = element::read(&view.bytes(vm)?[offset..end], little);
+    Ok(match format {
+        "BigInt64" => Value::BigInt((bits as i64).to_string()),
+        "BigUint64" | "BigUInt64" => Value::BigInt(bits.to_string()),
+        "Float" => Value::Number(f32::from_bits(bits as u32) as f64),
+        "Double" => Value::Number(f64::from_bits(bits)),
+        _ if signed => {
+            let shift = 64 - size * 8;
+            Value::Number((((bits << shift) as i64) >> shift) as f64)
+        }
+        _ => Value::Number(bits as f64),
+    })
+}

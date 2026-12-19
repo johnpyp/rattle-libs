@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+
+//! Drive the actual incremental decoder through a WouldBlock at each byte
+//! boundary, including inside CRLF, chunk extensions and the next request.
+
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use crate::{Error, Limits, Request, RequestHead, Result};
+use super::super::buffer::Memory;
+use super::super::input::{Body, Decode, Head};
+
+struct Split<'a> {
+    part: &'a [u8],
+    tail: &'a [u8],
+}
+
+impl Read for Split<'_> {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        if self.part.is_empty() && !self.tail.is_empty() {
+            self.part = std::mem::take(&mut self.tail);
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.part.read(target)
+    }
+}
+
+fn request(input: &mut impl BufRead, limits: Limits) -> Result<Request> {
+    let mut header = Head::new(limits.max_header_bytes);
+    while !header.read(input)? {}
+    let mut head = RequestHead::default();
+    let plan = header.parse(&mut head, &limits, false)?;
+    let mut body = Body::new(plan.length, limits.max_body_bytes, limits, &Memory::new(64))?;
+    while !body.read(input)? {}
+    let received = body.finish();
+    Ok(head.complete(received.body, received.trailers))
+}
+
+#[test]
+fn every_resume_point_keeps_trailers_and_the_next_request_intact() {
+    let bytes =
+        b"POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=\";x\"\r\na\xffc\r\n1\r\nd\r\n0\r\nX-End: yes\r\n\r\nPOST /b HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nxy";
+    for i in 0..=bytes.len() {
+        let (part, tail) = bytes.split_at(i);
+        let mut input = BufReader::new(Split { part, tail });
+        let first = request(&mut input, Limits::default()).unwrap();
+        assert_eq!(first.target, "/a");
+        assert_eq!(first.trailers.get("x-end"), Some("yes"));
+        assert_eq!(first.body, b"a\xffcd");
+        let second = request(&mut input, Limits::default()).unwrap();
+        assert_eq!(second.target, "/b");
+        assert_eq!(second.body, b"xy");
+        assert!(input.fill_buf().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn bad_framing_and_exhausted_metadata_fail_without_reading_another_byte() {
+    for (tail, budget, expected) in [
+        ("", 0, Error::ChunkLimit),
+        ("1\r\nx\r\n", 5, Error::ChunkLimit),
+        ("0\r\n", 3, Error::ChunkLimit),
+        ("0\r\n\r\n", 4, Error::ChunkLimit),
+        ("0\r\nHost: h\r\n\r\n", 64, Error::Trailer),
+        ("3\r\nxy", 64, Error::Truncated),
+        ("2\r\nxy\ny", 64, Error::Chunk),
+        ("2;ext=\"bad\r\n", 64, Error::Chunk),
+    ] {
+        let wire =
+            format!("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n{tail}");
+        let limits = Limits {
+            max_chunk_metadata_bytes: budget,
+            ..Limits::default()
+        };
+        assert_eq!(request(&mut wire.as_bytes(), limits).unwrap_err(), expected);
+    }
+}

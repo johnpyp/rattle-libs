@@ -1,0 +1,141 @@
+#![dialect(Rust)]
+
+//! The narrow libc boundary for Linux x86_64. All descriptors outlive their calls.
+
+use crate::terminal::WindowSize;
+use crate::tty::IsTty;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+
+const TCSANOW: i32 = 0;
+const TIOCGWINSZ: usize = 0x5413;
+const POLLIN: i16 = 1;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(crate) struct Termios {
+    input: u32,
+    output: u32,
+    control: u32,
+    local: u32,
+    line: u8,
+    characters: [u8; 32],
+    input_speed: u32,
+    output_speed: u32,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: RawFd,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    fn __errno_location() -> *const i32;
+    fn isatty(fd: RawFd) -> i32;
+    fn tcgetattr(fd: RawFd, settings: *mut Termios) -> i32;
+    fn tcsetattr(fd: RawFd, when: i32, settings: *const Termios) -> i32;
+    fn cfmakeraw(settings: *mut Termios);
+    fn ioctl(fd: RawFd, request: usize, size: *mut u16) -> i32;
+    fn poll(entries: *mut PollFd, count: usize, timeout: i32) -> i32;
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+fn last_error() -> io::Error {
+    io::Error::from_raw_os_error(unsafe { *__errno_location() })
+}
+
+fn check(status: i32) -> io::Result<()> {
+    if status < 0 {
+        Err(last_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn is_terminal(fd: RawFd) -> bool {
+    unsafe { isatty(fd) == 1 }
+}
+
+pub(crate) fn controlling_terminal() -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open("/dev/tty")
+}
+
+pub(crate) fn input() -> io::Result<File> {
+    let input = io::stdin();
+    if input.is_tty() {
+        Ok(File::from(input.as_fd().try_clone_to_owned()?))
+    } else {
+        controlling_terminal()
+    }
+}
+
+pub(crate) fn window(fd: RawFd) -> io::Result<WindowSize> {
+    // struct winsize is four unsigned shorts, row before column.
+    let mut size = [0u16; 4];
+    check(unsafe { ioctl(fd, TIOCGWINSZ, size.as_mut_ptr()) })?;
+    let [rows, columns, width, height] = size;
+    Ok(WindowSize {
+        rows,
+        columns,
+        width,
+        height,
+    })
+}
+
+pub(crate) enum Readable {
+    Terminal,
+    External,
+    Timeout,
+}
+
+pub(crate) fn wait(
+    input: &File,
+    external: Option<BorrowedFd<'_>>,
+    timeout_ms: i32,
+) -> io::Result<Readable> {
+    let entry = |fd| PollFd { fd, events: POLLIN, revents: 0 };
+    let mut entries = [
+        entry(input.as_raw_fd()),
+        entry(external.map_or(-1, |fd| fd.as_raw_fd())),
+    ];
+    let count = if external.is_some() { 2 } else { 1 };
+    // Both descriptors remain borrowed for the call. Reading remains with
+    // the owner, including EOF or errors surfaced as poll readiness.
+    let status = unsafe { poll(entries.as_mut_ptr(), count, timeout_ms) };
+    check(status)?;
+    Ok(if entries[0].revents != 0 {
+        Readable::Terminal
+    } else if entries[1].revents != 0 {
+        Readable::External
+    } else {
+        Readable::Timeout
+    })
+}
+
+pub(crate) fn enable_raw(input: &File) -> io::Result<Termios> {
+    let mut saved = Termios::default();
+    check(unsafe { tcgetattr(input.as_raw_fd(), &mut saved) })?;
+    let mut raw = saved;
+    unsafe { cfmakeraw(&mut raw) };
+    apply(input, &raw)?;
+    Ok(saved)
+}
+
+pub(crate) fn apply(input: &File, settings: &Termios) -> io::Result<()> {
+    loop {
+        match check(unsafe { tcsetattr(input.as_raw_fd(), TCSANOW, settings) }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn at_exit(cleanup: extern "C" fn()) -> io::Result<()> {
+    if unsafe { atexit(cleanup) } != 0 {
+        return Err(io::Error::other("could not register terminal cleanup"));
+    }
+    Ok(())
+}

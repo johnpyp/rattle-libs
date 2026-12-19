@@ -1,0 +1,342 @@
+#![dialect(Rust)]
+
+//! One caller borrows the transport for one bounded I/O operation. Other
+//! callers may enqueue frames or take already decoded replies concurrently.
+//! No request reader, callback or socket operation runs under the mutex.
+
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read, Write};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+use rattle_http1::Limits as WireLimits;
+use rattle_http2::{
+    Code, Config, Connection, Error as H2Error, Event, Headers, Result as H2Result, Role,
+};
+use crate::{Error, Limits, Result, Socket, exchange::Budget, unavailable};
+use super::{inbox::{Inbox, Reply}, protocol};
+
+const POLL: Duration = Duration::from_millis(15);
+
+struct Io {
+    socket: Socket,
+    output: Vec<u8>,
+    written: usize,
+}
+
+impl Io {
+    fn step(&mut self, input: &mut [u8]) -> Result<usize> {
+        let result = if self.written < self.output.len() {
+            match self.socket.write(&self.output[self.written..]) {
+                Ok(n) if n > 0 => {
+                    self.written += n;
+                    return Ok(0);
+                }
+                result => result,
+            }
+        } else {
+            self.socket.read(input)
+        };
+        match result {
+            Ok(0) => Err(unavailable()),
+            Ok(n) => Ok(n),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                Ok(0),
+            Err(_) => Err(unavailable()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Closed {
+    Lost,
+    Protocol,
+}
+
+struct State {
+    engine: Connection,
+    io: Option<Io>,
+    limits: WireLimits,
+    streams: BTreeMap<u32, Inbox>,
+    closed: Option<Closed>,
+}
+
+impl State {
+    fn active(&self) -> Result<()> {
+        match self.closed {
+            None => Ok(()),
+            Some(Closed::Lost) => Err(unavailable()),
+            Some(Closed::Protocol) => Err("Invalid HTTP/2 connection.".into()),
+        }
+    }
+
+    fn receive(&mut self, input: &[u8]) -> H2Result<()> {
+        let mut input = input;
+        while let Some(event) = self.engine.next_event(&mut input)? {
+            let (id, result) = match event {
+                Event::Headers {
+                    stream_id,
+                    headers,
+                    end_stream,
+                } => {
+                    let Some(stream) = self.streams.get_mut(&stream_id) else {
+                        continue
+                    };
+                    (stream_id, stream.headers(headers, end_stream, &self.limits))
+                }
+                Event::Data {
+                    stream_id,
+                    data,
+                    end_stream,
+                } => {
+                    self.engine
+                        .release_connection_capacity(stream_id, data.len())?;
+                    let Some(stream) = self.streams.get_mut(&stream_id) else {
+                        continue
+                    };
+                    stream.data(data, end_stream);
+                    continue;
+                }
+                Event::Trailers { stream_id, headers } => {
+                    let Some(stream) = self.streams.get_mut(&stream_id) else {
+                        continue
+                    };
+                    (stream_id, stream.trailers(headers, &self.limits))
+                }
+                Event::Reset { stream_id, code } => {
+                    if let Some(stream) = self.streams.get_mut(&stream_id) {
+                        stream.fail(match code {
+                            Code::CANCEL | Code::REFUSED_STREAM | Code::INTERNAL_ERROR =>
+                                unavailable(),
+                            _ =>
+                                "HTTP/2 stream rejected. Check the request and response framing.".into(),
+                        });
+                    }
+                    continue;
+                }
+                Event::Goaway { last_stream_id, .. } => {
+                    for (&id, stream) in &mut self.streams {
+                        if id > last_stream_id {
+                            stream.fail(unavailable());
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Err(error) = result {
+                self.streams
+                    .get_mut(&id)
+                    .unwrap()
+                    .fail(Error::http(error));
+                if self.engine.is_open(id) {
+                    self.engine.reset(id, Code::CANCEL)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+impl Shared {
+    pub(crate) fn new(socket: Socket, limits: &Limits, budget: &Budget) -> Result<Self> {
+        socket
+            .tcp()
+            .set_read_timeout(Some(POLL))
+            .map_err(|_| unavailable())?;
+        socket
+            .tcp()
+            .set_write_timeout(Some(POLL))
+            .map_err(|_| unavailable())?;
+        let config = Config {
+            max_header_list_size: limits.max_header_bytes.min(1024 * 1024) as u32,
+            ..Config::default()
+        };
+        let session = Self {
+            state: Mutex::new(State {
+                engine: Connection::new(Role::Client, config).map_err(protocol)?,
+                io: Some(Io {
+                    socket,
+                    output: Vec::new(),
+                    written: 0,
+                }),
+                limits: limits.wire(limits.max_encoded_bytes),
+                streams: BTreeMap::new(),
+                closed: None,
+            }),
+            ready: Condvar::new(),
+        };
+        // Respect the peer's initial stream and header limits before opening
+        // any request. A handshake failure never replays a request via HTTP/1.
+        loop {
+            budget.left()?;
+            let state = session.state.lock().unwrap();
+            state.active()?;
+            if state.engine.is_draining() {
+                return Err(unavailable());
+            }
+            if state
+                .engine
+                .peer_settings()
+                .is_some_and(|settings| settings.max_concurrent_streams > 0)
+            {
+                break;
+            }
+            session.turn(state);
+        }
+        Ok(session)
+    }
+
+    /// Only called during exclusive checkout of an idle session. A peer can
+    /// send GOAWAY or change SETTINGS while there are no requests driving I/O.
+    pub fn ready_to_reuse(&self) -> bool {
+        let io = self.state.lock().unwrap().io.take().unwrap();
+        let pending = io.socket.pending();
+        let mut state = self.state.lock().unwrap();
+        state.io = Some(io);
+        match pending {
+            Err(_) => false,
+            Ok(false) => true,
+            Ok(true) => {
+                self.turn(state);
+                !self.draining()
+            }
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        if state.closed.is_some() || state.engine.is_draining() {
+            return 0;
+        }
+        state
+            .engine
+            .peer_settings()
+            .map_or(0, |settings| settings.max_concurrent_streams as usize)
+    }
+
+    pub fn draining(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.closed.is_some() || state.engine.is_draining()
+    }
+
+    fn turn(&self, mut state: MutexGuard<'_, State>) {
+        let Some(mut io) = state.io.take() else {
+            let _wait = self.ready.wait_timeout(state, POLL).unwrap();
+            return;
+        };
+        // Preserve the exact unsent bytes over short writes and TLS timeouts.
+        if io.written == io.output.len() {
+            io.output = state.engine.take_output();
+            io.written = 0;
+        }
+        drop(state);
+        let mut input = [0; 16 * 1024];
+        let result = io.step(&mut input);
+        let mut state = self.state.lock().unwrap();
+        state.io = Some(io);
+        match result {
+            Ok(n) if n > 0 => {
+                if state.receive(&input[..n]).is_err() {
+                    state.closed = Some(Closed::Protocol);
+                }
+            }
+            Err(_) => state.closed = Some(Closed::Lost),
+            _ => {}
+        }
+        self.ready.notify_all();
+    }
+
+    pub(super) fn open(
+        &self,
+        fields: &Headers,
+        empty: bool,
+        budget: &Budget,
+    ) -> Result<Stream<'_>> {
+        loop {
+            budget.left()?;
+            let mut state = self.state.lock().unwrap();
+            state.active()?;
+            let id = match state.engine.open(fields, empty) {
+                Ok(id) => id,
+                Err(H2Error::TooManyStreams | H2Error::OutputFull) => {
+                    self.turn(state);
+                    continue;
+                }
+                Err(error) => return Err(protocol(error)),
+            };
+            let inbox = Inbox::new(&state.limits);
+            state.streams.insert(id, inbox);
+            return Ok(Stream { session: self, id });
+        }
+    }
+}
+
+pub(super) enum Progress {
+    Sent(usize),
+    Received(Reply),
+}
+
+pub(super) struct Stream<'a> {
+    session: &'a Shared,
+    id: u32,
+}
+
+impl Stream<'_> {
+    pub fn advance(
+        &self,
+        body: Option<(&[u8], bool)>,
+        budget: &Budget,
+    ) -> Result<Progress> {
+        loop {
+            budget.left()?;
+            let mut state = self.session.state.lock().unwrap();
+            if let Some(reply) = state.streams.get_mut(&self.id).unwrap().pop() {
+                if let Reply::Data(bytes, _) = &reply
+                    && state.closed.is_none()
+                {
+                    state
+                        .engine
+                        .release_capacity(self.id, bytes.len())
+                        .map_err(protocol)?;
+                }
+                return Ok(Progress::Received(reply));
+            }
+            state.active()?;
+            if let Some((bytes, end)) = body
+                && state.engine.pending_output() < 256 * 1024
+            {
+                let sent = state
+                    .engine
+                    .send_data(self.id, bytes, end)
+                    .map_err(protocol)?;
+                if sent > 0 || (end && bytes.is_empty()) {
+                    return Ok(Progress::Sent(sent));
+                }
+            }
+            self.session.turn(state);
+        }
+    }
+}
+
+impl Drop for Stream<'_> {
+    fn drop(&mut self) {
+        let mut state = self.session.state.lock().unwrap();
+        state.streams.remove(&self.id);
+        if state.closed.is_some() {
+            return;
+        }
+        if state.engine.is_open(self.id) && state.engine.reset(self.id, Code::CANCEL).is_err() {
+            state.closed = Some(Closed::Protocol);
+        }
+        self.session.ready.notify_all();
+        if state.engine.pending_output() > 0 && state.io.is_some() {
+            self.session.turn(state);
+        }
+    }
+}

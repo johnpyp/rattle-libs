@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+//! Redraw dirty rectangles into private buffers first. A failed draw keeps
+//! the last complete frame intact, even if earlier patches succeeded.
+
+use super::{PaintStats, Repaint, RetainedScene};
+use crate::{Color, DisplayList, Error, FrameRgba};
+use std::mem;
+
+/// An integral rectangle in physical pixels, with a top-left origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Damage {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Keeps the last completed frame. Use one painter per surface, then pass
+/// the exact changed-pixel rectangle to that surface's upload method.
+#[derive(Default)]
+pub struct CpuPainter {
+    previous: Option<FrameRgba>,
+    damage: Option<Damage>,
+    scene: RetainedScene,
+    stats: PaintStats,
+}
+
+impl CpuPainter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The minimal rectangle enclosing differing pixels. None means that
+    /// the previously presented frame can stay on screen.
+    pub fn damage(&self) -> Option<Damage> {
+        self.damage
+    }
+
+    /// Raster work on the last successful render, including hidden changes.
+    pub fn statistics(&self) -> PaintStats {
+        self.stats
+    }
+
+    pub fn last_frame(&self) -> Option<&FrameRgba> {
+        self.previous.as_ref()
+    }
+
+    /// Force a complete repaint and upload on the next successful frame.
+    pub fn forget(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns an owned copy. Prefer render_ref when uploading the frame directly.
+    pub fn render(
+        &mut self,
+        list: &DisplayList,
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+    ) -> Result<FrameRgba, Error> {
+        self.render_ref(list, width, height, scale, background)
+            .cloned()
+    }
+
+    /// Update the retained frame in place. A failed update leaves its prior pixels intact.
+    pub fn render_ref(
+        &mut self,
+        list: &DisplayList,
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+    ) -> Result<&FrameRgba, Error> {
+        let plan = mem::take(&mut self.scene).advance(list, width, height, scale, background);
+        let stats = plan.statistics();
+        self.damage = match stats.mode {
+            Repaint::Full => {
+                let frame = list.render(width, height, scale, background)?;
+                let area = Damage {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                };
+                let damage = match self.previous.as_ref() {
+                    Some(old) if old.width == width && old.height == height => changed(
+                        old, area, &frame,
+                    ),
+                    _ => Some(area),
+                };
+                self.previous = Some(frame);
+                damage
+            }
+            Repaint::Reused => None,
+            Repaint::Partial => {
+                let mut patches = Vec::with_capacity(stats.regions);
+                for &region in plan.regions() {
+                    let frame = list.render_region(
+                        region.bounds(),
+                        scale,
+                        background,
+                        Some(&plan),
+                    )?;
+                    patches.push((region, frame));
+                }
+                let dst = self
+                    .previous
+                    .as_mut()
+                    .expect("partial paint requires a prior frame");
+                let mut damage = None;
+                for (region, frame) in patches {
+                    let Some(diff) = changed(dst, region, &frame) else {
+                        continue
+                    };
+                    merge(dst, region, &frame);
+                    damage = Some(match damage {
+                        Some(area) => diff.bounds().union(area),
+                        None => diff.bounds(),
+                    });
+                }
+                damage.map(|r| r.damage())
+            }
+        };
+        self.scene = plan;
+        self.stats = stats;
+        Ok(
+            self.previous
+                .as_ref()
+                .expect("a successful paint retains its frame"),
+        )
+    }
+}
+
+fn merge(dst: &mut FrameRgba, region: Damage, patch: &FrameRgba) {
+    let stride = dst.width as usize * 4;
+    let start = region.y as usize * stride + region.x as usize * 4;
+    for (y, row) in patch
+        .rgba
+        .chunks_exact(region.width as usize * 4)
+        .enumerate()
+    {
+        let i = start + y * stride;
+        dst.rgba[i..i + row.len()].copy_from_slice(row);
+    }
+}
+
+// Compare only rows in the freshly painted area, retaining exact upload
+// damage even when an opaque foreground hides an edited background.
+fn changed(old: &FrameRgba, region: Damage, patch: &FrameRgba) -> Option<Damage> {
+    let (w, h) = (patch.width, patch.height);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    let stride = old.width as usize * 4;
+    let start = region.y as usize * stride + region.x as usize * 4;
+    for (y, b) in patch.rgba.chunks_exact(w as usize * 4).enumerate() {
+        let i = start + y * stride;
+        let a = &old.rgba[i..i + b.len()];
+        if a == b {
+            continue
+        }
+        let mut first = 0;
+        let mut end = w as usize;
+        while a[first * 4..first * 4 + 4] == b[first * 4..first * 4 + 4] {
+            first += 1
+        }
+        while a[(end - 1) * 4..end * 4] == b[(end - 1) * 4..end * 4] {
+            end -= 1
+        }
+        x0 = x0.min(first as u32);
+        x1 = x1.max(end as u32);
+        y0 = y0.min(y as u32);
+        y1 = y as u32 + 1;
+    }
+    (x0 < x1).then(|| Damage {
+        x: region.x + x0,
+        y: region.y + y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}

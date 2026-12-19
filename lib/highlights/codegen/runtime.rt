@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+// Native support for the generated Pierre lexers. Traps propagate as values.
+// Each function entry and loop back edge consumes fuel. Bulk operations also
+// pay by length, so a tight copy loop cannot multiply the work bound.
+use rattle_regex::UnicodeClass;
+use std::sync::LazyLock;
+use std::fmt;
+
+/// Maximum UTF-8 byte length of a highlighted snippet or document.
+pub const MAX_SOURCE: usize = 16 * 1024 * 1024;
+const PAGE: usize = 65536;
+const MAX_PAGES: usize = 2048;
+const MAX_DEPTH: u32 = 96;
+type Lanes = [u8; 16];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Trap {
+    /// The lexer reached an invalid operation.
+    Invalid,
+    /// The source or the lexer's working memory exceeded its bound.
+    Memory,
+    /// The lexer exceeded its work budget for one call.
+    Fuel,
+    /// The lexer exceeded the native call depth limit.
+    Depth,
+}
+
+impl fmt::Display for Trap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid lexer operation",
+            Self::Memory => "highlighting memory limit exceeded",
+            Self::Fuel => "highlighting work limit exceeded",
+            Self::Depth => "lexer call depth exceeded",
+        })
+    }
+}
+
+impl std::error::Error for Trap {}
+
+pub const fn is_disabled_lang_id(id: u8) -> bool {
+    let mut i = 0;
+    while i < DISABLED_LANG_IDS.len() {
+        if DISABLED_LANG_IDS[i] == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub type Result<T> = std::result::Result<T, Trap>;
+
+fn bitmask(v: Lanes) -> i32 {
+    v.iter()
+        .enumerate()
+        .fold(0, |r, (i, b)| r | (((b >> 7) as i32) << i))
+}
+
+fn lanes(a: Lanes, b: Lanes, f: impl Fn(u8, u8) -> bool) -> Lanes {
+    std::array::from_fn(|i| if f(a[i], b[i]) { 0xff } else { 0 })
+}
+
+fn map2(a: Lanes, b: Lanes, f: impl Fn(u8, u8) -> u8) -> Lanes {
+    std::array::from_fn(|i| f(a[i], b[i]))
+}
+
+impl Engine {
+    fn refuel(&mut self) {
+        self.fuel = ((1 << 22) + self.mem.len() as u64 * 32).min(1 << 28);
+    }
+
+    #[inline(always)]
+    fn tick(&mut self) -> Result<()> {
+        self.fuel = self.fuel.checked_sub(1).ok_or(Trap::Fuel)?;
+        Ok(())
+    }
+
+    fn bulk(&mut self, n: usize) -> Result<()> {
+        self.fuel = self.fuel.checked_sub((n / 64) as u64).ok_or(Trap::Fuel)?;
+        Ok(())
+    }
+
+    fn char_at(&self, ptr: i32, len: i32) -> Option<char> {
+        if !(1..=4).contains(&len) {
+            return None;
+        }
+        let bytes = self.slice(ptr as u32 as usize, len as usize)?;
+        std::str::from_utf8(bytes).ok()?.chars().next()
+    }
+
+    fn is_id_start(&self, ptr: i32, len: i32) -> i32 {
+        static START: LazyLock<UnicodeClass> = LazyLock::new(|| UnicodeClass::new("ID_Start").unwrap());
+        self.char_at(ptr, len).is_some_and(|c| START.contains(c)) as i32
+    }
+
+    fn is_id_continue(&self, ptr: i32, len: i32) -> i32 {
+        static PART: LazyLock<UnicodeClass> = LazyLock::new(|| UnicodeClass::new("ID_Continue").unwrap());
+        self.char_at(ptr, len).is_some_and(|c| {
+            matches!(c, '\u{200c}' | '\u{200d}') || PART.contains(c)
+        }) as i32
+    }
+
+    #[inline(always)]
+    fn ld8(&self, a: i32, offset: usize) -> Result<i32> {
+        let at = (a as u32 as usize).checked_add(offset).ok_or(Trap::Memory)?;
+        Ok(*self.mem.get(at).ok_or(Trap::Memory)? as i32)
+    }
+
+    #[inline(always)]
+    fn read<const N: usize>(&self, a: i32, offset: usize) -> Result<[u8; N]> {
+        let start = (a as u32 as usize).checked_add(offset).ok_or(Trap::Memory)?;
+        self.fixed(start).ok_or(Trap::Memory)
+    }
+
+    #[inline(always)]
+    fn write<const N: usize>(&mut self, a: i32, offset: usize, value: [u8; N]) -> Result<()> {
+        let start = (a as u32 as usize).checked_add(offset).ok_or(Trap::Memory)?;
+        self.stage(start, N)?.copy_from_slice(&value);
+        Ok(())
+    }
+
+    fn copy(&mut self, dst: i32, src: i32, n: i32) -> Result<()> {
+        let (d, s, n) = (dst as u32 as usize, src as u32 as usize, n as u32 as usize);
+        if d.saturating_add(n) > self.mem.len() || s.saturating_add(n) > self.mem.len() {
+            return Err(Trap::Memory);
+        }
+        self.bulk(n)?;
+        self.mem.copy_within(s..s + n, d);
+        Ok(())
+    }
+
+    fn fill(&mut self, dst: i32, v: i32, n: i32) -> Result<()> {
+        let len = n as u32 as usize;
+        self.bulk(len)?;
+        self.stage(dst as u32 as usize, len)?.fill(v as u8);
+        Ok(())
+    }
+
+    fn grow(&mut self, pages: i32) -> Result<i32> {
+        let old = self.mem.len() / PAGE;
+        let new = old.saturating_add(pages as u32 as usize);
+        if new > MAX_PAGES {
+            return Err(Trap::Memory);
+        }
+        let need = new * PAGE;
+        self.bulk(need - self.mem.len())?;
+        if need > self.mem.capacity() {
+            let target = (new + (new / 4).min(32)).min(MAX_PAGES) * PAGE;
+            self.mem
+                .try_reserve_exact(target - self.mem.len())
+                .map_err(|_| Trap::Memory)?;
+        }
+        self.mem.resize(need, 0);
+        Ok(old as i32)
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.mem.capacity()
+    }
+
+    #[inline(always)]
+    pub fn stage(&mut self, start: usize, len: usize) -> Result<&mut [u8]> {
+        let end = start.checked_add(len).ok_or(Trap::Memory)?;
+        self.mem.get_mut(start..end).ok_or(Trap::Memory)
+    }
+
+    #[inline(always)]
+    pub fn slice(&self, start: usize, len: usize) -> Option<&[u8]> {
+        self.mem.get(start..start.checked_add(len)?)
+    }
+
+    #[inline(always)]
+    pub fn fixed<const N: usize>(&self, start: usize) -> Option<[u8; N]> {
+        self.slice(start, N)?.try_into().ok()
+    }
+
+    /// Packed (UTF-16 end, capture ID) records. The module reserves trailing
+    /// scratch for wide input reads and writes the output slice at offsets 6,10.
+    pub fn highlight_records(&mut self, language: u8, source: &str) -> Result<&[u8]> {
+        if language == 0 || language as usize >= LANGUAGE_COUNT || is_disabled_lang_id(language) {
+            return Err(Trap::Invalid);
+        }
+        let len = source.len();
+        if len > MAX_SOURCE {
+            return Err(Trap::Memory);
+        }
+        let pages = (INPUT + len + 96).div_ceil(PAGE);
+        if pages > self.mem.len() / PAGE {
+            self.refuel();
+            self.grow((pages - self.mem.len() / PAGE) as i32)?;
+        }
+        self.mem[INPUT..INPUT + len].copy_from_slice(source.as_bytes());
+        self.mem[INPUT + len] = 0;
+        self.mem[0] = language;
+        self.mem[1] = 3;
+        self.mem[2..6].copy_from_slice(&(len as u32).to_le_bytes());
+        self.highlight()?;
+        let at = u32::from_le_bytes(self.read(6, 0)?) as usize;
+        let size = u32::from_le_bytes(self.read(10, 0)?) as usize;
+        self.slice(at, size).ok_or(Trap::Memory)
+    }
+}
+
+#[test]
+fn bounds_fail_as_values_without_partial_writes() {
+    let mut lexer = Engine::new();
+    lexer.refuel();
+    let before = lexer.mem.clone();
+    assert_eq!(lexer.ld8(1, usize::MAX), Err(Trap::Memory));
+    assert_eq!(lexer.read::<16>(-1, 0), Err(Trap::Memory));
+    assert_eq!(lexer.write(0, usize::MAX, [1, 2]), Err(Trap::Memory));
+    assert_eq!(lexer.copy(0, -1, 1), Err(Trap::Memory));
+    assert_eq!(lexer.copy(-1, 0, 1), Err(Trap::Memory));
+    assert_eq!(lexer.fill(-1, 42, 1), Err(Trap::Memory));
+    assert_eq!(lexer.grow(MAX_PAGES as i32), Err(Trap::Memory));
+    assert_eq!(lexer.char_at(-1, 3), None);
+    assert_eq!(lexer.char_at(0, -1), None);
+    assert_eq!(lexer.mem, before);
+}
+
+#[test]
+fn call_and_work_limits_apply_to_generated_dispatch() {
+    let mut lexer = Engine::new();
+    assert_eq!(indirect(&mut lexer, MAX_DEPTH, 1), Err(Trap::Depth));
+    assert_eq!(indirect(&mut lexer, 0, 1), Err(Trap::Fuel));
+    assert_eq!(indirect(&mut lexer, 0, -1), Err(Trap::Invalid));
+    lexer.fuel = 2;
+    assert_eq!(lexer.tick(), Ok(()));
+    assert_eq!(lexer.bulk(64), Ok(()));
+    assert_eq!(lexer.tick(), Err(Trap::Fuel));
+    assert_eq!(lexer.copy(0, 0, 128), Err(Trap::Fuel));
+}
+
+#[test]
+fn direct_and_fenced_disabled_ids_are_plain() {
+    let mut lexer = Engine::new();
+    for id in [0, 9, 80, 105, 143, 191, 255] {
+        assert_eq!(lexer.highlight_records(id, "ignored"), Err(Trap::Invalid));
+    }
+    for at in [7304, 7755, 7890, 8140, 8788, 9620] {
+        assert_eq!(lexer.mem[at], 0);
+    }
+    assert!(lexer.mem[INPUT..].iter().all(|&byte| byte == 0));
+}

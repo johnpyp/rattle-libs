@@ -1,0 +1,219 @@
+#![dialect(Rust)]
+
+//! grpc.health.v1, including Check, List and Watch. Clones share a registry
+//! across connections. After changing state, wake the relevant server drivers.
+
+pub use rattle_grpc_standard::grpc::health::v1::*;
+pub use health_check_response::ServingStatus;
+use crate::{Code, Context, Next, Result, Router, RpcResult, Status, Stream};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub const SERVICE_NAME: &str = "grpc.health.v1.Health";
+
+struct Subscription {
+    service: String,
+    pending: VecDeque<ServingStatus>,
+    overflow: bool,
+}
+
+struct Registry {
+    services: BTreeMap<String, ServingStatus>,
+    watchers: BTreeMap<u64, Subscription>,
+    next_id: u64,
+    max_updates: usize,
+    max_list: usize,
+}
+
+/// A shareable, explicitly updated registry. The empty service name denotes
+/// the whole server and starts as NOT_SERVING. Other names start unregistered.
+#[derive(Clone)]
+pub struct Health(Arc<Mutex<Registry>>);
+
+impl Default for Health {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Health {
+    pub fn new() -> Self {
+        Self::with_limits(1024, 16)
+    }
+
+    /// List fails with RESOURCE_EXHAUSTED above max_list entries. A watch
+    /// falling more than max_updates changes behind must resubscribe.
+    pub fn with_limits(max_list: usize, max_updates: usize) -> Self {
+        let mut services = BTreeMap::new();
+        services.insert(String::new(), ServingStatus::NotServing);
+        Self(Arc::new(Mutex::new(Registry {
+            services,
+            watchers: BTreeMap::new(),
+            next_id: 0,
+            max_updates: max_updates.max(1),
+            max_list,
+        })))
+    }
+
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn status(&self, service: &str) -> Option<ServingStatus> {
+        self.registry().services.get(service).copied()
+    }
+
+    /// Returns true only on a status transition. SERVICE_UNKNOWN is reserved
+    /// for watches of absent services. Use remove() to unregister a name.
+    pub fn set_status(&self, service: &str, status: ServingStatus) -> RpcResult<bool> {
+        match status {
+            ServingStatus::Serving | ServingStatus::NotServing | ServingStatus::Unknown => Ok(
+                self.registry().update(service, Some(status)),
+            ),
+            _ => Err(Status::new(Code::InvalidArgument, "Invalid health registry status")),
+        }
+    }
+
+    pub fn set_serving(&self, service: &str) -> bool {
+        self.registry()
+            .update(service, Some(ServingStatus::Serving))
+    }
+
+    pub fn set_not_serving(&self, service: &str) -> bool {
+        self.registry()
+            .update(service, Some(ServingStatus::NotServing))
+    }
+
+    pub fn remove(&self, service: &str) -> bool {
+        self.registry().update(service, None)
+    }
+
+    /// Announce graceful shutdown without closing any connections or watches.
+    pub fn set_all_not_serving(&self) {
+        let mut registry = self.registry();
+        let names: Vec<_> = registry.services.keys().cloned().collect();
+        for name in names {
+            registry.update(&name, Some(ServingStatus::NotServing));
+        }
+    }
+
+    /// Install all three methods together. Existing registrations win.
+    pub fn register(&self, router: &mut Router) -> Result<()> {
+        let methods = HealthMethods::new()?;
+        let mut routes = Router::new();
+        let checks = self.clone();
+        routes.unary(&methods.check, move |_, req| {
+            let status = checks
+                .status(&req.service)
+                .ok_or_else(|| Status::new(Code::NotFound, "Unknown service"))?;
+            Ok(HealthCheckResponse { status })
+        })?;
+        let lists = self.clone();
+        routes.unary(&methods.list, move |_, _| {
+            let registry = lists.registry();
+            if registry.services.len() > registry.max_list {
+                return Err(Status::new(Code::ResourceExhausted, "Too many health entries to list"));
+            }
+            let statuses = registry
+                .services
+                .iter()
+                .map(|(name, &status)| (name.clone(), HealthCheckResponse { status }))
+                .collect();
+            Ok(HealthListResponse { statuses })
+        })?;
+        let watches = self.clone();
+        routes.stream(
+            &methods.watch,
+            move |_| Ok(Watch {
+                health: watches.clone(),
+                id: None,
+            }),
+        )?;
+        router.merge(routes)?;
+        Ok(())
+    }
+}
+
+impl Registry {
+    fn update(&mut self, name: &str, next: Option<ServingStatus>) -> bool {
+        if self.services.get(name).copied() == next {
+            return false;
+        }
+        if let Some(status) = next {
+            self.services.insert(name.to_owned(), status);
+        } else {
+            self.services.remove(name);
+        }
+        for watcher in self.watchers.values_mut() {
+            if watcher.service != name || watcher.overflow {
+                continue;
+            }
+            if watcher.pending.len() >= self.max_updates {
+                watcher.overflow = true;
+            } else {
+                watcher
+                    .pending
+                    .push_back(next.unwrap_or(ServingStatus::ServiceUnknown));
+            }
+        }
+        true
+    }
+}
+
+struct Watch {
+    health: Health,
+    id: Option<u64>,
+}
+
+impl Stream<HealthCheckRequest, HealthCheckResponse> for Watch {
+    fn message(&mut self, _: &mut Context, request: HealthCheckRequest) -> RpcResult<()> {
+        // Subscribe and take the initial snapshot under the same lock.
+        let mut registry = self.health.registry();
+        let id = registry.next_id;
+        registry.next_id = id.checked_add(1).ok_or_else(|| Status::new(
+            Code::ResourceExhausted,
+            "Watch IDs exhausted",
+        ))?;
+        let mut pending = VecDeque::new();
+        pending.push_back(
+            registry
+                .services
+                .get(&request.service)
+                .copied()
+                .unwrap_or(ServingStatus::ServiceUnknown),
+        );
+        registry.watchers.insert(
+            id,
+            Subscription {
+                service: request.service,
+                pending,
+                overflow: false,
+            },
+        );
+        self.id = Some(id);
+        Ok(())
+    }
+
+    fn poll(&mut self, _: &mut Context) -> RpcResult<Next<HealthCheckResponse>> {
+        let Some(id) = self.id else {
+            return Ok(Next::Pending);
+        };
+        let mut registry = self.health.registry();
+        let watcher = registry.watchers.get_mut(&id).unwrap();
+        if watcher.overflow {
+            return Err(Status::new(Code::ResourceExhausted, "Health watch fell behind"));
+        }
+        Ok(match watcher.pending.pop_front() {
+            Some(status) => Next::Message(HealthCheckResponse { status }),
+            None => Next::Pending,
+        })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.health.registry().watchers.remove(&id);
+        }
+    }
+}

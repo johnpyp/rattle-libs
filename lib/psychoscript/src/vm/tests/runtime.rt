@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+use crate::{CompileOptions, DiagnosticKind, Limits, Run, Runtime, Step};
+use rattle_json::{Json, json};
+
+pub(super) fn step(run: &mut Run) -> Step {
+    run.advance(|| false).unwrap()
+}
+
+pub(super) fn evaluate(source: &str) -> Json {
+    let mut run = Runtime::new().start(source).unwrap();
+    let Step::Done(value) = step(&mut run) else {
+        panic!()
+    };
+    value
+}
+
+#[test]
+fn cells_share_lexical_closures_only_by_explicit_request() {
+    let runtime = Runtime::new().compile_options(CompileOptions::new().last_expression(true));
+    let program = runtime
+        .compile("let n = 0; const next = () => ++n; next()")
+        .unwrap();
+    let mut run = runtime.program(&program).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!(1)));
+    run.next_cell("next()").unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!(2)));
+    assert_eq!(step(&mut runtime.program(&program).unwrap()), Step::Done(json!(1)));
+    assert_eq!(step(&mut runtime.start("typeof next").unwrap()), Step::Done(json!("undefined")));
+}
+
+#[test]
+fn distinct_loop_environments_and_nested_functions() {
+    assert_eq!(evaluate("
+        const f = [];
+        for (let i = 0; i < 3; i++) f.push(x => i + x);
+        return f.map((fn, j) => fn(j));
+    "), json!([0, 2, 4]));
+    assert_eq!(evaluate("
+        let trace = [];
+        function test(n) {
+            try { if (n) throw n; return 2; }
+            catch (e) { trace.push(e); return 1; }
+            finally { trace.push(9); }
+        }
+        return [test(3), test(0), trace];
+    "), json!([1, 2, [3, 9, 9]]));
+}
+
+#[test]
+fn parallel_host_requests_have_stable_addresses_and_ordered_results() {
+    let mut run = Runtime::new()
+        .global("ALL_TOOLS", json!([{"name":"lookup"}]))
+        .function("tools.lookup")
+        .sync("text")
+        .start(
+            "
+            const name = ALL_TOOLS[0].name;
+            const results = await Promise.all([1, 2].map(async i => (await tools[name]({i})).value));
+            text(results, undefined, null);
+            return results;
+        ",
+        )
+        .unwrap();
+    let Step::Waiting(calls) = step(&mut run) else {
+        panic!()
+    };
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "tools.lookup");
+    assert_eq!(calls[0].args, vec![json!({"i":1})]);
+    assert_eq!(calls[1].args, vec![json!({"i":2})]);
+    assert_eq!((calls[0].id, calls[1].id), (1, 2));
+    assert_eq!(step(&mut run), Step::Waiting(calls.clone()));
+    run.resolve(2, json!({"value":"b"})).unwrap();
+    assert!(run.resolve_undefined(2).is_err());
+    assert_eq!(step(&mut run), Step::Waiting(vec![calls[0].clone()]));
+    run.resolve(1, json!({"value":"a"})).unwrap();
+    let Step::Sync(text) = step(&mut run) else {
+        panic!()
+    };
+    assert_eq!(text.id, 3);
+    assert_eq!(text.args, vec![json!(["a","b"]), Json::Null, Json::Null]);
+    assert_eq!(text.undefined, vec![1]);
+    assert_eq!(step(&mut run), Step::Sync(text.clone()));
+    run.resolve_undefined(text.id).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!(["a","b"])));
+    assert!(run.pending().is_empty());
+}
+
+#[test]
+fn rejected_work_is_catchable_and_unawaited_work_is_discarded() {
+    let mut run = Runtime::new()
+        .function("query")
+        .start(
+            "
+        try { await query('first'); }
+        catch (error) { query('ignored'); return error.message; }
+    ",
+        )
+        .unwrap();
+    let Step::Waiting(calls) = step(&mut run) else {
+        panic!()
+    };
+    run.reject(calls[0].id, "denied").unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!("denied")));
+    assert!(run.pending().is_empty());
+}
+
+#[test]
+fn timers_are_explicit_external_requests() {
+    let mut run = Runtime::new()
+        .timers(true)
+        .start(
+            "
+        return await new Promise(resolve => {
+            const id = setTimeout(resolve, 4, 'skipped');
+            clearTimeout(id);
+            setTimeout(resolve, 7, 'done');
+        });
+    ",
+        )
+        .unwrap();
+    let Step::Waiting(calls) = step(&mut run) else {
+        panic!()
+    };
+    assert_eq!(calls.len(), 1);
+    assert_eq!((calls[0].id, calls[0].delay_ms), (2, Some(7)));
+    run.resolve_undefined(calls[0].id).unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!("done")));
+}
+
+#[test]
+fn cancellation_and_resource_stops_cannot_be_caught() {
+    let mut limits = Limits::default();
+    limits.max_steps = 5000;
+    let runtime = Runtime::new().limits(limits);
+    let program = runtime
+        .compile("try { while(true) {} } catch { return 'caught'; }")
+        .unwrap();
+    let mut cancelled = runtime.program(&program).unwrap();
+    assert_eq!(cancelled.advance(|| true).unwrap_err().kind, DiagnosticKind::Cancelled);
+    assert_eq!(cancelled.advance(|| false).unwrap_err().kind, DiagnosticKind::Cancelled);
+    let mut exhausted = runtime.program(&program).unwrap();
+    assert_eq!(exhausted.advance(|| false).unwrap_err().kind, DiagnosticKind::StepExceeded);
+    assert_eq!(exhausted.steps(), 5000);
+}
+
+#[test]
+fn reusing_compiled_code_obeys_the_receiving_compiler_limits() {
+    let initial = Runtime::new();
+    let deep = initial.compile("return (((((((1)))))));").unwrap();
+    let wide = initial.compile("return [1, 2, 3, 4];").unwrap();
+    let smaller = initial.limits(Limits {
+        max_array_length: 3,
+        max_compile_depth: 5,
+        ..Limits::default()
+    });
+    assert!(smaller.program(&deep).is_err());
+    assert!(smaller.program(&wide).is_err());
+}
+
+#[test]
+fn failed_cell_admission_leaves_the_previous_checkpoint_unchanged() {
+    let mut baseline = Runtime::new().start("return 7").unwrap();
+    step(&mut baseline);
+    let maximum = baseline.state.scopes.len() + baseline.state.heap.objects.len();
+    let runtime = Runtime::new().limits(Limits {
+        max_objects: maximum,
+        ..Limits::default()
+    });
+    let mut run = runtime.start("return 7").unwrap();
+    assert_eq!(step(&mut run), Step::Done(json!(7)));
+    let checkpoint = run.snapshot().unwrap();
+    assert_eq!(run.next_cell("return 8").unwrap_err().kind, DiagnosticKind::ObjectLimitExceeded);
+    assert_eq!(checkpoint, run.snapshot().unwrap());
+    assert_eq!(step(&mut run), Step::Done(json!(7)));
+}

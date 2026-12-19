@@ -1,0 +1,354 @@
+#![dialect(Rust)]
+
+//! RFC 9636 TZif, versions 1 through 4. Split the complete block into
+//! bounded borrowed slices before allocating anything from counts in a file.
+//! For version 2 and newer, only the second, 64-bit block is authoritative.
+
+use rattle_datetime_disambiguation::{Crossing, classify, first_local};
+use super::{
+    AmbiguousOffset, DateTime, Dst, Error, LocalType, Offset, SECOND, Timestamp, posix::Rules,
+};
+
+pub(super) struct Zone {
+    pub(super) name: Option<String>,
+    pub(super) checksum: u32,
+    types: Vec<LocalType>,
+    changes: Vec<Change>,
+    footer: Option<Rules>,
+}
+
+// A UTC transition is an instant. In local time it spans a half-open
+// interval where two offsets apply (fold) or neither applies (gap).
+struct Change {
+    instant: i64,
+    start: i128,
+    kind: usize,
+}
+
+impl Change {
+    fn new(instant: i64, kind: usize, before: Offset, after: Offset) -> Self {
+        Self {
+            instant,
+            start: first_local(instant, before.seconds(), after.seconds()),
+            kind,
+        }
+    }
+}
+
+impl Zone {
+    pub(super) fn parse(name: Option<&str>, data: &[u8]) -> Result<Self, Error> {
+        let mut input = data;
+        let first = Block::read(&mut input, 4)?;
+        let (block, footer) = if first.version == 0 {
+            (first, None)
+        } else {
+            let second = Block::read(&mut input, 8)?;
+            if first.version != second.version {
+                return Err(Error::new("inconsistent TZif versions"))
+            }
+            (second, read_footer(&mut input)?)
+        };
+        let mut types = block.local_types()?;
+        let mut changes = block.transitions(&types)?;
+        if let Some(rule) = &footer {
+            if let Some(last) = changes.last() {
+                if rule.at(last.instant as i128 * SECOND) != &types[last.kind] {
+                    return Err(Error::new("POSIX footer disagrees with the last TZif transition"))
+                }
+            }
+            extend(&mut types, &mut changes, rule);
+        }
+        Ok(Self {
+            name: name.map(|name| name.to_owned()),
+            checksum: checksum(&data[..data.len() - input.len()]),
+            types,
+            changes,
+            footer,
+        })
+    }
+
+    fn local(&self, count: usize) -> &LocalType {
+        let index = if count == 0 {
+            0
+        } else {
+            self.changes[count - 1].kind
+        };
+        &self.types[index]
+    }
+
+    pub(super) fn at(&self, ts: Timestamp) -> &LocalType {
+        let ns = ts.as_nanosecond();
+        let count = self
+            .changes
+            .partition_point(|change| change.instant as i128 * SECOND <= ns);
+        if count == self.changes.len() {
+            if let Some(rule) = &self.footer {
+                return rule.at(ns)
+            }
+        }
+        self.local(count)
+    }
+
+    pub(super) fn ambiguous(&self, dt: DateTime) -> AmbiguousOffset {
+        let ns = dt.epoch_nanos();
+        let count = self.changes.partition_point(|change| change.start <= ns);
+        let offset = self.local(count).offset;
+        if count != 0 {
+            let instant = self.changes[count - 1].instant;
+            let before = self.local(count - 1).offset;
+            match classify(instant, ns, before.seconds(), offset.seconds()) {
+                Crossing::Gap => return AmbiguousOffset::Gap {
+                    before,
+                    after: offset,
+                },
+                Crossing::Fold => return AmbiguousOffset::Fold {
+                    before,
+                    after: offset,
+                },
+                Crossing::Outside => {}
+            }
+        }
+        if count == self.changes.len() {
+            if let Some(rule) = &self.footer {
+                return rule.ambiguous(ns)
+            }
+        }
+        AmbiguousOffset::unique(offset)
+    }
+
+    pub(super) fn transition(
+        &self,
+        ts: Timestamp,
+        previous: bool,
+    ) -> Option<(Timestamp, &LocalType)> {
+        let here = ts.as_nanosecond();
+        // Strict on both sides, even for negative fractional timestamps.
+        let index = self.changes.partition_point(|change| {
+            let at = change.instant as i128 * SECOND;
+            at < here || (!previous && at == here)
+        });
+        if index == self.changes.len() {
+            if let Some(rule) = &self.footer {
+                if let Some((next, local)) = rule.transition(ts, previous) {
+                    if self.changes.last().is_none_or(|last| next.as_nanosecond()
+                        > last.instant as i128 * SECOND)
+                    {
+                        return Some((next, local))
+                    }
+                }
+            }
+        }
+        let position = if previous {
+            index.checked_sub(1)?
+        } else {
+            index
+        };
+        let change = self.changes.get(position)?;
+        Some((
+            Timestamp::from_second(change.instant).ok()?,
+            &self.types[change.kind],
+        ))
+    }
+}
+
+// Populate the same hot portion of a slim file as Jiff's default tz-fat
+// feature. Beyond it the recurring rule is evaluated directly.
+fn extend(types: &mut Vec<LocalType>, changes: &mut Vec<Change>, rule: &Rules) {
+    let Some(last) = changes.last() else { return };
+    let mut current = Timestamp::from_second(last.instant).unwrap();
+    let mut before = types[last.kind].offset;
+    for _ in 0..300 {
+        let Some((ts, local)) = rule.transition(current, false) else {
+            break
+        };
+        if ts.as_second() >= 2_145_916_800 {
+            break
+        } // 2038-01-01T00:00Z
+        let index = match types.iter().position(|t| t == local) {
+            Some(index) => index,
+            None => {
+                types.push(local.clone());
+                types.len() - 1
+            }
+        };
+        changes.push(Change::new(ts.as_second(), index, before, local.offset));
+        current = ts;
+        before = local.offset;
+    }
+}
+
+struct Block<'a> {
+    version: u8,
+    width: usize,
+    times: &'a [u8],
+    indices: &'a [u8],
+    types: &'a [u8],
+    designations: &'a [u8],
+    standard: &'a [u8],
+    ut: &'a [u8],
+}
+
+fn take<'a>(input: &mut &'a [u8], count: usize, width: usize) -> Result<&'a [u8], Error> {
+    let size = count
+        .checked_mul(width)
+        .ok_or_else(|| Error::new("TZif record count overflow"))?;
+    let (section, rest) = input
+        .split_at_checked(size)
+        .ok_or_else(|| Error::new("truncated TZif record"))?;
+    *input = rest;
+    Ok(section)
+}
+
+fn int(bytes: &[u8]) -> i32 {
+    i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+impl<'a> Block<'a> {
+    fn read(input: &mut &'a [u8], width: usize) -> Result<Self, Error> {
+        let header = take(input, 44, 1)?;
+        if !header.starts_with(b"TZif") {
+            return Err(Error::new("missing TZif magic"))
+        }
+        let version = header[4];
+        if !matches!(version, 0 | b'2' | b'3' | b'4') {
+            return Err(Error::new("unsupported TZif version"))
+        }
+        let count = |i: usize| int(&header[i..]) as u32 as usize;
+        let (ut, standard, leap) = (count(20), count(24), count(28));
+        let (time, types, chars) = (count(32), count(36), count(40));
+        if !(1..=256).contains(&types) || chars == 0 {
+            return Err(Error::new("invalid TZif local type or designation count"))
+        }
+        if (ut != 0 && ut != types) || (standard != 0 && standard != types) {
+            return Err(Error::new("TZif indicator count does not match local time types"))
+        }
+        let times = take(input, time, width)?;
+        let indices = take(input, time, 1)?;
+        let types = take(input, types, 6)?;
+        let designations = take(input, chars, 1)?;
+        // Unix timestamps in Jiff exclude leap seconds.
+        take(input, leap, width + 4)?;
+        let standard = take(input, standard, 1)?;
+        let ut = take(input, ut, 1)?;
+        Ok(Self {
+            version,
+            width,
+            times,
+            indices,
+            types,
+            designations,
+            standard,
+            ut,
+        })
+    }
+
+    fn local_types(&self) -> Result<Vec<LocalType>, Error> {
+        let text = std::str::from_utf8(self.designations).map_err(|_| Error::new(
+            "TZif designations are not UTF-8",
+        ))?;
+        let mut types = Vec::with_capacity(self.types.len() / 6);
+        for (index, record) in self.types.chunks_exact(6).enumerate() {
+            let standard = self.standard.get(index).copied().unwrap_or(0);
+            let ut = self.ut.get(index).copied().unwrap_or(0);
+            if standard > 1 || ut > standard {
+                return Err(Error::new("invalid TZif standard/UTC indicator"))
+            }
+            let offset = Offset::from_seconds(int(record))?;
+            let dst = match record[4] {
+                0 => Dst::No,
+                1 => Dst::Yes,
+                _ => return Err(Error::new("invalid TZif DST flag")),
+            };
+            let start = record[5] as usize;
+            let abbreviation = text
+                .get(start..)
+                .and_then(|s| s.split_once('\0'))
+                .map(|(s, _)| s)
+                .filter(|s| s.len() + start <= 255)
+                .ok_or_else(|| Error::new("invalid TZif designation"))?;
+            types.push(LocalType {
+                offset,
+                dst,
+                abbreviation: abbreviation.to_owned(),
+            });
+        }
+        Ok(types)
+    }
+
+    fn transitions(&self, types: &[LocalType]) -> Result<Vec<Change>, Error> {
+        let mut changes = Vec::with_capacity(self.indices.len());
+        let mut before = types[0].offset;
+        let mut previous = None;
+        for (bytes, &index) in self.times.chunks_exact(self.width).zip(self.indices) {
+            let raw = if self.width == 4 {
+                int(bytes) as i64
+            } else {
+                i64::from_be_bytes(bytes.try_into().unwrap())
+            };
+            if previous.is_some_and(|last| last >= raw) {
+                return Err(Error::new("TZif transition times must increase"))
+            }
+            previous = Some(raw);
+            let instant = raw.clamp(Timestamp::MIN.as_second(), Timestamp::MAX.as_second());
+            let kind = index as usize;
+            let after = types
+                .get(kind)
+                .ok_or_else(|| Error::new("invalid TZif type index"))?
+                .offset;
+            changes.push(Change::new(instant, kind, before, after));
+            before = after;
+        }
+        Ok(changes)
+    }
+}
+
+fn read_footer(input: &mut &[u8]) -> Result<Option<Rules>, Error> {
+    if take(input, 1, 1)?[0] != b'\n' {
+        return Err(Error::new("missing TZif footer delimiter"))
+    }
+    let end = input
+        .iter()
+        .take(1024)
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| Error::new("unterminated TZif footer"))?;
+    let field = take(input, end + 1, 1)?;
+    if end == 0 {
+        return Ok(None)
+    }
+    let text = std::str::from_utf8(&field[..end]).map_err(|_| Error::new(
+        "TZif footer is not UTF-8",
+    ))?;
+    Ok(Some(Rules::parse(text)?))
+}
+
+// Jiff compares named TZif zones using the canonical name and masked CRC32C
+// of the consumed bytes, excluding trailing data in concatenated databases.
+fn checksum(input: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in input {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 == 0 {
+                crc >> 1
+            } else {
+                (crc >> 1) ^ 0x82f63b78
+            };
+        }
+    }
+    (!crc).rotate_right(15).wrapping_add(0xa282ead8)
+}
+
+// Match the allocation bound used by Jiff's concatenated tzdata reader.
+// A regular zoneinfo file is normally only a few kilobytes.
+pub(super) const MAX_FILE: usize = 10 * 1024 * 1024;
+
+pub(super) fn read(path: &std::path::Path) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+    let stat = std::fs::metadata(path)?;
+    if !stat.is_file() || stat.len() > MAX_FILE as u64 {
+        return Err(Error::new("expected a regular TZif file up to 10 MiB"))
+    }
+    let mut data = vec![0; stat.len() as usize];
+    std::fs::File::open(path)?.read_exact(&mut data)?;
+    Ok(data)
+}

@@ -1,0 +1,383 @@
+#![dialect(Rust)]
+
+//! Build leaves first. Offsets count backwards from the end of a growing
+//! buffer, so growing it or prepending a parent never invalidates children.
+
+use crate::{layout, Error, ErrorKind, Options, Result, Scalar, MAX_BUFFER_SIZE, MAX_FIELDS};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_BUILDER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Table,
+    Vector,
+    String,
+}
+
+/// Handle to an object already stored in a particular builder. Can be reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offset {
+    owner: u64,
+    pos: usize,
+    kind: Kind,
+}
+
+#[derive(Debug)]
+pub(crate) enum Value {
+    Word(u64, usize),
+    Reference(Offset),
+    Inline(Vec<u8>, usize),
+}
+
+impl Value {
+    pub(crate) fn align(&self) -> usize {
+        match self {
+            Self::Word(_, width) => *width,
+            Self::Reference(_) => 4,
+            Self::Inline(_, align) => *align,
+        }
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            Self::Inline(bytes, _) => bytes.len(),
+            _ => self.align(),
+        }
+    }
+
+    pub(crate) fn write(&self, output: &mut [u8], pos: usize) {
+        match self {
+            Self::Word(bits, width) => output.copy_from_slice(&bits.to_le_bytes()[..*width]),
+            Self::Reference(offset) => {
+                output.copy_from_slice(&((pos - offset.pos) as u32).to_le_bytes())
+            }
+            Self::Inline(bytes, _) => output.copy_from_slice(bytes),
+        }
+    }
+}
+
+/// One present table field. Indices are zero-based, unlike Serde field IDs.
+#[derive(Debug)]
+pub struct Field {
+    pub(crate) slot: usize,
+    pub(crate) value: Value,
+}
+
+impl Field {
+    pub fn scalar<T: Scalar>(slot: usize, value: T) -> Self {
+        Self {
+            slot,
+            value: Value::Word(value.to_word(), std::mem::size_of::<T>()),
+        }
+    }
+    pub fn offset(slot: usize, value: Offset) -> Self {
+        Self {
+            slot,
+            value: Value::Reference(value),
+        }
+    }
+    pub fn inline(slot: usize, bytes: &[u8], align: usize) -> Self {
+        Self {
+            slot,
+            value: Value::Inline(bytes.to_vec(), align),
+        }
+    }
+}
+
+/// A fallible builder for one FlatBuffer. Create children before parents.
+/// Identical vtables share storage, including across different tables.
+pub struct Builder {
+    owner: u64,
+    buf: Vec<u8>,
+    used: usize,
+    max_bytes: usize,
+    alignment: usize,
+    vtables: BTreeMap<Vec<u16>, usize>,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn aligned(pos: usize, align: usize) -> usize {
+    (pos + align - 1) & !(align - 1)
+}
+
+impl Builder {
+    pub fn new() -> Self {
+        Self::with_limit(MAX_BUFFER_SIZE)
+    }
+
+    pub fn with_limit(max_bytes: usize) -> Self {
+        Self {
+            owner: NEXT_BUILDER.fetch_add(1, Ordering::Relaxed),
+            buf: Vec::new(),
+            used: 0,
+            max_bytes: max_bytes.min(MAX_BUFFER_SIZE),
+            alignment: 4,
+            vtables: BTreeMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.used
+    }
+    pub fn is_empty(&self) -> bool {
+        self.used == 0
+    }
+
+    fn offset(&self, pos: usize, kind: Kind) -> Offset {
+        Offset {
+            owner: self.owner,
+            pos,
+            kind,
+        }
+    }
+
+    fn check(&self, value: Offset) -> Result<()> {
+        if self.owner != value.owner || value.pos > self.used {
+            return Err(Error::new(
+                ErrorKind::Offset,
+                "Use an offset from this builder.",
+            ));
+        }
+        Ok(())
+    }
+
+    // Preflight a whole operation before writing any of its bytes. All new
+    // space, including alignment padding, is zero-initialized.
+    fn grow(&mut self, end: usize) -> Result<()> {
+        if end > self.max_bytes {
+            return Err(Error::limit());
+        }
+        let old = self.buf.len();
+        if end > old {
+            let size = end.max(old * 2).max(64).min(self.max_bytes);
+            self.buf
+                .try_reserve(size - old)
+                .map_err(|_| Error::limit())?;
+            self.buf.resize(size, 0);
+            self.buf.copy_within(old - self.used..old, size - self.used);
+            self.buf[old - self.used..size - self.used].fill(0);
+        }
+        self.used = end;
+        Ok(())
+    }
+
+    fn slice(&mut self, pos: usize, size: usize) -> &mut [u8] {
+        let start = self.buf.len() - pos;
+        &mut self.buf[start..start + size]
+    }
+
+    fn array(&mut self, count: usize, bytes: usize, align: usize, kind: Kind) -> Result<Offset> {
+        if bytes > self.max_bytes - self.used || count > self.max_bytes {
+            return Err(Error::limit());
+        }
+        let pos = aligned(self.used + bytes, align.max(4)) + 4;
+        self.grow(pos)?;
+        self.alignment = self.alignment.max(align);
+        self.slice(pos, 4)
+            .copy_from_slice(&(count as u32).to_le_bytes());
+        Ok(self.offset(pos, kind))
+    }
+
+    pub fn string(&mut self, text: &str) -> Result<Offset> {
+        let out = self.array(text.len(), text.len() + 1, 1, Kind::String)?;
+        self.slice(out.pos - 4, text.len())
+            .copy_from_slice(text.as_bytes());
+        Ok(out)
+    }
+
+    pub fn bytes(&mut self, bytes: &[u8]) -> Result<Offset> {
+        self.struct_vector(bytes, 1, 1)
+    }
+
+    pub fn struct_vector(&mut self, bytes: &[u8], stride: usize, align: usize) -> Result<Offset> {
+        layout(stride, align)?;
+        if bytes.len() % stride != 0 {
+            return Err(Error::new(ErrorKind::Length, "Incomplete vector element."));
+        }
+        let out = self.array(bytes.len() / stride, bytes.len(), align, Kind::Vector)?;
+        self.slice(out.pos - 4, bytes.len()).copy_from_slice(bytes);
+        Ok(out)
+    }
+
+    pub fn vector<T: Scalar>(&mut self, items: &[T]) -> Result<Offset> {
+        let width = std::mem::size_of::<T>();
+        let out = self.reserve_vector(items.len(), width, width)?;
+        for (i, &item) in items.iter().enumerate() {
+            self.write_item(out, i, &Value::Word(item.to_word(), width));
+        }
+        Ok(out)
+    }
+
+    /// Build a vector of references to strings or tables.
+    pub fn offsets(&mut self, items: &[Offset]) -> Result<Offset> {
+        for &item in items {
+            self.check(item)?;
+            if item.kind == Kind::Vector || item.kind != items[0].kind {
+                return Err(Error::new(
+                    ErrorKind::Field,
+                    "Use only tables or only strings in an offset vector.",
+                ));
+            }
+        }
+        let out = self.reserve_vector(items.len(), 4, 4)?;
+        for (i, &item) in items.iter().enumerate() {
+            self.write_item(out, i, &Value::Reference(item));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn reserve_vector(
+        &mut self,
+        len: usize,
+        stride: usize,
+        align: usize,
+    ) -> Result<Offset> {
+        let bytes = len.checked_mul(stride).ok_or_else(Error::limit)?;
+        self.array(len, bytes, align, Kind::Vector)
+    }
+
+    pub(crate) fn write_item(&mut self, vector: Offset, index: usize, value: &Value) {
+        let size = value.size();
+        let pos = vector.pos - 4 - index * size;
+        value.write(self.slice(pos, size), pos);
+    }
+
+    /// Omit absent fields. A scalar supplied here is present even if zero.
+    pub fn table(&mut self, fields: &[Field]) -> Result<Offset> {
+        if fields.len() > MAX_FIELDS {
+            return Err(Error::new(ErrorKind::Field, "Too many fields in a table."));
+        }
+        let mut slots = 0;
+        for field in fields {
+            if field.slot >= MAX_FIELDS {
+                return Err(
+                    Error::new(ErrorKind::Field, "Field index exceeds the vtable limit.")
+                        .slot(field.slot),
+                );
+            }
+            slots = slots.max(field.slot + 1);
+            match &field.value {
+                Value::Reference(child) => self.check(*child).map_err(|e| e.slot(field.slot))?,
+                Value::Inline(bytes, align) => {
+                    layout(bytes.len(), *align).map_err(|e| e.slot(field.slot))?
+                }
+                _ => {}
+            }
+        }
+        let mut vtable = vec![0u16; slots + 2];
+        let mut order: Vec<_> = fields.iter().collect();
+        order.sort_unstable_by_key(|f| (std::cmp::Reverse(f.value.align()), f.slot));
+        let mut end = self.used;
+        let mut alignment = self.alignment;
+        for field in order {
+            if vtable[field.slot + 2] != 0 {
+                return Err(Error::new(ErrorKind::Field, "Duplicate table field.").slot(field.slot));
+            }
+            let align = field.value.align();
+            if field.value.size() > u16::MAX as usize {
+                return Err(table_size());
+            }
+            alignment = alignment.max(align);
+            end = aligned(end + field.value.size(), align);
+            if end - self.used > u16::MAX as usize {
+                return Err(table_size());
+            }
+            vtable[field.slot + 2] = (end - self.used) as u16;
+        }
+        let pos = aligned(end + 4, 4);
+        let body = u16::try_from(pos - self.used).map_err(|_| table_size())?;
+        let vt_size = 2 * vtable.len();
+        vtable[0] = vt_size as u16;
+        vtable[1] = body;
+        for entry in &mut vtable[2..] {
+            if *entry != 0 {
+                *entry = body - *entry
+            }
+        }
+        let existing = self.vtables.get(&vtable).copied();
+        let vt = existing.unwrap_or(pos + vt_size);
+        self.grow(vt.max(pos))?;
+        self.alignment = alignment;
+        self.slice(pos, 4)
+            .copy_from_slice(&((vt as i64 - pos as i64) as i32).to_le_bytes());
+        for field in fields {
+            let dest = pos - vtable[field.slot + 2] as usize;
+            field
+                .value
+                .write(self.slice(dest, field.value.size()), dest);
+        }
+        if existing.is_none() {
+            for (i, entry) in vtable.iter().enumerate() {
+                self.slice(vt - 2 * i, 2)
+                    .copy_from_slice(&entry.to_le_bytes());
+            }
+            self.vtables.insert(vtable, vt);
+        }
+        Ok(self.offset(pos, Kind::Table))
+    }
+
+    pub fn finish(self, root: Offset) -> Result<Vec<u8>> {
+        self.finish_with(root, Options::default())
+    }
+
+    pub fn finish_with(self, root: Offset, options: Options) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.finish_into(root, options, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn finish_into(mut self, root: Offset, options: Options, out: &mut Vec<u8>) -> Result<()> {
+        self.check(root)?;
+        if root.kind != Kind::Table {
+            return Err(Error::new(
+                ErrorKind::Field,
+                "A FlatBuffer root must be a table.",
+            ));
+        }
+        let prefix = if options.size_prefixed { 4 } else { 0 };
+        let header = prefix
+            + if options.file_identifier.is_some() {
+                8
+            } else {
+                4
+            };
+        let size = aligned(self.used + header, self.alignment);
+        self.grow(size)?;
+        if options.size_prefixed {
+            self.slice(size, 4)
+                .copy_from_slice(&((size - 4) as u32).to_le_bytes());
+        }
+        let pos = size - prefix;
+        self.slice(pos, 4)
+            .copy_from_slice(&((pos - root.pos) as u32).to_le_bytes());
+        if let Some(id) = options.file_identifier {
+            self.slice(pos - 4, 4).copy_from_slice(&id);
+        }
+        let start = self.buf.len() - size;
+        // Transfer the builder allocation to a fresh destination. For an
+        // existing stream, copy the finished suffix directly into its tail.
+        if out.is_empty() && out.capacity() < size {
+            self.buf.copy_within(start.., 0);
+            self.buf.truncate(size);
+            *out = self.buf;
+        } else {
+            out.try_reserve(size).map_err(|_| Error::limit())?;
+            out.extend_from_slice(&self.buf[start..]);
+        }
+        Ok(())
+    }
+}
+
+fn table_size() -> Error {
+    Error::new(
+        ErrorKind::Length,
+        "Table body exceeds the 16-bit size limit.",
+    )
+}

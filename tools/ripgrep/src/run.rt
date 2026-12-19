@@ -1,0 +1,299 @@
+#![dialect(Rust)]
+
+//! A single-file search streams records to the terminal. Parallel workers
+//! search independently and publish one file at a time. A quiet match
+//! or broken pipe stops both search and directory traversal.
+
+use crate::files::{Files, Target};
+use crate::input::Inputs;
+use crate::options::{Args, LoggingMode, Mode};
+use crate::plan::Plan;
+use crate::worker::{Report, Worker};
+use rattle_printer::Stats;
+use std::io::{self, BufWriter, LineWriter, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+struct Progress<'a> {
+    args: &'a Args,
+    error: AtomicBool,
+    done: AtomicBool,
+    searched: AtomicBool,
+}
+
+impl Progress<'_> {
+    fn issue(&self, message: &str, ignored: bool) {
+        if !ignored {
+            self.error.store(true, Ordering::Relaxed);
+        }
+        if !self.args.no_messages && !(ignored && self.args.no_ignore_messages) {
+            let _ = writeln!(io::stderr(),"rg: {message}");
+        }
+    }
+
+    fn more(&self) -> bool {
+        !self.done.load(Ordering::Relaxed)
+    }
+
+    fn stop(&self) {
+        self.done.store(true, Ordering::Relaxed);
+    }
+
+    fn started(&self, target: &Target) {
+        self.searched.store(true, Ordering::Relaxed);
+        if self.args.logging == Some(LoggingMode::Trace) {
+            let _ = writeln!(io::stderr(),"rg: TRACE|search|{}",target.path.display());
+        }
+    }
+}
+
+/// A separator is emitted immediately before the first byte of the next
+/// nonempty file. Files with no printed matches leave the state unchanged.
+struct Output<W> {
+    inner: W,
+    separator: Option<Vec<u8>>,
+    printed: bool,
+    pending: bool,
+    failed: Option<io::ErrorKind>,
+    stats: Stats,
+    matched: bool,
+}
+
+impl<W: Write> Output<W> {
+    fn new(inner: W, separator: Option<Vec<u8>>) -> Self {
+        Self {
+            inner,
+            separator,
+            printed: false,
+            pending: false,
+            failed: None,
+            stats: Stats::default(),
+            matched: false,
+        }
+    }
+
+    fn begin(&mut self) {
+        self.pending = self.printed;
+    }
+
+    fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0)
+        }
+        if self.pending {
+            self.pending = false;
+            if let Some(separator) = &self.separator {
+                self.inner.write_all(separator)?;
+            }
+        }
+        self.printed = true;
+        self.inner.write(bytes)
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<Report, String>,
+        target: &Target,
+        worker: &Worker,
+        progress: &Progress,
+    ) {
+        if let Some(kind) = self.failed {
+            if kind != io::ErrorKind::BrokenPipe {
+                progress.issue("could not write search output", false);
+            }
+            progress.stop();
+            return
+        }
+        match result {
+            Ok(report) => {
+                self.matched |= report.matched;
+                self.stats += report.stats;
+                if worker.plan.first && self.matched {
+                    progress.stop();
+                }
+            }
+            Err(reason) => progress.issue(&format!("{}: {reason}",target.path.display()), false),
+        }
+    }
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let result = self.write_chunk(bytes);
+        if let Err(e) = &result {
+            self.failed = Some(e.kind());
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn serial<W: Write>(
+    worker: &Worker,
+    files: &Files,
+    inputs: &Inputs,
+    out: &mut Output<W>,
+    progress: &Progress,
+) {
+    let mut searcher = worker.searcher();
+    files.walk(
+        inputs,
+        |target| {
+            progress.started(&target);
+            out.begin();
+            let result = worker.run(&mut searcher, &target, out);
+            out.finish(result, &target, worker, progress);
+            progress.more()
+        },
+        |message, ignored| progress.issue(message, ignored),
+    );
+}
+
+fn parallel<W: Write + Send>(
+    worker: &Worker,
+    files: &Files,
+    inputs: &Inputs,
+    out: &mut Output<W>,
+    progress: &Progress,
+) {
+    let publication = Mutex::new(out);
+    files.walk_parallel(
+        inputs,
+        worker.plan.threads,
+        || {
+            let mut bytes = Vec::new();
+            let mut searcher = worker.searcher();
+            let publication = &publication;
+            move |target| {
+                if !progress.more() {
+                    return false
+                }
+                progress.started(&target);
+                bytes.clear();
+                let result = worker.run(&mut searcher, &target, &mut bytes);
+                let mut output = publication.lock().unwrap();
+                if !progress.more() {
+                    return false
+                }
+                output.begin();
+                let _ = output.write_all(&bytes);
+                output.finish(result, &target, worker, progress);
+                progress.more()
+            }
+        },
+        |message, ignored| progress.issue(message, ignored),
+    );
+}
+
+fn write_search<W: Write + Send>(
+    writer: W,
+    args: &Args,
+    files: &Files,
+    inputs: &Inputs,
+    worker: &Worker,
+) -> Result<u8, String> {
+    let plan = &worker.plan;
+    let mut output = Output::new(writer, plan.separator.clone());
+    let progress = Progress {
+        args,
+        error: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+        searched: AtomicBool::new(false),
+    };
+    let start = Instant::now();
+    if plan.threads == 1 {
+        serial(worker, files, inputs, &mut output, &progress);
+    } else {
+        parallel(worker, files, inputs, &mut output, &progress);
+    }
+    if output.failed == Some(io::ErrorKind::BrokenPipe) {
+        return Ok(0)
+    }
+    if inputs.implicit
+        && matches!(args.mode,Mode::Search(_))
+        && !progress.searched.load(Ordering::Relaxed)
+    {
+        progress.issue(
+            "No files were searched, which means ripgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.",
+            false,
+        );
+    }
+    let completion = plan
+        .printer
+        .summary(&mut output.inner, &output.stats, start.elapsed())
+        .and_then(|()| output.flush());
+    if let Err(err) = completion {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(0)
+        }
+        return Err(err.to_string())
+    }
+    Ok(if output.matched && (args.quiet || !progress.error.load(Ordering::Relaxed)) {
+        0
+    } else if progress.error.load(Ordering::Relaxed) {
+        2
+    } else {
+        1
+    })
+}
+
+pub fn run(mut args: Args) -> Result<u8, String> {
+    let input = Inputs::resolve(&mut args)?;
+    let plan = Plan::new(&args, &input)?;
+    let files = Files::new(&mut args, plan.threads)?;
+    if args.mode == Mode::Types {
+        let text = files.types();
+        print(text.as_bytes())?;
+        return Ok(if text.is_empty() { 1 } else { 0 })
+    }
+    if matches!(args.mode,Mode::Search(_))
+        && (args.max_count == Some(0) || input.patterns.is_empty() && !args.invert_match)
+    {
+        return Ok(1)
+    }
+    let worker = Worker::new(&args, &input, plan)?;
+    if args.logging.is_some() {
+        let _ =
+            writeln!(io::stderr(),"rg: DEBUG|search|using {} thread(s), {} input path(s), {} pattern(s)",worker.plan.threads,input.roots.len(),input.patterns.len());
+    }
+    if worker.plan.line_buffer {
+        write_search(
+            LineWriter::new(io::stdout()),
+            &args,
+            &files,
+            &input,
+            &worker,
+        )
+    } else {
+        write_search(
+            BufWriter::with_capacity(64 * 1024, io::stdout()),
+            &args,
+            &files,
+            &input,
+            &worker,
+        )
+    }
+}
+
+pub fn print(bytes: &[u8]) -> Result<(), String> {
+    let mut output = io::stdout().lock();
+    match output.write_all(bytes).and_then(|()| output.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[test]
+fn separate_only_files_with_output() {
+    let mut out = Output::new(Vec::new(), Some(b"====\n".to_vec()));
+    for bytes in ["", "a\n", "", "b\n", ""] {
+        out.begin();
+        out.write_all(bytes.as_bytes()).unwrap();
+    }
+    assert_eq!(out.inner.as_slice(),b"a\n====\nb\n");
+}

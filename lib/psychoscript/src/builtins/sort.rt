@@ -1,0 +1,352 @@
+#![dialect(Rust)]
+
+//! Stable merge sort. Comparators run in the same order as a top-down sort.
+//! Sort indices, so a suspended comparison keeps just one copy of each value.
+
+use crate::builtins::validate::{Check, Checked, require};
+use super::{Continuation, array, buffer, callback, length};
+use crate::bigint::compare_number;
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+use std::cmp::Ordering;
+
+#[derive(Clone, Debug, Serde)]
+struct Range {
+    lo: usize,
+    hi: usize,
+    divide: bool,
+}
+
+#[derive(Clone, Debug, Serde)]
+struct Merge {
+    range: Range,
+    left: usize,
+    right: usize,
+    sorted: Vec<usize>,
+}
+
+impl Merge {
+    fn take(&mut self, order: &[usize], left: bool) {
+        let cursor = if left {
+            &mut self.left
+        } else {
+            &mut self.right
+        };
+        self.sorted.push(order[*cursor]);
+        *cursor += 1;
+    }
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Sort {
+    receiver: Value,
+    comparator: Value,
+    copy: bool,
+    holes: usize,
+    undefined: usize,
+    values: Vec<Value>,
+    text: Vec<String>,
+    order: Vec<usize>,
+    stack: Vec<Range>,
+    merge: Option<Merge>,
+}
+
+pub(super) fn sort(vm: &mut Vm, receiver: Value, comparator: Value, copy: bool) -> Result<Value> {
+    let method = if copy { "toSorted" } else { "sort" };
+    let custom = !matches!(comparator, Value::Undefined);
+    if custom {
+        callback(
+            vm,
+            &comparator,
+            &format!("{}.{method}", array::label(vm, &receiver)),
+        )?;
+    }
+    let len = length(vm, &receiver)?;
+    vm.reserve(len.saturating_mul(64))?;
+    let mut values = Vec::new();
+    let mut holes = 0;
+    let mut undefined = 0;
+    for index in 0..len {
+        vm.charge(1)?;
+        let key = index.to_string();
+        if !vm.has_own(&receiver, &key)? {
+            holes += 1;
+            continue;
+        }
+        let value = vm.get(&receiver, &key)?;
+        if matches!(value, Value::Undefined) {
+            undefined += 1;
+        } else {
+            vm.reserve(value.bytes())?;
+            values.push(value);
+        }
+    }
+    let n = values.len();
+    let needs_keys = !custom
+        && !values
+            .iter()
+            .all(|v| matches!(v, Value::Number(_) | Value::BigInt(_)));
+    if needs_keys
+        && n > 1
+        && values.iter().any(|v| matches!(v, Value::Object(_))
+            && matches!(vm.class_name(v), "Object" | "Function" | "Map" | "Set" | "Promise"))
+    {
+        return Err(Fault::type_error(format!(
+                "{method} without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age"
+            )));
+    }
+    let sort = Sort {
+        receiver,
+        comparator,
+        copy,
+        holes,
+        undefined,
+        values,
+        text: Vec::new(),
+        order: (0..n).collect(),
+        stack: vec![Range { lo: 0, hi: n, divide: true }],
+        merge: None,
+    };
+    if needs_keys {
+        sort.keys(vm)
+    } else {
+        sort.advance(vm)
+    }
+}
+
+impl Sort {
+    fn key(&mut self, vm: &mut Vm, value: &Value) -> Result<()> {
+        let key = vm.string(value)?;
+        vm.reserve(key.len())?;
+        self.text.push(key);
+        Ok(())
+    }
+
+    // Build each sort key once, including for a single non-empty slot.
+    // A guest conversion may suspend before the merge has started.
+    fn keys(mut self, vm: &mut Vm) -> Result<Value> {
+        while let Some(value) = self.values.get(self.text.len()) {
+            let value = value.clone();
+            if super::needs_primitive(vm, &value, "string")? {
+                return super::to_primitive(
+                    vm,
+                    value,
+                    "string",
+                    crate::task::Frame::Builtin(Continuation::Sort(self)),
+                );
+            }
+            self.key(vm, &value)?;
+        }
+        self.advance(vm)
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        loop {
+            vm.charge(1)?;
+            if let Some(merge) = &mut self.merge {
+                let lo = merge.range.lo;
+                let hi = merge.range.hi;
+                let middle = lo + (hi - lo) / 2;
+                if merge.left == middle || merge.right == hi {
+                    merge
+                        .sorted
+                        .extend_from_slice(&self.order[merge.left..middle]);
+                    merge.sorted.extend_from_slice(&self.order[merge.right..hi]);
+                    self.order[lo..hi].copy_from_slice(&merge.sorted);
+                    self.merge = None;
+                    continue;
+                }
+                let a = self.order[merge.left];
+                let b = self.order[merge.right];
+                if !matches!(self.comparator, Value::Undefined) {
+                    let args = vec![self.values[a].clone(), self.values[b].clone()];
+                    return vm.invoke(
+                        self.comparator.clone(),
+                        Value::Undefined,
+                        args,
+                        Continuation::Sort(self),
+                    );
+                }
+                let order = if self.text.is_empty() {
+                    numeric(&self.values[a], &self.values[b])
+                } else {
+                    vm.charge(self.text[a].len().min(self.text[b].len()))?;
+                    crate::strings::units(&self.text[a]).cmp(crate::strings::units(&self.text[b]))
+                };
+                merge.take(&self.order, order != Ordering::Greater);
+                continue;
+            }
+            let Some(range) = self.stack.pop() else {
+                return self.finish(vm);
+            };
+            let Range { lo, hi, divide } = range;
+            if hi - lo <= 1 {
+                continue;
+            }
+            let middle = lo + (hi - lo) / 2;
+            if divide {
+                self.stack.push(Range {
+                    lo,
+                    hi,
+                    divide: false,
+                });
+                self.stack.push(Range {
+                    lo: middle,
+                    hi,
+                    divide: true,
+                });
+                self.stack.push(Range {
+                    lo,
+                    hi: middle,
+                    divide: true,
+                });
+            } else {
+                self.merge = Some(Merge {
+                    range,
+                    left: lo,
+                    right: middle,
+                    sorted: Vec::with_capacity(hi - lo),
+                });
+            }
+        }
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        if matches!(self.comparator,Value::Undefined) {
+            self.key(vm, &value)?;
+            return self.keys(vm);
+        }
+        // A NaN comparison is a tie.
+        let right_first = vm.number(&value)? > 0.0;
+        let merge = self
+            .merge
+            .as_mut()
+            .ok_or_else(|| Fault::type_error("Missing sort state."))?;
+        merge.take(&self.order, !right_first);
+        self.advance(vm)
+    }
+
+    fn finish(mut self, vm: &mut Vm) -> Result<Value> {
+        let result = if !self.copy {
+            self.receiver
+        } else if vm.indexed_length(&self.receiver).is_some() {
+            buffer::allocate_like(vm, &self.receiver, self.values.len())?
+        } else {
+            vm.array(vec![])?
+        };
+        let mut index = 0;
+        for ordered in self.order {
+            vm.charge(1)?;
+            let value = std::mem::take(&mut self.values[ordered]);
+            array::push(vm, &result, &mut index, value)?;
+        }
+        for _ in 0..self.undefined {
+            array::push(vm, &result, &mut index, Value::Undefined)?;
+        }
+        for _ in 0..self.holes {
+            let value = if self.copy {
+                Value::Undefined
+            } else {
+                Value::Hole
+            };
+            array::write(vm, &result, index, value)?;
+            index += 1;
+        }
+        Ok(result)
+    }
+}
+
+/// PsychoScript sorts an all-numeric input by value and puts NaNs last.
+/// Comparing decimal integers exactly avoids a round trip through f64.
+fn numeric(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            if x.is_nan() || y.is_nan() {
+                x.is_nan().cmp(&y.is_nan())
+            } else {
+                x.partial_cmp(y).unwrap_or(Ordering::Equal)
+            }
+        }
+        (Value::Number(n), Value::BigInt(integer)) => {
+            if n.is_nan() {
+                Ordering::Greater
+            } else {
+                compare_number(integer, *n).reverse()
+            }
+        }
+        (Value::BigInt(integer), Value::Number(n)) => {
+            if n.is_nan() {
+                Ordering::Less
+            } else {
+                compare_number(integer, *n)
+            }
+        }
+        (Value::BigInt(a), Value::BigInt(b)) => {
+            let order = a.len().cmp(&b.len()).then(a.cmp(b));
+            match (a.starts_with('-'), b.starts_with('-')) {
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (true, true) => order.reverse(),
+                (false, false) => order,
+            }
+        }
+        _ => Ordering::Equal,
+    }
+}
+
+impl Sort {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.receiver)?;
+        check.value(&self.comparator)?;
+        check.values(&self.values)?;
+        let n = self.values.len();
+        require(
+            n.saturating_add(self.undefined).saturating_add(self.holes)
+                <= check.limits().max_array_length
+                && self.order.len() == n
+                && self.stack.len() <= usize::BITS as usize,
+            "sort size",
+        )?;
+        let mut seen = vec![false; n];
+        for &index in &self.order {
+            require(index < n && !seen[index], "sort permutation")?;
+            seen[index] = true;
+        }
+        for range in &self.stack {
+            require(range.lo <= range.hi && range.hi <= n, "sort range")?;
+        }
+        if matches!(self.comparator,Value::Undefined) {
+            return require(
+                self.merge.is_none()
+                    && self.text.len() < n
+                    && self.stack.len() == 1
+                    && self.stack[0].lo == 0
+                    && self.stack[0].hi == n
+                    && self.stack[0].divide
+                    && self
+                        .text
+                        .iter()
+                        .all(|s| s.len() <= check.limits().max_string_bytes),
+                "sort keys",
+            );
+        }
+        check.object(&self.comparator)?;
+        require(self.text.is_empty(), "sort comparator")?;
+        let Some(merge) = &self.merge else {
+            return require(false, "missing merge");
+        };
+        let lo = merge.range.lo;
+        let hi = merge.range.hi;
+        require(lo < hi && hi <= n, "merge range")?;
+        let mid = lo + (hi - lo) / 2;
+        require(
+            (lo..mid).contains(&merge.left)
+                && (mid..hi).contains(&merge.right)
+                && merge.sorted.len() == merge.left - lo + (merge.right - mid)
+                && merge.sorted.iter().all(|&index| index < n),
+            "merge cursor",
+        )
+    }
+}

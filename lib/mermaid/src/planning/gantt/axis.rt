@@ -1,0 +1,228 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_datetime::{Span, tz::Offset};
+
+enum Step {
+    Fixed(i64, i64),
+    Months(i64),
+}
+
+impl Step {
+    fn parse(s: &str, weekday: usize) -> Option<Self> {
+        let end = s.find(|c: char| !c.is_ascii_digit())?;
+        let n = s[..end].parse::<i64>().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let unit = s[end..].trim().trim_end_matches('s');
+        let factor = match unit {
+            "millisecond" => 1,
+            "second" => 1000,
+            "minute" => 60_000,
+            "hour" => 3_600_000,
+            "day" => DAY,
+            "week" => 7 * DAY,
+            "month" => return Some(Self::Months(n)),
+            "year" => return Some(Self::Months(n.checked_mul(12)?)),
+            _ => return None,
+        };
+        let phase = if unit == "week" {
+            (weekday as i64 - dates::day_of_week(0) as i64) * DAY
+        } else {
+            0
+        };
+        Some(Self::Fixed(n.checked_mul(factor)?, phase))
+    }
+
+    // First aligned tick at or after the sample. Sampling per terminal
+    // column bounds work even for 1ms ticks over thousands of years.
+    fn at(&self, ms: i64) -> Option<i64> {
+        match *self {
+            Self::Fixed(step, phase) => ms.checked_add((phase - ms).rem_euclid(step)),
+            Self::Months(step) => {
+                let dt = dates::utc(ms)?;
+                let first = dt.first_of_month().start_of_day();
+                let month = dt.year() as i64 * 12 + dt.month() as i64 - 1;
+                let phase = month.rem_euclid(step);
+                if phase == 0 && dt == first {
+                    return Some(ms);
+                }
+                let shift = Span::new().try_months(step - phase).ok()?;
+                let next = first.checked_add(shift).ok()?;
+                Some(Offset::UTC.to_timestamp(next).ok()?.as_millisecond())
+            }
+        }
+    }
+}
+
+pub(super) struct Axis {
+    pub first: i64,
+    pub last: i64,
+    pub width: usize,
+    pub ticks: Vec<usize>,
+    labels: Vec<(usize, String)>,
+    pattern: String,
+    relative: bool,
+}
+
+impl Axis {
+    pub fn new(plan: &Plan, width: usize) -> Self {
+        let mut first = i64::MAX;
+        let mut last = i64::MIN;
+        let mut relative = true;
+        for raw in &plan.tasks {
+            let t = &raw.task;
+            if t.issue.is_some() {
+                continue;
+            }
+            first = first.min(t.start);
+            last = last.max(t.end);
+            if (!raw.start.is_empty() && after(&raw.start, "after").is_none())
+                || (Duration::parse(&raw.end).is_none() && after(&raw.end, "until").is_none())
+            {
+                relative = false;
+            }
+        }
+        if first > last {
+            first = 0;
+            last = 0;
+        }
+        let pattern = if !plan.axis.is_empty() {
+            relative = false;
+            plan.axis.as_str()
+        } else if plan.dates == "X" {
+            "%s"
+        } else if plan.dates == "x" {
+            "%Q"
+        } else if first % DAY == 0 && last % DAY == 0 {
+            "%Y-%m-%d"
+        } else if last - first >= DAY || plan.dates.contains('Y') {
+            "%m-%d %H:%M"
+        } else if first % 1000 != 0 || last % 1000 != 0 {
+            "%H:%M:%S.%L"
+        } else if first % 60_000 != 0 || last % 60_000 != 0 {
+            "%H:%M:%S"
+        } else {
+            "%H:%M"
+        };
+        let mut axis = Self {
+            first,
+            last,
+            width,
+            relative,
+            pattern: pattern.to_string(),
+            ticks: Vec::new(),
+            labels: Vec::new(),
+        };
+        axis.layout(Step::parse(&plan.ticks, plan.weekday));
+        axis
+    }
+
+    pub fn date(&self, ms: i64) -> String {
+        if self.relative {
+            let n = ms - self.first;
+            for (unit, suffix) in [
+                (DAY, "d"),
+                (3_600_000, "h"),
+                (60_000, "m"),
+                (1000, "s"),
+                (1, "ms"),
+            ] {
+                if n % unit == 0 {
+                    return format!("+{}{suffix}", n / unit);
+                }
+            }
+        }
+        dates::format(ms, &self.pattern)
+    }
+
+    pub fn x(&self, ms: i64) -> usize {
+        let span = (self.last - self.first).max(1);
+        let offset = (ms - self.first).clamp(0, span);
+        ((offset * (self.width - 1) as i64 + span / 2) / span) as usize
+    }
+
+    pub fn time(&self, x: usize) -> i64 {
+        self.first
+            + (self.last - self.first) * x as i64 / self.width.saturating_sub(1).max(1) as i64
+    }
+
+    fn layout(&mut self, step: Option<Step>) {
+        let first = self.date(self.first);
+        let last = self.date(self.last);
+        let pad = width(&first).max(width(&last)).max(1);
+        if pad > self.width {
+            return;
+        }
+        let count = (self.width / (pad + 2)).clamp(2, 12);
+        // Snap automatic ticks to whole calendar/clock units so a label
+        // like 02 sits exactly on the same column as a task starting then.
+        let quantum = [DAY, 3_600_000, 60_000, 1000, 1]
+            .into_iter()
+            .find(|unit| self.first % *unit == 0 && self.last % *unit == 0)
+            .unwrap_or(1);
+        let mut occupied = 0;
+        let mut previous = String::new();
+        let samples = if step.is_some() { self.width } else { count };
+        for i in 0..samples {
+            let ms = if let Some(interval) = &step {
+                let Some(t) = interval.at(self.time(i)) else {
+                    break;
+                };
+                if t > self.last {
+                    break;
+                }
+                t
+            } else {
+                let gaps = (count - 1) as i64;
+                let units = (self.last - self.first) / quantum;
+                self.first + ((units * i as i64 + gaps / 2) / gaps) * quantum
+            };
+            let col = self.x(ms);
+            if col < occupied {
+                continue;
+            }
+            let text = self.date(ms);
+            let len = width(&text);
+            let at = col
+                .saturating_sub(len / 2)
+                .min(self.width.saturating_sub(len));
+            if at < occupied || len > self.width || text == previous {
+                continue;
+            }
+            let reserve_last = step.is_none() && i > 0 && i + 1 < count;
+            if reserve_last && at + len + 1 + width(&last) > self.width {
+                continue;
+            }
+            occupied = at + len + 1;
+            previous = text.clone();
+            self.labels.push((at, text));
+            self.ticks.push(col);
+        }
+        if self.labels.is_empty() {
+            self.labels.push((0, first));
+            self.ticks.push(0);
+        }
+    }
+
+    pub fn draw(&self, out: &mut Canvas, x: usize, top: bool) {
+        let y = out.height();
+        let line = if top && !self.labels.is_empty() {
+            y + 1
+        } else {
+            y
+        };
+        out.hline(x, x + self.width - 1, line, Ink::Line);
+        for &col in &self.ticks {
+            out.set(x + col, line, if top { '┴' } else { '┬' }, Ink::Line);
+        }
+        for (at, text) in &self.labels {
+            out.put(x + *at, if top { y } else { y + 1 }, text, Ink::Label);
+        }
+    }
+
+    pub fn needs_range(&self) -> bool {
+        self.labels.len() < 2 && self.first != self.last
+    }
+}

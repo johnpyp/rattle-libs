@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn handle_ok(name: &str) -> bool {
+    if matches!(name, "!" | "!!") {
+        return true;
+    }
+    name.strip_prefix('!')
+        .and_then(|s| s.strip_suffix('!'))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// Tags are UTF-8 with percent-encoded octets. Parse the bytes first, since
+/// a single Unicode scalar may be represented by several escapes.
+fn uri(value: &str) -> Option<String> {
+    let mut raw = Vec::new();
+    let mut iter = value.bytes();
+    while let Some(b) = iter.next() {
+        if b == b'%' {
+            let hi = (iter.next()? as char).to_digit(16)?;
+            let lo = (iter.next()? as char).to_digit(16)?;
+            raw.push((hi * 16 + lo) as u8);
+        } else if b.is_ascii_alphanumeric() || b"-#;/?:@&=+$,_.!~*'()[]".contains(&b) {
+            raw.push(b);
+        } else {
+            return None;
+        }
+    }
+    String::from_utf8(raw).ok()
+}
+
+impl<'a> Reader<'a> {
+    pub(super) fn directives(&mut self) -> Result<bool> {
+        let mut version = false;
+        let mut any = false;
+        while self.col == 0 && self.peek() == Some(b'%') {
+            any = true;
+            let mut words = self
+                .tail()
+                .split_ascii_whitespace()
+                .take_while(|s| !s.starts_with('#'));
+            match words.next() {
+                Some("%YAML") => {
+                    let value = words.next().unwrap_or("");
+                    let valid = value.strip_prefix("1.").is_some_and(|minor| {
+                        !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit())
+                    });
+                    if !valid || version || words.next().is_some() {
+                        return Err(self.syntax("Expected a single %YAML 1.x directive."));
+                    }
+                    version = true;
+                }
+                Some("%TAG") => {
+                    let handle = words.next().unwrap_or("");
+                    let prefix = words
+                        .next()
+                        .and_then(uri)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| self.syntax("Supply a valid %TAG prefix."))?;
+                    if !handle_ok(handle)
+                        || words.next().is_some()
+                        || self.tags.insert(handle.to_owned(), prefix).is_some()
+                    {
+                        return Err(self.syntax(
+                            "Declare each valid tag handle at most once per document.",
+                        ));
+                    }
+                }
+                Some("%") | None => return Err(self.syntax("Supply a directive name after %.")),
+                _ => {} // reserved for future directives
+            }
+            self.next();
+            self.skip_lines();
+        }
+        Ok(any)
+    }
+
+    pub(super) fn anchor_name(&mut self) -> Result<String> {
+        let name = self
+            .tail()
+            .split([' ', '\t', '[', ']', '{', '}', ','])
+            .next()
+            .unwrap_or("");
+        if name.is_empty() {
+            return Err(self.syntax("Name this anchor or alias."));
+        }
+        self.col += name.len();
+        Ok(name.to_owned())
+    }
+
+    fn tag(&mut self) -> Result<String> {
+        let bad = || self.syntax("Invalid YAML tag or tag handle.");
+        if let Some(rest) = self.tail().strip_prefix("!<") {
+            let (value, _) = rest.split_once('>').ok_or_else(bad)?;
+            if value.is_empty() {
+                return Err(bad());
+            }
+            let name = uri(value).ok_or_else(bad)?;
+            self.col += value.len() + 3;
+            return Ok(name);
+        }
+        let raw = self
+            .tail()
+            .split([' ', '\t', '[', ']', '{', '}', ','])
+            .next()
+            .unwrap_or("");
+        if raw == "!" {
+            self.col += 1;
+            return Ok(String::from("!"));
+        }
+        let index = raw[1..].find('!').map_or(1, |i| i + 2);
+        let handle = &raw[..index];
+        if !handle_ok(handle) || index == raw.len() || raw[index..].contains('!') {
+            return Err(bad());
+        }
+        let prefix = match self.tags.get(handle) {
+            Some(prefix) => prefix.as_str(),
+            None if handle == "!" => "!",
+            None if handle == "!!" => "tag:yaml.org,2002:",
+            _ => return Err(self.syntax("Declare this tag handle with %TAG before the document.")),
+        };
+        let suffix = uri(&raw[index..]).ok_or_else(bad)?;
+        let bytes = prefix.len().saturating_add(suffix.len());
+        if bytes
+            > self
+                .limits
+                .max_expanded_bytes
+                .saturating_sub(self.tag_bytes)
+        {
+            return Err(Error::limit(self.mark(), "expanded tag byte"));
+        }
+        let name = format!("{prefix}{suffix}");
+        self.tag_bytes += bytes;
+        self.col += raw.len();
+        Ok(name)
+    }
+
+    pub(super) fn properties(&mut self, flow: bool) -> Result<Properties> {
+        let mut properties = Properties::default();
+        while matches!(self.peek(), Some(b'!') | Some(b'&')) {
+            if properties.mark.is_none() {
+                properties.mark = Some(self.mark());
+            }
+            if self.consume(b'&') {
+                if properties.anchor.is_some() {
+                    return Err(self.syntax("A node accepts only one anchor."));
+                }
+                properties.anchor = Some(self.anchor_name()?);
+            } else {
+                if properties.tag.is_some() {
+                    return Err(self.syntax("A node accepts only one tag."));
+                }
+                properties.tag = Some(self.tag()?);
+            }
+            if !self.space()
+                && self.peek().is_some()
+                && !(flow && self.tail().starts_with([',', ']', '}']))
+            {
+                return Err(self.syntax(
+                    "Separate the tag or anchor from its value with whitespace.",
+                ));
+            }
+        }
+        Ok(properties)
+    }
+}

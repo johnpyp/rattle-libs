@@ -1,0 +1,233 @@
+#![dialect(Rust)]
+
+//! Selectable labels for ordinary, non-virtualized content. Panels with an
+//! existing row model can use SelectionGeometry and DocumentSelection directly.
+
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
+use rune_runtime::{Cursor, El, Event, KeyEvent, Phase, Point, Tx, text};
+use crate::Access;
+use super::{
+    DocumentSelection, Position, SelectionChange, SelectionGeometry, SelectionRow, SelectionStyle,
+    TextHighlight, TextSelection,
+};
+
+/// Keep one per document. Replace the state when the document changes identity.
+#[derive(Default)]
+pub struct SelectionState {
+    pub selection: DocumentSelection,
+    geometry: Rc<RefCell<SelectionGeometry>>,
+}
+
+struct Label {
+    path: String,
+    key: Option<String>,
+    text: String,
+    cell: bool,
+    omit: Vec<Range<usize>>,
+}
+
+impl Label {
+    fn row(&self) -> SelectionRow<'_> {
+        SelectionRow {
+            path: &self.path,
+            key: self.key.as_deref(),
+            text: &self.text,
+            cell: self.cell,
+            omit: &self.omit,
+        }
+    }
+}
+
+struct Group<S> {
+    access: Access<S, SelectionState>,
+    labels: Vec<Label>,
+    change: Option<Box<dyn Fn(&mut S, &SelectionChange<'_>, &mut Tx)>>,
+    copy: Option<Box<dyn Fn(&TextSelection) -> Option<String>>>,
+}
+
+impl<S> Group<S> {
+    fn snapshot(&self, selection: DocumentSelection) -> Option<TextSelection> {
+        selection.snapshot(|index| self.labels.get(index).map(Label::row))
+    }
+
+    fn notify(&self, state: &mut S, tx: &mut Tx, before: DocumentSelection, release: bool) {
+        let Some(notify) = &self.change else { return };
+        let group = (self.access)(state);
+        let current = group.selection;
+        if before.range().is_none() && current.range().is_none() {
+            return;
+        }
+        if release || before != current {
+            let dragging = group.geometry.borrow().is_dragging();
+            let change = SelectionChange::new(before, current, dragging, |s| self.snapshot(s));
+            notify(state, &change, tx);
+        }
+    }
+
+    fn key(&self, state: &mut S, tx: &mut Tx, key: &KeyEvent) -> bool {
+        let group = (self.access)(state);
+        let before = group.selection;
+        let primary = (key.mods.cmd || key.mods.ctrl) && !key.mods.alt;
+        if primary && key.key.eq_ignore_ascii_case("c") {
+            let Some(copy) = self.snapshot(before) else {
+                return false
+            };
+            if let Some(handler) = &self.copy {
+                if let Some(content) = handler(&copy) {
+                    tx.copy(content);
+                    return true;
+                }
+            }
+            if !copy.truncated() {
+                tx.copy(copy.text());
+            }
+            return true;
+        }
+        if primary && key.key.eq_ignore_ascii_case("a") {
+            let Some(last) = self.labels.last() else {
+                return false
+            };
+            group
+                .selection
+                .select_all(Position::new(self.labels.len() - 1, last.text.len()));
+        } else if key.key == "Escape" && before.range().is_some() {
+            group.selection.clear();
+        } else if !group
+            .geometry
+            .borrow()
+            .move_focus(&mut group.selection, key)
+        {
+            return false;
+        }
+        self.notify(state, tx, before, false);
+        true
+    }
+}
+
+/// Register read-only text in reading order. Labels can have different fonts,
+/// wrapping and parent layouts. Pass their common container to build.
+pub struct SelectionGroup<S> {
+    key: String,
+    group: Group<S>,
+    geometry: Rc<RefCell<SelectionGeometry>>,
+    fresh: Rc<Cell<bool>>,
+    selection: DocumentSelection,
+    style: SelectionStyle,
+    active: bool,
+}
+
+impl<S: 'static> SelectionGroup<S> {
+    pub fn new(
+        key: impl Into<String>,
+        state: &SelectionState,
+        access: impl Fn(&mut S) -> &mut SelectionState + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            group: Group {
+                access: Rc::new(access),
+                labels: Vec::new(),
+                change: None,
+                copy: None,
+            },
+            geometry: state.geometry.clone(),
+            fresh: Rc::new(Cell::new(true)),
+            selection: state.selection,
+            style: SelectionStyle::chromium(),
+            active: true,
+        }
+    }
+
+    pub fn style(mut self, style: SelectionStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    pub fn on_change(
+        mut self,
+        f: impl Fn(&mut S, &SelectionChange<'_>, &mut Tx) + 'static,
+    ) -> Self {
+        self.group.change = Some(Box::new(f));
+        self
+    }
+
+    /// Override clipboard text. None uses the default, which declines to
+    /// silently copy a truncated prefix.
+    pub fn on_copy(mut self, f: impl Fn(&TextSelection) -> Option<String> + 'static) -> Self {
+        self.group.copy = Some(Box::new(f));
+        self
+    }
+
+    pub fn text(&mut self, key: &str, value: &str) -> El<S> {
+        self.label(SelectionRow::new(key, value).key(key), Vec::new())
+    }
+
+    /// Build a label and paint optional highlights over its shaped text.
+    pub fn label(
+        &mut self,
+        row: SelectionRow<'_>,
+        highlights: impl IntoIterator<Item = TextHighlight>,
+    ) -> El<S> {
+        let i = self.group.labels.len();
+        self.group.labels.push(Label {
+            path: row.path.to_owned(),
+            key: row.key.map(str::to_owned),
+            text: row.text.to_owned(),
+            cell: row.cell,
+            omit: row.omit.to_vec(),
+        });
+        let geometry = self.geometry.clone();
+        let fresh = self.fresh.clone();
+        let selection = self.selection;
+        let (bg, fg) = self.style.pick(self.active);
+        let mut paint: Vec<TextHighlight> = highlights.into_iter().collect();
+        if let Some(range) = selection.row_range(i, row.text) {
+            let mut mark = TextHighlight::new(range, bg).pad(0.0).vpad(0.0).radius(0.0);
+            mark.fg = fg;
+            paint.push(mark);
+        }
+        text(row.text)
+            .key(row.key.unwrap_or(row.path))
+            .render_text(move |list, layout, origin, color| {
+                let mut rows = geometry.borrow_mut();
+                // Reset on first paint. A view can rebuild between pointer events
+                // without being drawn, and still needs the last displayed layout.
+                if fresh.replace(false) {
+                    rows.clear();
+                }
+                rows.record(i, origin, layout);
+                TextHighlight::paint(list, layout, origin, color, &paint);
+            })
+    }
+
+    pub fn build(self, root: El<S>) -> El<S> {
+        let group = Rc::new(self.group);
+        let pointer = group.clone();
+        root.key(self.key)
+            .focusable(true)
+            .cursor(Cursor::Text)
+            .on_drag(move |state, drag, tx| {
+                let group = (pointer.access)(state);
+                let before = group.selection;
+                let point = Point::new(tx.rect.x + drag.x, tx.rect.y + drag.y);
+                let handled = group
+                    .geometry
+                    .borrow_mut()
+                    .drag(&mut group.selection, drag, point);
+                if handled {
+                    pointer.notify(state, tx, before, drag.phase == Phase::Up);
+                }
+            })
+            .on_event(move |state, tx, event| match event {
+                Event::KeyDown(key) => group.key(state, tx, key),
+                _ => false,
+            })
+    }
+}

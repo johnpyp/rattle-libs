@@ -1,0 +1,309 @@
+#![dialect(Rust)]
+
+//! Generate a standalone .fbs file from the exact plans used on the wire.
+
+use crate::schema::{invalid, signed_value, Kind, Mode, Plan, Record, Schema};
+use crate::{Codec, Result};
+use rattle_serde::Describe;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub fn fbs_file<T: Describe>(namespace: &str) -> Result<String> {
+    Codec::<T>::new()?.fbs_file(namespace)
+}
+
+impl<T> Codec<T> {
+    /// Pass an empty namespace to omit the namespace declaration.
+    pub fn fbs_file(&self, namespace: &str) -> Result<String> {
+        let mut text = render(&self.schema, namespace)?;
+        if let Some(id) = self.options.file_identifier {
+            if !id
+                .iter()
+                .all(|b| b.is_ascii_graphic() && !matches!(*b, b'"' | b'\\'))
+            {
+                return Err(invalid("Use four printable ASCII identifier bytes without quotes or backslashes in IDL."));
+            }
+            text.push_str(&format!(
+                "file_identifier \"{}\";\n",
+                String::from_utf8_lossy(&id)
+            ));
+        }
+        Ok(text)
+    }
+}
+
+fn reserved(word: &str) -> bool {
+    matches!(
+        word,
+        "table"
+            | "struct"
+            | "enum"
+            | "union"
+            | "root_type"
+            | "namespace"
+            | "file_identifier"
+            | "file_extension"
+            | "rpc_service"
+            | "include"
+            | "native_include"
+            | "attribute"
+            | "true"
+            | "false"
+            | "null"
+            | "bool"
+            | "string"
+            | "byte"
+            | "ubyte"
+            | "short"
+            | "ushort"
+            | "int"
+            | "uint"
+            | "long"
+            | "ulong"
+            | "float"
+            | "double"
+            | "int8"
+            | "uint8"
+            | "int16"
+            | "uint16"
+            | "int32"
+            | "uint32"
+            | "int64"
+            | "uint64"
+            | "float32"
+            | "float64"
+    )
+}
+
+fn identifier(word: &str) -> bool {
+    word.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && !reserved(word)
+}
+
+// Names are not serialized. Preserve ordinary Serde names and provide a
+// deterministic spelling for portable hyphenated names and IDL keywords.
+fn member_name(name: &str) -> Result<String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(invalid(format!(
+            "Choose a portable field or variant name in place of {name:?}."
+        )));
+    }
+    let mut out = name.replace('-', "_");
+    if !identifier(&out) {
+        out = format!("fb_{out}")
+    }
+    Ok(out)
+}
+
+fn claim(types: &mut BTreeSet<String>, name: &str) -> Result<()> {
+    if !identifier(name) || !types.insert(name.to_owned()) {
+        return Err(invalid(format!(
+            "Invalid or conflicting FlatBuffers type name {name:?}."
+        )));
+    }
+    Ok(())
+}
+
+fn render(schema: &Schema, namespace: &str) -> Result<String> {
+    let mut out = String::new();
+    if !namespace.is_empty() {
+        if !namespace.split('.').all(identifier) {
+            return Err(invalid(
+                "Use dot-separated FlatBuffers namespace identifiers.",
+            ));
+        }
+        out.push_str(&format!("namespace {namespace};\n\n"));
+    }
+    let mut types = BTreeSet::new();
+    for record in &schema.records {
+        claim(&mut types, &record.name)?
+    }
+    let mut enums = BTreeMap::new();
+    for item in &schema.enums {
+        let signature = (item.width, &item.names);
+        if let Some(old) = enums.insert(item.name, signature) {
+            if old != signature {
+                return Err(invalid(format!(
+                    "Conflicting enum definitions for {}.",
+                    item.name
+                )));
+            }
+            continue;
+        }
+        claim(&mut types, item.name)?;
+        out.push_str(&format!(
+            "enum {} : {} {{\n",
+            item.name,
+            unsigned(item.width)
+        ));
+        let mut names = BTreeSet::new();
+        for (&code, &name) in &item.names {
+            let field = member_name(name)?;
+            claim(&mut names, &field)?;
+            out.push_str(&format!("  {field} = {code},\n"));
+        }
+        out.push_str("}\n\n");
+    }
+    let mut unions = BTreeMap::new();
+    for item in &schema.unions {
+        if let Some(old) = unions.insert(item.name, &item.tags) {
+            if old != &item.tags {
+                return Err(invalid(format!(
+                    "Conflicting union definitions for {}.",
+                    item.name
+                )));
+            }
+            continue;
+        }
+        claim(&mut types, item.name)?;
+        out.push_str(&format!("union {} {{\n", item.name));
+        let mut names = BTreeSet::new();
+        for (&tag, &(name, index)) in &item.tags {
+            let field = member_name(name)?;
+            claim(&mut names, &field)?;
+            let ty = schema.records[index].name.as_str();
+            let alias = if field == ty {
+                String::new()
+            } else {
+                format!("{field}:")
+            };
+            out.push_str(&format!("  {alias}{ty} = {tag},\n"));
+        }
+        out.push_str("}\n\n");
+    }
+    // Struct layout depends on earlier definitions. Tables may refer forward.
+    let mut written = BTreeSet::new();
+    for (index, record) in schema.records.iter().enumerate() {
+        if record.inline {
+            write_struct(&mut out, schema, index, &mut written)?
+        }
+    }
+    for record in &schema.records {
+        if !record.inline {
+            write_record(&mut out, schema, record)?
+        }
+    }
+    out.push_str(&format!("root_type {};\n", schema.records[0].name));
+    Ok(out)
+}
+
+fn write_struct(
+    out: &mut String,
+    schema: &Schema,
+    index: usize,
+    written: &mut BTreeSet<usize>,
+) -> Result<()> {
+    if !written.insert(index) {
+        return Ok(());
+    }
+    let record = &schema.records[index];
+    for plan in &record.fields {
+        if let Kind::Struct(child) = plan.kind {
+            write_struct(out, schema, child, written)?
+        }
+    }
+    write_record(out, schema, record)
+}
+
+fn unsigned(n: usize) -> &'static str {
+    match n {
+        1 => "ubyte",
+        2 => "ushort",
+        4 => "uint",
+        8 => "ulong",
+        _ => unreachable!(),
+    }
+}
+
+fn type_name(schema: &Schema, kind: Kind) -> &str {
+    match kind {
+        Kind::Signed(1) => "byte",
+        Kind::Signed(2) => "short",
+        Kind::Signed(4) => "int",
+        Kind::Signed(8) => "long",
+        Kind::Unsigned(n) => unsigned(n),
+        Kind::Float(4) => "float",
+        Kind::Float(8) => "double",
+        Kind::Bool => "bool",
+        Kind::String => "string",
+        Kind::Bytes => "[ubyte]",
+        Kind::Table(i) | Kind::Struct(i) => &schema.records[i].name,
+        Kind::Union(i) => schema.unions[i].name,
+        Kind::Enum(i, _) => schema.enums[i].name,
+        _ => unreachable!(),
+    }
+}
+
+fn default_text(schema: &Schema, plan: Plan) -> Result<String> {
+    let Some(bits) = plan.default else {
+        return Ok(" = null".into());
+    };
+    if bits == 0 {
+        return Ok(String::new());
+    }
+    let value = match plan.kind {
+        Kind::Enum(i, _) => member_name(schema.enums[i].names[&(bits as u32)])?,
+        Kind::Signed(width) => signed_value(bits, width).to_string(),
+        Kind::Unsigned(_) => bits.to_string(),
+        Kind::Bool => "true".to_owned(),
+        Kind::Float(4) => format!("{:?}", f32::from_bits(bits as u32)),
+        Kind::Float(8) => format!("{:?}", f64::from_bits(bits)),
+        _ => unreachable!(),
+    };
+    Ok(format!(" = {value}"))
+}
+
+fn write_record(out: &mut String, schema: &Schema, record: &Record) -> Result<()> {
+    let keyword = if record.inline { "struct" } else { "table" };
+    out.push_str(&format!("{keyword} {} {{\n", record.name));
+    let mut names = BTreeSet::new();
+    let mut next = 0;
+    for &plan in &record.fields {
+        let union = matches!(plan.kind, Kind::Union(_));
+        let first = if union { plan.slot - 1 } else { plan.slot };
+        // IDL requires contiguous explicit IDs. Reserve sparse wire slots with
+        // deprecated placeholders so flatc never generates an accessor for them.
+        for i in next..first {
+            let name = format!("reserved_{i}");
+            claim(&mut names, &name)?;
+            out.push_str(&format!("  {name}:ubyte (id: {i}, deprecated);\n"));
+        }
+        next = plan.slot + 1;
+        let name = member_name(plan.name)?;
+        claim(&mut names, &name).map_err(|e| e.field(plan.name))?;
+        if union {
+            claim(&mut names, &format!("{name}_type"))?
+        }
+        let base = type_name(schema, plan.kind);
+        let ty = match plan.mode {
+            Mode::Single => base.to_owned(),
+            Mode::Vector(_) | Mode::Map => format!("[{base}]"),
+            Mode::Array(n) => format!("[{base}:{n}]"),
+        };
+        out.push_str(&format!("  {name}:{ty}"));
+        if !record.inline {
+            let scalar = plan.mode == Mode::Single && plan.kind.scalar();
+            if scalar {
+                out.push_str(&default_text(schema, plan)?);
+            }
+            let required = if !scalar && !plan.optional {
+                ", required"
+            } else {
+                ""
+            };
+            let key = if record.entry && plan.slot == 0 {
+                ", key"
+            } else {
+                ""
+            };
+            out.push_str(&format!(" (id: {}{required}{key})", plan.slot));
+        }
+        out.push_str(";\n");
+    }
+    out.push_str("}\n\n");
+    Ok(())
+}

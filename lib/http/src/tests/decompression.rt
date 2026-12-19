@@ -1,0 +1,367 @@
+#![dialect(Rust)]
+
+use super::{send_fixture, server};
+use crate::{Client, Decompression, Error, ErrorKind, Limits, Request, Response};
+use rattle_compression::{Level, deflate, gzip, zlib};
+use rattle_http1::{Limits as WireLimits, codec, sse};
+use std::cell::Cell;
+use std::io::{BufReader, Write};
+use std::net::TcpStream;
+use std::sync::mpsc::sync_channel;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+fn incoming(stream: TcpStream) -> BufReader<TcpStream> {
+    let mut input = BufReader::new(stream);
+    codec::read_request(&mut input, &WireLimits::default())
+        .unwrap()
+        .unwrap();
+    input
+}
+
+fn serve(reply: Response) -> (String, JoinHandle<()>) {
+    server(move |stream| send_fixture(incoming(stream).get_mut(), reply))
+}
+
+fn coded(coding: &str, wire: Vec<u8>) -> Response {
+    Response::new(200)
+        .with_header("Content-Encoding", coding)
+        .with_body(wire)
+}
+
+#[test]
+fn negotiation_and_wire_fields_survive_buffered_decoding_and_reuse() {
+    let (url, worker) = server(|stream| {
+        let mut input = BufReader::new(stream);
+        for (expected, coding) in [
+            ("gzip, deflate", "GZip"),
+            ("deflate", "deflate"),
+            ("gzip, deflate", "x-gzip"),
+        ] {
+            let request = codec::read_request(&mut input, &WireLimits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.headers.unique("Accept-Encoding").unwrap(), Some(expected));
+            let wire = if coding == "deflate" {
+                zlib::compress(b"hello").unwrap()
+            } else {
+                gzip::compress(b"hello").unwrap()
+            };
+            send_fixture(input.get_mut(), coded(coding, wire));
+        }
+    });
+    let client = Client::new().limits(Limits {
+        max_buffered_bytes: 5,
+        ..Limits::default()
+    });
+    for (request, coding) in [
+        (Request::get(&url), "GZip"),
+        (
+            Request::get(&url).header("ACCEPT-encoding", "deflate"),
+            "deflate",
+        ),
+        (Request::get(&url), "x-gzip"),
+    ] {
+        let response = client.execute(&request).unwrap();
+        assert_eq!(response.body, b"hello");
+        assert_eq!(response.header("content-encoding"), Some(coding));
+        let wire_len = response
+            .header("content-length")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(wire_len > response.body.len());
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn raw_identity_and_range_requests_have_explicit_semantics() {
+    for (policy, range, expected) in [
+        (Decompression::Raw, false, None),
+        (Decompression::Identity, false, Some("identity")),
+        (Decompression::Auto, true, Some("identity")),
+    ] {
+        let (url, worker) = server(move |stream| {
+            let mut input = BufReader::new(stream);
+            let request = codec::read_request(&mut input, &WireLimits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.headers.get("accept-encoding"), expected);
+            let reply = Response::new(if range { 206 } else { 200 })
+                .with_header("Content-Encoding", "gzip")
+                .with_body(b"opaque".to_vec());
+            send_fixture(input.get_mut(), reply);
+        });
+        let mut req = Request::get(&url);
+        if range {
+            req = req.header("Range", "bytes=0-5");
+        }
+        let result = Client::new().decompression(policy).execute(&req);
+        if policy == Decompression::Raw {
+            assert_eq!(result.unwrap().body, b"opaque");
+        } else {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Invalid);
+        }
+        worker.join().unwrap();
+    }
+}
+
+fn send_fragments(stream: &mut TcpStream, wire: &[u8]) {
+    let mut frames = Vec::new();
+    for part in wire.chunks(1) {
+        frames.extend_from_slice(b"1\r\n");
+        frames.extend_from_slice(part);
+        frames.extend_from_slice(b"\r\n");
+    }
+    stream.write_all(&frames).unwrap();
+}
+
+#[test]
+fn flushed_events_are_visible_before_the_producer_can_continue() {
+    for gzip in [true, false] {
+        let (ack, wait) = sync_channel(2);
+        let (url, worker) = server(move |stream| {
+            let mut input = incoming(stream);
+            let socket = input.get_mut();
+            let coding = if gzip { "gzip" } else { "deflate" };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: {coding}\r\nTransfer-Encoding: chunked\r\nTrailer: X-Count\r\n\r\n").unwrap();
+            let mut encoder = if gzip {
+                gzip::encoder(Vec::new(), Level::Balanced).unwrap()
+            } else {
+                zlib::encoder(Vec::new(), Level::Balanced).unwrap()
+            };
+            let mut offset = 0;
+            for value in ["red 🦊", "blue"] {
+                let frame = sse::encode("", value, None).unwrap();
+                encoder.push(frame.as_bytes()).unwrap();
+                encoder.sync_flush().unwrap();
+                send_fragments(socket, &encoder.get_ref()[offset..]);
+                offset = encoder.get_ref().len();
+                assert_eq!(wait.recv_timeout(Duration::from_secs(3)).unwrap(), value);
+            }
+            send_fragments(socket, &encoder.finish().unwrap()[offset..]);
+            socket.write_all(b"0\r\nX-Count: 2\r\n\r\n").unwrap();
+        });
+        let mut events = sse::Decoder::new(1024);
+        let mut heads = 0;
+        let response = Request::get(&url)
+            .read(&|| false, |head, mut bytes| {
+                assert!(head.media("text/event-stream") && head.trailers.is_empty());
+                if bytes.is_empty() {
+                    heads += 1;
+                }
+                while let Some(event) = events.next(&mut bytes).unwrap() {
+                    ack.send(event.data).unwrap();
+                }
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(heads, 1);
+        assert!(response.body.is_empty());
+        assert_eq!(response.trailers.get("x-count"), Some("2"));
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn stacked_codings_reverse_wire_order_and_limit_each_stage() {
+    let inner = gzip::compress(b"ok").unwrap();
+    let outer = zlib::compress(&inner).unwrap();
+    let exact = Limits {
+        max_buffered_bytes: 2,
+        max_encoded_bytes: outer.len(),
+        max_intermediate_bytes: inner.len(),
+        max_decoding_layers: 2,
+        ..Limits::default()
+    };
+    for limits in [
+        exact,
+        Limits {
+            max_buffered_bytes: 1,
+            ..exact
+        },
+        Limits {
+            max_encoded_bytes: outer.len() - 1,
+            ..exact
+        },
+        Limits {
+            max_intermediate_bytes: inner.len() - 1,
+            ..exact
+        },
+        Limits {
+            max_decoding_layers: 1,
+            ..exact
+        },
+    ] {
+        let (url, worker) = serve(coded("gzip, identity", outer.clone()).with_header(
+            "content-encoding",
+            "Deflate",
+        ));
+        let result = Client::new().limits(limits).execute(&Request::get(&url));
+        if limits == exact {
+            assert_eq!(result.unwrap().body, b"ok");
+        } else {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Invalid);
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn a_prefix_is_never_a_successful_completed_exchange() {
+    let mut short = gzip::compress(b"truncated").unwrap();
+    short.pop();
+    let mut damaged = zlib::compress(b"invalid checksum").unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    let mut extra = zlib::compress(b"trailing data").unwrap();
+    extra.push(0);
+    let mut broken_member = gzip::compress(b"ok").unwrap();
+    broken_member.extend_from_slice(&short);
+    for reply in [
+        coded("gzip", short),
+        coded("deflate", damaged),
+        coded("deflate", extra),
+        coded("gzip", broken_member),
+        coded("gzip", Vec::new()),
+        coded("deflate", deflate::compress(b"wrong envelope").unwrap()),
+    ] {
+        let (url, worker) = server(move |stream| {
+            let mut input = incoming(stream);
+            send_fixture(input.get_mut(), reply);
+            assert!(codec::read_request(&mut input, &WireLimits::default()).unwrap().is_none());
+        });
+        let client = Client::new();
+        let result = client.read(&Request::get(&url), &|| false, |_, _| Ok(true));
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Invalid);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn absent_representations_require_no_compressed_stream() {
+    for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 205), ("GET", 304)] {
+        let (url, worker) = server(move |stream| {
+            let mut input = incoming(stream);
+            let length = match status {
+                204 => "",
+                205 => "Content-Length: 0\r\n",
+                _ => "Content-Length: 42\r\n",
+            };
+            write!(input.get_mut(), "HTTP/1.1 {status} OK\r\nContent-Encoding: gzip\r\n{length}\r\n").unwrap();
+        });
+        let reply = Request::new(method, &url).execute().unwrap();
+        assert!(reply.body.is_empty());
+        assert_eq!(reply.header("content-encoding"), Some("gzip"));
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn concatenation_uses_one_decoded_budget_and_delivers_no_overrun() {
+    let mut wire = gzip::compress(b"first").unwrap();
+    wire.extend_from_slice(&gzip::compress(b"second").unwrap());
+    for limit in [10, 11] {
+        let (url, worker) = serve(coded("gzip", wire.clone()));
+        let client = Client::new().limits(Limits {
+            max_streamed_bytes: limit,
+            ..Limits::default()
+        });
+        let mut data = Vec::new();
+        let result = client.read(&Request::get(&url), &|| false, |_, bytes| {
+            data.extend_from_slice(bytes);
+            Ok(true)
+        });
+        assert!(data.len() <= limit);
+        if limit == 11 {
+            assert!(result.is_ok());
+            assert_eq!(data, b"firstsecond");
+        } else {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Invalid);
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn stop_and_sink_errors_interrupt_expansion_of_one_wire_chunk() {
+    let wire = gzip::compress(&vec![b'x'; 1024 * 1024]).unwrap();
+    assert!(wire.len() < 8192);
+    for mode in ["early", "cancel", "failure"] {
+        let (url, worker) = serve(coded("gzip", wire.clone()));
+        let stopped = Cell::new(false);
+        let mut bytes = 0;
+        let result = Request::get(&url).read(&|| stopped.get(), |_, chunk| {
+            if chunk.is_empty() {
+                return Ok(true);
+            }
+            bytes += chunk.len();
+            if mode == "failure" {
+                return Err(Error::from("sink error"));
+            }
+            stopped.set(mode == "cancel");
+            Ok(mode != "early")
+        });
+        assert!(bytes > 0 && bytes < 65536);
+        match mode {
+            "early" => assert!(result.is_ok()),
+            "cancel" => assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled),
+            _ => assert_eq!(result.unwrap_err().message, "sink error"),
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn coding_validation_precedes_the_first_callback() {
+    for value in [
+        "gzip, unknown",
+        "gzip,",
+        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip",
+    ] {
+        let (url, worker) = serve(coded(value, Vec::new()));
+        let client = Client::new().limits(Limits {
+            max_decoding_layers: usize::MAX,
+            ..Limits::default()
+        });
+        let failure = client
+            .read(&Request::get(&url), &|| false, |_, _| {
+                panic!("The content coding is unsupported.");
+            })
+            .unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::Invalid);
+        assert!(!failure.message.contains(value));
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn declared_oversize_bodies_can_be_declined_without_reading_bytes() {
+    for accept in [true, false] {
+        let (url, worker) = server(|stream| {
+            let mut input = incoming(stream);
+            input
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n")
+                .unwrap();
+            assert!(codec::read_request(&mut input, &WireLimits::default()).unwrap().is_none());
+        });
+        let client = Client::new().limits(Limits {
+            max_streamed_bytes: 6,
+            ..Limits::default()
+        });
+        let mut heads = 0;
+        let result = client.read(&Request::get(&url), &|| false, |_, bytes| {
+            assert!(bytes.is_empty());
+            heads += 1;
+            Ok(accept)
+        });
+        assert_eq!(heads, 1);
+        if accept {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Invalid);
+        } else {
+            assert_eq!(result.unwrap().status, 200);
+        }
+        worker.join().unwrap();
+    }
+}

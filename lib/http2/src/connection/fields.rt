@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+
+use super::Connection;
+use crate::{Code, Event, Headers, Role, StreamId};
+use crate::error::WireResult;
+use crate::frame::{self, Frame, CONTINUATION, END_HEADERS, END_STREAM, MAX_ID, PUSH_PROMISE};
+use crate::stream::{Method, Phase, Stream};
+
+/// CONTINUATION carries no stream state of its own. HPACK consumes each
+/// fragment directly. The block retains only the initiating frame's metadata.
+pub(super) struct Block {
+    pub id: StreamId,
+    promised: Option<StreamId>,
+    end: bool,
+    self_dependency: bool,
+    fragments: usize,
+    bytes: usize,
+}
+
+impl Connection {
+    pub(super) fn fields(&mut self, mut frame: Frame) -> WireResult<Option<Event>> {
+        let id = frame.id;
+        if id == 0 {
+            return Err(Code::PROTOCOL_ERROR);
+        }
+        let mut block = if frame.kind == CONTINUATION {
+            self.block.take().ok_or(Code::PROTOCOL_ERROR)?
+        } else {
+            let self_dependency = frame.strip_prefixes()? == Some(id);
+            let mut promised = None;
+            if frame.kind == PUSH_PROMISE {
+                if frame.payload.len() < 4 {
+                    return Err(Code::FRAME_SIZE_ERROR);
+                }
+                let next = frame::number(&frame.payload) & MAX_ID;
+                if self.role != Role::Client
+                    || !self.local(id)
+                    || self.idle(id)
+                    || self.local(next)
+                    || next <= self.last_peer
+                    || !self.config.enable_push && !self.settings_pending()
+                {
+                    return Err(Code::PROTOCOL_ERROR);
+                }
+                promised = Some(next);
+                frame.payload.drain(..4);
+            }
+            Block {
+                id,
+                promised,
+                self_dependency,
+                end: frame.has(END_STREAM),
+                fragments: 0,
+                bytes: 0,
+            }
+        };
+        block.fragments += 1;
+        block.bytes += frame.payload.len();
+        // Bound work even for an endless sequence of empty fragments or
+        // literals skipped by HPACK after the decompressed budget ran out.
+        if block.fragments > 256
+            || block.bytes > 65_536 + self.config.max_header_list_size as usize * 4
+        {
+            return Err(Code::ENHANCE_YOUR_CALM);
+        }
+        self.decoder
+            .push(&frame.payload)
+            .map_err(|_| Code::COMPRESSION_ERROR)?;
+        if !frame.has(END_HEADERS) {
+            self.block = Some(block);
+            return Ok(None);
+        }
+
+        let headers = match self.decoder.finish() {
+            Ok(fields) => Some(Headers::decoded(fields)),
+            Err(rattle_hpack::Error::HeaderListTooLarge) => None,
+            Err(_) => return Err(Code::COMPRESSION_ERROR),
+        };
+        if let Some(promised) = block.promised {
+            return self.promise(id, promised, headers);
+        }
+        if self.ignored(id) {
+            return Ok(None);
+        }
+        if self.idle(id) {
+            if self.role != Role::Server || self.local(id) {
+                return Err(Code::PROTOCOL_ERROR);
+            }
+            self.last_peer = id;
+            if block.self_dependency {
+                return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+            }
+            if self.count(false, false) >= self.config.max_concurrent_streams {
+                return Ok(self.reject(id, Code::REFUSED_STREAM));
+            }
+            let Some(headers) = headers else {
+                return Ok(self.reject(id, Code::ENHANCE_YOUR_CALM));
+            };
+            let Ok((method, phase)) = headers.request_phase(
+                self.config.enable_connect_protocol,
+                block.end,
+            ) else {
+                return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+            };
+            self.streams.insert(
+                id,
+                Stream::new(
+                    method,
+                    Phase::AwaitingHeaders,
+                    phase,
+                    self.config,
+                    self.peer.initial_window_size,
+                    &headers,
+                ),
+            );
+            return Ok(Some(Event::Headers {
+                stream_id: id,
+                headers,
+                end_stream: block.end,
+            }));
+        }
+        if block.self_dependency && self.is_open(id) {
+            return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+        }
+        self.existing(id, block.end, headers)
+    }
+
+    fn existing(
+        &mut self,
+        id: StreamId,
+        end: bool,
+        headers: Option<Headers>,
+    ) -> WireResult<Option<Event>> {
+        let Some(stream) = self.streams.get(&id) else {
+            self.late_frame(id)?;
+            // Closed while a field block was in flight. HPACK state is now current.
+            return Ok(None);
+        };
+        if stream.reserved {
+            if self.local(id) {
+                return Err(Code::PROTOCOL_ERROR);
+            }
+            if self.count(false, false) >= self.config.max_concurrent_streams {
+                return Ok(self.reject(id, Code::REFUSED_STREAM));
+            }
+        }
+        let Some(headers) = headers else {
+            return Ok(self.reject(id, Code::ENHANCE_YOUR_CALM));
+        };
+        let mut tunnel = false;
+        let (next, event) = match stream.recv {
+            Phase::Closed => return Ok(self.reject(id, Code::STREAM_CLOSED)),
+            Phase::AwaitingHeaders => {
+                let Ok(phase) = headers.response_phase(stream.method, end) else {
+                    return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+                };
+                tunnel = stream.method == Method::Connect
+                    && headers.status().is_some_and(|s| (200..300).contains(&s));
+                (
+                    phase,
+                    Event::Headers {
+                        stream_id: id,
+                        headers,
+                        end_stream: end,
+                    },
+                )
+            }
+            Phase::Body(_) => {
+                if !end
+                    || stream.tunnel
+                    || headers.trailers().is_err()
+                    || stream.recv.advance(0, true).is_err()
+                {
+                    return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+                }
+                (
+                    Phase::Closed,
+                    Event::Trailers {
+                        stream_id: id,
+                        headers,
+                    },
+                )
+            }
+        };
+        let stream = self.streams.get_mut(&id).unwrap();
+        stream.reserved = false;
+        stream.tunnel |= tunnel;
+        stream.recv = next;
+        if end {
+            self.end_remote(id);
+        }
+        Ok(Some(event))
+    }
+
+    fn promise(
+        &mut self,
+        parent: StreamId,
+        id: StreamId,
+        headers: Option<Headers>,
+    ) -> WireResult<Option<Event>> {
+        if self.ignored(id) {
+            return Ok(None);
+        }
+        self.last_peer = id;
+        if !self.config.enable_push || self.count(false, true) >= self.config.max_pending_pushes {
+            return Ok(self.reject(id, Code::CANCEL));
+        }
+        let Some(stream) = self.streams.get(&parent) else {
+            return Ok(self.reject(id, Code::CANCEL));
+        };
+        if stream.recv == Phase::Closed {
+            return Err(Code::PROTOCOL_ERROR);
+        }
+        if stream.tunnel {
+            return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+        }
+        let Some(headers) = headers else {
+            return Ok(self.reject(id, Code::ENHANCE_YOUR_CALM));
+        };
+        let Ok(method) = stream.validate_promise(&headers) else {
+            return Ok(self.reject(id, Code::PROTOCOL_ERROR));
+        };
+        let mut pushed = Stream::new(
+            method,
+            Phase::Closed,
+            Phase::AwaitingHeaders,
+            self.config,
+            self.peer.initial_window_size,
+            &headers,
+        );
+        pushed.reserved = true;
+        self.streams.insert(id, pushed);
+        Ok(Some(Event::PushPromise {
+            stream_id: parent,
+            promised_id: id,
+            headers,
+        }))
+    }
+}

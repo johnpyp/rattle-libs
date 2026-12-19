@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+//! Integer geometry. The eight EXIF orientations form a closed set.
+//! Compose the axis changes before touching any pixels.
+
+use crate::{Error, Limits, Pixels, Rect, Result};
+use rattle_pixels::row_offset;
+
+pub fn crop(source: &Pixels, area: Rect, limits: &Limits) -> Result<Pixels> {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = area;
+    if !area.fits(source.width(), source.height()) {
+        return Err(Error::BadOptions("crop lies outside the source image"));
+    }
+    let left = row_offset(source.width() as usize, x as usize, width as usize).ok_or(Error::Limit(
+        "crop stride",
+    ))?;
+    let mut out = Pixels::new(width, height, limits)?;
+    let stride = out.stride();
+    for (index, row) in out.rgba_mut().chunks_exact_mut(stride).enumerate() {
+        let input = source.row(y + index as u32).unwrap();
+        row.copy_from_slice(&input[left..left + stride]);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Orientation {
+    #[default]
+    Normal = 1,
+    MirrorHorizontal = 2,
+    Rotate180 = 3,
+    MirrorVertical = 4,
+    Transpose = 5,
+    Rotate90 = 6,
+    Transverse = 7,
+    Rotate270 = 8,
+}
+
+impl Orientation {
+    pub fn from_exif(tag: u16) -> Option<Self> {
+        Some(match tag {
+            1 => Self::Normal,
+            2 => Self::MirrorHorizontal,
+            3 => Self::Rotate180,
+            4 => Self::MirrorVertical,
+            5 => Self::Transpose,
+            6 => Self::Rotate90,
+            7 => Self::Transverse,
+            8 => Self::Rotate270,
+            _ => return None,
+        })
+    }
+
+    pub fn clockwise(degrees: i32) -> Result<Self> {
+        Ok(match degrees.rem_euclid(360) {
+            0 => Self::Normal,
+            90 => Self::Rotate90,
+            180 => Self::Rotate180,
+            270 => Self::Rotate270,
+            _ => return Err(Error::BadOptions("rotation must be a multiple of 90 degrees")),
+        })
+    }
+
+    pub fn swaps_axes(self) -> bool {
+        matches!(self,Self::Transpose | Self::Transverse | Self::Rotate90 | Self::Rotate270)
+    }
+
+    fn horizontal(self) -> bool {
+        matches!(self,Self::MirrorHorizontal | Self::Rotate180 | Self::Rotate90 | Self::Transverse)
+    }
+
+    fn vertical(self) -> bool {
+        matches!(self,Self::MirrorVertical | Self::Rotate180 | Self::Rotate270 | Self::Transverse)
+    }
+
+    /// Compose orientations in application order.
+    pub fn then(self, next: Self) -> Self {
+        let (x, y) = if next.swaps_axes() {
+            (self.vertical(), self.horizontal())
+        } else {
+            (self.horizontal(), self.vertical())
+        };
+        match (
+            self.swaps_axes() != next.swaps_axes(),
+            x != next.horizontal(),
+            y != next.vertical(),
+        ) {
+            (false, false, false) => Self::Normal,
+            (false, true, false) => Self::MirrorHorizontal,
+            (false, false, true) => Self::MirrorVertical,
+            (false, true, true) => Self::Rotate180,
+            (true, false, false) => Self::Transpose,
+            (true, true, false) => Self::Rotate90,
+            (true, false, true) => Self::Rotate270,
+            (true, true, true) => Self::Transverse,
+        }
+    }
+
+    pub fn apply(self, mut source: Pixels, limits: &Limits) -> Result<Pixels> {
+        let (w, h) = (source.width() as usize, source.height() as usize);
+        limits.rgba_len(source.width(), source.height())?;
+        let (flip_x, flip_y) = (self.horizontal(), self.vertical());
+        if !self.swaps_axes() {
+            let data = source.rgba_mut().as_chunks_mut::<4>().0;
+            if flip_y {
+                data.reverse();
+            }
+            if flip_x != flip_y {
+                for row in data.chunks_exact_mut(w) {
+                    row.reverse();
+                }
+            }
+            return Ok(source);
+        }
+        let mut out = Pixels::new(h as u32, w as u32, limits)?;
+        // Specialize the destination row order outside the hot pixel loop.
+        if flip_y {
+            transpose::<true>(&source, &mut out, flip_x);
+        } else {
+            transpose::<false>(&source, &mut out, flip_x);
+        }
+        Ok(out)
+    }
+}
+
+fn transpose<const REVERSE: bool>(source: &Pixels, out: &mut Pixels, flip_x: bool) {
+    let (w, h) = (source.width() as usize, source.height() as usize);
+    // Visit up to 64 adjacent rows per pass. On power-of-two strides
+    // narrow the tile to keep at most eight writes at the same 4 KiB
+    // page offset, reducing contention for a single cache set.
+    let rows = match out.stride().trailing_zeros() {
+        12.. => 8,
+        11 => 16,
+        10 => 32,
+        _ => 64,
+    };
+    let dest = out.rgba_mut().as_chunks_mut::<4>().0;
+    let src = source.rgba().as_chunks::<4>().0;
+    for block in (0..w).step_by(rows) {
+        let end = w.min(block + rows);
+        for (y, row) in src.chunks_exact(w).enumerate() {
+            let dx = if flip_x { h - 1 - y } else { y };
+            for x in block..end {
+                let dy = if REVERSE { w - 1 - x } else { x };
+                dest[dy * h + dx] = row[x];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rectangular_transposes_preserve_partial_tiles_for_every_stride() -> Result<()> {
+        let limits = Limits::default();
+        for h in [256, 512, 1024, 539] {
+            let mut frame = Pixels::new(67, h, &limits)?;
+            for (i, pixel) in frame
+                .rgba_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                *pixel = (i as u32).to_le_bytes();
+            }
+            for turn in [
+                Orientation::Rotate90,
+                Orientation::Rotate270,
+                Orientation::Transpose,
+                Orientation::Transverse,
+            ] {
+                let rotated = turn.apply(frame.clone(), &limits)?;
+                assert_eq!((rotated.width(), rotated.height()), (h, 67));
+                let back = match turn {
+                    Orientation::Rotate90 => Orientation::Rotate270,
+                    Orientation::Rotate270 => Orientation::Rotate90,
+                    other => other,
+                };
+                assert_eq!(back.apply(rotated, &limits)?, frame);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exif_orientations_and_composition_are_exact() {
+        let limits = Limits::default();
+        let mut src = Pixels::new(3, 2, &limits).unwrap();
+        for (i, pixel) in src.rgba_mut().chunks_exact_mut(4).enumerate() {
+            pixel[0] = b'a' + i as u8;
+        }
+        for (i, expected) in [
+            "abcdef", "cbafed", "fedcba", "defabc", "adbecf", "daebfc", "fcebda", "cfbead",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let op = Orientation::from_exif(i as u16 + 1).unwrap();
+            let image = op.apply(src.clone(), &limits).unwrap();
+            let label: String = image.rgba().chunks_exact(4).map(|p| p[0] as char).collect();
+            assert_eq!(label,expected);
+            for next in 1..=8 {
+                let after = Orientation::from_exif(next).unwrap();
+                assert_eq!(op.then(after).apply(src.clone(),&limits).unwrap(),after.apply(image.clone(),&limits).unwrap());
+            }
+        }
+        assert_eq!(Orientation::clockwise(-90),Ok(Orientation::Rotate270));
+        assert!(Orientation::clockwise(45).is_err());
+        assert!(crop(&src,Rect::new(u32::MAX,1,1,1),&limits).is_err());
+        assert_eq!(crop(&src,Rect::new(1,1,2,1),&limits).unwrap().rgba(),b"e\0\0\0f\0\0\0");
+    }
+}

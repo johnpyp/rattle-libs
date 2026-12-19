@@ -1,0 +1,579 @@
+#![dialect(Rust)]
+
+// Adapted from Rune (MIT, Copyright 2026 Anomaly). See LICENSE-MIT.
+
+//! Each document owns either a live tokenizer, a frozen text and token
+//! index, or a line table for plain text or generic lexical analysis.
+
+mod auto_doc;
+mod compact;
+mod edit;
+mod plain;
+mod positions;
+mod query;
+mod step;
+mod types;
+
+use std::mem::size_of;
+use std::fmt;
+use std::ops::Range;
+use crate::{HighlightError, Lang, Lexer, MAX_SOURCE};
+use auto_doc::AutoDoc;
+use compact::CompactDoc;
+use plain::PlainDoc;
+pub use types::*;
+
+const STAT_LINES_TOKENIZED: i32 = 0;
+const STAT_PENDING: i32 = 9;
+const STAT_NEXT_LINE: i32 = 10;
+
+/// Minimum linear-memory capacity (2 MiB) before automatic arena compaction activates.
+const COMPACT_MIN_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingCursor {
+    next_line: usize,
+    mid_line: bool,
+    /// Bytes already accounted for on `next_line` while `mid_line` is `true`.
+    scanned_bytes: usize,
+}
+
+/// Freeze eligibility for a settled live session at a given revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreezeState {
+    /// Freezing has not been rejected at the current revision.
+    Eligible,
+    /// Freezing was rejected at this revision (oversized line or no memory savings); skip
+    /// repeated scans in `O(1)` until an edit, reset, or compaction changes state.
+    BlockedAt(u64),
+}
+
+/// Compaction baseline state for a live session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactFloor {
+    /// Before tokenization settles: token storage is still allocating, so only document shrinkage
+    /// (`byte_len <= bytes / 2`) may trigger compaction.
+    Initial { bytes: usize },
+    /// Recorded when tokenization reaches `Ready`, capturing real token storage alongside source
+    /// text so token-dense files neither livelock nor rebuild on small settled edits.
+    Settled { cap: usize, bytes: usize, freeze: FreezeState },
+}
+
+enum Engine {
+    /// [`Lang::PLAIN`] keeps lightweight line spans with zero lexer memory overhead.
+    Plain(PlainDoc),
+    /// [`Lang::AUTO`] universal incremental lexical fallback engine (zero Lexer linear memory).
+    Auto(AutoDoc),
+    /// Active translated `@pierre/highlights` live tokenizer instance.
+    Live {
+        lexer: Box<Lexer>,
+        line_count: usize,
+        byte_len: usize,
+        pending: Option<PendingCursor>,
+        compact_floor: CompactFloor,
+    },
+    /// Settled read-only document compacted out of `Lexer` linear memory into flat boxed slices.
+    Compact(CompactDoc),
+    /// Backing memory dropped by [`HighlightSession::evict`].
+    Evicted,
+    /// Recover from a failed scan or oversize input with [`HighlightSession::reset`].
+    Faulted,
+}
+
+/// Revisioned incremental highlighting session for one document or diff side.
+///
+/// Sendable across threads (`Send`) so callers can drive [`step`](Self::step) on a background
+/// worker thread. See [`crate::MAX_SOURCE`] and [`MAX_LINES`] for document limits.
+///
+/// **Line endings and parity.** LF (`\n`) and CRLF (`\r\n`) match
+/// [`Highlighter::highlight`](crate::Highlighter::highlight) across standard multiline constructs
+/// (rare adversarial line-spanning constructs in languages like Perl `"${\na"`, Dockerfile, or
+/// MDX can differ slightly under line-normalized incremental scanning). Standalone CR (`\r`) is
+/// treated as a line break (normalized to `\n` for the lexer) while preserving original `\r` byte
+/// offsets and terminators; compare lone-CR outputs against `Highlighter::highlight` on
+/// `\r`-to-`\n` normalized text.
+pub struct HighlightSession {
+    lang: Lang,
+    config: SessionConfig,
+    revision: u64,
+    engine: Engine,
+}
+
+impl fmt::Debug for HighlightSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HighlightSession")
+            .field("lang", &self.lang.name())
+            .field("revision", &self.revision)
+            .field("phase", &self.phase())
+            .field("line_count", &self.line_count())
+            .field("byte_len", &self.byte_len())
+            .field("memory_bytes", &self.memory_bytes())
+            .finish()
+    }
+}
+
+impl HighlightSession {
+    /// Creates a new session with [`SessionConfig::default`] at revision `0`.
+    ///
+    /// This stages the source immediately. Start scanning with [`step`](Self::step),
+    /// [`flush_through`](Self::flush_through) or [`flush`](Self::flush).
+    pub fn new(lang: Lang, src: &str) -> Self {
+        Self::with_config(lang, src, SessionConfig::default())
+    }
+
+    /// Stage the source immediately. Oversize inputs enter the faulted state.
+    pub fn with_config(lang: Lang, src: &str, config: SessionConfig) -> Self {
+        let lang = lang.normalize();
+        Self {
+            lang,
+            config,
+            revision: 0,
+            engine: init_engine(lang, src),
+        }
+    }
+
+    /// Replaces the entire document inside a fresh lexer instance and bumps [`revision`](Self::revision).
+    ///
+    /// Always allocates a fresh instance instead of reusing a possibly paused mid-line or
+    /// overgrown instance, freeing excess linear memory and recovering from `Evicted` or `Faulted`.
+    pub fn reset(&mut self, src: &str) {
+        self.revision = self.revision.saturating_add(1);
+        self.engine = init_engine(self.lang, src);
+    }
+
+    /// Replaces both language and document inside a single fresh lexer instance, bumping
+    /// [`revision`](Self::revision) once.
+    pub fn reset_with_lang(&mut self, lang: Lang, src: &str) {
+        let lang = lang.normalize();
+        self.lang = lang;
+        self.revision = self.revision.saturating_add(1);
+        self.engine = init_engine(lang, src);
+    }
+
+    /// Changes the session's language. When active and `lang` differs from the current language,
+    /// reloads the current text in a fresh instance and bumps [`revision`](Self::revision).
+    pub fn set_lang(&mut self, lang: Lang) {
+        let lang = lang.normalize();
+        if self.lang == lang {
+            return;
+        }
+        self.lang = lang;
+        match &self.engine {
+            Engine::Evicted | Engine::Faulted => {
+                self.revision = self.revision.saturating_add(1);
+            }
+            Engine::Compact(doc) => {
+                let next = init_engine(lang, doc.text());
+                self.revision = self.revision.saturating_add(1);
+                self.engine = next;
+            }
+            Engine::Plain(_) | Engine::Auto(_) | Engine::Live { .. } => {
+                let current = self.text();
+                self.revision = self.revision.saturating_add(1);
+                self.engine = init_engine(lang, &current);
+            }
+        }
+    }
+
+    pub fn config(&self) -> SessionConfig {
+        self.config
+    }
+
+    /// Updates [`SessionConfig`] (such as `max_line_bytes`) without re-lexing, because settled
+    /// lines already retain full lexer output and outgoing multiline state.
+    pub fn set_config(&mut self, config: SessionConfig) {
+        self.config = config;
+    }
+
+    /// Releases backing lexer and line-table memory immediately (`memory_bytes() == 0`).
+    /// Transitions to [`SessionPhase::Evicted`] and bumps [`revision`](Self::revision) unless
+    /// already evicted. Call [`reset`](Self::reset) to reload source text.
+    pub fn evict(&mut self) {
+        if !matches!(self.engine, Engine::Evicted) {
+            self.engine = Engine::Evicted;
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    /// Rebuilds the backing live instance when its linear memory has grown far beyond the
+    /// document's current size (for example after repeated paste/delete churn or clearing a large
+    /// file), reclaiming monotonic arena pages. Returns `true` if compaction ran; tokenized lines
+    /// restart from [`LineStatus::Pending`] at line `0` and [`revision`](Self::revision) bumps.
+    pub fn compact_if_bloated(&mut self) -> bool {
+        let Engine::Live {
+            lexer,
+            line_count,
+            byte_len,
+            pending,
+            compact_floor,
+        } = &self.engine
+        else {
+            return false;
+        };
+        if !should_compact(
+            lexer.memory_bytes(),
+            *byte_len,
+            *line_count,
+            *compact_floor,
+            pending.is_some(),
+        ) {
+            return false;
+        }
+        self.compact()
+    }
+
+    /// Freezes a settled ([`SessionPhase::Ready`]) live session into a compact flat token table,
+    /// releasing its lexer arena while preserving the revision and all line
+    /// queries. A later edit recreates the live lexer only if the text changes.
+    /// Returns `true` when the session transitioned from live to compact.
+    pub fn freeze_if_ready(&mut self) -> bool {
+        let Engine::Live {
+            lexer,
+            line_count,
+            byte_len,
+            pending: None,
+            compact_floor,
+        } = &mut self.engine
+        else {
+            return false;
+        };
+        if matches!(
+            *compact_floor,
+            CompactFloor::Settled { freeze: FreezeState::BlockedAt(rev), .. }
+                if rev == self.revision
+        ) {
+            return false;
+        }
+        let arena_bytes = lexer.memory_bytes();
+        let live_bytes = size_of::<Lexer>() + arena_bytes;
+        let Some(doc) = CompactDoc::from_live(lexer, *line_count, *byte_len) else {
+            mark_freeze_blocked(compact_floor, arena_bytes, *byte_len, self.revision);
+            return false;
+        };
+        if doc.memory_bytes() >= live_bytes {
+            mark_freeze_blocked(compact_floor, arena_bytes, *byte_len, self.revision);
+            return false;
+        }
+        self.engine = Engine::Compact(doc);
+        true
+    }
+
+    /// Whether this session currently stores settled tokens in its compact frozen representation.
+    pub fn is_compact(&self) -> bool {
+        matches!(self.engine, Engine::Compact(_))
+    }
+
+    /// Rebuilds an active live session into a fresh minimal linear-memory allocation while
+    /// preserving document text and language. Returns `true` when a live session was rebuilt.
+    /// Call [`step`](Self::step) or [`flush`](Self::flush) afterward to re-tokenize lines.
+    pub fn compact(&mut self) -> bool {
+        let before_cap = match &self.engine {
+            Engine::Live { lexer, .. } => lexer.memory_bytes(),
+            Engine::Plain(_)
+            | Engine::Auto(_)
+            | Engine::Compact(_)
+            | Engine::Evicted
+            | Engine::Faulted => {
+                return false;
+            }
+        };
+        let current = self.text();
+        let fresh = init_engine(self.lang, &current);
+        let shrunk = can_replace_compacted_live(&fresh, before_cap);
+        if shrunk {
+            self.engine = fresh;
+            self.revision = self.revision.saturating_add(1);
+        }
+        shrunk
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Language, lexer version and document revision for render caches.
+    pub fn stamp(&self) -> SessionStamp {
+        SessionStamp {
+            lexer_digest: LEXER_DIGEST,
+            lang: self.lang,
+            revision: self.revision,
+        }
+    }
+
+    pub fn phase(&self) -> SessionPhase {
+        match &self.engine {
+            Engine::Plain(_) | Engine::Compact(_) => SessionPhase::Ready,
+            Engine::Auto(doc) => doc.phase(),
+            Engine::Live { pending: None, .. } => SessionPhase::Ready,
+            Engine::Live {
+                pending: Some(c),
+                ..
+            } => {
+                SessionPhase::Pending {
+                    next_line: c.next_line,
+                    mid_line: c.mid_line,
+                }
+            }
+            Engine::Evicted => SessionPhase::Evicted,
+            Engine::Faulted => SessionPhase::Faulted,
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        match &self.engine {
+            Engine::Auto(doc) => doc.is_pending(),
+            Engine::Live {
+                pending: Some(_),
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    pub fn next_pending_line(&self) -> Option<usize> {
+        match &self.engine {
+            Engine::Auto(doc) => doc.next_pending_line(),
+            Engine::Live {
+                pending: Some(c),
+                ..
+            } => Some(c.next_line),
+            _ => None,
+        }
+    }
+
+    pub fn is_evicted(&self) -> bool {
+        matches!(self.engine, Engine::Evicted)
+    }
+
+    pub fn is_faulted(&self) -> bool {
+        matches!(self.engine, Engine::Faulted)
+    }
+
+    /// Includes an empty final line after a trailing terminator. Evicted and
+    /// faulted documents report zero lines.
+    pub fn line_count(&self) -> usize {
+        match &self.engine {
+            Engine::Plain(doc) => doc.lines.len(),
+            Engine::Auto(doc) => doc.line_count(),
+            Engine::Live { line_count, .. } => *line_count,
+            Engine::Compact(doc) => doc.line_count(),
+            Engine::Evicted | Engine::Faulted => 0,
+        }
+    }
+
+    /// Total UTF-8 byte length including original line terminators (`0` when evicted or faulted).
+    pub fn byte_len(&self) -> usize {
+        match &self.engine {
+            Engine::Plain(doc) => doc.text.len(),
+            Engine::Auto(doc) => doc.byte_len(),
+            Engine::Live { byte_len, .. } => *byte_len,
+            Engine::Compact(doc) => doc.byte_len(),
+            Engine::Evicted | Engine::Faulted => 0,
+        }
+    }
+
+    /// Heap bytes owned by this session, for host caches and eviction.
+    pub fn memory_bytes(&self) -> usize {
+        match &self.engine {
+            Engine::Plain(doc) => doc.memory_bytes(),
+            Engine::Auto(doc) => doc.memory_bytes(),
+            Engine::Live { lexer, .. } => size_of::<Lexer>() + lexer.memory_bytes(),
+            Engine::Compact(doc) => doc.memory_bytes(),
+            Engine::Evicted | Engine::Faulted => 0,
+        }
+    }
+
+    /// Whether every line in `viewport_lines` is already settled (`Ready` or `Plain`).
+    /// Returns `false` when the session is [`SessionPhase::Evicted`] or [`SessionPhase::Faulted`].
+    pub fn is_viewport_ready(&self, viewport_lines: Range<usize>) -> bool {
+        let lc = self.line_count();
+        let vp_start = viewport_lines.start.min(lc);
+        let vp_end = viewport_lines.end.min(lc).max(vp_start);
+        match &self.engine {
+            Engine::Auto(doc) => doc.is_viewport_ready(vp_end),
+            Engine::Live {
+                pending: Some(c),
+                ..
+            } => c.next_line >= vp_end,
+            Engine::Plain(_) | Engine::Compact(_) | Engine::Live { pending: None, .. } => true,
+            Engine::Evicted | Engine::Faulted => false,
+        }
+    }
+}
+
+/// Records the live linear-memory capacity once tokenization settles to `Ready`, so token-dense
+/// documents retain their settled token-buffer floor without triggering compaction loops. When
+/// already settled at a larger-or-equal byte length, keeps the earlier baseline so paste/delete
+/// churn at constant document size cannot mask arena bloat.
+fn mark_freeze_blocked(floor: &mut CompactFloor, cap: usize, byte_len: usize, revision: u64) {
+    match floor {
+        CompactFloor::Settled { freeze, .. } => *freeze = FreezeState::BlockedAt(revision),
+        CompactFloor::Initial { .. } => {
+            *floor = CompactFloor::Settled {
+                cap,
+                bytes: byte_len,
+                freeze: FreezeState::BlockedAt(revision),
+            };
+        }
+    }
+}
+
+fn record_settled_floor(floor: &mut CompactFloor, cap: usize, byte_len: usize) {
+    *floor = match *floor {
+        CompactFloor::Initial { .. } => {
+            CompactFloor::Settled {
+                cap,
+                bytes: byte_len,
+                freeze: FreezeState::Eligible,
+            }
+        }
+        CompactFloor::Settled { bytes, .. } if byte_len > bytes => {
+            CompactFloor::Settled {
+                cap,
+                bytes: byte_len,
+                freeze: FreezeState::Eligible,
+            }
+        }
+        existing => existing,
+    };
+}
+
+/// Returns `true` when linear-memory capacity should be compacted.
+///
+/// While tokenization is still `Pending` (or before the first settle), only substantial document
+/// shrinkage (`byte_len <= floor_bytes / 2`) allows compaction so token-dense files finish
+/// tokenizing instead of restarting repeatedly. Once settled, compaction requires exceeding both
+/// ~2x the estimated baseline and 2x the settled capacity floor (unless shrunk by at least half).
+fn should_compact(
+    cap: usize,
+    byte_len: usize,
+    line_count: usize,
+    floor: CompactFloor,
+    is_pending: bool,
+) -> bool {
+    if cap <= COMPACT_MIN_BYTES {
+        return false;
+    }
+    let est_fresh = byte_len
+        .saturating_mul(2)
+        .saturating_add(line_count.saturating_mul(144))
+        .saturating_add(512 * 1024);
+    let hysteresis = est_fresh.saturating_mul(2).max(COMPACT_MIN_BYTES);
+    let floor_bytes = match floor {
+        CompactFloor::Initial { bytes } | CompactFloor::Settled { bytes, .. } => bytes,
+    };
+    let shrank_half = byte_len <= floor_bytes / 2;
+    if shrank_half {
+        return cap > hysteresis;
+    }
+    if is_pending {
+        return false;
+    }
+    match floor {
+        CompactFloor::Initial { .. } => false,
+        CompactFloor::Settled { cap: floor_cap, .. } => {
+            cap > hysteresis.max(floor_cap.saturating_mul(2))
+        }
+    }
+}
+
+/// Returns `true` only when compaction produced a live engine strictly smaller than `before_cap`,
+/// rejecting faulted, fallback, and non-shrinking rebuilds so a working live session is retained.
+fn can_replace_compacted_live(fresh: &Engine, before_cap: usize) -> bool {
+    matches!(fresh, Engine::Live { lexer, .. } if lexer.memory_bytes() < before_cap)
+}
+
+fn init_engine(lang: Lang, src: &str) -> Engine {
+    if src.len() > MAX_SOURCE || line_breaks(src) >= MAX_LINES {
+        return Engine::Faulted;
+    }
+    if lang == Lang::PLAIN || lang.is_disabled() {
+        return Engine::Plain(PlainDoc::new(src));
+    }
+    if lang == Lang::AUTO {
+        return Engine::Auto(AutoDoc::new(src));
+    }
+    init_live(lang, src).unwrap_or(Engine::Faulted)
+}
+
+fn init_live(lang: Lang, src: &str) -> Result<Engine, HighlightError> {
+    let mut lexer = Box::new(Lexer::new());
+    let len = src.len() as i32;
+    let ptr = lexer.live_stage(len)?;
+    lexer
+        .stage(ptr as u32 as usize, src.len())?
+        .copy_from_slice(src.as_bytes());
+    lexer.live_init_doc(ptr, len, lang.0 as i32)?;
+    let line_count = lexer.live_line_count()? as u32 as usize;
+    let pending = read_pending(&lexer)?;
+    let byte_len = src.len();
+    let compact_floor = if pending.is_none() {
+        CompactFloor::Settled {
+            cap: lexer.memory_bytes(),
+            bytes: byte_len,
+            freeze: FreezeState::Eligible,
+        }
+    } else {
+        CompactFloor::Initial { bytes: byte_len }
+    };
+    Ok(Engine::Live {
+        lexer,
+        line_count,
+        byte_len,
+        pending,
+        compact_floor,
+    })
+}
+
+fn read_pending(lexer: &Lexer) -> Result<Option<PendingCursor>, HighlightError> {
+    if lexer.live_stats(STAT_PENDING)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(PendingCursor {
+        next_line: lexer.live_stats(STAT_NEXT_LINE)? as u32 as usize,
+        mid_line: false,
+        scanned_bytes: 0,
+    }))
+}
+
+/// Splits the next line from `bytes[from..]`, returning `(line_end_byte, next_line_start_byte, ending)`.
+#[inline]
+pub(crate) fn next_line_span(bytes: &[u8], from: usize) -> (usize, usize, LineEnding) {
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => return (i, i + 1, LineEnding::Lf),
+            b'\r' => {
+                return if bytes.get(i + 1) == Some(&b'\n') {
+                    (i, i + 2, LineEnding::Crlf)
+                } else {
+                    (i, i + 1, LineEnding::Cr)
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    (bytes.len(), bytes.len(), LineEnding::None)
+}
+
+fn line_breaks(src: &str) -> usize {
+    let bytes = src.as_bytes();
+    let mut start = 0;
+    let mut count = 0;
+    while start < bytes.len() {
+        let (_, next, ending) = next_line_span(bytes, start);
+        if ending == LineEnding::None {
+            break;
+        }
+        count += 1;
+        start = next;
+    }
+    count
+}
+
+#[cfg(test)]
+mod edit_tests;

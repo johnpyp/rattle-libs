@@ -1,0 +1,215 @@
+#![dialect(Rust)]
+
+//! A native graphics probe for the private displays in linux.py and wayland.py.
+
+mod scaling;
+
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+use rune_host::{Backend, Surface, UiScale, Window, WindowOptions};
+use rune_core::{Color, Cursor, Event, MouseButton, Rect};
+use rune_paint::DisplayList;
+
+fn config(backend: Backend) -> WindowOptions {
+    WindowOptions {
+        backend,
+        dark: Some(true),
+        vsync: false,
+        min_size: Some((40, 30)),
+        ..WindowOptions::new("Rune Δ", 128, 64)
+    }
+}
+
+fn geometry(window: &Window, width: u32, height: u32, scale: u32) {
+    assert_eq!(window.logical_size(), (width, height));
+    assert_eq!(window.size(), (width * scale, height * scale));
+    assert_eq!(window.env().scale, scale as f32);
+}
+
+fn check_frame(window: &mut Window, scale: u32) -> Result<(), String> {
+    geometry(window, 128, 64, scale);
+    let (w, h) = window.size();
+    let mut bytes = vec![0u8; (w * h * 4) as usize];
+    for (i, pixel) in bytes.chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(&[(i % 254) as u8, (i / w as usize) as u8, 81, 255]);
+    }
+    assert!(window.capture().is_err());
+    window.present_region(w, h, &bytes, None)?;
+    let (out_w, out_h, frame) = window.capture()?;
+    assert_eq!((out_w, out_h), (w, h));
+    assert_eq!(frame, bytes);
+    // Partial rows must honor the caller's original scanline stride.
+    for y in 3..11 {
+        let start = ((y * w + 7) * 4) as usize;
+        bytes[start..start + 19 * 4].fill(255);
+    }
+    // A stray change just outside the patch catches a full-frame upload.
+    let before = ((3 * w + 6) * 4) as usize;
+    let mut source = bytes.clone();
+    source[before] ^= 255;
+    window.present_region(w, h, &source, Some((7, 3, 19, 8)))?;
+    let patch = window.capture()?.2;
+    assert_eq!(patch[before], bytes[before]);
+    assert_eq!(patch, bytes);
+
+    // No damage reuses the retained pixels, even with a different source.
+    source.fill(0);
+    window.present_region(w, h, &source, None)?;
+    let retained = window.capture()?.2;
+    assert_eq!(retained[3], 255);
+    assert_eq!(retained, bytes);
+    assert!(window.present(w, h, &bytes[1..]).is_err());
+    assert!(window.present_region(w, h, &bytes, Some((w - 1, h - 1, 2, 1))).is_err());
+    assert_eq!(window.capture()?.2, bytes);
+    Ok(())
+}
+
+fn resize(window: &mut Window, scale: u32) -> Result<(), String> {
+    // Clear pending expose notifications before requesting the new size.
+    window.events(0)?;
+    window.set_size(96, 72)?;
+    let start = Instant::now();
+    loop {
+        if window.events(20)?.into_iter().any(|e| matches!(
+            e, Event::Resize { width, height, scale: factor }
+                if width == 96.0 && height == 72.0 && factor == scale as f32
+        )) {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            return Err(format!("missing 96×72 resize event at scale {scale}"));
+        }
+    }
+    geometry(window, 96, 72, scale);
+    let (w, h) = window.size();
+    let bytes = vec![255; (w * h * 4) as usize];
+    window.present(w, h, &bytes)?;
+    assert_eq!(window.capture()?, (w, h, bytes));
+    Ok(())
+}
+
+fn exercise(driver: &str, scale: u32, seatless: bool) -> Result<(), String> {
+    assert!(Window::open(WindowOptions::new("bad", 0, 10)).is_err());
+    let mut first = Window::open(config(Backend::Software))?;
+    assert_eq!(first.driver(), driver);
+    assert_eq!(first.backend(), Backend::Software);
+    assert!(first.env().system_dark && first.env().scale > 0.0);
+    first.set_title("Input and pixels")?;
+    assert!(first.set_title("broken\0title").is_err());
+    first.text_input_rect(Rect::new(10.0, 2.0, 1.0, 20.0));
+    check_frame(&mut first, scale)?;
+    // Updating the band must release the point (16,22) used by XTest.
+    first.set_drag_regions(&[])?;
+    if driver != "dummy" {
+        first.set_drag_regions(&[Rect::new(0., 0., 128., 32.)])?;
+        first.set_drag_regions(&[])?;
+        first.set_drag_regions(&[Rect::new(0., 0., 128., 12.)])?;
+    }
+    {
+        let mut second = Window::open(config(Backend::Software))?;
+        check_frame(&mut second, scale)?;
+        assert!(first.copy("broken\0paste").is_err());
+        // The Wayland data device requires a wl_seat. The headless
+        // compositor harness checks that no such global is present.
+        if !seatless {
+            first.copy("schön 🦊")?;
+            assert_eq!(second.clipboard()?, "schön 🦊");
+        }
+        assert!(std::thread::spawn(|| Window::open(config(Backend::Auto)).is_err()).join().unwrap());
+        second.hide();
+        second.show();
+        second.raise();
+        resize(&mut second, scale)?;
+        first.events(0)?;
+    }
+    if driver == "x11" {
+        for icon in [Cursor::Text, Cursor::Pointer, Cursor::Default] {
+            first.set_cursor(icon)?;
+        }
+        let id = first.x11_id().ok_or("no X11 window ID")?;
+        let [x, y] = first.origin().ok_or("no X11 origin")?;
+        println!("window {id} {x} {y}");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        // The sender uses XTest on a throw-away X server. Pump until all
+        // input classes have been observed, regardless of event batching.
+        let start = Instant::now();
+        let mut seen = [false; 8];
+        while !seen.iter().all(|v| *v) && start.elapsed() < Duration::from_secs(6) {
+            for event in first.events(80)? {
+                match event {
+                    Event::KeyDown(key) if key.key == "a" && !key.repeat => seen[0] = true,
+                    Event::Text(text) if text == "a" => seen[1] = true,
+                    Event::KeyUp(key) if key.key == "a" => seen[2] = true,
+                    Event::PointerDown {
+                        x, y, button: MouseButton::Left, ..
+                    } if (x - 16.).abs() < 1. && (y - 22.).abs() < 1. => seen[3] = true,
+                    Event::PointerUp {
+                        x, y, button: MouseButton::Left, ..
+                    } if (x - 16.).abs() < 1. && (y - 22.).abs() < 1. => seen[4] = true,
+                    Event::Scroll { dy, .. } if dy < 0.0 => seen[5] = true,
+                    Event::KeyDown(key) if key.key == "b" && key.mods.ctrl => seen[6] = true,
+                    Event::Resize { width, .. } if (width - 144.0).abs() < 1.0 => seen[7] = true,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(seen, [true; 8]);
+    } else {
+        assert!(first.x11_id().is_none());
+        assert!(first.origin().is_none());
+    }
+    drop(first);
+    {
+        let mut fractional = Window::open(WindowOptions {
+            ui_scale: UiScale::Fixed(1.25),
+            ..config(Backend::Software)
+        })?;
+        assert_eq!(fractional.logical_size(), (128, 64));
+        assert_eq!(fractional.size(), (160 * scale, 80 * scale));
+        assert_eq!(fractional.env().scale, 1.25 * scale as f32);
+        fractional.set_size(96, 72)?;
+        fractional.events(20)?;
+        assert_eq!(fractional.logical_size(), (96, 72));
+        assert_eq!(fractional.size(), (120 * scale, 90 * scale));
+    }
+    // Reopening must reinitialize the video subsystem on this thread.
+    let mut last = Window::open(config(Backend::Auto))?;
+    assert_eq!(last.driver(), driver);
+    check_frame(&mut last, scale)?;
+    let mut list = DisplayList::new();
+    list.rect(Rect::new(8., 8., 40., 26.), 2., Color::srgb(0xff00ff));
+    let (w, h) = last.size();
+    let direct = last.present_list(&list, w, h, scale as f32, Color::BLACK)?;
+    assert_eq!(direct, last.backend() == Backend::Accelerated);
+    if driver != "dummy" {
+        assert!(direct);
+        // Opening a second context must not change what the first window
+        // presents, owns or reads back, even after the other is closed.
+        let mut other = Window::open(config(Backend::Accelerated))?;
+        assert_eq!(other.driver(), driver);
+        check_frame(&mut other, scale)?;
+        let (_, _, pixels) = last.capture()?;
+        // At 2× this sample falls outside an unscaled rectangle.
+        let pos = (4 * scale * (15 * w + 32)) as usize;
+        assert_eq!(&pixels[pos..pos + 4], &[255, 0, 255, 255]);
+        assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+        assert!(other.present_list(&DisplayList::new(), w, h, scale as f32, Color::WHITE)?);
+        assert_eq!(&other.capture()?.2[..4], &[255, 255, 255, 255]);
+        assert_eq!(last.capture()?.2, pixels);
+        drop(other);
+        assert_eq!(last.capture()?.2, pixels);
+    }
+    println!("{driver} {scale}× presented with {:?}", last.backend());
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    match std::env::args().nth(1).as_deref() {
+        Some("settings") => scaling::run(),
+        Some("dummy") => exercise("dummy", 1, false),
+        Some("x11") => exercise("x11", 1, false),
+        Some("weston-1x") => exercise("wayland", 1, true),
+        Some("weston-2x") => exercise("wayland", 2, true),
+        _ => Err("choose a private dummy, x11, weston-1x or weston-2x display".into()),
+    }
+}

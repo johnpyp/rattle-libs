@@ -1,0 +1,851 @@
+#![dialect(Rust)]
+
+//! Programs adapted from upstream PsychoScript conformance scenarios.
+//! Exercise the parser, VM and host suspension protocol together.
+
+use crate::{DiagnosticKind, Limits, Runtime, Step};
+use rattle_json::{Json, json};
+
+fn evaluate(source: &str) -> Json {
+    let mut run = Runtime::new().start(source).unwrap();
+    let Step::Done(result) = run.advance(|| false).unwrap() else {
+        panic!("unexpected host call");
+    };
+    result
+}
+
+#[test]
+fn array_callbacks_observe_live_elements_but_the_original_length() {
+    assert_eq!(evaluate(r#"
+        const a = [1,2,3,4];
+        const mapped = a.map((x,i) => { if (!i) a.length=2; return x * 3 });
+        const b = [1,2,3];
+        const kept = b.filter((x,i) => { if (!i) b.push(4); return x !== 2 });
+        return [mapped, Object.keys(mapped), kept, b,
+            [1, ,3].flatMap(x => [x, ,x]),
+            [1, ,3].reduceRight((acc, x) => acc * 10 + x),
+            [1, ,3].findLastIndex(x => x === undefined)];
+    "#), json!([[3,6,null,null],["0","1"],[1,3],[1,2,3,4],[1,1,3,3],31,1]));
+}
+
+#[test]
+fn stable_comparator_and_nested_sync_host_calls_do_not_replay() {
+    let runtime = Runtime::new().sync("record");
+    let mut run = runtime
+        .start(
+            r#"
+        let calls = 0;
+        const rows = [{v:2,id:"b"},{v:1,id:"a"},{v:2,id:"c"}];
+        const sorted = rows.toSorted((x,y) => {
+            calls++;
+            record(x.id, y.id);
+            return x.v - y.v;
+        });
+        return [calls, sorted.map(x => x.id), rows.map(x => x.id)];
+    "#,
+        )
+        .unwrap();
+    for (i, pair) in [["a", "c"], ["b", "a"], ["b", "c"]].iter().enumerate() {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!();
+        };
+        assert_eq!(call.id, 1 + i as u64);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        assert_eq!(call.args, vec![Json::String(pair[0].to_owned()),Json::String(pair[1].to_owned())]);
+        assert_eq!(run.advance(|| false).unwrap(), Step::Sync(call.clone()));
+        run.resolve_undefined(call.id).unwrap();
+    }
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([3,["a","b","c"],["b","a","c"]])));
+}
+
+#[test]
+fn groups_set_algebra_map_updates_and_weak_key_checks() {
+    assert_eq!(evaluate(r#"
+        const m = new Map([["a",1],["b",2]]);
+        m.getOrInsertComputed("c", k => { m.set(k, "inner"); return "outer" });
+        const a = new Set([1,2,3]), b = new Set([3,4]);
+        const groups = Object.groupBy("abca", x => x);
+        const key = {};
+        const w = new WeakMap([[key,4]]);
+        let bad;
+        try { w.set(1, 2) } catch (e) { bad = e.name }
+        return [Object.fromEntries(m),groups,Object.getPrototypeOf(groups),
+            Array.from(Map.groupBy([1,2,3], n => n>1)),
+            Array.from(a.union(b)),Array.from(a.intersection(b)),
+            Array.from(a.symmetricDifference(b)),b.isSubsetOf(a),
+            a.isDisjointFrom(new Set([4])),w.get(key),w.has(1),bad];
+    "#), json!([{"a":1,"b":2,"c":"outer"},{"a":["a","a"],"b":["b"],"c":["c"]},null,
+        [[false,[1]],[true,[2,3]]],[1,2,3,4],[3],[1,2,4],false,true,4,false,"TypeError"]));
+}
+
+#[test]
+fn lazy_helpers_only_pull_needed_items_and_close_on_exit_or_throw() {
+    assert_eq!(evaluate(r#"
+        let n=0, closed=0;
+        function source() {
+            return { next(){ return {value:n++,done:false} }, return(){ closed++; return {} } };
+        }
+        const a = Iterator.from(source()).map(x => x*x).filter(x => !(x%2)).drop(1).take(3);
+        const first = a.next().value;
+        const rest = a.toArray();
+        const failed = Iterator.from(source()).map(x => { throw new Error("stop") });
+        let message;
+        try { failed.next() } catch(e){ message=e.message }
+        const nested = [1,2].values().flatMap(x => [x,-x]).toArray();
+        const it = [1,2,3].values();
+        return [first,rest,n,closed,failed.next().done,message,nested,it.some(x => x===2),it.next().value];
+    "#), json!([4,[16,36],8,2,true,"stop",[1,-1,2,-2],true,3]));
+}
+
+#[test]
+fn json_reviver_original_sources_and_replacer_order() {
+    assert_eq!(evaluate(r#"
+        const seen = [];
+        const o = JSON.parse('{"a":[1e1,"x\\u0041",-0,{}],"b":2}', function(k,v,c){
+            if(k==="a") this.b=3;
+            if(k==="0") this[2]=0;
+            seen.push(c.source ?? "-");
+            return v;
+        });
+        const out = JSON.stringify({x:{toJSON(k){return k+"!"}},y:2},(k,v) => k==="y"?undefined:v);
+        return [seen,o,out,JSON.stringify({b:2,a:1},["a","b","a"],2)];
+    "#), json!([["1e1","\"x\\u0041\"","-","-","-","-","-"],{"a":[10,"xA",0,{}],"b":3},
+        "{\"x\":\"x!\"}","{\n  \"a\": 1,\n  \"b\": 2\n}"]));
+}
+
+#[test]
+fn primitive_coercion_and_accessor_reads_can_suspend() {
+    let mut run = Runtime::new()
+        .sync("next")
+        .start(
+            r#"
+        const a = { get first(){ return next("access") }, second: 2 };
+        const b = { valueOf(){ return next("value") } };
+        const c = { [Symbol.toPrimitive](hint){ return next(hint) } };
+        return [Object.values(a), Number(b), Object.hasOwn(a,c)];
+    "#,
+        )
+        .unwrap();
+    for (arg, value) in [
+        ("access", json!(1)),
+        ("value", json!(8)),
+        ("string", json!("second")),
+    ] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing callback");
+        };
+        assert_eq!(call.args, vec![Json::String(arg.to_owned())]);
+        run.resolve(call.id, value).unwrap();
+    }
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([[1,2],8,true])));
+}
+
+#[test]
+fn regex_replacers_receive_named_groups_and_input_offsets() {
+    assert_eq!(evaluate(r#"
+        const seen = [];
+        const text = "a1b2".replace(/(?<d>\d)/g, (m,d,i,s,g) => { seen.push([m,d,i,s,g.d]); return d+d });
+        return [text,seen,Array.from("a1b2".matchAll(/([a-z])\d/g), m=>m[1])];
+    "#), json!(["a11b22",[["1","1",1,"a1b2","1"],["2","2",3,"a1b2","2"]],["a","b"]]));
+}
+
+#[test]
+fn uri_decoding_rejects_bad_utf8_and_preserves_reserved_escapes() {
+    assert_eq!(evaluate(r#"
+        return [decodeURI("%3B%2F%3f%41%23"),decodeURIComponent("%3B%2F%3f%41%23"),
+            encodeURIComponent("é😀/"),
+            ["%","%C0%80","%ED%A0%80","%F8%80%80%80","%zz","%E2%82"].every(s => {
+                try { decodeURI(s); return false } catch(e){ return e instanceof URIError }
+            })];
+    "#),json!(["%3B%2F%3fA%23",";/?A#","%C3%A9%F0%9F%98%80%2F",true]));
+}
+
+#[test]
+fn work_budget_interrupts_infinite_consumers_and_large_allocations() {
+    let runtime = Runtime::new().limits(Limits {
+        max_steps: 5000,
+        ..Limits::default()
+    });
+    let mut run = runtime
+        .start(
+            "try { return Iterator.from({next(){return {value:1}}}).toArray() } catch { return 0 }",
+        )
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap_err().kind,DiagnosticKind::StepExceeded);
+    let mut run = runtime
+        .start("try { return 'a'.padEnd(1e9) } catch { return 0 }")
+        .unwrap();
+    assert_eq!(run.advance(|| false).unwrap_err().kind,DiagnosticKind::StringLimitExceeded);
+}
+
+#[test]
+fn restoring_every_callback_preserves_cursors_and_never_repeats_a_host_request() {
+    let runtime = Runtime::new().sync("record");
+    let mut run = runtime
+        .start(
+            r#"
+        const tap = (label,value) => { record(label); return value };
+        const converted = Number({valueOf(){ return tap("convert", 4) }});
+        const data = Object.values({get x(){return tap("getter",2)}});
+        const a = [1,2].map(x => tap("array",x+1));
+        const table = new Map([[1,"one"]]);
+        table.delete(1);
+        const inserted = table.getOrInsertComputed(2, k => tap("map",k*5));
+        const groups = Object.groupBy([1,2], n => tap("group", n%2));
+        const helper = a.values().map(x => tap("iterator",x*2)).take(1);
+        const one = helper.toArray();
+        const text = "x1y2".replace(/(?<digit>\d)/g, m => tap("regex",m+m));
+        const parsed = JSON.parse('{"a":1e2}', (k,v,c) => k ? tap("revive",c.source) : v);
+        const json = JSON.stringify(parsed,(k,v) => k ? tap("stringify",v) : v);
+        return [converted,data,a,inserted,groups,one,text,json];
+    "#,
+        )
+        .unwrap();
+    let expected = [
+        "convert",
+        "getter",
+        "array",
+        "array",
+        "map",
+        "group",
+        "group",
+        "iterator",
+        "regex",
+        "regex",
+        "revive",
+        "stringify",
+    ];
+    for (i, label) in expected.iter().enumerate() {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("expected {label}");
+        };
+        assert_eq!(call.id, i as u64 + 1);
+        assert_eq!(call.args, vec![Json::String(label.to_string())]);
+        let saved = run.snapshot().unwrap();
+        run = runtime.restore(&saved).unwrap();
+        assert_eq!(run.snapshot().unwrap(), saved);
+        assert_eq!(run.advance(|| false).unwrap(), Step::Sync(call.clone()));
+        run.resolve_undefined(call.id).unwrap();
+    }
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([
+        4,[2],[2,3],10,{"1":[1],"0":[2]},[4],"x11y22","{\"a\":\"1e2\"}"
+    ])));
+}
+
+#[test]
+fn graph_copy_preserves_aliases_cycles_array_holes_and_backing_stores() {
+    assert_eq!(evaluate(r#"
+        const bytes = new Uint8Array([5,7,9]);
+        const src = { a:[1,,3], again:null, bytes, view:new DataView(bytes.buffer,1),
+            cause:new TypeError("bad", {cause:{code:4}}), date:new Date(5), pattern:/abc/g };
+        src.pattern.lastIndex = 5;
+        src.again = src.a;
+        src.map = new Map([[src.a, src]]);
+        src.set = new Set([src,src.map]);
+        Object.defineProperty(src.a,"extra",{value:src,enumerable:true});
+        const copy = structuredClone(src);
+        copy.view.setUint8(0, 11);
+        return [copy !== src, copy.a === copy.again, copy.a.extra === copy,
+            copy.map.get(copy.a) === copy, copy.set.has(copy.map), 1 in copy.a, copy.a.length,
+            copy.cause instanceof TypeError, copy.cause.message, Object.keys(copy.cause),
+            copy.cause.cause.code, copy.date.getTime(), String(copy.pattern), copy.pattern.lastIndex,
+            copy.bytes[1], bytes[1], copy.bytes.buffer === copy.view.buffer];
+    "#),json!([true,true,true,true,true,false,3,true,"bad",[],4,5,"/abc/g",0,11,7,true]));
+}
+
+#[test]
+fn clone_and_array_like_getters_suspend_once_in_order() {
+    let runtime = Runtime::new().sync("record");
+    let mut run = runtime
+        .start(
+            r#"
+        const child = {get x(){return record("child")}};
+        const src = {child, get again(){ record("parent"); return child; }};
+        const copy = structuredClone(src);
+        const list = Array.from({get length(){return record("length")},get 0(){return record("first")}}, v=>v+1);
+        return [copy.child === copy.again, copy.child.x, list];
+    "#,
+        )
+        .unwrap();
+    for (label, value) in [("child", 4), ("parent", 0), ("length", 1), ("first", 8)] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing getter");
+        };
+        assert_eq!(call.args, vec![Json::String(label.into())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, json!(value)).unwrap();
+    }
+    assert_eq!(run.advance(|| false).unwrap(), Step::Done(json!([true,4,[9]])));
+}
+
+#[test]
+fn urls_and_query_lists_remain_linked_in_both_directions() {
+    assert_eq!(evaluate(r#"
+        const u = new URL("https://user:pw@example.com:8080/p/a?x=1#h");
+        const params = u.searchParams;
+        u.port = "443";
+        u.protocol = "http";
+        u.search = "?a b";
+        u.hash = "x y";
+        u.pathname = "a b";
+        u.host = "foo:99";
+        const first = u.href;
+        params.append("k","v w");
+        const second = u.href;
+        u.href = "https://example.org/?q=one&q=two";
+        const keys = [...params.keys()];
+        params.delete("q","one");
+        return [first,second,keys,params===u.searchParams,u.search,String(u),JSON.stringify({u}),
+            URL.canParse("nope"),URL.parse("nope"),new URL("../x","http://a/b/c/d").href];
+    "#),json!(["http://user:pw@foo:99/a%20b?a%20b#x%20y","http://user:pw@foo:99/a%20b?a+b=&k=v+w#x%20y",
+        ["q","q"],true,"?q=two","https://example.org/?q=two","{\"u\":\"https://example.org/?q=two\"}",
+        false,null,"http://a/b/x"]));
+}
+
+#[test]
+fn web_pair_records_iterables_and_independent_cookie_fields() {
+    assert_eq!(evaluate(r#"
+        const h = new Headers({"Content-Type":" text/plain ",a:1});
+        h.append("A","2");
+        h.append("Set-Cookie","a=1"); h.append("set-cookie","b=2");
+        const rows=[];
+        h.forEach((v,k,s)=>rows.push([v,k,s===h]));
+        const p = new URLSearchParams(new Map([["m","n"]]));
+        const q = new URLSearchParams([["k",{toString(){return "t é"}}]]);
+        const r = new URLSearchParams({x:1,y:[1,2]});
+        return [h.get("A"),h.getSetCookie(),[...h],rows,JSON.stringify(h),String(p),String(q),String(r)];
+    "#),json!(["1, 2",["a=1","b=2"],[["a","1, 2"],["content-type","text/plain"],["set-cookie","a=1"],["set-cookie","b=2"]],
+        [["1, 2","a",true],["text/plain","content-type",true],["a=1","set-cookie",true],["b=2","set-cookie",true]],
+        "{\"a\":\"1, 2\",\"content-type\":\"text/plain\",\"set-cookie\":\"b=2\"}","m=n","k=t+%C3%A9","x=1&y=1%2C2"]));
+}
+
+#[test]
+fn web_pair_builders_visitors_and_linked_params_can_resume() {
+    let runtime = Runtime::new().sync("record");
+    let mut run = runtime
+        .start(
+            r#"
+        const u=new URL("https://example.org/?base=ok");
+        const q=u.searchParams;
+        const input=new URLSearchParams([["k",{toString(){return record("key")}}]]);
+        const h=new Headers({get alpha(){return record("field")}});
+        input.forEach((v,k) => q.append(k,record(v)));
+        h.forEach((v,k) => q.append(k,record(v)));
+        return [u.href,q===u.searchParams];
+    "#,
+        )
+        .unwrap();
+    for (tag, answer) in [
+        ("key", "one"),
+        ("field", "two"),
+        ("one", "foo bar"),
+        ("two", "baz"),
+    ] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing web call")
+        };
+        assert_eq!(call.args,vec![Json::String(tag.into())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, Json::String(answer.into())).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!(["https://example.org/?base=ok&k=foo+bar&alpha=baz",true])));
+}
+
+#[test]
+fn invalid_input_and_opaque_values_do_not_cross_into_data_records() {
+    assert_eq!(evaluate(r#"
+        const h=new Headers({x:"before"});
+        const outcomes=[];
+        for(const fn of [
+            ()=>new Headers([["not a token","v"]]),()=>h.set("x","bad\nvalue"),
+            ()=>new URLSearchParams([["single"]]),()=>new URL("nope"),
+            ()=>structuredClone(new URL("http://a")),()=>structuredClone(h),
+            ()=>structuredClone(Symbol.iterator),()=>structuredClone([1].values()),
+        ]){try{fn()}catch(e){outcomes.push(e.name)}}
+        return [outcomes,h.get("X")];
+    "#),json!([["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"],"before"]));
+}
+
+#[test]
+fn joining_nested_arrays_and_mapping_accessors_resume_without_replaying() {
+    let runtime = Runtime::new().sync("note");
+    let mut run = runtime
+        .start(
+            r#"
+        const cycle=[1,null]; Object.defineProperty(cycle,1,{value:cycle});
+        const nested=[{get [Symbol.toPrimitive](){note("read"); return hint=>note(hint)}}];
+        const a=[{get n(){return note("element")}},{n:5}];
+        const b=[1]; Object.defineProperty(b,"join",{get(){return ()=>note("custom")}});
+        return [cycle.join(),[nested,b].join("-"),a.map(x=>x.n+1),[{toLocaleString(...a){return a.length}}].toLocaleString()];
+    "#,
+        )
+        .unwrap();
+    for (label, answer) in [("read", 0), ("string", 1), ("custom", 2), ("element", 6)] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing array callback")
+        };
+        assert_eq!(call.args,vec![Json::String(label.into())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, json!(answer)).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!(["1,","1-2",[7,6],"2"])));
+}
+
+#[test]
+fn set_operand_access_and_regexp_constructor_getters_are_ordered_and_resumable() {
+    let runtime = Runtime::new().sync("note");
+    let mut run = runtime
+        .start(
+            r#"
+        const s=new Set([1,2]);
+        const other={
+            get size(){note("size");return {valueOf(){return note("number")}}},
+            get has(){note("has");return k=>k===2},
+            get keys(){note("keys");return ()=>[2,3]},
+        };
+        const result=[...s.intersection(other)];
+        const r=/x/g;
+        r.lastIndex="3";
+        Object.defineProperty(r,"constructor",{get(){note("ctor");return RegExp}});
+        return [result,RegExp(r)===r,r.lastIndex,r.hasOwnProperty("lastIndex"),new RegExp(r).lastIndex];
+    "#,
+        )
+        .unwrap();
+    for name in ["size", "number", "has", "keys", "ctor"] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing accessor")
+        };
+        assert_eq!(call.args,vec![Json::String(name.into())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, json!(2)).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!([[2],true,3,false,0])));
+}
+
+#[test]
+fn typed_array_construction_uses_the_iterator_not_a_replaceable_global() {
+    assert_eq!(evaluate(r#"
+        Array.from=()=>{throw new Error("do not call")};
+        const a = [1,2];
+        a[Symbol.iterator]=function*(){yield 42;yield 43};
+        const b = new Uint8Array(a);
+        Array.prototype[Symbol.iterator]=function*(){yield 11};
+        const c = new Uint8Array([1,2]);
+        return [b.join(","),c.join(",")];
+    "#),json!(["42,43","11"]));
+}
+
+#[test]
+fn string_normalization_honors_compatibility_and_template_evaluation_order() {
+    assert_eq!(evaluate(r#"
+        const log=[];
+        const a={get raw(){log.push("raw");return {length:2,get 0(){log.push(0);return "x"},get 1(){log.push(1);return "z"}}}};
+        const b={toString(){log.push("sub");return "y"}};
+        return ["A\u030a".normalize(),"Å".normalize("NFD").length,"ﬁ".normalize("NFKC"),
+            "①".normalize("NFKD"),String.raw(a,b),log];
+    "#),json!(["Å",2,"fi","1","xyz",["raw",0,"sub",1]]));
+    let runtime = Runtime::new().limits(Limits {
+        max_string_bytes: 256,
+        ..Limits::default()
+    });
+    let mut run = runtime
+        .start("return '\u{fdfa}'.repeat(10).normalize('NFKD')")
+        .unwrap();
+    assert_eq!(run.advance(||false).unwrap_err().kind,DiagnosticKind::StringLimitExceeded);
+}
+
+#[test]
+fn json_syntax_errors_distinguish_keys_closures_numbers_and_escapes() {
+    assert_eq!(evaluate(r#"
+        return ["a","[1,]","{\"x\":1 2}","[1 2]","1.","\"\\x\"","[true"].map(s=>{
+            try { JSON.parse(s) } catch(e){ return e.message.split("JSON Parse error: ")[1] }
+        })
+    "#),json!(["Unexpected identifier \"a\"","Unexpected comma at the end of array expression",
+        "Expected '}'","Expected ']'","Invalid digits after decimal point","Invalid escape character x","Expected ']'"]));
+}
+
+#[test]
+fn serializing_exceptions_observes_getters_without_publishing_the_stack() {
+    assert_eq!(evaluate(r#"
+        const error=new TypeError("bad");
+        error.code=400;
+        Object.defineProperty(error,"name",{get(){return {toString(){return "UserError"}}}});
+        return [JSON.stringify(error),Object.keys(error),JSON.stringify(error,["message","code"])];
+    "#),json!(["{\"name\":\"UserError\",\"message\":\"bad\",\"code\":400}",["code"],"{\"message\":\"bad\",\"code\":400}"]));
+}
+
+#[test]
+fn collation_options_are_read_once_and_survive_suspension() {
+    let runtime = Runtime::new().sync("note");
+    let mut run = runtime
+        .start(
+            r#"
+        const tags=["en",{toString(){return note("locale")}}];
+        const options={
+          get numeric(){return note("numeric")},
+          get sensitivity(){return {toString(){return note("level")}}},
+        };
+        return ["a10".localeCompare("A9",tags,options),"e\u0301".localeCompare("é"),
+            "ä".localeCompare("z","sv"),"ä".localeCompare("z","de"),
+            "ch".localeCompare("cz","es-u-co-trad"),"x".localeCompare("X","en-u-kf-upper")];
+    "#,
+        )
+        .unwrap();
+    for (name, response) in [
+        ("locale", json!("sv")),
+        ("numeric", json!(true)),
+        ("level", json!("base")),
+    ] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing locale getter")
+        };
+        assert_eq!(call.args,vec![Json::String(name.into())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, response).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!([1,0,1,-1,1,1])));
+}
+
+#[test]
+fn iterator_getters_and_entry_key_conversion_resume_in_observable_order() {
+    let runtime = Runtime::new().sync("note");
+    let mut run = runtime
+        .start(
+            r#"
+        const input={
+            get [Symbol.iterator](){note("iter");return function(){
+                let count=0;
+                return {get next(){note("next");return ()=>({
+                    get done(){ note("done"); return count++>0 },
+                    get value(){ note("value");return 3 }
+                })}}
+            }}
+        };
+        const fields={
+            get 0(){note("0");return {toString(){note("key");return "name"}}},
+            get 1(){note("1");return "v"}
+        };
+        const broken={
+            [Symbol.iterator](){return {
+                next(){return {value:{get 0(){throw new Error("broken")}},done:false}},
+                get return(){note("get return");return ()=>{note("close");return {}}}
+            }}
+        };
+        const list=Iterator.from(input).map(x=>x+2).toArray();
+        const record=Object.fromEntries([fields]);
+        let error;
+        try { new Map(broken) } catch(e){error=e.message}
+        return [list,record,error];
+    "#,
+        )
+        .unwrap();
+    for name in [
+        "iter",
+        "next",
+        "done",
+        "value",
+        "done",
+        "0",
+        "key",
+        "1",
+        "get return",
+        "close",
+    ] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing iterator callback")
+        };
+        assert_eq!(call.args,vec![Json::String(name.into())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve_undefined(call.id).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!([[5],{"name":"v"},"broken"])));
+}
+
+#[test]
+fn enumeration_and_callbacks_expose_host_names_only() {
+    let runtime = Runtime::new().namespace("tools").sync("tools.read");
+    let mut run = runtime
+        .start(
+            r#"
+        const target={};
+        const fail=fn=>{try{fn();return "accepted"}catch(error){return error.name}};
+        const results=[
+            ()=>Object.assign(target,{a:1},tools,{b:2}),
+            ()=>Object.values(tools),
+            ()=>Object.hasOwn(tools,"read"),
+            ()=>Object.create(tools),
+            ()=>Array.from(tools),
+            ()=>[1].map(tools.read),
+            ()=>"abc".replace("a",tools.read),
+            ()=>JSON.parse("1",tools.read),
+            ()=>JSON.stringify([1],tools.read)
+        ].map(fail);
+        return [Object.keys(tools),target,results];
+    "#,
+        )
+        .unwrap();
+    let Step::Done(value) = run.advance(|| false).unwrap() else {
+        panic!("host namespace escaped through a builtin")
+    };
+    assert_eq!(value, json!([["read"],{"a":1},[
+        "TypeError","TypeError","TypeError","TypeError","TypeError",
+        "TypeError","TypeError","TypeError","TypeError"
+    ]]));
+}
+
+#[test]
+fn sort_keys_are_converted_once_and_only_after_validating_all_values() {
+    let runtime = Runtime::new().sync("record");
+    let mut run = runtime
+        .start(
+            r#"
+        const item={toString(){return record("key")}};
+        const one=[item,,undefined].toSorted();
+        let error;
+        try {[item,{}].sort()} catch(e) {error=e.name}
+        return [one.length,one[0]===item,1 in one,error];
+    "#,
+        )
+        .unwrap();
+    let Step::Sync(call) = run.advance(|| false).unwrap() else {
+        panic!("missing sort key")
+    };
+    assert_eq!(call.args,vec![json!("key")]);
+    run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+    run.resolve(call.id, json!("only")).unwrap();
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!([3,true,true,"TypeError"])));
+}
+
+#[test]
+fn string_methods_validate_only_consumed_data_in_observable_order() {
+    assert_eq!(evaluate(r#"
+        const p=Promise.resolve(1);
+        const attempt=f=>{try{return f()}catch(e){return e.message}};
+        return [
+          "abc".toUpperCase(p),
+          attempt(()=>"abc".indexOf(p)),
+          attempt(()=>"abc".slice({valueOf(){throw Error("first")}},p)),
+          attempt(()=>"abc".padStart(1,p)),
+          attempt(()=>String.prototype.trim.call(null)),
+          JSON.stringify({tag:Symbol.iterator})
+        ];
+    "#),json!(["ABC","String.indexOf expects argument 1 to be a data value.",
+        "first","String.padStart expects argument 2 to be a data value.",
+        "String.prototype.trim called on null or undefined.","{\"tag\":{}}"]));
+}
+
+#[test]
+fn malformed_pair_width_does_not_skip_later_values_or_close_a_generator_early() {
+    let runtime = Runtime::new().sync("note");
+    let mut run = runtime
+        .start(
+            r#"
+        function* entries() {
+            try {
+                yield ["short"];
+                yield ["long",1,{toString(){return note("convert")}}];
+                note("after");
+            } finally { note("finally") }
+        }
+        try {new URLSearchParams(entries())} catch(error) {return error.name}
+    "#,
+        )
+        .unwrap();
+    for name in ["convert", "after", "finally"] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing generator callback")
+        };
+        assert_eq!(call.args,vec![Json::String(name.to_owned())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve_undefined(call.id).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!("TypeError")));
+}
+
+#[test]
+fn property_descriptions_read_getters_first_and_merge_against_the_live_target() {
+    let runtime = Runtime::new().sync("note");
+    let mut run = runtime
+        .start(
+            r#"
+        const target={before:1};
+        const options={
+            get first(){note("first");return {
+                get enumerable(){note("enumerable");return true},
+                get value(){note("value");return 42}
+            }},
+            get before(){note("before");target.before=3;return {writable:false}}
+        };
+        Object.defineProperties(target,options);
+        try {
+            Object.defineProperties(target,{
+                bad:{value:2},
+                invalid:{get value(){throw Error("stop")}}
+            });
+        } catch(e){note(e.message)}
+        return [target,Object.keys(target),Object.getOwnPropertyDescriptor(target,"before").writable];
+    "#,
+        )
+        .unwrap();
+    for name in ["first", "enumerable", "value", "before", "stop"] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing descriptor getter")
+        };
+        assert_eq!(call.args,vec![Json::String(name.to_owned())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve_undefined(call.id).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!([{"first":42,"before":3},["before","first"],false])));
+}
+
+#[test]
+fn array_elements_retain_shared_attributes_and_a_writable_length() {
+    assert_eq!(evaluate(r#"
+        const a=[1,2];
+        const failures=[];
+        for(const [key,desc] of [[0,{get(){return 3}}],[0,{enumerable:false}],["length",{writable:false}]]) {
+            try {Object.defineProperty(a,key,desc)} catch(e){failures.push(e.name)}
+        }
+        Object.defineProperty(a,0,{value:5});
+        a.push(3);
+        return [a,failures]
+    "#),json!([[5,2,3],["TypeError","TypeError","TypeError"]]));
+}
+
+#[test]
+fn returned_array_indices_do_not_trigger_inherited_setters_or_getters() {
+    assert_eq!(evaluate(r#"
+        Object.defineProperty(Object.prototype,0,{get(){return "p"},configurable:true});
+        const entries=Object.entries({b:2,c:3});
+        const values=Object.values({b:2});
+        const mapped=Array.from([1,2],v=>v*3);
+        delete Object.prototype[0];
+        return [entries,values,mapped];
+    "#), json!([[["b",2],["c",3]],[2],[3,6]]));
+}
+
+#[test]
+fn codec_options_observe_getters_and_post_getter_bytes_after_restore() {
+    let runtime = Runtime::new().sync("note");
+    let mut run = runtime
+        .start(
+            r#"
+        const input=new Uint8Array([0,255]);
+        const text=input.toBase64({
+            get alphabet(){note("encode");input[0]=251;return "base64url"},
+            get omitPadding(){note("omit");return true}
+        });
+        const output=Uint8Array.fromBase64(text,{
+            get alphabet(){note("decode");return "base64url"},
+            get lastChunkHandling(){note("tail");return "loose"}
+        });
+        const decoder=new TextDecoder("UTF-8",{
+            get fatal(){note("fatal");return true},
+            get ignoreBOM(){note("bom");return false}
+        });
+        const word=decoder.decode(Uint8Array.of(65),{get stream(){note("stream");return false}});
+        return [text,[...output],word];
+    "#,
+        )
+        .unwrap();
+    for name in ["encode", "omit", "decode", "tail", "fatal", "bom", "stream"] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing option getter")
+        };
+        assert_eq!(call.args,vec![Json::String(name.to_owned())]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve_undefined(call.id).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(), Step::Done(json!(["-_8",[251,255],"A"])));
+}
+
+#[test]
+fn surrogate_search_replacement_and_join_work_across_scalar_boundaries() {
+    assert_eq!(evaluate(r#"
+        const high = String.fromCharCode(0xd83d), low = String.fromCharCode(0xde00);
+        const pair="😀", mark=String.fromCodePoint(0x10ffff);
+        const units=s=>s.split("").map(c=>c.charCodeAt(0));
+        const broken=fn=>{try {fn();return false} catch(e){return e.name==="URIError"}};
+        return [high!==low,high.concat(low)===pair,[high,low].join("")===pair,
+            pair.startsWith(high),pair.endsWith(low),pair.indexOf(low),
+            pair.split(high).map(units),units(pair.replace(low,"!")),
+            units(pair.replaceAll("","-")),high.localeCompare(low),
+            high.isWellFormed(),high.toWellFormed(),units(mark),
+            broken(()=>encodeURIComponent(high)),decodeURI(encodeURI(mark))===mark,
+            decodeURIComponent("%41"+low).charCodeAt(1)];
+    "#),json!([true,true,true,true,true,1,[[],[56832]],[55357,33],[45,55357,45,56832,45],
+        -1,false,"�",[56319,57343],true,true,56832]));
+}
+
+#[test]
+fn regexp_code_units_and_unicode_points_have_distinct_boundaries() {
+    assert_eq!(evaluate(r#"
+        const s="😀", high=s[0], low=s[1], mark=String.fromCodePoint(0x10ffff);
+        const asUnits=x=>x.split("").map(v=>v.charCodeAt(0));
+        return [
+            [...s.matchAll(/./dg)].map(m=>[m.index,m[0].charCodeAt(0),m.indices[0]]),
+            [...s.matchAll(/./dgu)].map(m=>[m.index,m[0].length,m.indices[0]]),
+            asUnits(s.replace(/(?:)/g,"-")),
+            asUnits(s.replace(/\ude00/,"!")),
+            /^.$/.test(high),/[\ud800-\udbff]/.test(high),new RegExp(low).test(s),
+            (high+"x").search(/x/),RegExp.escape(high),
+            /\u212a/i.test("k"),/\u212a/iu.test("k"),
+            mark.match(/./g).length,mark.match(/./gu)[0]===mark
+        ];
+    "#),json!([[[0,55357,[0,1]],[1,56832,[1,2]]],[[0,2,[0,2]]],
+        [45,55357,45,56832,45],[55357,33],true,true,true,1,"\\ud83d",
+        false,true,2,true]));
+}
+
+#[test]
+fn regexp_backreferences_and_lookaround_captures_survive_replacement_checkpoints() {
+    let runtime = Runtime::new().sync("record");
+    let mut run = runtime
+        .start(
+            r#"
+        const pairs=/(?:(?<a>x)|(?<a>y))\k<a>/g;
+        const right=/(?<=\k<a>(?:(?<a>x)|(?<a>y)))z/d.exec("yyz");
+        const changed="aabb".replace(/(?<=(.))\1/g,(v,c,i)=>record(c,i));
+        return ["xxxyyy".replace(pairs,"[$<a>]"),right.groups.a,right.indices.groups.a,changed];
+    "#,
+        )
+        .unwrap();
+    for (value, offset) in [("a", 1), ("b", 3)] {
+        let Step::Sync(call) = run.advance(|| false).unwrap() else {
+            panic!("missing replacement")
+        };
+        assert_eq!(call.args,vec![Json::String(value.into()),json!(offset)]);
+        run = runtime.restore(&run.snapshot().unwrap()).unwrap();
+        run.resolve(call.id, json!("!")).unwrap();
+    }
+    assert_eq!(run.advance(||false).unwrap(),Step::Done(json!(["[x]x[y]y","y",[1,2],"a!b!"])));
+}
+
+#[test]
+fn regexp_ambiguous_backtracking_obeys_uncatchable_run_fuel() {
+    let runtime = Runtime::new().limits(Limits {
+        max_steps: 5000,
+        ..Limits::default()
+    });
+    let mut run = runtime
+        .start(
+            r#"
+        try {return /^(?=a)(a+)+$/.test("aaaaaaaaaaaaaaaaaaaaaaaaaaa!")} catch {return "caught"}
+    "#,
+        )
+        .unwrap();
+    assert_eq!(run.advance(||false).unwrap_err().kind,DiagnosticKind::StepExceeded);
+}
+
+#[test]
+fn regexp_legacy_escapes_use_the_complete_capture_count() {
+    assert_eq!(evaluate(r#"
+        const groups=/(?:(a)|(b))+/.exec("ab");
+        const unicode=/./gu;
+        unicode.lastIndex=1;
+        const first=unicode.exec("😀");
+        return [/\1/.test("\x01"),/\8/.test("8"),/\01/.test("\x01"),
+            /\k<a>/.test("k<a>"),/\p{L}/.test("A"),/\2(a)(b)/.test("ab"),
+            groups[1]===undefined,groups[2],first.index,first[0]];
+    "#),json!([true,true,true,true,false,true,true,"b",0,"😀"]));
+}

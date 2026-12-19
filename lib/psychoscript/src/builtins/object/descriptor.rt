@@ -1,0 +1,295 @@
+#![dialect(Rust)]
+
+use super::{Check, Checked, Continuation, Serde, describe, require};
+use crate::error::{Fault, Result};
+use crate::object::Descriptor;
+use crate::value::Value;
+use crate::vm::Vm;
+
+pub(super) fn value(vm: &mut Vm, descriptor: Option<Descriptor>) -> Result<Value> {
+    let Some(descriptor) = descriptor else {
+        return Ok(Value::Undefined);
+    };
+    let mut fields = if descriptor.accessor() {
+        vec![
+            ("get".to_string(), descriptor.get.unwrap_or(Value::Undefined)),
+            ("set".to_string(), descriptor.set.unwrap_or(Value::Undefined)),
+        ]
+    } else {
+        vec![
+            ("value".to_string(), descriptor.value),
+            ("writable".to_string(), Value::Bool(descriptor.writable)),
+        ]
+    };
+    fields.push(("enumerable".to_string(), Value::Bool(descriptor.enumerable)));
+    fields.push((
+        "configurable".to_string(),
+        Value::Bool(descriptor.configurable),
+    ));
+    vm.object(fields)
+}
+
+const FIELDS: [&str; 6] = [
+    "enumerable",
+    "configurable",
+    "value",
+    "writable",
+    "get",
+    "set",
+];
+
+/// Missing fields keep their old values. A present undefined is an explicit
+/// change, including an accessor without a getter or setter.
+#[derive(Clone, Debug, Default, Serde)]
+struct Definition {
+    key: String,
+    enumerable: Option<bool>,
+    configurable: Option<bool>,
+    value: Option<Value>,
+    writable: Option<bool>,
+    get: Option<Value>,
+    set: Option<Value>,
+}
+
+impl Definition {
+    fn data(&self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
+
+    fn accessor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+
+    fn read(&mut self, vm: &Vm, field: &str, value: Value) -> Result<()> {
+        match field {
+            "enumerable" => self.enumerable = Some(value.truthy()),
+            "configurable" => self.configurable = Some(value.truthy()),
+            "value" => self.value = Some(value),
+            "writable" => self.writable = Some(value.truthy()),
+            "get" | "set" => {
+                if !matches!(value,Value::Undefined) && !vm.is_callable(&value) {
+                    let label = if field == "get" { "Getter" } else { "Setter" };
+                    return Err(Fault::type_error(
+                        format!("{label} must be a function: {}",describe(vm,&value)),
+                    ));
+                }
+                if field == "get" {
+                    self.get = Some(value)
+                } else {
+                    self.set = Some(value)
+                }
+            }
+            _ => return Err(Fault::type_error("Invalid property descriptor field.")),
+        }
+        Ok(())
+    }
+
+    fn apply(self, vm: &mut Vm, target: &Value) -> Result<()> {
+        let mut current = vm.descriptor(target, &self.key)?.unwrap_or_default();
+        current.enumerable = self.enumerable.unwrap_or(current.enumerable);
+        current.configurable = self.configurable.unwrap_or(current.configurable);
+        if self.data() {
+            current.get = None;
+            current.set = None;
+            current.value = self.value.unwrap_or(current.value);
+            current.writable = self.writable.unwrap_or(current.writable);
+        } else if self.accessor() {
+            current.value = Value::Undefined;
+            current.writable = false;
+            current.get = self.get.or(current.get);
+            current.set = self.set.or(current.set);
+        }
+        vm.define_property(target, &self.key, current)
+    }
+}
+
+/// Collect every descriptor before writing the first property. A getter
+/// may suspend, throw or mutate the rest of the descriptors. The receiver
+/// can change during those calls, so merge omissions only when writing.
+#[derive(Clone,Debug,Serde)]
+pub(crate) struct Definitions {
+    target: Value,
+    source: Value,
+    keys: Vec<String>,
+    definitions: Vec<Definition>,
+    descriptor: Value,
+    field: Option<usize>,
+}
+
+impl Definitions {
+    pub(super) fn one(vm: &mut Vm, target: Value, key: String, descriptor: Value) -> Result<Value> {
+        Self {
+            target,
+            source: Value::Undefined,
+            keys: vec![],
+            definitions: vec![Definition{key,..Definition::default()}],
+            descriptor,
+            field: Some(0),
+        }
+        .advance(vm)
+    }
+
+    pub(super) fn all(vm: &mut Vm, target: Value, source: Value) -> Result<Value> {
+        if source.is_nullish() {
+            return Err(Fault::type_error(
+                format!("Cannot convert {} to object", describe(vm, &source)),
+            ));
+        }
+        let mut keys = vm.own_keys(&source)?;
+        keys.reverse();
+        Self {
+            target,
+            source,
+            keys,
+            definitions: vec![],
+            descriptor: Value::Undefined,
+            field: None,
+        }
+        .advance(vm)
+    }
+
+    fn current(&mut self) -> Result<&mut Definition> {
+        self.definitions
+            .last_mut()
+            .ok_or_else(|| Fault::type_error("Missing property definition."))
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        loop {
+            vm.charge(1)?;
+            if let Some(index) = self.field {
+                if !matches!(self.descriptor,Value::Object(_))
+                    || vm.namespace_path(&self.descriptor).is_some()
+                {
+                    return Err(Fault::type_error(
+                        format!("Property description must be an object: {}", describe(vm,&self.descriptor)),
+                    ));
+                }
+                let Some(field) = FIELDS.get(index) else {
+                    let definition = self.current()?;
+                    if definition.data() && definition.accessor() {
+                        return Err(Fault::type_error(
+                            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute.",
+                        ));
+                    }
+                    self.field = None;
+                    continue;
+                };
+                self.field = Some(index + 1);
+                let Some(entry) = vm.lookup(&self.descriptor, field)? else {
+                    continue
+                };
+                if entry.accessor() {
+                    return vm.get_async(
+                        &self.descriptor.clone(),
+                        field,
+                        Continuation::Definitions(self),
+                    );
+                }
+                self.current()?.read(vm, field, entry.value)?;
+                continue;
+            }
+            let Some(key) = self.keys.pop() else { break };
+            let Some(entry) = vm.descriptor(&self.source, &key)? else {
+                continue
+            };
+            if !entry.enumerable {
+                continue
+            }
+            vm.reserve(std::mem::size_of::<Definition>())?;
+            self.definitions.push(Definition {
+                key: key.clone(),
+                ..Definition::default()
+            });
+            if entry.accessor() {
+                return vm.get_async(&self.source.clone(), &key, Continuation::Definitions(self));
+            }
+            self.descriptor = entry.value;
+            self.field = Some(0);
+        }
+        for definition in self.definitions {
+            vm.charge(1)?;
+            definition.apply(vm, &self.target)?;
+        }
+        Ok(self.target)
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match self.field {
+            Some(slot) => {
+                let field = FIELDS
+                    .get(slot.saturating_sub(1))
+                    .ok_or_else(|| Fault::type_error("Invalid descriptor field."))?;
+                self.current()?.read(vm, field, value)?;
+            }
+            None => {
+                self.descriptor = value;
+                self.field = Some(0);
+            }
+        }
+        self.advance(vm)
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.target)?;
+        check.value(&self.source)?;
+        check.value(&self.descriptor)?;
+        let limit = check.limits().max_string_bytes;
+        require(
+            !self.definitions.is_empty()
+                && self.field.is_none_or(|n| n > 0 && n <= FIELDS.len())
+                && self.keys.iter().all(|key| key.len() <= limit),
+            "definition cursor",
+        )?;
+        for definition in &self.definitions {
+            require(definition.key.len() <= limit, "definition key")?;
+            for value in [&definition.value, &definition.get, &definition.set]
+                .into_iter()
+                .flatten()
+            {
+                check.value(value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn restrict(vm: &mut Vm, target: &Value, operation: &str) -> Result<()> {
+    if !matches!(target, Value::Object(_)) {
+        return Ok(());
+    }
+    vm.prevent_extensions(target)?;
+    if operation == "Object.preventExtensions" {
+        return Ok(());
+    }
+    for key in vm.own_keys(target)? {
+        vm.charge(1)?;
+        if let Some(mut descriptor) = vm.descriptor(target, &key)? {
+            descriptor.configurable = false;
+            if operation == "Object.freeze" {
+                descriptor.writable = false;
+            }
+            vm.define(target, &key, descriptor)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn integrity(vm: &mut Vm, target: &Value, frozen: bool) -> Result<bool> {
+    if !matches!(target, Value::Object(_)) {
+        return Ok(true);
+    }
+    if vm.extensible(target) {
+        return Ok(false);
+    }
+    for key in vm.own_keys(target)? {
+        vm.charge(1)?;
+        let Some(desc) = vm.descriptor(target, &key)? else {
+            return Ok(false);
+        };
+        if desc.configurable || (frozen && !desc.accessor() && desc.writable) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

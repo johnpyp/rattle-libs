@@ -1,0 +1,325 @@
+#![dialect(Rust)]
+
+//! CommonMark's two stacks for brackets and emphasis. Link labels create
+//! delimiter boundaries only when an actual link is recognized.
+
+mod checkpoint;
+pub(crate) use checkpoint::{Checkpoint, WINDOW};
+mod delimiters;
+mod literal;
+mod plain;
+pub(crate) use plain::plain;
+
+use crate::{Event, Options, Tag, TagEnd, autolink, data, links, raw};
+use links::Link;
+pub(crate) use literal::display_markers;
+use std::collections::BTreeMap;
+
+enum Piece {
+    Slice(usize, usize),
+    Atom(Event),
+    Marks(delimiters::Marks),
+}
+
+fn text(out: &mut Vec<Event>, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    if let Some(Event::Text(prev)) = out.last_mut() {
+        prev.push_str(s)
+    } else {
+        out.push(Event::Text(s.to_owned()))
+    }
+}
+
+struct Bracket {
+    at: usize,
+    pos: usize,
+    image: bool,
+    delimiter: usize,
+}
+
+// An explicit reference label prevents the preceding brackets from being
+// interpreted as a shortcut. Failed labels are registered for late binding.
+fn target(
+    s: &str,
+    at: usize,
+    close: usize,
+    defs: &BTreeMap<String, Link>,
+    unresolved: &mut Vec<String>,
+) -> Option<(Link, usize)> {
+    let rest = &s[close + 1..];
+    if let Some((link, n)) = links::inline(rest) {
+        return Some((link, n));
+    }
+    let mut n = links::label_end(rest).unwrap_or(0);
+    let mut key = if n > 2 { links::normalize(&rest[1..n - 1]) } else { None };
+    if key.is_none() {
+        if n > 2 {
+            n = 0
+        }
+        if links::label_end(&s[at..=close])? != close + 1 - at {
+            return None;
+        }
+        key = links::normalize(&s[at + 1..close]);
+    }
+    let id = key?;
+    let Some(value) = defs.get(&id) else {
+        unresolved.push(id);
+        return None;
+    };
+    Some((value.clone(), n))
+}
+
+fn shortcode(s: &str) -> Option<(&'static str, usize)> {
+    for (i, c) in s.bytes().enumerate().skip(1).take(80) {
+        if c == b':' {
+            return Some((data::emoji(&s[1..i])?, i + 1));
+        }
+        if !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b'+') {
+            return None;
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct Scan {
+    pieces: Vec<Piece>,
+    runs: Vec<delimiters::Run>,
+    brackets: Vec<Bracket>,
+    ticks: literal::Ticks,
+    html: raw::Guard,
+    unmatched_math: Vec<&'static str>,
+    mark: usize,
+    inactive_before: usize,
+}
+
+impl Scan {
+    fn flush(&mut self, end: usize) {
+        if end > self.mark {
+            self.pieces.push(Piece::Slice(self.mark, end));
+        }
+    }
+
+    fn event(&mut self, at: usize, end: usize, event: Event) {
+        self.flush(at);
+        self.pieces.push(Piece::Atom(event));
+        self.mark = end;
+    }
+
+    fn autolink(&mut self, at: usize, dest: std::sync::Arc<str>, label: &str, angle: bool) {
+        let start = at + angle as usize;
+        self.event(at, start, Event::Start(Tag::Link { destination: dest, title: "".into() }));
+        let end = start + label.len();
+        self.event(end, end + angle as usize, Event::End(TagEnd::Link));
+        self.inactive_before = end;
+    }
+
+    fn finish(mut self, s: &str, out: &mut Vec<Event>, preview: bool) -> Checkpoint {
+        let mut checkpoint = Checkpoint::default();
+        if self.pieces.is_empty() && (!preview || s.len() < WINDOW) {
+            text(out, s);
+            return checkpoint;
+        }
+        self.flush(s.len());
+        delimiters::resolve(&mut self.pieces, &mut self.runs, 0);
+        let split = if preview { checkpoint::split(s, &self.pieces) } else { None };
+        for (i, piece) in self.pieces.into_iter().enumerate() {
+            match piece {
+                Piece::Slice(start, end) => {
+                    if let Some((pos, at)) = split
+                        && pos == i
+                    {
+                        text(out, &s[start..at]);
+                        checkpoint = Checkpoint { bytes: at, events: out.len() };
+                        out.push(Event::Text(s[at..end].to_owned()));
+                    } else {
+                        text(out, &s[start..end]);
+                    }
+                }
+                Piece::Atom(Event::Text(value)) => text(out, &value),
+                Piece::Atom(event) => out.push(event),
+                Piece::Marks(marks) => marks.emit(s, out),
+            }
+        }
+        // A very long single construct has no interior safe boundary.
+        // Keep its entire current interpretation until final resolution.
+        if preview
+            && checkpoint.bytes == 0
+            && s.len() >= WINDOW * 4
+            && !matches!(out.last(), Some(Event::MathPreview { .. }))
+        {
+            checkpoint = Checkpoint { bytes: s.len(), events: out.len() };
+        }
+        checkpoint
+    }
+}
+
+/// Parse one paragraph, heading or table cell. The caller may save input
+/// with unresolved references for a targeted second pass.
+pub(crate) fn parse(
+    s: &str,
+    options: Options,
+    defs: &BTreeMap<String, Link>,
+    out: &mut Vec<Event>,
+    preview: bool,
+) -> (Vec<String>, Checkpoint) {
+    let mut scan = Scan::default();
+    let mut pending_code = false;
+    let mut unresolved = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    let email = options.autolinks && b.contains(&b'@');
+    while i < b.len() {
+        let c = b[i];
+        if c >= 128 {
+            i += 1;
+            continue;
+        }
+        if options.autolinks
+            && scan.brackets.is_empty()
+            && (email || matches!(c, b'w' | b'h' | b'f' | b'W' | b'H' | b'F'))
+        {
+            let candidate =
+                autolink::bare_url(s, i).or_else(|| if email { autolink::bare_email(s, i) } else { None });
+            if let Some((label, dest)) = candidate {
+                scan.autolink(i, dest, label, false);
+                i = scan.mark;
+                continue;
+            }
+        }
+        if options.math && !pending_code && (c == b'\\' || c == b'$') {
+            if let Some((event, n)) = literal::math(&s[i..], &mut scan.unmatched_math, preview) {
+                scan.event(i, i + n, event);
+                i += n;
+                continue;
+            }
+        }
+        match c {
+            b'\n' => {
+                let mut end = i;
+                while end > scan.mark && matches!(b[end - 1], b' ' | b'\t') {
+                    end -= 1
+                }
+                let event = if i - end >= 2 && b[i - 2] == b' ' && b[i - 1] == b' ' {
+                    Event::HardBreak
+                } else {
+                    Event::SoftBreak
+                };
+                i += 1;
+                while matches!(b.get(i), Some(b' ' | b'\t')) {
+                    i += 1
+                }
+                scan.event(end, i, event);
+            }
+            b'\\' if b.get(i + 1) == Some(&b'\n') => {
+                let start = i;
+                i += 2;
+                while matches!(b.get(i), Some(b' ' | b'\t')) {
+                    i += 1
+                }
+                scan.event(start, i, Event::HardBreak);
+            }
+            b'\\' if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() => {
+                scan.flush(i);
+                scan.pieces.push(Piece::Slice(i + 1, i + 2));
+                i += 2;
+                scan.mark = i;
+            }
+            b'`' => {
+                let start = i;
+                while i < b.len() && b[i] == b'`' {
+                    i += 1
+                }
+                let n = i - start;
+                if let Some(end) = scan.ticks.close(b, i, n) {
+                    scan.event(start, end + n, literal::code(&s[i..end]));
+                    i = end + n;
+                } else if preview && options.math {
+                    // The closing backticks may still be in flight. Do not
+                    // replace a literal example with an equation in the meantime.
+                    pending_code = true;
+                }
+            }
+            b'*' | b'_' | b'~' if c != b'~' || options.strikethrough => {
+                let start = i;
+                while i < b.len() && b[i] == c {
+                    i += 1
+                }
+                let pos = scan.pieces.len() + (start > scan.mark) as usize;
+                if let Some((run, marks)) =
+                    delimiters::delimiter(s, start, i - start, pos, options.single_tilde)
+                {
+                    scan.flush(start);
+                    scan.runs.push(run);
+                    scan.pieces.push(Piece::Marks(marks));
+                    scan.mark = i;
+                }
+            }
+            b'<' => {
+                if let Some((label, dest)) = autolink::angle(&s[i..]) {
+                    scan.autolink(i, dest, label, true);
+                    i = scan.mark;
+                } else if let Some(n) = scan.html.inline(&s[i..]) {
+                    scan.event(i, i + n, Event::Html(s[i..i + n].to_owned()));
+                    i += n;
+                } else {
+                    i += 1;
+                }
+            }
+            b'[' | b'!' if c == b'[' || b.get(i + 1) == Some(&b'[') => {
+                scan.flush(i);
+                let image = c == b'!';
+                let at = i + image as usize;
+                scan.brackets.push(Bracket { at, pos: scan.pieces.len(), image, delimiter: scan.runs.len() });
+                scan.pieces.push(Piece::Slice(i, at + 1));
+                i = at + 1;
+                scan.mark = i;
+            }
+            b']' => {
+                let close = i;
+                i += 1;
+                let Some(opener) = scan.brackets.pop() else { continue };
+                if !opener.image && opener.at < scan.inactive_before {
+                    continue;
+                }
+                let Some((link, n)) = target(s, opener.at, close, defs, &mut unresolved) else { continue };
+                delimiters::resolve(&mut scan.pieces, &mut scan.runs, opener.delimiter);
+                let tag = if opener.image {
+                    Tag::Image { destination: link.destination, title: link.title }
+                } else {
+                    scan.inactive_before = close;
+                    Tag::Link { destination: link.destination, title: link.title }
+                };
+                let end = tag.end();
+                scan.pieces[opener.pos] = Piece::Atom(Event::Start(tag));
+                scan.event(close, i + n, Event::End(end));
+                i += n;
+            }
+            b'&' => {
+                let mut value = String::new();
+                if let Some(n) = links::entity(&s[i..], &mut value) {
+                    scan.event(i, i + n, Event::Text(value));
+                    i += n;
+                } else {
+                    i += 1;
+                }
+            }
+            b':' if options.emoji => {
+                if let Some((glyph, n)) = shortcode(&s[i..]) {
+                    scan.event(i, i + n, Event::Text(glyph.to_owned()));
+                    i += n;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    // An inline checkpoint inside an unfinished code span would lose the
+    // opener on the next chunk. Retain the normal long-construct bound.
+    let save = preview && (!pending_code || s.len() >= WINDOW * 4);
+    let checkpoint = scan.finish(s, out, save);
+    (unresolved, checkpoint)
+}

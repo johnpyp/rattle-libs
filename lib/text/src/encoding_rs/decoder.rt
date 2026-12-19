@@ -1,0 +1,257 @@
+#![dialect(Rust)]
+
+mod limits;
+mod output;
+mod stream;
+
+use super::{CoderResult, Encoding, overwrite};
+use crate::{Encoding as Codec, legacy};
+use crate::tables::Index;
+use output::Target;
+use std::borrow::Cow;
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecoderResult {
+    InputEmpty,
+    OutputFull,
+    /// The error occupies the first number of bytes. The decoder consumed
+    /// the second number of bytes after it. Resume at the returned read
+    /// count, including when the malformed prefix began in an earlier call.
+    Malformed(u8, u8),
+}
+
+impl DecoderResult {
+    fn replaced(self) -> CoderResult {
+        match self {
+            Self::InputEmpty => CoderResult::InputEmpty,
+            Self::OutputFull => CoderResult::OutputFull,
+            Self::Malformed(_, _) => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bom {
+    Sniff,
+    Remove,
+    Ignore,
+}
+
+/// Incremental decoder. Supply the unread suffix after OutputFull or
+/// Malformed. InputEmpty with last=true finishes the stream.
+pub struct Decoder {
+    encoding: &'static Encoding,
+    bom: Bom,
+    single: Option<Index>,
+    iso: legacy::Iso,
+    pending: [u8; 4],
+    buffered: usize,
+    emitted: bool,
+    finished: bool,
+}
+
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Decoder({}, {:?}, {} buffered)", self.encoding.name(), self.bom, self.buffered)
+    }
+}
+
+impl Encoding {
+    /// Detect a UTF-8 or UTF-16 signature, overriding the fallback.
+    pub fn new_decoder(&'static self) -> Decoder {
+        Decoder::new(self, Bom::Sniff)
+    }
+
+    /// Remove only this encoding's own initial byte order mark.
+    pub fn new_decoder_with_bom_removal(&'static self) -> Decoder {
+        if matches!(self.codec(), Some(Codec::Utf8 | Codec::Utf16Le | Codec::Utf16Be)) {
+            return Decoder::new(self, Bom::Remove)
+        }
+        self.new_decoder_without_bom_handling()
+    }
+
+    /// Interpret all bytes as data.
+    pub fn new_decoder_without_bom_handling(&'static self) -> Decoder {
+        Decoder::new(self, Bom::Ignore)
+    }
+}
+
+impl Decoder {
+    fn new(encoding: &'static Encoding, bom: Bom) -> Self {
+        Self {
+            encoding,
+            bom,
+            single: encoding.codec().and_then(|c| c.single_byte()),
+            iso: legacy::Iso::new(),
+            pending: [0; 4],
+            buffered: 0,
+            emitted: false,
+            finished: false,
+        }
+    }
+
+    pub fn encoding(&self) -> &'static Encoding {
+        self.encoding
+    }
+
+    /// Length of the prefix mapping each byte directly to a scalar with
+    /// the same value. None if the decoder is pending or incompatible.
+    pub fn latin1_byte_compatible_up_to(&self, bytes: &[u8]) -> Option<usize> {
+        assert!(!self.finished, "Decoder already finished");
+        if self.bom != Bom::Ignore || self.buffered != 0 || !self.iso.neutral() {
+            return None
+        }
+        match self.encoding.codec()? {
+            Codec::Utf16Le | Codec::Utf16Be => None,
+            Codec::Iso2022Jp => Some(Encoding::iso_2022_jp_ascii_valid_up_to(bytes)),
+            _ => {
+                if let Some(table) = self.single {
+                    for (i, &b) in bytes.iter().enumerate() {
+                        if !b.is_ascii() && table.get((b - 128) as usize) != Some(b as u32) {
+                            return Some(i)
+                        }
+                    }
+                    return Some(bytes.len())
+                }
+                Some(Encoding::ascii_valid_up_to(bytes))
+            }
+        }
+    }
+
+    /// Return status, bytes consumed, UTF-8 bytes written and whether
+    /// malformed input was replaced with U+FFFD.
+    pub fn decode_to_utf8(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        last: bool,
+    ) -> (CoderResult, usize, usize, bool) {
+        let (status, read, written, errors) = self.run(src, Target::Bytes(dst), last, false);
+        (status.replaced(), read, written, errors)
+    }
+
+    pub fn decode_to_utf8_without_replacement(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        last: bool,
+    ) -> (DecoderResult, usize, usize) {
+        let (status, read, written, _) = self.run(src, Target::Bytes(dst), last, true);
+        (status, read, written)
+    }
+
+    /// The written count is in 16-bit code units. No partial pairs.
+    pub fn decode_to_utf16(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u16],
+        last: bool,
+    ) -> (CoderResult, usize, usize, bool) {
+        let (status, read, written, errors) = self.run(src, Target::Words(dst), last, false);
+        (status.replaced(), read, written, errors)
+    }
+
+    pub fn decode_to_utf16_without_replacement(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u16],
+        last: bool,
+    ) -> (DecoderResult, usize, usize) {
+        let (status, read, written, _) = self.run(src, Target::Words(dst), last, true);
+        (status, read, written)
+    }
+
+    /// Overwrite a UTF-8 prefix of a fixed-length String. The whole
+    /// destination remains valid, including its unused suffix.
+    pub fn decode_to_str(
+        &mut self,
+        src: &[u8],
+        dst: &mut String,
+        last: bool,
+    ) -> (CoderResult, usize, usize, bool) {
+        overwrite(dst, |bytes| {
+            let result = self.decode_to_utf8(src, bytes, last);
+            (result.2, result)
+        })
+    }
+
+    pub fn decode_to_str_without_replacement(
+        &mut self,
+        src: &[u8],
+        dst: &mut String,
+        last: bool,
+    ) -> (DecoderResult, usize, usize) {
+        overwrite(dst, |bytes| {
+            let result = self.decode_to_utf8_without_replacement(src, bytes, last);
+            (result.2, result)
+        })
+    }
+
+    /// Append to spare capacity only. The caller controls allocation.
+    pub fn decode_to_string(
+        &mut self,
+        src: &[u8],
+        dst: &mut String,
+        last: bool,
+    ) -> (CoderResult, usize, bool) {
+        let (status, read, _, errors) = self.run(src, Target::Append(dst), last, false);
+        (status.replaced(), read, errors)
+    }
+
+    pub fn decode_to_string_without_replacement(
+        &mut self,
+        src: &[u8],
+        dst: &mut String,
+        last: bool,
+    ) -> (DecoderResult, usize) {
+        let (status, read, _, _) = self.run(src, Target::Append(dst), last, true);
+        (status, read)
+    }
+}
+
+pub(super) fn collect<'a>(
+    encoding: &'static Encoding,
+    bytes: &'a [u8],
+    strict: bool,
+) -> Option<(Cow<'a, str>, bool)> {
+    if encoding.unchanged(bytes) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Some((Cow::Borrowed(text), false))
+        }
+        if strict {
+            return None
+        }
+    }
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let capacity = if strict {
+        decoder
+            .max_utf8_buffer_length_without_replacement(bytes.len())
+            .expect("Decoded text too long")
+    } else {
+        decoder
+            .max_utf8_buffer_length(bytes.len())
+            .unwrap_or(usize::MAX)
+            .min(bytes.len().max(4))
+    };
+    let mut text = String::with_capacity(capacity);
+    let mut errors = false;
+    let mut rest = bytes;
+    loop {
+        let (result, read, _, replaced) = decoder.run(
+            rest,
+            Target::Append(&mut text),
+            true,
+            strict,
+        );
+        errors |= replaced;
+        match result {
+            DecoderResult::InputEmpty => return Some((Cow::Owned(text), errors)),
+            DecoderResult::Malformed(_, _) => return None,
+            DecoderResult::OutputFull => {
+                rest = &rest[read..];
+                text.reserve(rest.len().max(8));
+            }
+        }
+    }
+}

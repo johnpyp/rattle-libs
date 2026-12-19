@@ -1,0 +1,515 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::fs::{self, File};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::os::fd::AsRawFd;
+
+fn command<'a>(argv: &'a [&'a str]) -> Command<'a> {
+    Command {
+        argv,
+        cwd: "/",
+        stdin: &[],
+        header: None,
+        timeout_ms: 5000,
+    }
+}
+
+#[test]
+fn cancellation_flows_down_the_tree_only() {
+    let root = Cancel::new();
+    let child = root.child();
+    let grandchild = child.child();
+    let sibling = root.child();
+    child.clone().cancel();
+    assert!(grandchild.cancelled());
+    assert!(child.child().cancelled());
+    assert!(!root.cancelled());
+    assert!(!sibling.cancelled());
+    let leaf = sibling.child();
+    root.cancel();
+    assert!(leaf.cancelled());
+    assert!(sibling.cancelled());
+}
+
+#[test]
+fn cwd_and_private_header_survive_descriptor_remapping() {
+    let dir = File::open("/").unwrap();
+    let cwd = format!("/proc/self/fd/{}", dir.as_raw_fd());
+    let cmd = Command {
+        cwd: &cwd,
+        stdin: b"request",
+        header: Some("Authorization: Bearer example"),
+        ..command(&[
+            "/bin/bash",
+            "-c",
+            "test \"$PWD\" = / && test \"$HOME\" = /nonexistent || exit 1; cat <&3; cat >&2; exit 7",
+        ])
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = run(cmd, &Cancel::new(), |stream, chunk| {
+        match stream {
+            Stream::Stdout => out.extend_from_slice(chunk),
+            Stream::Stderr => err.extend_from_slice(chunk),
+        }
+        Ok(())
+    });
+    assert_eq!(result, Ok(Exit::Code(7)));
+    assert_eq!(out.as_slice(), b"Authorization: Bearer example");
+    assert_eq!(err.as_slice(), b"request");
+}
+
+#[test]
+fn drains_full_stderr_while_stdin_is_blocked() {
+    let data = vec![1u8; 262144];
+    let cmd = Command {
+        stdin: &data,
+        ..command(&["/bin/bash", "-c", "head -c 262144 /dev/zero >&2 && cat"])
+    };
+    let mut stdout = 0;
+    let mut stderr = 0;
+    let result = run(cmd, &Cancel::new(), |stream, chunk| {
+        match stream {
+            Stream::Stdout => stdout += chunk.len(),
+            Stream::Stderr => stderr += chunk.len(),
+        }
+        Ok(())
+    });
+    assert_eq!(result, Ok(Exit::Code(0)));
+    assert_eq!((stdout, stderr), (data.len(), data.len()));
+}
+
+#[test]
+fn bash_has_no_extra_descriptor_and_restores_sigpipe() {
+    let cmd = command(&[
+        "/bin/bash",
+        "-c",
+        "test ! -e /proc/$$/fd/3 && kill -PIPE $$; exit 1",
+    ]);
+    let result = run(cmd, &Cancel::new(), |_, _| Ok(()));
+    assert_eq!(result, Ok(Exit::Signal(13)));
+}
+
+#[test]
+fn rejects_header_injection_without_reporting_its_contents() {
+    let mut cmd = command(&["/bin/cat"]);
+    cmd.header = Some("X-Token: secret\r\nX-Unwanted: value");
+    let error = run(cmd, &Cancel::new(), |_, _| Ok(())).unwrap_err();
+    assert!(!error.contains("secret"));
+}
+
+#[test]
+fn pre_cancelled_and_expired_commands_skip_launch() {
+    let cancel = Cancel::new();
+    cancel.clone().cancel();
+    let cmd = command(&["/no-such-executable"]);
+    assert_eq!(run(cmd, &cancel, |_, _| Ok(())), Ok(Exit::Cancelled));
+    let mut cmd = command(&["/no-such-executable"]);
+    cmd.timeout_ms = 0;
+    assert_eq!(run(cmd, &Cancel::new(), |_, _| Ok(())), Ok(Exit::TimedOut));
+}
+
+#[test]
+fn deadline_still_applies_after_both_outputs_close() {
+    let mut cmd = command(&["/bin/bash", "-c", "exec 1>&- 2>&-; exec sleep 5"]);
+    cmd.timeout_ms = 50;
+    assert_eq!(run(cmd, &Cancel::new(), |_, _| Ok(())), Ok(Exit::TimedOut));
+}
+
+#[test]
+fn cancellation_interrupts_continuous_output() {
+    let cancel = Cancel::new();
+    let cmd = command(&["/bin/bash", "-c", "while :; do echo ready; done"]);
+    let result = run(cmd, &cancel, |_, _| {
+        cancel.cancel();
+        Ok(())
+    });
+    assert_eq!(result, Ok(Exit::Cancelled));
+}
+
+#[test]
+fn consumer_can_stop_a_large_result_early() {
+    let cmd = command(&["/bin/cat", "/dev/zero"]);
+    let result = run(cmd, &Cancel::new(), |_, chunk| {
+        assert!(chunk.len() <= 16_384);
+        Err("Output limit reached.".into())
+    });
+    assert_eq!(result, Err("Output limit reached.".to_string()));
+}
+
+#[test]
+fn duplex_drains_both_streams_and_only_adds_named_environment_entries() {
+    let cmd = [
+        "/bin/bash",
+        "-c",
+        "test -z \"$USER\" && head -c 262144 /dev/zero >&2 && read -r input && echo \"$A $input $HOME\"",
+    ];
+    let mut input = Some(b"message\n".to_vec());
+    let mut out = Vec::new();
+    let mut stderr = 0;
+    let result = duplex(
+        &cmd,
+        "/",
+        &[("A".into(), "one".into()), ("HOME".into(), "/tmp".into())],
+        &Cancel::new(),
+        || input.take(),
+        |stream, bytes| {
+            match stream {
+                Stream::Stdout => out.extend_from_slice(bytes),
+                Stream::Stderr => stderr += bytes.len(),
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(out, b"one message /tmp\n");
+    assert_eq!(stderr, 262144);
+}
+
+#[test]
+fn frame_cancel_before_first_byte_leaves_the_channel_usable() {
+    let skipped = Cancel::new();
+    skipped.cancel();
+    let mut frames = vec![
+        Frame { bytes: b"expired\n".to_vec(), cancel: Some(skipped) },
+        Frame { bytes: b"active\n".to_vec(), cancel: None },
+    ]
+    .into_iter();
+    let mut result = Vec::new();
+    duplex_frames(
+        &["/bin/bash", "-c", "read -t 2 -r line && echo \"$line\""],
+        "/",
+        &[],
+        &Cancel::new(),
+        || Ok(frames.next()),
+        |stream, bytes| {
+            if stream == Stream::Stdout {
+                result.extend_from_slice(bytes);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(result, b"active\n");
+}
+
+#[test]
+fn cancelling_a_partial_write_never_completes_or_splices_the_record() {
+    let stop = Cancel::new();
+    let mut record = vec![b'x'; 4 * 1024 * 1024];
+    record.push(b'\n');
+    let mut frames = vec![
+        Frame { bytes: record, cancel: Some(stop.clone()) },
+        Frame { bytes: b"next\n".to_vec(), cancel: None },
+    ]
+    .into_iter();
+    let outcome = duplex_frames(
+        &[
+            "/bin/bash",
+            "-c",
+            "read -t 2 -rN 1 prefix && echo prefix && read -t 2 -r rest && echo late",
+        ],
+        "/",
+        &[],
+        &Cancel::new(),
+        || Ok(frames.next()),
+        |stream, _| {
+            if stream == Stream::Stdout {
+                stop.cancel();
+            }
+            Ok(())
+        },
+    );
+    assert!(stop.cancelled());
+    assert!(outcome.err().unwrap().contains("partial"));
+    assert_eq!(frames.next().unwrap().bytes, b"next\n");
+}
+
+#[test]
+fn capture_keeps_streams_separate_and_enforces_one_total_limit() {
+    let stop = Cancel::new();
+    let command = Command::builder("/bin/bash").args(["-c", "printf abc; printf def >&2; exit 7"]);
+    let output = command.capture(&stop, 6).unwrap();
+    assert_eq!(output.exit, Exit::Code(7));
+    assert!(!output.exit.success());
+    assert_eq!(output.stdout, b"abc");
+    assert_eq!(output.stderr, b"def");
+    let failure = command.capture(&stop, 5).unwrap_err();
+    assert!(failure.contains("5 bytes"));
+    assert!(!failure.contains("abc") && !failure.contains("def"));
+    let overflow = Command::builder("/bin/cat")
+        .arg("/dev/zero")
+        .timeout_ms(2000)
+        .capture(&stop, 0);
+    assert!(overflow.unwrap_err().contains("0 bytes"));
+    assert!(Command::builder("/bin/true").capture(&stop, 0).unwrap().exit.success());
+}
+
+#[test]
+fn literal_arguments_and_child_directory_survive_reuse() {
+    let cmd = Command::builder("/bin/bash")
+        .args(&["-c", r#"printf '%s|%s' "$PWD" "$1""#, "test"])
+        .arg("a b $HOME *")
+        .current_dir("/");
+    for _ in 0..2 {
+        let out = cmd.capture(&Cancel::new(), 128).unwrap();
+        assert!(out.exit.success());
+        assert_eq!(out.stdout, b"/|a b $HOME *");
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn report_template_accepts_new_input_and_settings_for_each_batch() {
+    let template: Builder<'static> = Command::builder("/bin/bash")
+        .args(["-c", r#"sort -u && printf '%s' "$LABEL" >&2"#])
+        .env("LC_ALL", "C")
+        .env("LABEL", "base")
+        .stdin(b"original\n");
+    let stop = Cancel::new();
+    for (label, records, sorted) in [
+        ("drinks", "tea\ncoffee\ntea\n", "coffee\ntea\n"),
+        ("fruit", "pear\napple\n", "apple\npear\n"),
+    ] {
+        let input = records.as_bytes().to_vec();
+        let report = template
+            .clone()
+            .env("LABEL", label)
+            .stdin(&input)
+            .capture(&stop, 128)
+            .unwrap();
+        assert!(report.exit.success());
+        assert_eq!(report.stdout, sorted.as_bytes());
+        assert_eq!(report.stderr, label.as_bytes());
+    }
+    let base = template.capture(&stop, 128).unwrap();
+    assert_eq!(base.stdout, b"original\n");
+    assert_eq!(base.stderr, b"base");
+}
+
+#[test]
+fn environment_replaces_defaults_or_starts_empty_without_leaking_values() {
+    let cancel = Cancel::new();
+    let command = Command::builder("/usr/bin/env")
+        .env("HOME", "old")
+        .env("HOME", "/tmp");
+    let out = command.capture(&cancel, 1024).unwrap();
+    let lines = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(lines.lines().count(), 3);
+    for pair in ["PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=/tmp"] {
+        assert!(lines.lines().any(|line| line == pair));
+    }
+    let command = command.env_clear();
+    assert!(command.capture(&cancel, 0).unwrap().exit.success());
+    let out = command.env("A", "x=y").capture(&cancel, 32).unwrap();
+    assert_eq!(out.stdout, b"A=x=y\n");
+    for key in ["", "A=B", "A\0B"] {
+        let message = Command::builder("/bin/true")
+            .env(key, "private")
+            .status(&cancel)
+            .unwrap_err();
+        assert!(!message.contains("private"));
+    }
+    let message = Command::builder("/bin/true")
+        .env("A", "private\0value")
+        .status(&cancel)
+        .unwrap_err();
+    assert!(!message.contains("private"));
+}
+
+#[test]
+fn binary_input_on_fd3_and_stdin_can_be_read_in_either_order() {
+    let stdin = vec![0x9a; 256 * 1024];
+    let auxiliary = b"\0record\r\n\xff".repeat(32 * 1024);
+    for script in ["cat <&3 >&2 && cat", "cat && cat <&3 >&2"] {
+        let out = Command::builder("/bin/bash")
+            .args(["-c", script])
+            .stdin(&stdin)
+            .fd3(&auxiliary)
+            .timeout_ms(3000)
+            .capture(&Cancel::new(), stdin.len() + auxiliary.len())
+            .unwrap();
+        assert!(out.exit.success());
+        assert_eq!(out.stdout, stdin);
+        assert_eq!(out.stderr, auxiliary);
+    }
+}
+
+#[test]
+fn an_empty_fd3_is_open_at_eof_and_omitting_it_closes_it() {
+    let command = Command::builder("/bin/bash").args(["-c", "test -e /proc/$$/fd/3 && cat <&3"]);
+    let stop = Cancel::new();
+    assert!(!command.status(&stop).unwrap().success());
+    assert!(command.fd3(&[]).capture(&stop, 0).unwrap().exit.success());
+}
+
+#[test]
+fn builder_shares_skipped_launch_and_stream_cancellation_semantics() {
+    let stop = Cancel::new();
+    let cmd = Command::builder("/missing-program").timeout_ms(0);
+    assert_eq!(cmd.status(&stop), Ok(Exit::TimedOut));
+    let command = Command::builder("/bin/cat")
+        .arg("/dev/zero")
+        .timeout_ms(2000);
+    let exit = command
+        .run(&stop, |stream, _| {
+            assert_eq!(stream, Stream::Stdout);
+            stop.cancel();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(exit, Exit::Cancelled);
+    let skipped = cmd.capture(&stop, 0).unwrap();
+    assert_eq!(skipped.exit, Exit::Cancelled);
+    assert!(skipped.stdout.is_empty() && skipped.stderr.is_empty());
+}
+
+#[test]
+fn readme_capture_applies_literal_arguments_and_input() {
+    let output = Command::builder("/usr/bin/tr")
+        .args(["a-z", "A-Z"])
+        .stdin(b"hello\n")
+        .timeout_ms(2000)
+        .capture(&Cancel::new(), 4096)
+        .unwrap();
+    assert!(output.exit.success());
+    assert_eq!(output.stdout, b"HELLO\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn blocked_auxiliary_input_observes_the_deadline_and_early_reader_exit() {
+    let input = vec![0u8; 256 * 1024];
+    let output = Command::builder("/bin/sleep")
+        .arg("5")
+        .stdin(&input)
+        .fd3(&input)
+        .timeout_ms(50)
+        .capture(&Cancel::new(), 1)
+        .unwrap();
+    assert_eq!(output.exit, Exit::TimedOut);
+    let status = Command::builder("/bin/true")
+        .stdin(&input)
+        .fd3(&input)
+        .timeout_ms(2000)
+        .status(&Cancel::new())
+        .unwrap();
+    assert!(status.success());
+}
+
+// Each test owns its directory. The path itself exercises non-UTF-8 lookup.
+fn scratch() -> PathBuf {
+    let parent = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut name = format!("rattle-process-{now}-").into_bytes();
+    name.push(0xff);
+    let dir = Path::new(&parent).join(OsStr::from_bytes(&name));
+    fs::create_dir(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn os_native_arguments_program_and_directory_preserve_literal_bytes() {
+    let dir = scratch();
+    let binary = dir.join(OsStr::from_bytes(b"format \xfe"));
+    std::os::unix::fs::symlink("/usr/bin/printf", &binary).unwrap();
+    let result = Command::builder_os(&binary)
+        .current_dir_os(&dir)
+        .arg("%s")
+        .arg_os(OsStr::from_bytes(b"one:\xfc "))
+        .args_os([
+            OsStr::from_bytes(b"two:\xf0"),
+            OsStr::from_bytes(b" tail$*"),
+        ])
+        .capture(&Cancel::new(), 64)
+        .unwrap();
+    assert!(result.exit.success());
+    assert_eq!(result.stdout,b"one:\xfc two:\xf0 tail$*");
+    fs::remove_dir_all(dir).unwrap();
+    assert!(Command::builder_os("/bin/true").arg_os(OsStr::from_bytes(b"a\0b")).status(&Cancel::new()).is_err());
+}
+
+#[test]
+fn file_stdin_is_direct_and_fresh_for_each_launch() {
+    let dir = scratch();
+    let path = dir.join(OsStr::from_bytes(b"report\xfd"));
+    let stop = Cancel::new();
+    let report = Command::builder("/bin/bash")
+        .args(["-c", "test -f /proc/self/fd/0 && cat && cat <&3"])
+        .stdin(b"ignored")
+        .stdin_file(&path)
+        .fd3(b"tail");
+    for bytes in [
+        b"batch A".as_slice(),
+        b"\xc1\0report".as_slice(),
+        b"".as_slice(),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let output = report.capture(&stop, 64).unwrap();
+        assert!(output.exit.success());
+        assert_eq!(&output.stdout[..bytes.len()],bytes);
+        assert_eq!(&output.stdout[bytes.len()..],b"tail");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(report.status(&stop).is_err());
+    assert_eq!(report.timeout_ms(0).status(&stop),Ok(Exit::TimedOut));
+    let reversed = Command::builder("/bin/cat")
+        .stdin_file(&path)
+        .stdin(b"last");
+    assert_eq!(reversed.capture(&stop,64).unwrap().stdout,b"last");
+    stop.cancel();
+    assert_eq!(reversed.stdin_file(&path).status(&stop),Ok(Exit::Cancelled));
+}
+
+#[test]
+fn environment_inheritance_is_explicit_and_can_be_cancelled() {
+    let stop = Cancel::new();
+    let inherited = Command::builder("/usr/bin/printenv")
+        .arg("PATH")
+        .inherit_env();
+    if let Some(path) = std::env::var_os("PATH") {
+        let result = inherited.capture(&stop, 131072).unwrap();
+        assert!(result.exit.success());
+        assert_eq!(result.stdout.strip_suffix(b"\n"),Some(path.as_os_str().as_bytes()));
+    }
+    let override_path = inherited.clone().env("PATH", "/chosen").inherit_env();
+    assert_eq!(override_path.capture(&stop,64).unwrap().stdout,b"/chosen\n");
+    let cleared = inherited.env_clear().capture(&stop, 0).unwrap();
+    assert_eq!(cleared.exit,Exit::Code(1));
+    let default = Command::builder("/usr/bin/printenv").arg("PATH");
+    assert_eq!(default.capture(&stop,64).unwrap().stdout,b"/usr/bin:/bin\n");
+}
+
+#[test]
+fn environment_removals_apply_to_defaults_and_overrides_in_order() {
+    let stop = Cancel::new();
+    let command = Command::builder("/usr/bin/printenv").arg("HOME");
+    let removed = command.clone().env("HOME", "/unused").env_remove("HOME").env_remove("HOME");
+    assert_eq!(removed.capture(&stop, 0).unwrap().exit, Exit::Code(1));
+    assert_eq!(removed.env("HOME", "/restored").capture(&stop, 32).unwrap().stdout, b"/restored\n");
+    assert_eq!(command.capture(&stop, 32).unwrap().stdout, b"/nonexistent\n");
+    for bad in ["", "bad=name", "bad\0name"] {
+        assert!(command.clone().env_remove(bad).status(&stop).is_err());
+    }
+}
+
+#[test]
+fn file_stdin_includes_named_pipes_without_hanging_on_open() {
+    let dir = scratch();
+    let path = dir.join("input");
+    let stop = Cancel::new();
+    assert!(Command::builder("/usr/bin/mkfifo").arg_os(&path).status(&stop).unwrap().success());
+    let result = Command::builder("/bin/cat")
+        .stdin_file(&path)
+        .capture(&stop, 0)
+        .unwrap();
+    assert!(result.exit.success());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+mod interaction;

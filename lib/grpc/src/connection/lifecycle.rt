@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+use super::Connection;
+use crate::{Code, Event, Http2Code, Result, Role, Status};
+use std::time::{Duration, Instant};
+
+/// Optional HTTP/2 probes for quiet connections. Coordinate intervals with
+/// the server operator. Clients use a minimum interval of ten seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keepalive {
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub while_idle: bool,
+}
+
+impl Keepalive {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            timeout: Duration::from_secs(20),
+            while_idle: false,
+        }
+    }
+}
+
+/// Server-side tolerance for repeated PINGs between outbound messages.
+/// Sending response headers or DATA resets the strike count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingPolicy {
+    pub min_interval: Duration,
+    pub permit_while_idle: bool,
+}
+
+impl Default for PingPolicy {
+    fn default() -> Self {
+        Self {
+            min_interval: Duration::from_secs(300),
+            permit_while_idle: false,
+        }
+    }
+}
+
+pub(super) struct Lifecycle {
+    last_read: Instant,
+    probe: Option<Instant>,
+    next_nonce: u64,
+    drain_by: Option<Instant>,
+    last_ping: Option<Instant>,
+    strikes: u64,
+}
+
+impl Lifecycle {
+    pub fn new() -> Self {
+        Self {
+            last_read: Instant::now(),
+            probe: None,
+            next_nonce: 0,
+            drain_by: None,
+            last_ping: None,
+            strikes: 0,
+        }
+    }
+
+    pub fn activity(&mut self, now: Instant) {
+        self.last_read = now;
+        self.probe = None;
+    }
+
+    pub fn replied(&mut self) {
+        self.strikes = 0;
+        self.last_ping = None;
+    }
+}
+
+impl Connection {
+    /// Wake the driver at this instant even when the transport is quiet.
+    /// Includes RPC deadlines, optional keepalive, and graceful shutdown.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if self.closed {
+            return None;
+        }
+        let call = self.deadlines.iter().next().map(|(time, _)| *time);
+        let drain = self.lifecycle.drain_by.filter(|_| !self.calls.is_empty());
+        [call, drain, self.probe_at()].into_iter().flatten().min()
+    }
+
+    /// Stop accepting new calls. Until the deadline, accepted calls can
+    /// finish normally. Then terminate any stragglers and report Finished.
+    pub fn shutdown(&mut self, deadline: Instant) -> Result<()> {
+        if self.lifecycle.drain_by.is_none() {
+            self.goaway()?;
+        }
+        self.lifecycle.drain_by = Some(
+            self.lifecycle
+                .drain_by
+                .map_or(deadline, |old| old.min(deadline)),
+        );
+        Ok(())
+    }
+
+    /// Once drained, finish writing any bytes already handed to the transport
+    /// and close it. The connection never closes an application-owned socket.
+    pub fn is_drained(&self) -> bool {
+        self.is_draining()
+            && self.calls.is_empty()
+            && self.events.is_empty()
+            && self.pending_stops.is_empty()
+            && self.pending_output() == 0
+    }
+
+    fn probe_at(&self) -> Option<Instant> {
+        let keepalive = self.config.keepalive?;
+        if let Some(deadline) = self.lifecycle.probe {
+            return Some(deadline);
+        }
+        if self.calls.is_empty() && (!keepalive.while_idle || self.is_draining()) {
+            return None;
+        }
+        let interval = if self.role() == Role::Client {
+            keepalive.interval.max(Duration::from_secs(10))
+        } else {
+            keepalive.interval
+        };
+        self.lifecycle.last_read.checked_add(interval)
+    }
+
+    pub(super) fn timers(&mut self, now: Instant) -> Result<Option<Event>> {
+        if let Some(&(time, id)) = self.deadlines.iter().next() {
+            if time <= now {
+                let status = Status::timeout();
+                self.abort(id, &status)?;
+                return Ok(Some(Event::Finished { id, status }));
+            }
+        }
+        if self.lifecycle.drain_by.is_some_and(|time| time <= now) {
+            if let Some(&id) = self.calls.keys().next() {
+                let status = Status::new(Code::Unavailable, "Graceful shutdown deadline reached");
+                self.abort(id, &status)?;
+                return Ok(Some(Event::Finished { id, status }));
+            }
+        }
+        if self.probe_at().is_some_and(|time| time <= now) {
+            if self.lifecycle.probe.is_some() {
+                self.h2.take_output();
+                self.terminate("Keepalive timed out");
+                return Ok(self.events.pop_front());
+            }
+            let keepalive = self.config.keepalive.unwrap();
+            self.h2.ping(self.lifecycle.next_nonce.to_be_bytes())?;
+            self.lifecycle.next_nonce = self.lifecycle.next_nonce.wrapping_add(1);
+            self.lifecycle.probe = now.checked_add(keepalive.timeout);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn observe_pings(&mut self, mut count: u64, now: Instant) -> Result<()> {
+        if count == 0 || self.role() != Role::Server {
+            return Ok(());
+        }
+        let Some(policy) = self.config.ping_policy else {
+            return Ok(())
+        };
+        let minimum = if self.calls.is_empty() && !policy.permit_while_idle {
+            Duration::from_secs(2 * 3600)
+        } else {
+            policy.min_interval
+        };
+        if minimum.is_zero() {
+            return Ok(());
+        }
+        let state = &mut self.lifecycle;
+        if state
+            .last_ping
+            .is_none_or(|previous| now.duration_since(previous) >= minimum)
+        {
+            state.last_ping = Some(now);
+            count -= 1;
+        }
+        state.strikes = state.strikes.saturating_add(count);
+        if state.strikes > 2 {
+            self.h2
+                .goaway_with_debug(Http2Code::ENHANCE_YOUR_CALM, b"too_many_pings")?;
+            self.terminate("Peer sent too many HTTP/2 PINGs");
+        }
+        Ok(())
+    }
+}

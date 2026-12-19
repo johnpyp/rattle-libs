@@ -1,0 +1,282 @@
+#![dialect(Rust)]
+
+//! One poll loop for finite input, interactive pipes and terminal sessions.
+
+use super::{
+    Cancel, Exit, Program, Secondary, Source, Stream, drain, pipe_error, posix, pty, retry,
+};
+use posix::{PollFd, Stdio, nonblocking};
+use std::borrow::Cow;
+use std::ffi::AsOsStr;
+use std::io::{self, ErrorKind, PipeReader, PipeWriter, Write};
+use std::os::fd::OwnedFd;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// EOF after any configured stdin. Separate stdout and stderr.
+    Plain,
+    /// Poll for more input until closed. Separate stdout and stderr.
+    Pipe,
+    /// A controlling terminal with echo, job control and combined stdout.
+    Pty,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input {
+    /// No input is available yet. The loop will poll again.
+    Pending,
+    /// Write these bytes before requesting another batch.
+    Bytes(Vec<u8>),
+    /// Close the pipe or send canonical EOF on the terminal.
+    Close,
+}
+
+pub(super) fn execute<A: AsOsStr>(
+    program: Program<'_, A>,
+    source: &Source<'_>,
+    timeout_ms: u64,
+    secondary: Option<Secondary<'_>>,
+    mode: Mode,
+    cancel: &Cancel,
+    started: impl FnOnce(u32) -> Result<(), String>,
+    mut next: impl FnMut() -> Result<Input, String>,
+    mut output: impl FnMut(Stream, &[u8]) -> Result<(), String>,
+) -> Result<Exit, String> {
+    if cancel.cancelled() {
+        return Ok(Exit::Cancelled);
+    }
+    if timeout_ms == 0 {
+        return Ok(Exit::TimedOut);
+    }
+    let start = Instant::now();
+    let (stdio, mut stdin, mut stdout, mut stderr) = connect(mode, source)?;
+    let (fd3, mut auxiliary) = auxiliary_pipe(secondary)?;
+    if start.elapsed().as_millis() >= timeout_ms as u128 {
+        return Ok(Exit::TimedOut);
+    }
+    let Some(mut child) = posix::spawn(program, stdio, fd3, cancel)? else {
+        return Ok(Exit::Cancelled);
+    };
+    if cancel.cancelled() {
+        return Ok(Exit::Cancelled);
+    }
+    started(child.id())?;
+    // A child can close both pipes just before exiting, or leave them open
+    // in a descendant. Wake on the leader in either case. Without a pidfd
+    // the existing bounded poll interval still drives try_wait.
+    let exit_fd = child.exit_fd();
+    let mut buffer = [0u8; 16_384];
+    loop {
+        if cancel.cancelled() {
+            return Ok(Exit::Cancelled);
+        }
+        if let Some(exit) = child.try_wait()? {
+            // A descendant may hold a writer forever. Only drain bytes
+            // already buffered by the kernel at the leader's exit.
+            tail(&mut stdout, Stream::Stdout, mode, &mut buffer, &mut output)?;
+            tail(&mut stderr, Stream::Stderr, mode, &mut buffer, &mut output)?;
+            return Ok(exit);
+        }
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        if elapsed_ms >= timeout_ms {
+            return Ok(Exit::TimedOut);
+        }
+        stdin.request(&mut next)?;
+        let mut watch = [
+            PollFd::for_read(&stdout),
+            PollFd::for_read(&stderr),
+            stdin.watch(),
+            auxiliary.watch(),
+            PollFd::for_read(&exit_fd),
+        ];
+        let drained = stdout.is_none() && stderr.is_none();
+        let wait_ms = (timeout_ms - elapsed_ms).min(if drained { 2 } else { 10 }) as i32;
+        if !posix::wait(&mut watch, wait_ms)? || cancel.cancelled() {
+            continue;
+        }
+        let [out_event, err_event, in_event, aux_event, _] = watch;
+        if out_event.ready() {
+            drain(&mut stdout, Stream::Stdout, &mut buffer, &mut output)?;
+        }
+        if err_event.ready() {
+            drain(&mut stderr, Stream::Stderr, &mut buffer, &mut output)?;
+        }
+        if in_event.ready() && !cancel.cancelled() {
+            stdin.feed()?;
+        }
+        if aux_event.ready() && !cancel.cancelled() {
+            auxiliary.feed()?;
+        }
+    }
+}
+
+fn tail(
+    pipe: &mut Option<PipeReader>,
+    stream: Stream,
+    mode: Mode,
+    buffer: &mut [u8],
+    output: &mut impl FnMut(Stream, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(reader) = pipe else {
+        return Ok(());
+    };
+    // FIONREAD sees only the current line discipline buffer on a PTY
+    // (often 4095 bytes). Read through hangup there, keeping a firm cap
+    // above Linux's terminal queue for a descendant that keeps writing.
+    let mut remaining = if mode == Mode::Pty {
+        64 * 1024
+    } else {
+        posix::available(reader)?
+    };
+    while remaining > 0 && pipe.is_some() {
+        let size = remaining.min(buffer.len());
+        let n = drain(pipe, stream, &mut buffer[..size], output)?;
+        if n == 0
+            && (mode != Mode::Pty
+                || pipe.is_none()
+                || !posix::wait(&mut [PollFd::for_read(pipe)], 5)?)
+        {
+            break;
+        }
+        remaining -= n;
+    }
+    Ok(())
+}
+
+type Connections<'a> = (Stdio, Feed<'a>, Option<PipeReader>, Option<PipeReader>);
+
+fn connect<'a>(mode: Mode, source: &Source<'a>) -> Result<Connections<'a>, String> {
+    let (input, stdin) = match source {
+        Source::Bytes(bytes) if mode == Mode::Pty => {
+            let (slave, writer, reader) = pty::open()?;
+            return Ok((
+                Stdio::Terminal(slave),
+                Feed::new(writer, bytes, mode),
+                Some(reader),
+                None,
+            ));
+        }
+        Source::Bytes(bytes) => {
+            let (reader, writer) = io::pipe().map_err(pipe_error)?;
+            (
+                OwnedFd::from(reader),
+                Feed::new(nonblocking(writer)?, bytes, mode),
+            )
+        }
+        Source::File(path) if mode == Mode::Plain => (posix::open_input(path)?, Feed::closed()),
+        Source::File(_) => return Err("Use plain mode to supply stdin from a file.".into()),
+    };
+    let (out_read, out_write) = io::pipe().map_err(pipe_error)?;
+    let (err_read, err_write) = io::pipe().map_err(pipe_error)?;
+    let ends = Stdio::Pipes([input, OwnedFd::from(out_write), OwnedFd::from(err_write)]);
+    Ok((
+        ends,
+        stdin,
+        Some(nonblocking(out_read)?),
+        Some(nonblocking(err_read)?),
+    ))
+}
+
+fn auxiliary_pipe(secondary: Option<Secondary<'_>>) -> Result<(Option<OwnedFd>, Feed<'_>), String> {
+    let bytes = match secondary {
+        Some(Secondary::Header(line)) => {
+            if line.is_empty() || line.len() > 16_384 || line.bytes().any(|b| b < 32 || b == 127) {
+                return Err(
+                    "Use a single header of 1–16384 bytes without control characters.".to_string(),
+                );
+            }
+            line.as_bytes()
+        }
+        Some(Secondary::Bytes(bytes)) => bytes,
+        None => return Ok((None, Feed::closed())),
+    };
+    let (reader, writer) = io::pipe().map_err(pipe_error)?;
+    Ok((
+        Some(OwnedFd::from(reader)),
+        Feed::new(nonblocking(writer)?, bytes, Mode::Plain),
+    ))
+}
+
+// Finite input is borrowed directly. Interactive sessions own at most one
+// additional batch. No writable descriptor is polled while waiting on input.
+struct Feed<'a> {
+    pipe: Option<PipeWriter>,
+    bytes: Cow<'a, [u8]>,
+    offset: usize,
+    mode: Mode,
+    accepting: bool,
+}
+
+impl<'a> Feed<'a> {
+    fn closed() -> Self {
+        Self {
+            pipe: None,
+            bytes: Cow::Borrowed(&[]),
+            offset: 0,
+            mode: Mode::Plain,
+            accepting: false,
+        }
+    }
+
+    fn new(writer: PipeWriter, bytes: &'a [u8], mode: Mode) -> Self {
+        if mode == Mode::Plain && bytes.is_empty() {
+            return Self::closed();
+        }
+        Self {
+            pipe: Some(writer),
+            bytes: Cow::Borrowed(bytes),
+            offset: 0,
+            mode,
+            accepting: mode != Mode::Plain,
+        }
+    }
+
+    fn request(&mut self, next: &mut impl FnMut() -> Result<Input, String>) -> Result<(), String> {
+        if self.pipe.is_none() || !self.accepting || self.offset < self.bytes.len() {
+            return Ok(());
+        }
+        self.offset = 0;
+        self.bytes = match next()? {
+            Input::Pending => Cow::Borrowed(&[]),
+            Input::Bytes(bytes) => Cow::Owned(bytes),
+            Input::Close if self.mode == Mode::Pty => {
+                // Terminals have no half-close. The first VEOF flushes any
+                // pending partial line, the second signals EOF on an empty one.
+                // Keep the master alive until the leader exits. Dropping
+                // both halves at slave EOF can race exit with SIGHUP.
+                self.accepting = false;
+                Cow::Borrowed(b"\x04\x04")
+            }
+            Input::Close => {
+                self.pipe = None;
+                Cow::Borrowed(&[])
+            }
+        };
+        Ok(())
+    }
+
+    fn watch(&self) -> PollFd {
+        if self.offset < self.bytes.len() {
+            PollFd::for_write(&self.pipe)
+        } else {
+            PollFd::for_write(&None::<PipeWriter>)
+        }
+    }
+
+    fn feed(&mut self) -> Result<(), String> {
+        if let Some(writer) = &mut self.pipe {
+            match writer.write(&self.bytes[self.offset..]) {
+                Ok(0) => self.pipe = None,
+                Ok(n) => self.offset += n,
+                Err(e) if retry(&e) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::BrokenPipe || pty::hung_up(&e) => self.pipe = None,
+                Err(e) => return Err(pipe_error(e)),
+            }
+            if self.offset == self.bytes.len() && self.mode == Mode::Plain {
+                self.pipe = None;
+            }
+        }
+        Ok(())
+    }
+}

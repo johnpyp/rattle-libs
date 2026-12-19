@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+//! AT-SPI counts Unicode scalars. Rune selection positions count UTF-16
+//! code units and the shaper addresses UTF-8 bytes. Keep conversions on
+//! the projected, non-password string only.
+
+use std::ops::Range;
+use rattle_grapheme::UnicodeSegmentation;
+use rune_runtime::{Accessible, AccessibleLayout, Point, Rect};
+
+pub(crate) struct Text {
+    pub value: String,
+    pub selection: Option<[i32; 2]>,
+    pub editable: bool,
+    pub layout: Option<AccessibleLayout>,
+    // ASCII uses the scalar offset directly in both external encodings.
+    // Keep a byte/UTF-16 pair per boundary only for non-ASCII strings.
+    offsets: Vec<(u32, u32)>,
+}
+
+impl Text {
+    pub(super) fn from_item(
+        item: &mut Accessible,
+        layout: Option<AccessibleLayout>,
+    ) -> Option<Self> {
+        if item.password {
+            return None;
+        }
+        let source = if item.selection.is_some() {
+            item.value.take().unwrap_or_default()
+        } else if matches!(
+            item.role.as_str(),
+            "text" | "static" | "label" | "heading" | "paragraph" |
+            "link" | "blockquote" | "note" | "status" | "alert"
+        ) {
+            item.label.clone()
+        } else {
+            return None
+        };
+        let value = super::clean(source);
+        if value.len() > i32::MAX as usize {
+            return None;
+        }
+        let layout = layout.filter(|layout| layout.text() == value);
+        let mut offsets = Vec::new();
+        if !value.is_ascii() {
+            let mut units = 0u32;
+            for (byte, ch) in value.char_indices() {
+                offsets.push((byte as u32, units));
+                units += ch.len_utf16() as u32;
+            }
+            offsets.push((value.len() as u32, units));
+        }
+        let to_offset = |at: usize| {
+            if offsets.is_empty() {
+                at.min(value.len()) as i32
+            } else {
+                offsets
+                    .partition_point(|&(_, units)| (units as usize) < at)
+                    .min(offsets.len() - 1) as i32
+            }
+        };
+        let selection = item.selection.map(|[a, b]| [to_offset(a), to_offset(b)]);
+        let editable = !item.disabled && !item.read_only && selection.is_some();
+        Some(Self {
+            value,
+            selection,
+            editable,
+            layout,
+            offsets,
+        })
+    }
+
+    pub fn count(&self) -> i32 {
+        if self.offsets.is_empty() {
+            self.value.len() as i32
+        } else {
+            (self.offsets.len() - 1) as i32
+        }
+    }
+
+    pub fn caret(&self) -> i32 {
+        self.selection.map_or(-1, |[_, focus]| focus)
+    }
+
+    pub fn selected(&self) -> Option<[i32; 2]> {
+        let [a, b] = self.selection?;
+        (a != b).then_some([a.min(b), a.max(b)])
+    }
+
+    fn position(&self, index: i32) -> Option<(usize, usize)> {
+        let at = usize::try_from(index).ok()?;
+        if self.offsets.is_empty() {
+            return (at <= self.value.len()).then_some((at, at));
+        }
+        self.offsets
+            .get(at)
+            .map(|&(byte, units)| (byte as usize, units as usize))
+    }
+
+    pub fn units(&self, index: i32) -> Option<usize> {
+        self.position(index).map(|(_, units)| units)
+    }
+
+    fn byte(&self, index: i32) -> Option<usize> {
+        self.position(index).map(|(byte, _)| byte)
+    }
+
+    fn index(&self, byte: usize) -> i32 {
+        if self.offsets.is_empty() {
+            return byte.min(self.value.len()) as i32;
+        }
+        self.offsets
+            .partition_point(|&(at, _)| (at as usize) < byte)
+            .min(self.offsets.len() - 1) as i32
+    }
+
+    fn bytes(&self, range: Range<i32>) -> Option<Range<usize>> {
+        let end = if range.end == -1 {
+            self.count()
+        } else {
+            range.end
+        };
+        if range.start > end {
+            return None;
+        }
+        Some(self.byte(range.start)?..self.byte(end)?)
+    }
+
+    pub fn slice(&self, range: Range<i32>) -> Option<&str> {
+        self.value.get(self.bytes(range)?)
+    }
+
+    pub fn char_at(&self, index: i32) -> Option<char> {
+        self.value.get(self.byte(index)?..)?.chars().next()
+    }
+
+    pub fn hit(&self, point: Point) -> Option<i32> {
+        let byte = self.layout.as_ref()?.hit_test(point)?;
+        Some(self.index(byte))
+    }
+
+    pub fn bounds(&self, range: Range<i32>) -> Option<Rect> {
+        let layout = self.layout.as_ref()?;
+        let bytes = self.bytes(range)?;
+        if bytes.is_empty() {
+            return Some(layout.caret(bytes.start));
+        }
+        layout.rects(bytes).into_iter().reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect::new(
+                x,
+                y,
+                a.right().max(b.right()) - x,
+                a.bottom().max(b.bottom()) - y,
+            )
+        })
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = (Range<i32>, Rect)> + '_ {
+        self.layout.iter().flat_map(|layout| layout.lines()).map(|(bytes, rect)| {
+            (self.index(bytes.start)..self.index(bytes.end), rect)
+        })
+    }
+
+    fn lines(&self, paragraph: bool, ends: bool) -> Vec<i32> {
+        if !paragraph && self.layout.is_some() {
+            return self
+                .rows()
+                .map(|(range, _)| if ends { range.end } else { range.start })
+                .collect();
+        }
+        let mut cuts = vec![0];
+        let mut chars = self.value.chars().enumerate().peekable();
+        while let Some((index, ch)) = chars.next() {
+            if matches!(ch, '\n' | '\r' | '\u{2029}') || (!paragraph && ch == '\u{2028}') {
+                let mut after = index + 1;
+                if ch == '\r' && chars.peek().is_some_and(|&(_, c)| c == '\n') {
+                    chars.next();
+                    after += 1;
+                }
+                cuts.push(if ends { index as i32 } else { after as i32 });
+            }
+        }
+        cuts
+    }
+
+    /// Text granularity as specified by GetStringAtOffset. Older boundary
+    /// queries distinguish starts from ends and can ask for a neighbour.
+    pub fn segment(&self, offset: i32, kind: u32, legacy: bool, delta: i32) -> Option<Range<i32>> {
+        if !(0..=self.count()).contains(&offset) {
+            return None;
+        }
+        let granularity = if legacy {
+            match kind {
+                0 => 0,
+                1 | 2 => 1,
+                3 | 4 => 2,
+                5 | 6 => 3,
+                _ => return None,
+            }
+        } else {
+            kind
+        };
+        if granularity == 0 {
+            let at = offset.checked_add(delta)?;
+            return (0..self.count()).contains(&at).then(|| at..at + 1);
+        }
+        let ends = legacy && kind % 2 == 0;
+        let mut cuts = match granularity {
+            1 if legacy => self
+                .value
+                .unicode_word_indices()
+                .map(|(at, word)| { self.index(if ends { at + word.len() } else { at }) })
+                .collect(),
+            1 => self
+                .value
+                .split_word_bound_indices()
+                .map(|(at, _)| self.index(at))
+                .collect(),
+            2 => self
+                .value
+                .split_sentence_bound_indices()
+                .map(|(at, part)| {
+                    self.index(if ends { at + part.trim_end().len() } else { at })
+                })
+                .collect(),
+            3 | 4 => self.lines(granularity == 4, ends),
+            _ => return None,
+        };
+        if cuts.first() != Some(&0) {
+            cuts.insert(0, 0);
+        }
+        cuts.push(self.count());
+        cuts.dedup();
+        let index = cuts.partition_point(|&at| at <= offset) as i32 - 1 + delta;
+        if index < 0 {
+            return None;
+        }
+        Some(*cuts.get(index as usize)?..*cuts.get(index as usize + 1)?)
+    }
+}

@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+
+use crate::native::{Original, attributes};
+use crate::{Dialect, Page, Result};
+use rattle_atif::{Agent, Function, Object};
+use rattle_json::{Deserialize, OrderedJson as Value};
+use std::collections::BTreeMap;
+
+#[derive(Default, Deserialize)]
+struct Tools {
+    custom_tools: Option<Object>,
+}
+
+pub(crate) struct Catalog<'a> {
+    functions: BTreeMap<&'a str, (&'a Function, Original<'a>)>,
+    custom: Object,
+    raw: Original<'a>,
+}
+
+fn string(value: &str) -> Value {
+    Value::String(value.to_owned())
+}
+
+fn member<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.field(key).and_then(Value::as_str)
+}
+
+fn without(value: &Value, keys: &[&str]) -> Result<Value> {
+    let fields = value.as_object().ok_or("Expected a declaration object.")?;
+    Ok(Value::Object(
+        fields
+            .iter()
+            .filter(|(key, _)| !keys.contains(&key.as_str()))
+            .cloned()
+            .collect(),
+    ))
+}
+
+impl<'a> Catalog<'a> {
+    pub fn new(agent: &'a Agent, raw: Original<'a>) -> Result<Self> {
+        let mut functions = BTreeMap::new();
+        for (i, tool) in agent
+            .tool_definitions
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let src = raw.field("tool_definitions").index(i).field("function");
+            functions.insert(tool.function.name.as_str(), (&tool.function, src));
+        }
+        let custom = attributes::<Tools>(&agent.extra)?
+            .custom_tools
+            .unwrap_or_default();
+        if custom
+            .keys()
+            .any(|name| !functions.contains_key(name.as_str()))
+        {
+            return Err("A custom tool has no corresponding ATIF function.".into());
+        }
+        Ok(Self {
+            functions,
+            custom,
+            raw: raw.meta().field("custom_tools"),
+        })
+    }
+
+    fn definition(&self, name: &str, prefix: &str, dialect: Dialect) -> Result<Value> {
+        let (function, raw) = self
+            .functions
+            .get(name)
+            .ok_or("Unknown ATIF function reference.")?;
+        if let Some(custom) = self.custom.get(name) {
+            let mut value = self.raw.field(name).value(custom);
+            if let Some(description) = &function.description {
+                let Value::Object(fields) = &mut value else {
+                    return Err("Invalid custom tool.".into())
+                };
+                fields.retain(|(k, _)| k != "description");
+                fields.push(("description".into(), string(description)));
+            }
+            return Ok(value);
+        }
+        let value = raw.value(&rattle_json::to_value(*function).map_err(|e| e.to_string())?);
+        let Value::Object(mut fields) = value else {
+            return Err("Expected a function.".into());
+        };
+        match dialect {
+            Dialect::Gemini | Dialect::Messages => {
+                let schema = if dialect == Dialect::Gemini {
+                    "parametersJsonSchema"
+                } else {
+                    "input_schema"
+                };
+                let parameters = fields
+                    .into_iter()
+                    .find(|(k, _)| k == "parameters")
+                    .map(|(_, v)| v)
+                    .unwrap_or_else(|| Value::Object(Vec::new()));
+                fields = vec![("name".into(),string(name)),(schema.into(),parameters)];
+                if let Some(description) = &function.description {
+                    fields.push(("description".into(), string(description)));
+                }
+            },
+            Dialect::Codex => {
+                for (key, value) in &mut fields {
+                    if key == "name" {
+                        *value = string(name.strip_prefix(prefix).unwrap_or(name));
+                    }
+                }
+                fields.insert(0, ("type".into(), string("function")));
+            },
+            Dialect::Responses => fields.push(("type".into(), string("function"))),
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+impl Page<'_> {
+    pub(crate) fn declare(
+        &mut self,
+        entry: &Value,
+        role: &str,
+        prefix: &str,
+        referenced: bool,
+    ) -> Result<()> {
+        let resolved;
+        let name;
+        let item = if let Some(key) = entry.as_str() {
+            name = key.to_owned();
+            resolved = self.catalog.definition(key, prefix, self.dialect)?;
+            &resolved
+        } else {
+            let id = member(entry, "name")
+                .or_else(|| member(entry, "type"))
+                .ok_or("Missing tool name.")?;
+            name = format!("{prefix}{id}");
+            entry
+        };
+        if member(item, "type") == Some("namespace") {
+            self.frame(&[role, "tool namespace", &name])?;
+            self.data(&without(item, &["tools"])?);
+            let nested = item
+                .field("tools")
+                .and_then(Value::as_array)
+                .ok_or("Missing namespace members.")?;
+            let child = format!("{name}.");
+            for next in nested {
+                self.declare(next, role, &child, false)?;
+            }
+            return Ok(());
+        }
+        let kind = if referenced {
+            "referenced declaration"
+        } else if item.field("name").is_some() {
+            "tool declaration"
+        } else {
+            "hosted tool"
+        };
+        self.frame(&[role, kind, &name])?;
+        if let Some(description) = member(item, "description") {
+            self.text(description);
+        }
+        let exclude: &[&str] = if self.dialect == Dialect::Codex {
+            &["description", "strict"]
+        } else {
+            &["description"]
+        };
+        self.data(&without(item, exclude)?);
+        Ok(())
+    }
+}

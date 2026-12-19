@@ -1,0 +1,354 @@
+#![dialect(Rust)]
+
+//! Rune text, adapted from Anomaly's Rune under the MIT license.
+//! Logical positions are points. Only rasterization uses device pixels.
+
+mod linux;
+mod direction;
+mod edit;
+mod document;
+mod system;
+mod spans;
+mod positioned;
+mod masks;
+mod opacity;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod parity;
+
+pub use system::TextSystem;
+pub use opacity::GlyphSource;
+pub use spans::{Span, ColorSpan, flatten_spans, flatten_color_spans};
+pub use direction::{Direction, Flow, TextDir, first_strong_char, paragraph_ranges};
+pub use rune_core::{Color, Family, Point, Rect, Size, TextStyle};
+pub use linux::fonts::{
+    InstalledFamily, add_font, add_font_checked, add_static_font, installed_families,
+};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use document::Shape;
+use positioned::Positioned;
+use opacity::Opacity;
+use rattle_grapheme::grapheme_indices;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Wrap {
+    #[default]
+    WordOrCharacter,
+    Word,
+    Character,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Alignment {
+    #[default]
+    Start,
+    End,
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+/// Which part of an overlong line to replace with the ellipsis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Elide {
+    Head,
+    Middle,
+    #[default]
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Options {
+    pub width: Option<f32>,
+    pub direction: TextDir,
+    pub wrap: Wrap,
+    pub alignment: Alignment,
+    pub max_lines: Option<usize>,
+    /// Used when width and a line limit are both present.
+    pub elide: Elide,
+    /// Let TextSystem reuse unchanged paragraphs in edited multiline text.
+    pub by_line: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub range: Range<usize>,
+    pub rect: Rect,
+    pub baseline: f32,
+    pub rtl: bool,
+}
+
+/// An emitted font glyph in visual order. Positions and advances are logical
+/// points. Cluster indices refer to the original UTF-8, even for RTL runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphPlacement {
+    pub glyph_id: u32,
+    pub family: Arc<str>,
+    pub embedded: bool,
+    pub cluster: u32,
+    pub line: usize,
+    pub rtl: bool,
+    pub x: f32,
+    pub y: f32,
+    pub advance: f32,
+}
+
+/// Coverage in A8, or straight sRGB RGBA8 for a native color glyph.
+/// Rows are tightly packed and start at the top of the bitmap.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Bitmap {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub color: bool,
+}
+
+/// Position of a glyph's ink bitmap, relative to the layout origin, in pixels.
+#[derive(Clone, Debug)]
+pub struct Glyph {
+    pub x: i32,
+    pub y: i32,
+    pub bitmap: Arc<Bitmap>,
+    pub color: Option<Color>,
+    /// Multiplier for both default and overridden ink. Use tint() to
+    /// combine it with the caller's text color.
+    pub opacity: f32,
+    pub source: GlyphSource,
+}
+
+struct Paragraph {
+    text: String,
+    options: Options,
+    style: TextStyle,
+    spans: Vec<Span>,
+    stops: Vec<usize>,
+    lines: Vec<Line>,
+    size: Size,
+    shape: Shape,
+    shared: masks::Source,
+    masks: Mutex<Option<Positioned>>,
+}
+
+/// A shareable immutable shaped paragraph with a lazily populated bitmap cache.
+#[derive(Clone)]
+pub struct Layout(Arc<Paragraph>, Option<Arc<Opacity>>);
+
+impl std::fmt::Debug for Layout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Layout")
+            .field("bytes", &self.text().len())
+            .field("size", &self.size())
+            .field("lines", &self.lines().len())
+            .finish()
+    }
+}
+
+impl Layout {
+    pub fn new(text: &str, style: TextStyle, width: Option<f32>) -> Self {
+        Self::rich(
+            text,
+            style,
+            &[],
+            Options {
+                width,
+                ..Options::default()
+            },
+        )
+    }
+
+    pub fn rich(text: &str, style: TextStyle, spans: &[Span], options: Options) -> Self {
+        Self::shape(text, style, spans, options, masks::Source::new())
+    }
+
+    fn shape(
+        text: &str,
+        style: TextStyle,
+        spans: &[Span],
+        options: Options,
+        shared: masks::Source,
+    ) -> Self {
+        let mut stops: Vec<usize> = grapheme_indices(text).map(|(i, _)| i).collect();
+        stops.push(text.len());
+        let spans = spans::resolve(spans, &stops);
+        let (native, lines) = linux::shape(text, style, &spans, options);
+        Self::assembled(
+            text,
+            style,
+            options,
+            spans,
+            stops,
+            lines,
+            Shape::Whole(native),
+            shared,
+        )
+    }
+
+    fn assembled(
+        text: &str,
+        style: TextStyle,
+        options: Options,
+        spans: Vec<Span>,
+        stops: Vec<usize>,
+        lines: Vec<Line>,
+        shape: Shape,
+        shared: masks::Source,
+    ) -> Self {
+        let mut size = Size::ZERO;
+        for line in &lines {
+            size.w = size.w.max(line.rect.w);
+            size.h = size.h.max(line.rect.bottom());
+        }
+        Self(
+            Arc::new(Paragraph {
+                text: text.to_owned(),
+                options,
+                style,
+                spans,
+                stops,
+                lines,
+                size,
+                shape,
+                shared,
+                masks: Mutex::new(None),
+            }),
+            None,
+        )
+    }
+
+    /// True when both handles refer to the same immutable layout,
+    /// including its font selection, spans, opacity and decorations.
+    pub fn same_shape(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) && self.1 == other.1
+    }
+
+    pub fn text(&self) -> &str {
+        &self.0.text
+    }
+
+    pub fn size(&self) -> Size {
+        self.0.size
+    }
+
+    pub fn width(&self) -> f32 {
+        self.0.size.w
+    }
+
+    pub fn height(&self) -> f32 {
+        self.0.size.h
+    }
+
+    pub fn baseline(&self) -> f32 {
+        self.0.lines.first().map_or(0.0, |line| line.baseline)
+    }
+
+    pub fn lines(&self) -> &[Line] {
+        &self.0.lines
+    }
+
+    pub fn spans(&self) -> &[Span] {
+        &self.0.spans
+    }
+
+    pub fn style(&self) -> TextStyle {
+        self.0.style
+    }
+
+    pub fn options(&self) -> Options {
+        self.0.options
+    }
+
+    pub fn is_rtl(&self) -> bool {
+        self.lines().first().is_some_and(|line| line.rtl)
+    }
+
+    pub fn is_ellipsized(&self) -> bool {
+        matches!(&self.0.shape, Shape::Whole(native) if native.ellipsized)
+    }
+
+    pub fn missing_glyphs(&self) -> usize {
+        self.0.shape.missing()
+    }
+
+    pub fn reflow(&self, width: Option<f32>) -> Self {
+        if self.0.options.width == width {
+            return self.clone()
+        }
+        let mut layout = Self::shape(
+            self.text(),
+            self.style(),
+            self.spans(),
+            Options {
+                width,
+                ..self.options()
+            },
+            self.0.shared.clone(),
+        );
+        layout.1 = self.1.clone();
+        layout
+    }
+
+    pub fn glyphs(&self) -> Vec<GlyphPlacement> {
+        let mut glyphs = Vec::new();
+        self.fragments(0..self.text().len(), |source| {
+            source.placements(&mut glyphs);
+        });
+        glyphs
+    }
+
+    /// Union of glyph and decoration bitmaps, in device pixels from the
+    /// layout origin. Includes bearings and padding, before any transform
+    /// or filtering. May populate the raster cache on first use.
+    pub fn raster_bounds(&self, scale: f32) -> Option<Rect> {
+        if !(scale.is_finite() && scale > 0.) {
+            return None;
+        }
+        let mut last = self.0.masks.lock().unwrap();
+        if last.as_ref().is_none_or(|saved| saved.scale != scale) {
+            self.populate(scale, &mut last);
+        }
+        last.as_ref()?.bounds
+    }
+
+    pub fn rasterize(&self, scale: f32) -> Vec<Glyph> {
+        let glyphs = self.raster(scale);
+        match &self.1 {
+            Some(stops) => stops.apply(self, scale, glyphs),
+            None => glyphs,
+        }
+    }
+
+    fn raster(&self, scale: f32) -> Vec<Glyph> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Vec::new()
+        }
+        let mut last = self.0.masks.lock().unwrap();
+        if let Some(saved) = &*last
+            && saved.scale == scale
+            && let Some(glyphs) = saved.get()
+        {
+            return glyphs;
+        }
+        self.populate(scale, &mut last)
+    }
+
+    fn populate(&self, scale: f32, last: &mut Option<Positioned>) -> Vec<Glyph> {
+        let owner = self.0.shared.upgrade();
+        let mut pool = owner.as_ref().map(|store| store.lock().unwrap());
+        let mut glyphs = Vec::new();
+        self.fragments(0..self.text().len(), |source| {
+            source.rasterize(self.spans(), scale, pool.as_deref_mut(), &mut glyphs);
+        });
+        self.decorate(&mut glyphs, scale, pool.as_deref_mut());
+        *last = Some(Positioned::new(scale, &glyphs, owner.is_some()));
+        glyphs
+    }
+}
+
+pub fn measure(text: &str, style: TextStyle, width: Option<f32>) -> Size {
+    Layout::new(text, style, width).size()
+}

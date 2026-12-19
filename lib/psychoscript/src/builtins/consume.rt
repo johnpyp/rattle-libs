@@ -1,0 +1,569 @@
+#![dialect(Rust)]
+
+//! Consumers of the synchronous iterator protocol. Read one item, run the
+//! consumer, then ask for the next item. Collecting the inputs first would
+//! break early exits, infinite iterators and mapper-induced mutations.
+
+use crate::builtins::validate::{Check, Checked, require, values};
+use super::{
+    Continuation, Data, Outcome, arg, callback, collections, collections::Algebra, describe,
+    math::Sum, index_value, iterators, length, object, symbol_key,
+};
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+#[derive(Clone, Debug, Serde)]
+enum Sink {
+    Collect,
+    Array(Option<super::buffer::Continuation>),
+    Entries,
+    Collection,
+    GroupMap,
+    GroupObject,
+    SetKeys(Algebra),
+    Sum(Sum),
+    Reduce,
+    ForEach,
+    Some,
+    Every,
+    Find,
+}
+
+#[derive(Clone, Debug, Serde)]
+enum Stage {
+    Start,
+    Probe,
+    GetMethod,
+    Length,
+    ArrayItem,
+    Open,
+    Next,
+    Callback,
+    GroupKey,
+    Method,
+    EntryKey,
+    ConvertedKey,
+    EntryValue,
+}
+
+#[derive(Clone, Debug, Serde)]
+enum Input {
+    Position,
+    Iterator(Value),
+    ArrayLike(usize),
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Read {
+    source: Value,
+    input: Input,
+    sink: Sink,
+    result: Value,
+    callback: Value,
+    receiver: Value,
+    stage: Stage,
+    index: usize,
+    pending: Value,
+    site: Option<String>,
+}
+
+enum Action {
+    Continue,
+    Stop(Value),
+    Call(Vec<Value>),
+    Entry(Value),
+}
+
+/// Consume a synchronous iterable on the interpreter stack. A lower frame
+/// receives the completed guest array, or the original iteration exception.
+pub(crate) fn collect(vm: &mut Vm, source: Value, next: crate::task::Frame) -> Result<Value> {
+    use crate::task::Frame;
+    let mut read = Read::new(source, Sink::Collect, vm.array(vec![])?);
+    read.stage = Stage::Start;
+    vm.defer(
+        crate::task::Action::Return(Value::Undefined),
+        vec![next,Frame::Builtin(Continuation::Consume(read))],
+    )
+}
+
+pub(super) fn array(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let mapper = arg(args, 1);
+    if !matches!(mapper, Value::Undefined) {
+        callback(vm, mapper, "Array.from")?;
+    }
+    let mut read = Read::new(arg(args, 0).clone(), Sink::Array(None), vm.array(vec![])?);
+    read.callback = mapper.clone();
+    read.receiver = arg(args, 2).clone();
+    read.open(vm)
+}
+
+pub(super) fn typed(
+    vm: &mut Vm,
+    source: Value,
+    mapper: Value,
+    receiver: Value,
+    next: super::buffer::Continuation,
+) -> Result<Value> {
+    let mut read = Read::new(source, Sink::Array(Some(next)), vm.array(vec![])?);
+    read.callback = mapper;
+    read.receiver = receiver;
+    read.open(vm)
+}
+
+pub(super) fn entries(vm: &mut Vm, source: Value) -> Result<Value> {
+    Read::new(source, Sink::Entries, vm.object(vec![])?).open(vm)
+}
+
+pub(super) fn collection(vm: &mut Vm, source: Value, target: Value) -> Result<Value> {
+    Read::new(source, Sink::Collection, target).open(vm)
+}
+
+pub(super) fn group_by(vm: &mut Vm, args: &[Value], map: bool) -> Result<Value> {
+    let method = if map { "Map.groupBy" } else { "Object.groupBy" };
+    let source = arg(args, 0);
+    if source.is_nullish() {
+        return Err(Fault::type_error(format!("{method} expects an iterable collection.")));
+    }
+    let function = arg(args, 1);
+    callback(vm, function, method)?;
+    let (sink, target) = if map {
+        (Sink::GroupMap, collections::new(vm, "Map")?)
+    } else {
+        (Sink::GroupObject, vm.create(Value::Null)?)
+    };
+    let mut read = Read::new(source.clone(), sink, target);
+    read.callback = function.clone();
+    read.open(vm)
+}
+
+pub(super) fn sum(vm: &mut Vm, source: Value) -> Result<Value> {
+    vm.reserve(544)?;
+    Read::new(source, Sink::Sum(Sum::new()), Value::Undefined).open(vm)
+}
+
+pub(super) fn set_keys(vm: &mut Vm, iterator: Value, state: Algebra) -> Result<Value> {
+    let read = Read::new(iterator, Sink::SetKeys(state), Value::Undefined);
+    if vm.is_array(&read.source) {
+        read.open(vm)
+    } else {
+        read.direct(vm)
+    }
+}
+
+pub(super) fn terminal(vm: &mut Vm, iterator: Value, op: &str, args: &[Value]) -> Result<Value> {
+    let (sink, result) = match op {
+        "toArray" => (Sink::Array(None), vm.array(vec![])?),
+        "some" => (Sink::Some, Value::Bool(false)),
+        "every" => (Sink::Every, Value::Bool(true)),
+        "find" => (Sink::Find, Value::Undefined),
+        "forEach" => (Sink::ForEach, Value::Undefined),
+        "reduce" => (Sink::Reduce, args.get(1).cloned().unwrap_or(Value::Hole)),
+        _ => return Err(super::unknown(op)),
+    };
+    let mut read = Read::new(iterator, sink, result);
+    read.site = vm.call_site().map(str::to_owned);
+    if op != "toArray" {
+        read.callback = arg(args, 0).clone();
+        callback(vm, &read.callback, &format!("Iterator.prototype.{op}"))?;
+    }
+    read.direct(vm)
+}
+
+impl Read {
+    fn new(source: Value, sink: Sink, result: Value) -> Self {
+        Self {
+            source,
+            sink,
+            result,
+            input: Input::Position,
+            stage: Stage::GetMethod,
+            callback: Value::Undefined,
+            receiver: Value::Undefined,
+            index: 0,
+            pending: Value::Undefined,
+            site: None,
+        }
+    }
+
+    fn open(mut self, vm: &mut Vm) -> Result<Value> {
+        if self.source.is_nullish()
+            || vm.is_promise(&self.source)
+            || vm.namespace_path(&self.source).is_some()
+        {
+            return self.array_like(vm);
+        }
+        let key = symbol_key(vm, "iterator")?;
+        // Array.from probes for array-like fallback before it enters the
+        // iteration protocol. The two reads can observe different getters.
+        if matches!(self.sink, Sink::Array(None))
+            && vm
+                .lookup(&self.source, &key)?
+                .is_some_and(|desc| desc.accessor())
+        {
+            self.stage = Stage::Probe;
+        }
+        vm.get_async(&self.source.clone(), &key, Continuation::Consume(self))
+    }
+
+    fn array_like(mut self, vm: &mut Vm) -> Result<Value> {
+        if !matches!(self.sink, Sink::Array(_)) {
+            return Err(Fault::type_error(format!(
+                "for...of requires an iterable value, received {}.", describe(vm, &self.source)
+            )));
+        }
+        if !matches!(self.source, Value::Object(_))
+            || vm.is_promise(&self.source)
+            || vm.class_name(&self.source) == "AsyncGenerator"
+            || vm.namespace_path(&self.source).is_some()
+        {
+            return Err(Fault::type_error(format!(
+                "Array.from expects an iterable or array-like value, received {}.", describe(vm, &self.source)
+            )));
+        }
+        self.stage = Stage::Length;
+        vm.get_async(&self.source.clone(), "length", Continuation::Consume(self))
+    }
+
+    fn direct(mut self, vm: &mut Vm) -> Result<Value> {
+        if !matches!(self.source, Value::Object(_)) {
+            return Err(Fault::type_error("Iterator method result must be an object."));
+        }
+        self.stage = Stage::Method;
+        vm.get_async(&self.source.clone(), "next", Continuation::Consume(self))
+    }
+
+    fn method(mut self, vm: &mut Vm, next: Value) -> Result<Value> {
+        if !vm.is_callable(&next) {
+            return Err(Fault::type_error(match self.site {
+                Some(site) => format!("{site} is not a function."),
+                None => String::from("Iterator next() must be callable."),
+            }));
+        }
+        self.input = if matches!(vm.data(&self.source), Some(Data::Position(_)))
+            && vm.native_name(&next) == Some("Iterator.prototype.next")
+        {
+            Input::Position
+        } else {
+            Input::Iterator(next)
+        };
+        self.advance(vm)
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        loop {
+            vm.charge(1)?;
+            let item = match &self.input {
+                Input::Position => iterators::next(vm, &self.source)?,
+                Input::ArrayLike(len) => {
+                    if self.index >= *len {
+                        None
+                    } else {
+                        self.stage = Stage::ArrayItem;
+                        return vm.get_async(
+                            &self.source.clone(),
+                            &self.index.to_string(),
+                            Continuation::Consume(self),
+                        );
+                    }
+                }
+                Input::Iterator(next) => {
+                    self.stage = Stage::Next;
+                    return iterators::pull(
+                        vm,
+                        next.clone(),
+                        self.source.clone(),
+                        Continuation::Consume(self),
+                    );
+                }
+            };
+            let Some(item) = item else {
+                return self.finish(vm);
+            };
+            let action = self.accept(vm, item);
+            if !matches!(action, Ok(Action::Continue)) {
+                return self.dispatch(vm, action);
+            }
+        }
+    }
+
+    fn accept(&mut self, vm: &mut Vm, item: Value) -> Result<Action> {
+        let index = self.index;
+        self.index += 1;
+        match &mut self.sink {
+            Sink::Sum(state) => state.add(item)?,
+            Sink::Collect | Sink::Array(_) if matches!(self.callback, Value::Undefined) => {
+                vm.check_array_length(self.index)?;
+                object::property(vm, &self.result, &index.to_string(), item)?;
+            }
+            Sink::Collection if matches!(vm.class_name(&self.result),"Set"|"WeakSet") => {
+                collections::insert(vm, &self.result, item, Value::Undefined)?;
+            }
+            Sink::Entries | Sink::Collection => {
+                if !matches!(item,Value::Object(_)) || vm.namespace_path(&item).is_some() {
+                    let message = if matches!(self.sink,Sink::Entries) {
+                        String::from("Object.fromEntries expects [key, value] entry objects.")
+                    } else {
+                        format!("new {}(...) expects [key, value] pairs as entry objects.",vm.class_name(&self.result))
+                    };
+                    return Err(Fault::type_error(message));
+                }
+                return Ok(Action::Entry(item));
+            }
+            Sink::SetKeys(state) => {
+                if !state.accept_key(vm, item)? {
+                    return Ok(Action::Stop(Value::Bool(false)));
+                }
+            }
+            Sink::Reduce => {
+                if matches!(self.result, Value::Hole) {
+                    self.result = item;
+                } else {
+                    return Ok(Action::Call(
+                        vec![std::mem::take(&mut self.result), item, index_value(index)],
+                    ));
+                }
+            }
+            _ => {
+                if matches!(self.sink, Sink::Find | Sink::GroupMap | Sink::GroupObject) {
+                    self.pending = item.clone();
+                }
+                return Ok(Action::Call(vec![item, index_value(index)]));
+            }
+        }
+        Ok(Action::Continue)
+    }
+
+    fn accept_callback(&mut self, vm: &mut Vm, value: Value) -> Result<Action> {
+        let item = std::mem::take(&mut self.pending);
+        match self.sink {
+            Sink::Array(_) => {
+                vm.check_array_length(self.index)?;
+                object::property(vm, &self.result, &(self.index - 1).to_string(), value)?;
+            }
+            Sink::Reduce => self.result = value,
+            Sink::GroupMap => collections::group(vm, &self.result, value, item)?,
+            Sink::GroupObject => {
+                let key = vm.key(&value)?;
+                let bucket = if vm.has_own(&self.result, &key)? {
+                    vm.get(&self.result, &key)?
+                } else {
+                    let bucket = vm.array(vec![])?;
+                    object::property(vm, &self.result, &key, bucket.clone())?;
+                    bucket
+                };
+                let n = length(vm, &bucket)?;
+                vm.set(&bucket, &n.to_string(), item)?;
+            }
+            Sink::Some if value.truthy() => return Ok(Action::Stop(Value::Bool(true))),
+            Sink::Every if !value.truthy() => return Ok(Action::Stop(Value::Bool(false))),
+            Sink::Find if value.truthy() => return Ok(Action::Stop(item)),
+            _ => {}
+        }
+        Ok(Action::Continue)
+    }
+
+    fn dispatch(mut self, vm: &mut Vm, action: Result<Action>) -> Result<Value> {
+        let result = match action {
+            Ok(Action::Continue) => return self.advance(vm),
+            Ok(Action::Entry(item)) => {
+                self.pending = item.clone();
+                self.stage = Stage::EntryKey;
+                return vm.get_async(&item, "0", Continuation::Consume(self));
+            }
+            Ok(Action::Call(args)) => {
+                self.stage = Stage::Callback;
+                return vm.invoke(
+                    self.callback.clone(),
+                    self.receiver.clone(),
+                    args,
+                    Continuation::Consume(self),
+                );
+            }
+            Ok(Action::Stop(value)) => Ok(value),
+            Err(error) => Err(vm.exception(error)?),
+        };
+        if matches!(self.input, Input::ArrayLike(_)) {
+            result.map_err(Fault::Throw)
+        } else {
+            iterators::close(vm, vec![self.source], result)
+        }
+    }
+
+    fn finish(self, vm: &mut Vm) -> Result<Value> {
+        match self.sink {
+            Sink::Array(Some(step)) => step.resume(vm, self.result),
+            Sink::Reduce if matches!(self.result, Value::Hole) => {
+                Err(Fault::type_error(
+                    "Iterator.prototype.reduce of an empty iterator with no initial value.",
+                ))
+            }
+            Sink::SetKeys(state) => Ok(state.finish()),
+            Sink::Sum(state) => Ok(Value::Number(state.finish())),
+            _ => Ok(self.result),
+        }
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, outcome: Outcome) -> Result<Value> {
+        let action = match self.stage {
+            Stage::Start => {
+                outcome.map_err(Fault::Throw)?;
+                self.stage = Stage::GetMethod;
+                return self.open(vm);
+            }
+            Stage::Probe => {
+                if outcome.map_err(Fault::Throw)?.is_nullish() {
+                    return self.array_like(vm);
+                }
+                self.stage = Stage::GetMethod;
+                let key = symbol_key(vm, "iterator")?;
+                return vm.get_async(&self.source.clone(), &key, Continuation::Consume(self));
+            }
+            Stage::GetMethod => {
+                let method = outcome.map_err(Fault::Throw)?;
+                if method.is_nullish() {
+                    return self.array_like(vm);
+                }
+                if !vm.is_callable(&method) {
+                    return Err(Fault::type_error("Iterator method must be a function."));
+                }
+                self.stage = Stage::Open;
+                return vm.invoke(
+                    method,
+                    self.source.clone(),
+                    vec![],
+                    Continuation::Consume(self),
+                );
+            }
+            Stage::Length => {
+                let len = vm.number(&outcome.map_err(Fault::Throw)?)? as usize;
+                vm.check_array_length(len)?;
+                self.input = Input::ArrayLike(len);
+                return self.advance(vm);
+            }
+            Stage::ArrayItem => self.accept(vm, outcome.map_err(Fault::Throw)?),
+            Stage::Open => {
+                self.source = outcome.map_err(Fault::Throw)?;
+                return self.direct(vm);
+            }
+            Stage::Method => return self.method(vm, outcome.map_err(Fault::Throw)?),
+            Stage::Next => {
+                let item = outcome.map_err(Fault::Throw)?;
+                if item == Value::Hole {
+                    return self.finish(vm);
+                }
+                self.accept(vm, item)
+            }
+            Stage::EntryKey | Stage::ConvertedKey => match outcome {
+                Err(error) => Err(Fault::Throw(error)),
+                Ok(key) if matches!(self.sink,Sink::Entries) && matches!(key,Value::Object(_)) => {
+                    self.stage = Stage::ConvertedKey;
+                    return super::to_primitive(
+                        vm,
+                        key,
+                        "string",
+                        crate::task::Frame::Builtin(Continuation::Consume(self)),
+                    );
+                }
+                Ok(key) => {
+                    let item = std::mem::replace(&mut self.pending, key);
+                    self.stage = Stage::EntryValue;
+                    return vm.get_async(&item, "1", Continuation::Consume(self));
+                }
+            },
+            Stage::EntryValue => outcome.map_err(Fault::Throw).and_then(|value| {
+                let key = std::mem::take(&mut self.pending);
+                if matches!(self.sink,Sink::Entries) {
+                    let name = vm.key(&key)?;
+                    object::property(vm, &self.result, &name, value)?;
+                } else {
+                    collections::insert(vm, &self.result, key, value)?;
+                }
+                Ok(Action::Continue)
+            }),
+            Stage::Callback
+                if matches!(self.sink,Sink::GroupObject)
+                    && matches!(outcome,Ok(Value::Object(_))) => {
+                self.stage = Stage::GroupKey;
+                return super::to_primitive(
+                    vm,
+                    outcome.map_err(Fault::Throw)?,
+                    "string",
+                    crate::task::Frame::Builtin(Continuation::Consume(self)),
+                );
+            }
+            Stage::GroupKey | Stage::Callback => match outcome {
+                Ok(value) => self.accept_callback(vm, value),
+                Err(error) => Err(Fault::Throw(error)),
+            },
+        };
+        self.dispatch(vm, action)
+    }
+}
+
+impl Read {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        values(
+            check,
+            &[
+                &self.source,
+                &self.result,
+                &self.pending,
+                &self.callback,
+                &self.receiver,
+            ],
+        )?;
+        require(
+            (self.index as u64) <= check.limits().max_steps
+                && self.index < usize::MAX
+                && (!matches!(self.stage, Stage::Callback) || self.index != 0),
+            "iterator read cursor",
+        )?;
+        if let Some(site) = &self.site {
+            require(
+                site.len() <= check.limits().max_source_bytes,
+                "iterator call site",
+            )?;
+        }
+        if matches!(self.stage,Stage::EntryKey|Stage::ConvertedKey|Stage::EntryValue) {
+            require(
+                matches!(self.sink,Sink::Entries|Sink::Collection),
+                "entry reader",
+            )?;
+            if !matches!(self.stage,Stage::EntryValue) {
+                check.object(&self.pending)?;
+            }
+        }
+        if matches!(self.stage, Stage::ArrayItem) {
+            require(
+                matches!(self.input, Input::ArrayLike(len) if self.index < len),
+                "array-like item",
+            )?;
+        }
+        match &self.input {
+            Input::ArrayLike(len) => require(
+                *len <= check.limits().max_array_length && self.index <= *len,
+                "array-like length",
+            )?,
+            Input::Iterator(next) => {
+                check.object(next)?;
+            }
+            Input::Position => {}
+        }
+        match &self.sink {
+            Sink::Collect => {
+                check.object(&self.result)?;
+                require(
+                    matches!(self.callback,Value::Undefined)
+                        && !matches!(self.input,Input::ArrayLike(_)),
+                    "synchronous collector",
+                )
+            }
+            Sink::Array(Some(step)) => step.validate(check),
+            Sink::Sum(sum) => sum.validate(),
+            Sink::SetKeys(step) => step.validate(check),
+            _ => Ok(()),
+        }
+    }
+}

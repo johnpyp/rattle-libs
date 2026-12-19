@@ -1,0 +1,296 @@
+#![dialect(Rust)]
+
+//! Pull one lexical unit at a UTF-8 boundary. Only the parser knows whether
+//! a slash begins a pattern, or a closing brace resumes a template.
+
+mod literal;
+mod number;
+
+use super::{Parse, syntax};
+use crate::strings::external_text;
+use rattle_regex::UnicodeClass;
+use std::sync::LazyLock;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Kind {
+    Eof,
+    Word(String),
+    String(String),
+    Number(f64),
+    BigInt(String),
+    Punct,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Token {
+    pub kind: Kind,
+    pub start: usize,
+    pub end: usize,
+    pub newline: bool,
+    /// Sloppy-mode integer spelling or string escape. Strictness is a
+    /// property of the enclosing body and its directive prologue.
+    pub legacy: bool,
+}
+
+pub(super) fn token(source: &str, offset: usize) -> Parse<Token> {
+    let mut scan = Cursor::at(source, offset)?;
+    let newline = scan.trivia()?;
+    let start = scan.pos;
+    let mut legacy = false;
+    let kind = match scan.peek() {
+        None => Kind::Eof,
+        Some('"' | '\'') => Kind::String(scan.string(&mut legacy)?),
+        Some('0'..='9') => scan.number(&mut legacy)?,
+        Some('.')
+            if scan
+                .rest()
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_digit) => scan.number(&mut legacy)?,
+        Some(c) if c == '\\' || id_start(c) => Kind::Word(scan.word()?),
+        Some(c) => {
+            scan.punctuator(c)?;
+            Kind::Punct
+        }
+    };
+    Ok(Token {
+        kind,
+        start,
+        end: scan.pos,
+        newline,
+        legacy,
+    })
+}
+
+/// Scan from just after the opening backtick or closing brace through the
+/// next substitution marker or closing backtick.
+pub(super) fn template(
+    source: &str,
+    offset: usize,
+) -> Parse<(String, Option<String>, bool, usize)> {
+    Cursor::at(source, offset)?.template()
+}
+
+/// Reinterpret either / or /= as a literal delimiter. Pattern and flag
+/// semantics belong to the same validator used by the RegExp constructor.
+pub(super) fn regex(source: &str, slash: usize) -> Parse<(String, String, usize)> {
+    let mut scan = Cursor::at(source, slash)?;
+    if !scan.eat("/") {
+        return Err(syntax(source, slash, "Expected regular expression"));
+    }
+    let start = scan.pos;
+    let mut class = false;
+    let mut escaped = false;
+    while let Some(c) = scan.bump() {
+        if line(c) {
+            break;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => {
+                let pattern = &source[start..scan.pos - 1];
+                let flags = scan.pos;
+                while let Some(c) = scan.peek() {
+                    if c == '\\' {
+                        return Err(syntax(source, flags, "Unexpected token"));
+                    }
+                    if !id_continue(c) {
+                        break;
+                    }
+                    scan.pos += c.len_utf8();
+                }
+                return Ok((
+                    external_text(pattern.to_owned()),
+                    source[flags..scan.pos].into(),
+                    scan.pos,
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(syntax(source, start, "Unterminated regular expression"))
+}
+
+struct Cursor<'a> {
+    source: &'a str,
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn at(source: &'a str, pos: usize) -> Parse<Self> {
+        if !source.is_char_boundary(pos) {
+            return Err(syntax(source, pos, "Invalid source offset"));
+        }
+        Ok(Self { source, pos })
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.source[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        if !self.rest().starts_with(text) {
+            return false;
+        }
+        self.pos += text.len();
+        true
+    }
+
+    fn trivia(&mut self) -> Parse<bool> {
+        let first = self.pos == 0;
+        let mut newline = false;
+        while let Some(c) = self.peek() {
+            if line(c) {
+                newline = true;
+                self.pos += c.len_utf8();
+            } else if space(c) {
+                self.pos += c.len_utf8();
+            } else if self.eat("//")
+                || self.pos == 0 && self.eat("#!")
+                || self.eat("<!--")
+                || (first || newline) && self.eat("-->")
+            {
+                let rest = self.rest();
+                self.pos += rest.find(line).unwrap_or(rest.len());
+            } else if self.eat("/*") {
+                let rest = self.rest();
+                let end = rest.find("*/").ok_or_else(|| syntax(
+                    self.source,
+                    self.pos - 2,
+                    "Unterminated comment",
+                ))?;
+                newline |= rest[..end].contains(line);
+                self.pos += end + 2;
+            } else {
+                break;
+            }
+        }
+        Ok(newline)
+    }
+
+    fn word(&mut self) -> Parse<String> {
+        let start = self.pos;
+        let mut plain = start;
+        let mut text = String::new();
+        while let Some(c) = self.peek() {
+            if c == '\\' {
+                text.push_str(&self.source[plain..self.pos]);
+                let escape = self.pos;
+                self.pos += 1;
+                if !self.eat("u") {
+                    return Err(syntax(
+                        self.source,
+                        self.pos,
+                        "Expecting Unicode escape sequence \\uXXXX",
+                    ));
+                }
+                let code = self
+                    .unicode()
+                    .map_err(|(offset, message)| syntax(self.source, offset, message))?;
+                let allowed = if escape == start {
+                    id_start
+                } else {
+                    id_continue
+                };
+                let decoded = char::from_u32(code)
+                    .filter(|ch| allowed(*ch))
+                    .ok_or_else(|| syntax(self.source, escape, "Invalid Unicode escape"))?;
+                text.push(decoded);
+                plain = self.pos;
+            } else if id_continue(c) {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        text.push_str(&self.source[plain..self.pos]);
+        Ok(text)
+    }
+
+    fn punctuator(&mut self, first: char) -> Parse<()> {
+        let rest = self.rest();
+        let candidates: &[&str] = match first {
+            '>' => &[">>>=", ">>>", ">>=", ">>", ">="],
+            '<' => &["<<=", "<<", "<="],
+            '=' => &["===", "==", "=>"],
+            '!' => &["!==", "!="],
+            '*' => &["**=", "**", "*="],
+            '|' => &["||=", "||", "|="],
+            '&' => &["&&=", "&&", "&="],
+            '+' => &["++", "+="],
+            '-' => &["--", "-="],
+            '/' => &["/="],
+            '%' => &["%="],
+            '^' => &["^="],
+            '?'
+                if rest.starts_with("?.")
+                    && rest.as_bytes().get(2).is_some_and(u8::is_ascii_digit) => &[],
+            '?' => &["??=", "??", "?."],
+            '.' => &["..."],
+            '{' | '}' | '[' | ']' | '(' | ')' | ';' | ',' | ':' | '~' | '@' | '#' | '`' => &[],
+            _ => return Err(syntax(
+                self.source,
+                self.pos,
+                format!("Unexpected character '{first}'"),
+            )),
+        };
+        for op in candidates {
+            if self.eat(op) {
+                return Ok(());
+            }
+        }
+        self.pos += 1;
+        Ok(())
+    }
+}
+
+fn line(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
+}
+
+// ECMAScript includes the BOM and Space_Separator category. In particular,
+// U+0085 is neither a line terminator nor whitespace in source text.
+fn space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\u{b}' | '\u{c}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+            | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+    )
+}
+
+fn id_start(c: char) -> bool {
+    static START: LazyLock<UnicodeClass> = LazyLock::new(|| UnicodeClass::new("ID_Start").unwrap());
+    if c.is_ascii() {
+        c.is_ascii_alphabetic() || matches!(c, '$' | '_')
+    } else {
+        START.contains(c)
+    }
+}
+
+fn id_continue(c: char) -> bool {
+    static PART: LazyLock<UnicodeClass> = LazyLock::new(|| UnicodeClass::new("ID_Continue").unwrap());
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || matches!(c, '$' | '_')
+    } else {
+        matches!(c, '\u{200c}' | '\u{200d}') || PART.contains(c)
+    }
+}
+
+#[cfg(test)]
+mod tests;

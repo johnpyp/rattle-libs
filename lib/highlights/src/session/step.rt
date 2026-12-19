@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+// Adapted from Rune (MIT, Copyright 2026 Anomaly). See LICENSE-MIT.
+
+use std::ops::Range;
+use crate::{HighlightError, Lexer};
+use super::types::line_ending_from_flags;
+use super::{
+    Engine, HighlightSession, PendingCursor, STAT_LINES_TOKENIZED, StepBudget, StepResult,
+    read_pending, record_settled_floor,
+};
+
+impl HighlightSession {
+    /// Advance toward the viewport's exclusive end, or process the next
+    /// pending lines if that viewport is already settled.
+    pub fn step(&mut self, viewport: Range<usize>, budget: StepBudget) -> StepResult {
+        self.step_until(viewport, budget, || false)
+    }
+
+    /// Like step, checking for cancellation before each line or byte slice.
+    /// A true return from stop leaves all committed work intact and allows
+    /// a later step to resume from the same pending cursor.
+    pub fn step_until(
+        &mut self,
+        viewport: Range<usize>,
+        budget: StepBudget,
+        mut stop: impl FnMut() -> bool,
+    ) -> StepResult {
+        if let Engine::Auto(doc) = &mut self.engine {
+            return doc.step(self.revision, viewport, budget, &mut stop);
+        }
+        let end = viewport.end.max(viewport.start).min(self.line_count());
+        let target = if self.next_pending_line().is_some_and(|n| n < end) {
+            end
+        } else {
+            self.line_count()
+        };
+        self.advance(
+            end,
+            |lexer, cursor| scan(lexer, cursor, target, budget, &mut stop),
+        )
+    }
+
+    /// Settle through end_line (exclusive), leaving subsequent work pending.
+    pub fn flush_through(&mut self, end_line: usize) -> StepResult {
+        if let Engine::Auto(doc) = &mut self.engine {
+            return doc.flush_through(self.revision, end_line);
+        }
+        let end = end_line.min(self.line_count());
+        self.advance(end, |lexer, cursor| flush(lexer, cursor, end))
+    }
+
+    pub fn flush(&mut self) -> StepResult {
+        self.flush_through(self.line_count())
+    }
+
+    fn advance(
+        &mut self,
+        end: usize,
+        run: impl FnOnce(&mut Lexer, PendingCursor) -> Result<Progress, HighlightError>,
+    ) -> StepResult {
+        let mut lines = 0;
+        let mut bytes = 0;
+        let mut settled = None;
+        if let Engine::Live {
+            lexer,
+            line_count,
+            byte_len,
+            pending,
+            compact_floor,
+        } = &mut self.engine
+            && let Some(cursor) = *pending
+        {
+            match run(lexer, cursor) {
+                Ok(progress) => {
+                    *pending = progress.next;
+                    lines = progress.lines;
+                    bytes = progress.bytes;
+                    let after = pending.map_or(*line_count, |p| p.next_line);
+                    settled = (cursor.next_line < after).then_some(cursor.next_line..after);
+                    if pending.is_none() {
+                        record_settled_floor(compact_floor, lexer.memory_bytes(), *byte_len);
+                    }
+                }
+                Err(_) => {
+                    self.engine = Engine::Faulted;
+                    self.revision = self.revision.saturating_add(1);
+                }
+            }
+        }
+        StepResult {
+            revision: self.revision,
+            lines_processed: lines,
+            bytes_processed: bytes,
+            viewport_ready: self.is_viewport_ready(0..end),
+            pending: self.is_pending(),
+            next_pending_line: self.next_pending_line(),
+            settled_lines: settled,
+        }
+    }
+}
+
+struct Progress {
+    next: Option<PendingCursor>,
+    lines: usize,
+    bytes: usize,
+}
+
+impl Progress {
+    fn new(cursor: PendingCursor) -> Self {
+        Self {
+            next: Some(cursor),
+            lines: 0,
+            bytes: 0,
+        }
+    }
+}
+
+fn line_bytes(lexer: &Lexer, line: usize) -> Result<usize, HighlightError> {
+    let length = lexer.live_line_byte_len(line as i32)? as u32 as usize;
+    let ending = line_ending_from_flags(lexer.live_line_flags(line as i32)?);
+    Ok(length + ending.len_bytes())
+}
+
+fn scan(
+    lexer: &mut Lexer,
+    cursor: PendingCursor,
+    end: usize,
+    budget: StepBudget,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<Progress, HighlightError> {
+    let mut done = Progress::new(cursor);
+    while let Some(p) = done.next {
+        if p.next_line >= end
+            || done.lines >= budget.max_lines
+            || done.bytes >= budget.max_bytes
+            || stop()
+        {
+            break;
+        }
+        let length = line_bytes(lexer, p.next_line)?;
+        let remaining = budget.max_bytes - done.bytes;
+        // A zero chunk lets the lexer finish both scanning and packing.
+        // Any positive chunk may yield between those phases, even when
+        // generous. In particular, do not charge i32::MAX for a partial
+        // line resumed with an unbounded budget.
+        let chunk = if budget.max_bytes == usize::MAX || !p.mid_line && length <= remaining {
+            0
+        } else {
+            remaining.min(length.max(1)) as i32
+        };
+        lexer.live_run(1, end as i32, chunk)?;
+        done.next = read_pending(lexer)?;
+        if let Some(next) = &mut done.next
+            && next.next_line == p.next_line
+        {
+            if chunk == 0 {
+                return Err(HighlightError::Invalid);
+            }
+            done.bytes += chunk as usize;
+            next.mid_line = true;
+            next.scanned_bytes = (p.scanned_bytes + chunk as usize).min(length);
+            break;
+        }
+        done.lines += 1;
+        done.bytes += length.saturating_sub(p.scanned_bytes).min(remaining);
+    }
+    Ok(done)
+}
+
+// One bulk call for an unbudgeted flush. A convergence jump may settle a
+// whole unchanged suffix. Only charge lines that were actually tokenized.
+fn flush(lexer: &mut Lexer, cursor: PendingCursor, end: usize) -> Result<Progress, HighlightError> {
+    let mut done = Progress::new(cursor);
+    if cursor.next_line >= end {
+        return Ok(done);
+    }
+    let before = lexer.live_stats(STAT_LINES_TOKENIZED)? as u32;
+    lexer.live_run(i32::MAX, end as i32, 0)?;
+    let after = lexer.live_stats(STAT_LINES_TOKENIZED)? as u32;
+    done.next = read_pending(lexer)?;
+    done.lines = after.wrapping_sub(before) as usize;
+    let until = done.next.map_or(end, |n| n.next_line);
+    for line in cursor.next_line..cursor.next_line.saturating_add(done.lines).min(until) {
+        done.bytes += line_bytes(lexer, line)?;
+    }
+    done.bytes = done.bytes.saturating_sub(cursor.scanned_bytes);
+    Ok(done)
+}

@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+//! Incremental boundaries only. Complete head sections, chunk extensions
+//! and trailers go through the same parser as the buffered reader API.
+
+use std::io::{BufRead, ErrorKind};
+use crate::head::{self, Length, Plan};
+use crate::{Error, Headers, Limits, RequestHead, Result, body};
+use super::buffer::{Lease, Memory};
+
+const QUANTUM: usize = 64 * 1024;
+
+pub(super) trait Decode {
+    /// Consume a nonempty slice, returning exactly the bytes used. Any
+    /// following pipelined request stays in the socket's buffered reader.
+    fn advance(&mut self, bytes: &[u8]) -> Result<usize>;
+    fn complete(&self) -> bool;
+
+    fn read(&mut self, input: &mut impl BufRead) -> Result<bool> {
+        let mut used = 0;
+        while !self.complete() {
+            let bytes = match input.fill_buf() {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                result => result?,
+            };
+            if bytes.is_empty() {
+                return Err(Error::Truncated);
+            }
+            let consumed = self.advance(bytes)?;
+            if consumed == 0 && !self.complete() {
+                return Err(Error::InvalidState);
+            }
+            used += consumed;
+            let drained = consumed == bytes.len();
+            input.consume(consumed);
+            if used >= QUANTUM && drained {
+                return Ok(self.complete());
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct Section {
+    bytes: Vec<u8>,
+    line_start: usize,
+}
+
+impl Section {
+    // Scan each byte once, including when delimiters arrive in separate reads.
+    // Pass malformed lines to the canonical parser as soon as they end.
+    fn extend(&mut self, input: &[u8], limit: usize, single: bool) -> (usize, bool) {
+        for (i, &byte) in input
+            .iter()
+            .take(limit.saturating_sub(self.bytes.len()))
+            .enumerate()
+        {
+            self.bytes.push(byte);
+            if byte == b'\n' {
+                if single
+                    || !self.bytes.ends_with(b"\r\n")
+                    || self.bytes.len() - self.line_start == 2
+                {
+                    return (i + 1, true);
+                }
+                self.line_start = self.bytes.len();
+            }
+            if self.bytes.len() == limit {
+                return (i + 1, true);
+            }
+        }
+        (input.len(), false)
+    }
+}
+
+pub(super) struct Head {
+    section: Section,
+    limit: usize,
+    complete: bool,
+}
+
+impl Head {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            section: Section::default(),
+            limit,
+            complete: limit == 0,
+        }
+    }
+
+    pub fn idle(&self) -> bool {
+        self.section.bytes.is_empty()
+    }
+
+    pub fn parse(&self, head: &mut RequestHead, limits: &Limits, upgrades: bool) -> Result<Plan> {
+        head.read(&mut self.section.bytes.as_slice(), limits, upgrades)
+    }
+}
+
+impl Decode for Head {
+    fn advance(&mut self, bytes: &[u8]) -> Result<usize> {
+        let (used, done) = self.section.extend(bytes, self.limit, false);
+        self.complete = done;
+        Ok(used)
+    }
+
+    fn complete(&self) -> bool {
+        self.complete
+    }
+}
+
+pub(super) struct Received {
+    pub body: Vec<u8>,
+    pub trailers: Headers,
+    lease: Lease,
+}
+
+enum Phase {
+    Fixed(usize),
+    Size,
+    Data(usize),
+    Delimiter(usize),
+    Trailers,
+    Done,
+}
+
+pub(super) struct Body {
+    phase: Phase,
+    section: Section,
+    metadata: usize,
+    limits: Limits,
+    received: Received,
+}
+
+impl Body {
+    pub fn new(length: Length, limit: usize, mut limits: Limits, memory: &Memory) -> Result<Self> {
+        limits.max_body_bytes = limit.min(limits.max_body_bytes);
+        body::check_length(length, limits.max_body_bytes)?;
+        let phase = match length {
+            Length::Fixed(0) => Phase::Done,
+            Length::Fixed(len) => Phase::Fixed(len),
+            Length::Chunked if limits.max_chunk_metadata_bytes == 0 => return Err(
+                Error::ChunkLimit,
+            ),
+            Length::Chunked => Phase::Size,
+            Length::UntilClose => return Err(Error::InvalidState),
+        };
+        Ok(Self {
+            phase,
+            section: Section::default(),
+            metadata: limits.max_chunk_metadata_bytes,
+            limits,
+            received: Received {
+                body: Vec::new(),
+                trailers: Headers::new(),
+                lease: memory.lease(),
+            },
+        })
+    }
+
+    pub fn finish(self) -> Received {
+        self.received
+    }
+
+    fn size(&mut self) -> Result<()> {
+        let line = head::line(
+            &mut self.section.bytes.as_slice(),
+            &mut self.metadata,
+            Error::ChunkLimit,
+        )
+        .map_err(|e| if e == Error::Header { Error::Chunk } else { e })?;
+        self.section.bytes.clear();
+        self.section.line_start = 0;
+        let n = body::chunk_size(&line)?;
+        if n == 0 {
+            if self.metadata == 0 {
+                return Err(Error::ChunkLimit);
+            }
+            self.phase = Phase::Trailers;
+        } else {
+            if n > self.limits.max_body_bytes - self.received.body.len() {
+                return Err(Error::BodyLimit);
+            }
+            self.metadata = self.metadata.checked_sub(2).ok_or(Error::ChunkLimit)?;
+            self.phase = Phase::Data(n);
+        }
+        Ok(())
+    }
+}
+
+impl Decode for Body {
+    fn complete(&self) -> bool {
+        matches!(self.phase, Phase::Done)
+    }
+
+    fn advance(&mut self, bytes: &[u8]) -> Result<usize> {
+        match self.phase {
+            Phase::Fixed(remaining) | Phase::Data(remaining) => {
+                let n = remaining.min(bytes.len());
+                self.received.lease.grow(n)?;
+                self.received.body.extend_from_slice(&bytes[..n]);
+                self.phase = match (matches!(self.phase, Phase::Fixed(_)), remaining - n) {
+                    (true, 0) => Phase::Done,
+                    (true, n) => Phase::Fixed(n),
+                    (false, 0) => Phase::Delimiter(0),
+                    (false, n) => Phase::Data(n),
+                };
+                Ok(n)
+            }
+            Phase::Size => {
+                let (n, done) = self.section.extend(bytes, self.metadata, true);
+                if done {
+                    self.size()?;
+                }
+                Ok(n)
+            }
+            Phase::Delimiter(pos) => {
+                if bytes[0] != b"\r\n"[pos] {
+                    return Err(Error::Chunk);
+                }
+                self.phase = match pos {
+                    0 => Phase::Delimiter(1),
+                    _ if self.metadata == 0 => return Err(Error::ChunkLimit),
+                    _ => Phase::Size,
+                };
+                Ok(1)
+            }
+            Phase::Trailers => {
+                let (n, done) = self.section.extend(bytes, self.metadata, false);
+                if done {
+                    self.received.trailers = head::fields(
+                        &mut self.section.bytes.as_slice(),
+                        &mut self.metadata,
+                        &self.limits,
+                        true,
+                    )?;
+                    self.phase = Phase::Done;
+                }
+                Ok(n)
+            }
+            Phase::Done => Ok(0),
+        }
+    }
+}

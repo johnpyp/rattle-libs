@@ -1,0 +1,333 @@
+#![dialect(Rust)]
+
+//! Keep the AT-SPI bulk cache and live event consumers synchronized.
+//! An identity can move without becoming defunct. Removals go from the
+//! leaves up and additions go from the roots down.
+
+use super::{Service, rect};
+use crate::bus::Bus;
+use crate::exchange::{Changes, Window};
+use crate::protocol::{CACHE, CACHE_PATH};
+use crate::tree::{ACTIVE, APP, FOCUSED, WINDOW, Key, Node, Tree, STATES, Text};
+use std::io::Result;
+
+const OBJECT: &str = "org.a11y.atspi.Event.Object";
+const FOCUS: &str = "org.a11y.atspi.Event.Focus";
+const FRAME: &str = "org.a11y.atspi.Event.Window";
+
+enum Payload<'a> {
+    Empty,
+    Name(&'a str),
+    Child(&'a str),
+    Role(u32),
+    Number(f64),
+    Bounds([i32; 4]),
+}
+
+struct Events<'a> {
+    bus: &'a Bus,
+    name: &'a str,
+}
+
+impl Events<'_> {
+    fn emit(
+        &self,
+        node: &Node,
+        interface: &str,
+        kind: &str,
+        detail: &str,
+        first: i32,
+        second: i32,
+        payload: Payload<'_>,
+    ) -> Result<()> {
+        let mut signal = self.bus.signal(&node.path, interface, kind)?;
+        signal.string(detail)?;
+        signal.int(first)?;
+        signal.int(second)?;
+        match payload {
+            Payload::Empty => signal.group(b'v', "i", |out| out.int(0))?,
+            Payload::Name(text) => signal.group(b'v', "s", |out| out.string(text))?,
+            Payload::Child(path) => signal.group(
+                b'v',
+                "(so)",
+                |out| out.reference(self.name, path),
+            )?,
+            Payload::Role(id) => signal.group(b'v', "u", |out| out.uint(id))?,
+            Payload::Number(value) => signal.group(b'v', "d", |out| out.double(value))?,
+            Payload::Bounds(bounds) => signal.group(
+                b'v',
+                "(iiii)",
+                |out| out.group(b'r', "iiii", |out| rect(out, bounds)),
+            )?,
+        }
+        signal.group(b'a', "{sv}", |_| Ok(()))?;
+        self.bus.send(signal)
+    }
+
+    fn object(&self, node: &Node, kind: &str, detail: &str, payload: Payload<'_>) -> Result<()> {
+        self.emit(node, OBJECT, kind, detail, 0, 0, payload)
+    }
+
+    fn child(&self, parent: &Node, child: &Node, action: &str) -> Result<()> {
+        self.emit(
+            parent,
+            OBJECT,
+            "ChildrenChanged",
+            action,
+            child.index,
+            0,
+            Payload::Child(&child.path),
+        )
+    }
+
+    fn window(&self, node: &Node, event: &str) -> Result<()> {
+        self.emit(node, FRAME, event, "", 0, 0, Payload::Name(&node.name))
+    }
+
+    fn state(&self, node: &Node, previous: u64) -> Result<()> {
+        let delta = previous ^ node.states;
+        if delta == 0 {
+            return Ok(());
+        }
+        for &(bit, name) in STATES {
+            let mask = 1u64 << bit;
+            if delta & mask == 0 {
+                continue;
+            }
+            let on = node.states & mask != 0;
+            self.emit(
+                node,
+                OBJECT,
+                "StateChanged",
+                name,
+                i32::from(on),
+                0,
+                Payload::Empty,
+            )?;
+            if name == "active" {
+                self.window(node, if on { "Activate" } else { "Deactivate" })?;
+            } else if name == "focused" && on {
+                self.emit(node, FOCUS, "Focus", "", 0, 0, Payload::Empty)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn text(&self, node: &Node, old: &Text, new: &Text) -> Result<()> {
+        if old.value != new.value {
+            let common = old
+                .value
+                .chars()
+                .zip(new.value.chars())
+                .take_while(|(a, b)| a == b)
+                .count() as i32;
+            let max_suffix = (old.count().min(new.count()) - common) as usize;
+            let suffix = old
+                .value
+                .chars()
+                .rev()
+                .zip(new.value.chars().rev())
+                .take(max_suffix)
+                .take_while(|(a, b)| a == b)
+                .count() as i32;
+            for (change, text) in [("delete", old), ("insert", new)] {
+                let end = text.count() - suffix;
+                if end > common {
+                    let delta = text.slice(common..end).unwrap_or_default();
+                    self.emit(
+                        node,
+                        OBJECT,
+                        "TextChanged",
+                        change,
+                        common,
+                        end - common,
+                        Payload::Name(delta),
+                    )?;
+                }
+            }
+        }
+        if old.caret() != new.caret() {
+            self.emit(
+                node,
+                OBJECT,
+                "TextCaretMoved",
+                "",
+                new.caret(),
+                0,
+                Payload::Empty,
+            )?;
+        }
+        if old.selected() != new.selected() {
+            self.object(node, "TextSelectionChanged", "", Payload::Empty)?;
+        }
+        Ok(())
+    }
+
+    fn changed(&self, old_tree: &Tree, old: &Node, new_tree: &Tree, new: &Node) -> Result<()> {
+        if old.name != new.name {
+            self.object(
+                new,
+                "PropertyChange",
+                "accessible-name",
+                Payload::Name(&new.name),
+            )?;
+        }
+        if old.description != new.description {
+            self.object(
+                new,
+                "PropertyChange",
+                "accessible-description",
+                Payload::Name(&new.description),
+            )?;
+        }
+        if old.role != new.role {
+            self.object(
+                new,
+                "PropertyChange",
+                "accessible-role",
+                Payload::Role(new.role.0),
+            )?;
+        }
+        if old.range != new.range || old.value != new.value && new.text.is_none() {
+            let payload = match new.range {
+                Some(range) => Payload::Number(range.value.into()),
+                None => Payload::Name(new.value.as_deref().unwrap_or_default()),
+            };
+            self.object(new, "PropertyChange", "accessible-value", payload)?;
+        }
+        if let Some(origin) = new_tree.origin {
+            let bounds = new_tree.physical(new.logical, origin);
+            let previous = old_tree.origin.map(|o| old_tree.physical(old.logical, o));
+            if previous != Some(bounds) {
+                self.object(new, "BoundsChanged", "", Payload::Bounds(bounds))?;
+            }
+        }
+        if new.key == Key::Window {
+            if old_tree.origin != new_tree.origin {
+                self.window(new, "Move")?;
+            }
+            if old_tree.physical(old.logical, [0, 0]) != new_tree.physical(new.logical, [0, 0]) {
+                self.window(new, "Resize")?;
+            }
+        }
+        self.state(new, old.states)?;
+        if old.selected != new.selected
+            && let Some(parent) = new.parent
+        {
+            self.object(
+                &new_tree.nodes[parent],
+                "SelectionChanged",
+                "",
+                Payload::Empty,
+            )?;
+        }
+        if let Some((old, new_text)) = old.text.as_ref().zip(new.text.as_ref()) {
+            self.text(new, old, new_text)?;
+        }
+        Ok(())
+    }
+}
+
+fn moved(a: &Tree, old: &Node, b: &Tree, new: &Node) -> bool {
+    old.index != new.index
+        || old.parent.map(|i| a.nodes[i].key) != new.parent.map(|i| b.nodes[i].key)
+}
+
+impl Service {
+    pub(crate) fn close(&self, bus: &Bus) -> Result<()> {
+        if self.ready {
+            let events = Events {
+                bus,
+                name: &self.name,
+            };
+            events.window(&self.tree.nodes[WINDOW], "Destroy")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update(&mut self, bus: &Bus, changes: Changes) -> Result<()> {
+        let Changes { window, frame } = changes;
+        let previous = &self.tree.nodes[WINDOW];
+        let Some(frame) = frame else {
+            if let Some(window) = window {
+                let events = Events {
+                    bus,
+                    name: &self.name,
+                };
+                let node = &mut self.tree.nodes[WINDOW];
+                if window.title != node.name {
+                    node.name = window.title.replace('\0', "�");
+                    events.object(
+                        node,
+                        "PropertyChange",
+                        "accessible-name",
+                        Payload::Name(&node.name),
+                    )?;
+                }
+                let old = node.states;
+                node.focus(window.focused);
+                events.state(node, old)?;
+                if self.tree.origin != window.origin {
+                    self.tree.origin = window.origin;
+                    events.window(node, "Move")?;
+                }
+            }
+            return Ok(());
+        };
+        let window = window.unwrap_or_else(|| Window {
+            title: previous.name.clone(),
+            origin: self.tree.origin,
+            focused: previous.states & ACTIVE != 0,
+        });
+        let next = Tree::build(&self.tree.nodes[APP].name, window, frame);
+        // All parent references in cache updates resolve against the new frame.
+        let old_tree = std::mem::replace(&mut self.tree, next);
+        let next = &self.tree;
+        let events = Events {
+            bus,
+            name: &self.name,
+        };
+        for old in old_tree.nodes.iter().rev() {
+            let current = next.index(old.key).map(|i| &next.nodes[i]);
+            if let Some(parent) = old.parent
+                && current.is_none_or(|new| moved(&old_tree, old, next, new))
+            {
+                events.child(&old_tree.nodes[parent], old, "remove")?;
+            }
+            if current.is_none() {
+                events.emit(old, OBJECT, "StateChanged", "defunct", 1, 0, Payload::Empty)?;
+                let mut signal = bus.signal(CACHE_PATH, CACHE, "RemoveAccessible")?;
+                signal.reference(&self.name, &old.path)?;
+                bus.send(signal)?;
+            }
+        }
+        for new in &next.nodes {
+            let before = old_tree.index(new.key).map(|i| &old_tree.nodes[i]);
+            let added = before.is_none_or(|old| moved(&old_tree, old, next, new));
+            if !self.ready
+                || added
+                || before.is_some_and(|old| !old.interfaces().eq(new.interfaces()))
+            {
+                let mut signal = bus.signal(CACHE_PATH, CACHE, "AddAccessible")?;
+                self.cache_item(&mut signal, new)?;
+                bus.send(signal)?;
+            }
+            if added
+                && let Some(parent) = new.parent
+            {
+                events.child(&next.nodes[parent], new, "add")?;
+            }
+            if let Some(old) = before {
+                events.changed(&old_tree, old, next, new)?;
+            } else if new.states & FOCUSED != 0 {
+                events.state(new, new.states & !FOCUSED)?;
+            }
+        }
+        if !self.ready {
+            events.window(&next.nodes[WINDOW], "Create")?;
+            bus.send(bus.signal(CACHE_PATH, CACHE, "Ready")?)?;
+            self.ready = true;
+        }
+        Ok(())
+    }
+}

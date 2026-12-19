@@ -1,0 +1,243 @@
+#![dialect(Rust)]
+
+//! Physical shortcut capture adapted from Anomaly Rune 95bb1eb0.
+//! The app validates or registers a proposal before replacing the old binding.
+
+use rune_runtime::{Event, KeyCode, Mods, Shortcut, ShortcutError};
+use rune_runtime::shortcuts::modifier_keycaps;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutRejection {
+    Error(ShortcutError),
+    Conflict,
+    PermissionDenied,
+    Unsupported,
+    Message(String),
+}
+
+impl From<ShortcutError> for ShortcutRejection {
+    fn from(error: ShortcutError) -> Self {
+        Self::Error(error)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutStep {
+    Pass,
+    Consumed,
+    Cancelled,
+    Propose(Option<Shortcut>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Capture {
+    held: Mods,
+    refused: Option<(Option<Shortcut>, ShortcutRejection)>,
+}
+
+/// A rejected proposal stays visible until another chord starts. The matching
+/// release and repeats of a finishing key are consumed even after a success.
+#[derive(Clone, Debug, Default)]
+pub struct ShortcutRecorderState {
+    committed: Option<Shortcut>,
+    capture: Option<Capture>,
+    finishing: Option<KeyCode>,
+    unregistered: bool,
+}
+
+impl ShortcutRecorderState {
+    pub fn new(shortcut: Option<Shortcut>) -> Self {
+        Self {
+            committed: shortcut,
+            ..Self::default()
+        }
+    }
+
+    pub fn shortcut(&self) -> Option<&Shortcut> {
+        self.committed.as_ref()
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub fn held_modifiers(&self) -> Mods {
+        self.capture.as_ref().map_or(Mods::NONE, |c| c.held)
+    }
+
+    pub fn rejection(&self) -> Option<&ShortcutRejection> {
+        Some(&self.capture.as_ref()?.refused.as_ref()?.1)
+    }
+
+    pub fn error(&self) -> Option<&ShortcutError> {
+        match self.rejection()? {
+            ShortcutRejection::Error(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    pub fn refused(&self) -> Option<&Shortcut> {
+        self.capture.as_ref()?.refused.as_ref()?.0.as_ref()
+    }
+
+    pub fn keycaps(&self) -> Vec<String> {
+        if let Some(chord) = self.refused() {
+            chord.keycaps()
+        } else if self.is_recording() {
+            modifier_keycaps(self.held_modifiers())
+        } else {
+            self.shortcut().map(Shortcut::keycaps).unwrap_or_default()
+        }
+    }
+
+    /// Retry an unchanged chord when its registration was lost.
+    pub fn mark_unregistered(&mut self) {
+        self.unregistered = true;
+    }
+
+    pub fn begin(&mut self) {
+        self.finishing = None;
+        self.capture = Some(Capture::default());
+    }
+
+    pub fn cancel(&mut self) {
+        self.capture = None;
+    }
+
+    pub(super) fn blur(&mut self) -> bool {
+        self.finishing = None;
+        self.capture.take().is_some()
+    }
+
+    pub fn finish_change(&mut self, next: Option<Shortcut>, result: Result<(), ShortcutError>) {
+        self.finish_validation(next, result.map_err(ShortcutRejection::Error))
+    }
+
+    pub fn finish_validation(
+        &mut self,
+        next: Option<Shortcut>,
+        result: Result<(), ShortcutRejection>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.committed = next;
+                self.unregistered = false;
+                self.cancel();
+            }
+            Err(error) => {
+                if let Some(capture) = &mut self.capture {
+                    capture.refused = Some((next, error));
+                }
+            }
+        }
+    }
+
+    fn hold(&mut self, mods: Mods) {
+        let Some(c) = &mut self.capture else { return };
+        let old = c.held;
+        if mods.ctrl && !old.ctrl
+            || mods.alt && !old.alt
+            || mods.logo && !old.logo
+            || mods.shift && !old.shift
+            || mods.cmd && !old.cmd
+        {
+            c.refused = None;
+        }
+        c.held = mods;
+    }
+
+    /// Capture the physical key position, independent of the keyboard layout.
+    /// A host without key codes can cancel or clear, but cannot invent a binding.
+    pub fn step(&mut self, event: &Event, allow_unmodified: bool) -> ShortcutStep {
+        use ShortcutStep::*;
+        let key = match event {
+            Event::Focus(false) => return if self.blur() { Cancelled } else { Pass },
+            Event::KeyDown(key) | Event::KeyUp(key) => key,
+            Event::Text(_) | Event::Preedit { .. } | Event::Shortcut(_) if self.is_recording() =>
+                return Consumed,
+            _ => return Pass,
+        };
+        let pressed = matches!(event, Event::KeyDown(_));
+        self.hold(key.mods);
+        if self.finishing.is_some() && key.code == self.finishing {
+            if !pressed {
+                self.finishing = None;
+            }
+            return Consumed;
+        }
+        if !self.is_recording() {
+            return Pass;
+        }
+        if !pressed
+            || key.repeat
+            || key.code.is_some_and(is_modifier)
+            || key.code.is_none()
+                && matches!(key.key.as_str(), "Alt" | "Shift" | "Control" | "Meta" | "Super")
+        {
+            return Consumed;
+        }
+        self.finishing = key.code;
+        let bare = key.mods.is_empty();
+        let matches = |code: KeyCode, name: &str| key.code.map_or(key.key == name, |k| k == code);
+        if bare && matches(KeyCode::Escape, "Escape") {
+            self.cancel();
+            return Cancelled;
+        }
+        let next = if bare && matches(KeyCode::Backspace, "Backspace") {
+            None
+        } else {
+            let candidate = key
+                .code
+                .ok_or_else(|| ShortcutError::InvalidAccelerator(String::new()))
+                .and_then(|code| Shortcut::from_physical_key(code, key.mods));
+            let chord = match candidate {
+                Ok(chord) => chord,
+                Err(error) => {
+                    self.finish_change(None, Err(error));
+                    return Consumed;
+                }
+            };
+            if !allow_unmodified
+                && let Err(error) = chord.require_modifier()
+            {
+                self.finish_change(Some(chord), Err(error));
+                return Consumed;
+            }
+            Some(chord)
+        };
+        if !self.unregistered && self.committed == next {
+            self.cancel();
+            return Consumed;
+        }
+        Propose(next)
+    }
+}
+
+fn is_modifier(code: KeyCode) -> bool {
+    use KeyCode::*;
+    matches!(code, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight
+        | SuperLeft | SuperRight | Meta | Hyper | Fn | FnLock)
+}
+
+pub fn shortcut_error_message(_: &ShortcutError, chord: Option<&Shortcut>) -> String {
+    match chord {
+        Some(c) if c.require_modifier().is_err() => "Add Ctrl, Alt or Super.".into(),
+        Some(c) => format!("{} couldn’t be registered.", c.menu_display()),
+        None => "That key can’t be part of a shortcut.".into(),
+    }
+}
+
+pub fn shortcut_rejection_message(reason: &ShortcutRejection, chord: Option<&Shortcut>) -> String {
+    let name = || chord
+        .map(Shortcut::menu_display)
+        .unwrap_or_else(|| "This shortcut".into());
+    match reason {
+        ShortcutRejection::Error(error) => shortcut_error_message(error, chord),
+        ShortcutRejection::Conflict => format!("{} is already in use.", name()),
+        ShortcutRejection::PermissionDenied =>
+            format!("Permission to use {} was declined.", name()),
+        ShortcutRejection::Unsupported => "This desktop doesn’t support global shortcuts.".into(),
+        ShortcutRejection::Message(message) if !message.trim().is_empty() => message.clone(),
+        ShortcutRejection::Message(_) => "Shortcut change declined.".into(),
+    }
+}

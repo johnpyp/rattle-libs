@@ -1,0 +1,227 @@
+#![dialect(Rust)]
+
+//! RFC 8441 extended CONNECT over one stream of a caller-owned HTTP/2
+//! connection. Other streams and all transport scheduling stay with the caller.
+
+use std::fmt;
+use rattle_http1::Headers as Fields;
+use rattle_http2::{self as h2, Connection, Headers, StreamId};
+use rattle_websocket::{self as ws, Client, Message, Server};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    Http2(h2::Error),
+    WebSocket(ws::Error),
+    Unsupported,
+    InvalidHandshake,
+    WrongStream,
+    Rejected(u16),
+}
+
+impl From<h2::Error> for Error {
+    fn from(error: h2::Error) -> Self {
+        Self::Http2(error)
+    }
+}
+
+impl From<ws::Error> for Error {
+    fn from(error: ws::Error) -> Self {
+        Self::WebSocket(error)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http2(e) => write!(out, "{e}"),
+            Self::WebSocket(e) => write!(out, "{e}"),
+            Self::Unsupported => out.write_str("HTTP/2 extended CONNECT is disabled"),
+            Self::InvalidHandshake => out.write_str("Invalid WebSocket CONNECT fields"),
+            Self::WrongStream => out.write_str("Unexpected HTTP/2 stream"),
+            Self::Rejected(status) => write!(out, "WebSocket CONNECT rejected (HTTP {status})"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn append(headers: &mut Headers, fields: &Fields) {
+    for (name, value) in fields.fields() {
+        headers.append(name, value);
+    }
+}
+
+fn regular(headers: &Headers) -> Result<Fields> {
+    let mut fields = Fields::new();
+    for (name, bytes) in headers.iter() {
+        // Keep arbitrary binary application metadata in the HTTP/2 API.
+        if name.starts_with("sec-websocket-")
+            || matches!(name,
+            "origin" | "upgrade" | "connection" | "host" | "content-length" | "transfer-encoding")
+        {
+            if !bytes.is_ascii() {
+                return Err(Error::InvalidHandshake);
+            }
+            let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidHandshake)?;
+            fields.append(name, text);
+        }
+    }
+    Ok(fields)
+}
+
+/// Wait for the peer's SETTINGS before calling. Scheme is "https" for
+/// wss and "http" for ws. Authority and transport security are caller-owned.
+pub fn open<'a>(
+    http: &mut Connection,
+    client: &'a Client,
+    scheme: &str,
+    authority: &str,
+    path: &str,
+) -> Result<Pending<'a>> {
+    if !http.supports_connect_protocol() {
+        return Err(Error::Unsupported);
+    }
+    if !matches!(scheme, "http" | "https") {
+        return Err(Error::InvalidHandshake);
+    }
+    let mut request = Headers::extended_connect("websocket", scheme, authority, path);
+    append(&mut request, &client.connect_headers()?);
+    let id = http.open(&request, false)?;
+    Ok(Pending { id, client })
+}
+
+pub struct Pending<'a> {
+    id: StreamId,
+    client: &'a Client,
+}
+
+impl Pending<'_> {
+    pub fn stream_id(&self) -> StreamId {
+        self.id
+    }
+
+    /// Supply the final response headers for this stream, skipping 1xx.
+    /// A rejected stream remains available for inspecting its HTTP body.
+    pub fn finish(self, id: StreamId, response: &Headers, end_stream: bool) -> Result<Tunnel> {
+        if id != self.id {
+            return Err(Error::WrongStream);
+        }
+        let status = response.status().ok_or(Error::InvalidHandshake)?;
+        if !(200..300).contains(&status) {
+            return Err(Error::Rejected(status));
+        }
+        if end_stream {
+            return Err(Error::InvalidHandshake);
+        }
+        let socket = self.client.finish_connect(&regular(response)?)?;
+        Ok(Tunnel::new(id, socket))
+    }
+}
+
+/// Apply authentication and route checks before calling. Successful
+/// negotiation queues a 200 response. On rejection the caller chooses the
+/// HTTP error response and retires the stream.
+pub fn accept(
+    http: &mut Connection,
+    server: &Server,
+    id: StreamId,
+    request: &Headers,
+    end_stream: bool,
+) -> Result<Tunnel> {
+    if http.role() != h2::Role::Server || !http.config().enable_connect_protocol {
+        return Err(Error::Unsupported);
+    }
+    if end_stream
+        || request.get(":method") != Some("CONNECT")
+        || request.get(":protocol") != Some("websocket")
+        || !matches!(request.get(":scheme"), Some("http" | "https"))
+        || !request.get(":path").is_some_and(|s| s.starts_with('/'))
+        || !request.get(":authority").is_some_and(|s| !s.is_empty())
+    {
+        return Err(Error::InvalidHandshake);
+    }
+    let (fields, socket) = server.accept_connect(&regular(request)?)?;
+    let mut response = Headers::response(200);
+    append(&mut response, &fields);
+    http.send_headers(id, &response, false)?;
+    Ok(Tunnel::new(id, socket))
+}
+
+pub struct Tunnel {
+    id: StreamId,
+    socket: ws::Connection,
+    ended: bool,
+}
+
+impl Tunnel {
+    fn new(id: StreamId, socket: ws::Connection) -> Self {
+        Self {
+            id,
+            socket,
+            ended: false,
+        }
+    }
+
+    pub fn stream_id(&self) -> StreamId {
+        self.id
+    }
+
+    pub fn socket(&self) -> &ws::Connection {
+        &self.socket
+    }
+
+    pub fn socket_mut(&mut self) -> &mut ws::Connection {
+        &mut self.socket
+    }
+
+    /// Consume a DATA event, returning HTTP/2 credit even for a partial
+    /// WebSocket frame. The callback can reply through the same socket.
+    pub fn receive(
+        &mut self,
+        http: &mut Connection,
+        id: StreamId,
+        data: &[u8],
+        end_stream: bool,
+        mut handle: impl FnMut(&mut ws::Connection, Message) -> ws::Result<()>,
+    ) -> Result<()> {
+        if id != self.id {
+            return Err(Error::WrongStream);
+        }
+        http.release_capacity(id, data.len())?;
+        let mut input = data;
+        while let Some(message) = self.socket.next_message(&mut input)? {
+            handle(&mut self.socket, message)?;
+        }
+        if end_stream {
+            self.socket.finish()?;
+        }
+        Ok(())
+    }
+
+    /// Queue at most one HTTP/2 DATA frame. Return the number of WebSocket
+    /// bytes accepted. Retry blocked output after WINDOW_UPDATE or a drain.
+    /// The final Close response carries END_STREAM, including an empty DATA
+    /// when a locally initiated close has already been flushed.
+    pub fn flush(&mut self, http: &mut Connection) -> Result<usize> {
+        let end = self.socket.is_closed();
+        let pending = self.socket.pending_output();
+        if self.ended || pending == 0 && !end {
+            return Ok(0);
+        }
+        let count = http.send_data(self.id, self.socket.output(), end)?;
+        self.socket.consume_output(count)?;
+        self.ended = end && count == pending;
+        Ok(count)
+    }
+
+    /// Abrupt termination. Only this stream is reset.
+    pub fn cancel(self, http: &mut Connection) -> Result<()> {
+        http.reset(self.id, h2::Code::CANCEL)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

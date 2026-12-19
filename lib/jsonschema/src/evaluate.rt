@@ -1,0 +1,377 @@
+#![dialect(Rust)]
+
+//! Every successful branch reports which immediate children it evaluated.
+//! Branches operate on fresh sets. Unevaluated keywords run after combining
+//! annotations from adjacent keywords at this exact instance location.
+
+use super::limits::{self, Budget, MAX_DEPTH};
+use super::refs::key;
+use super::value::{bounds, canonical};
+use super::{Check, Error, Validator, Violation};
+use rattle_json::Json;
+use std::collections::BTreeSet;
+
+// Arrays use item indices, objects use the immutable map's iteration order.
+type Evaluated = BTreeSet<usize>;
+
+struct State {
+    budget: Budget,
+    active: Vec<(usize, usize)>,
+    scopes: Vec<usize>,
+    trace: Option<Trace>,
+}
+
+impl State {
+    fn new(trace: Option<Trace>) -> Self {
+        Self {
+            budget: Budget::new(),
+            active: Vec::new(),
+            scopes: Vec::new(),
+            trace,
+        }
+    }
+}
+
+// Only collect path segments when unwinding an actual failure. A successful
+// validation never has to allocate a JSON Pointer, even with tracing enabled.
+#[derive(Default)]
+struct Trace {
+    segments: Vec<String>,
+    missing: Option<String>,
+}
+
+impl Trace {
+    fn violation(self, keyword: &'static str) -> Violation {
+        let mut instance_path = String::new();
+        for part in self.segments.iter().rev() {
+            instance_path.push('/');
+            for ch in part.chars() {
+                match ch {
+                    '~' => instance_path.push_str("~0"),
+                    '/' => instance_path.push_str("~1"),
+                    _ => instance_path.push(ch),
+                }
+            }
+        }
+        Violation {
+            keyword,
+            instance_path,
+            missing_property: self.missing,
+        }
+    }
+}
+
+// Only an ordinary assertion failure can be inverted by not, ignored by
+// anyOf or counted as a non-match by contains. Operational errors propagate.
+fn trial(result: Check<Evaluated>, state: &mut State) -> Check<Option<Evaluated>> {
+    match result {
+        Ok(set) => Ok(Some(set)),
+        Err(Error::Mismatch(_)) => {
+            // A rejected alternative cannot contribute to a later error.
+            if let Some(trace) = &mut state.trace {
+                trace.segments.clear();
+                trace.missing = None;
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn merge(set: &mut Evaluated, other: Evaluated, state: &mut State) -> Check<()> {
+    state.budget.work(other.len())?;
+    set.extend(other);
+    Ok(())
+}
+
+impl Validator<'_> {
+    pub(super) fn evaluate(&self, value: &Json) -> Check<()> {
+        limits::preflight(value, None)?;
+        self.visit(self.root, value, &mut State::new(None))?;
+        Ok(())
+    }
+
+    /// Return the first violation, or None for a valid instance. Resource
+    /// limits and evaluation errors remain errors. Paths include object keys.
+    pub fn first_error(&self, value: &Json) -> Result<Option<Violation>, String> {
+        limits::preflight(value, None).map_err(Error::message)?;
+        let mut state = State::new(Some(Trace::default()));
+        match self.visit(self.root, value, &mut state) {
+            Ok(_) => Ok(None),
+            Err(Error::Mismatch(keyword)) => Ok(Some(state.trace.unwrap().violation(keyword))),
+            Err(error) => Err(error.message()),
+        }
+    }
+
+    fn child(
+        &self,
+        schema: &Json,
+        value: &Json,
+        state: &mut State,
+        segment: impl ToString,
+        keyword: &'static str,
+    ) -> Check<()> {
+        match self.visit(schema, value, state) {
+            Ok(_) => Ok(()),
+            Err(Error::Mismatch(cause)) => {
+                if let Some(trace) = &mut state.trace {
+                    trace.segments.push(segment.to_string());
+                    if schema.as_bool() == Some(false) {
+                        return Err(Error::Mismatch(keyword));
+                    }
+                }
+                Err(Error::Mismatch(cause))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn visit(&self, schema: &Json, value: &Json, state: &mut State) -> Check<Evaluated> {
+        state.budget.work(1)?;
+        if let Some(accept) = schema.as_bool() {
+            return if accept {
+                Ok(Evaluated::new())
+            } else {
+                Err(Error::Mismatch("false schema"))
+            };
+        }
+        if state.active.len() >= MAX_DEPTH {
+            return Err(Error::Limit);
+        }
+        let frame = (key(schema), key(value));
+        if state.active.contains(&frame) {
+            return Err(Error::Schema(
+                "recursive reference at an unchanged instance location",
+            ));
+        }
+        state.active.push(frame);
+        state.scopes.push(self.index.scope(schema));
+        let result = self.apply(schema, value, state);
+        state.scopes.pop();
+        state.active.pop();
+        result
+    }
+
+    fn apply(&self, schema: &Json, value: &Json, state: &mut State) -> Check<Evaluated> {
+        self.assertions(schema, value, &mut state.budget)?;
+        let mut seen = Evaluated::new();
+        for name in ["$ref", "$dynamicRef"] {
+            if let Some(link) = schema.field(name) {
+                let target = self.index.target(link, &state.scopes, &mut state.budget)?;
+                merge(&mut seen, self.visit(target, value, state)?, state)?;
+            }
+        }
+        for sub in schema.get("allOf").as_array().unwrap_or(&[]) {
+            merge(&mut seen, self.visit(sub, value, state)?, state)?;
+        }
+        for name in ["anyOf", "oneOf"] {
+            if let Some(branches) = schema.get(name).as_array() {
+                let mut matched = false;
+                for sub in branches {
+                    if let Some(marks) = trial(self.visit(sub, value, state), state)? {
+                        if matched && name == "oneOf" {
+                            return Err(Error::Mismatch(name));
+                        }
+                        matched = true;
+                        merge(&mut seen, marks, state)?;
+                    }
+                }
+                if !matched {
+                    return Err(Error::Mismatch(name));
+                }
+            }
+        }
+        if let Some(negated) = schema.field("not")
+            && trial(self.visit(negated, value, state), state)?.is_some()
+        {
+            return Err(Error::Mismatch("not"));
+        }
+        if let Some(condition) = schema.field("if") {
+            let choice = if let Some(marks) = trial(self.visit(condition, value, state), state)? {
+                merge(&mut seen, marks, state)?;
+                "then"
+            } else {
+                "else"
+            };
+            if let Some(branch) = schema.field(choice) {
+                merge(&mut seen, self.visit(branch, value, state)?, state)?;
+            }
+        }
+        match value {
+            Json::Object(_) => self.object(schema, value, &mut seen, state)?,
+            Json::Array(items) => self.array(schema, items, &mut seen, state)?,
+            _ => {}
+        }
+        Ok(seen)
+    }
+
+    fn object(
+        &self,
+        schema: &Json,
+        value: &Json,
+        seen: &mut Evaluated,
+        state: &mut State,
+    ) -> Check<()> {
+        let fields = value.as_object().unwrap();
+        bounds(
+            schema,
+            "minProperties",
+            "maxProperties",
+            fields.len(),
+            &mut state.budget,
+        )?;
+        if let Some(required) = schema.field("required") {
+            require(required, value, "required", state)?;
+        }
+        if let Some(dependencies) = schema.get("dependentRequired").as_object() {
+            for (name, required) in dependencies {
+                state.budget.work(1)?;
+                state.budget.read(name)?;
+                if fields.contains_key(name) {
+                    require(required, value, "dependentRequired", state)?;
+                }
+            }
+        }
+        if let Some(dependencies) = schema.get("dependentSchemas").as_object() {
+            for (name, sub) in dependencies {
+                state.budget.work(1)?;
+                state.budget.read(name)?;
+                if fields.contains_key(name) {
+                    merge(seen, self.visit(sub, value, state)?, state)?;
+                }
+            }
+        }
+        let properties = schema.get("properties");
+        let patterns = schema.get("patternProperties").as_object();
+        let names = schema.field("propertyNames");
+        let extra = schema.field("additionalProperties");
+        let remaining = schema.field("unevaluatedProperties");
+        if properties.as_object().is_none()
+            && patterns.is_none()
+            && names.is_none()
+            && extra.is_none()
+            && remaining.is_none()
+        {
+            return Ok(());
+        }
+        state.budget.work(fields.len())?;
+        for (i, (name, item)) in fields.iter().enumerate() {
+            state.budget.read(name)?;
+            if let Some(sub) = names {
+                self.child(
+                    sub,
+                    &Json::String(name.clone()),
+                    state,
+                    name,
+                    "propertyNames",
+                )?;
+            }
+            // additionalProperties considers only adjacent properties and
+            // patternProperties, even when a sibling branch marked the key.
+            let mut covered = false;
+            if let Some(sub) = properties.field(name) {
+                self.child(sub, item, state, name, "properties")?;
+                covered = true;
+            }
+            if let Some(patterns) = patterns {
+                for (pattern, sub) in patterns {
+                    if self.matches_pattern(pattern, name, &mut state.budget)? {
+                        self.child(sub, item, state, name, "patternProperties")?;
+                        covered = true;
+                    }
+                }
+            }
+            if !covered && let Some(sub) = extra {
+                self.child(sub, item, state, name, "additionalProperties")?;
+                covered = true;
+            }
+            if covered {
+                seen.insert(i);
+            } else if !seen.contains(&i)
+                && let Some(sub) = remaining
+            {
+                self.child(sub, item, state, name, "unevaluatedProperties")?;
+                seen.insert(i);
+            }
+        }
+        Ok(())
+    }
+
+    fn array(
+        &self,
+        schema: &Json,
+        items: &[Json],
+        seen: &mut Evaluated,
+        state: &mut State,
+    ) -> Check<()> {
+        bounds(
+            schema,
+            "minItems",
+            "maxItems",
+            items.len(),
+            &mut state.budget,
+        )?;
+        let prefix = schema.get("prefixItems").as_array().unwrap_or(&[]);
+        let tail = schema.field("items");
+        let contains = schema.field("contains");
+        let remaining = schema.field("unevaluatedItems");
+        let unique = schema.get("uniqueItems").as_bool() == Some(true);
+        if !unique && prefix.is_empty() && tail.is_none() && contains.is_none() && remaining.is_none() {
+            return Ok(());
+        }
+        let mut distinct = BTreeSet::new();
+        let mut count = 0;
+        state.budget.work(items.len())?;
+        for (i, item) in items.iter().enumerate() {
+            if unique && !distinct.insert(canonical(item, &mut state.budget)?) {
+                return Err(Error::Mismatch("uniqueItems"));
+            }
+            if let Some(sub) = prefix.get(i).or(tail) {
+                let keyword = if i < prefix.len() {
+                    "prefixItems"
+                } else {
+                    "items"
+                };
+                self.child(sub, item, state, i, keyword)?;
+                seen.insert(i);
+            }
+            if let Some(sub) = contains
+                && trial(self.visit(sub, item, state), state)?.is_some()
+            {
+                count += 1;
+                seen.insert(i);
+            }
+            if !seen.contains(&i)
+                && let Some(sub) = remaining
+            {
+                self.child(sub, item, state, i, "unevaluatedItems")?;
+                seen.insert(i);
+            }
+        }
+        if contains.is_some() {
+            bounds(
+                schema,
+                "minContains",
+                "maxContains",
+                count,
+                &mut state.budget,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn require(required: &Json, value: &Json, keyword: &'static str, state: &mut State) -> Check<()> {
+    for entry in required.as_array().unwrap_or(&[]) {
+        let name = entry.as_str().unwrap_or("");
+        state.budget.work(1)?;
+        state.budget.read(name)?;
+        if value.field(name).is_none() {
+            if let Some(trace) = &mut state.trace {
+                trace.missing = Some(name.to_owned());
+            }
+            return Err(Error::Mismatch(keyword));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,248 @@
+#![dialect(Rust)]
+
+//! Common literal and single-star globs need no allocation to match.
+//! Other patterns use an ordered pair of state lists. Each instruction
+//! runs at most once per input byte, including alternatives and stars.
+
+use super::{Options, class::Class, parse::Token};
+
+#[derive(Clone, Debug)]
+pub(super) enum Strategy {
+    All,
+    Exact(Vec<u8>),
+    Edges {
+        prefix: Vec<u8>,
+        suffix: Vec<u8>,
+        separator: bool,
+    },
+    Nfa(Program),
+}
+
+fn equal(bytes: &[u8], literal: &[u8], fold: bool) -> bool {
+    if fold {
+        bytes.eq_ignore_ascii_case(literal)
+    } else {
+        bytes == literal
+    }
+}
+
+fn literals(tokens: &[Token]) -> Option<Vec<u8>> {
+    tokens
+        .iter()
+        .map(|t| {
+            if let Token::Literal(c) = t {
+                Some(*c)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+impl Strategy {
+    pub(super) fn build(mut tokens: Vec<Token>, options: &Options) -> Self {
+        let separator = options.separator;
+        tokens.dedup_by(|a, b| matches!((a, b), (Token::Star, Token::Star)));
+        if let [Token::Prefix, rest @ ..] = tokens.as_slice() {
+            if let [Token::Star, end @ ..] = rest
+                && let Some(suffix) = literals(end)
+                && !suffix.contains(&b'/')
+            {
+                return Self::Edges {
+                    prefix: Vec::new(),
+                    suffix,
+                    separator: false,
+                };
+            }
+        }
+        if matches!(tokens.as_slice(), [Token::Prefix]) {
+            return Self::All;
+        }
+        if let Some(literal) = literals(&tokens) {
+            return Self::Exact(literal);
+        }
+        if let Some(at) = tokens.iter().position(|t| matches!(t, Token::Star))
+            && let Some(prefix) = literals(&tokens[..at])
+            && let Some(suffix) = literals(&tokens[at + 1..])
+        {
+            return Self::Edges {
+                prefix,
+                suffix,
+                separator,
+            };
+        }
+        let mut machine = Program {
+            code: vec![Inst::Accept],
+            start: 0,
+            extension: required_extension(&tokens),
+        };
+        machine.start = machine.compile(tokens, 0, options);
+        Self::Nfa(machine)
+    }
+
+    pub(super) fn test(&self, bytes: &[u8], fold: bool, scratch: &mut Scratch) -> bool {
+        match self {
+            Self::All => true,
+            Self::Exact(literal) => equal(bytes, literal, fold),
+            Self::Edges {
+                prefix,
+                suffix,
+                separator,
+            } => {
+                if bytes.len() < prefix.len() + suffix.len() {
+                    return false;
+                }
+                let end = bytes.len() - suffix.len();
+                equal(&bytes[end..], suffix, fold)
+                    && equal(&bytes[..prefix.len()], prefix, fold)
+                    && (!*separator || !bytes[prefix.len()..end].contains(&b'/'))
+            }
+            Self::Nfa(machine) => machine.run(bytes, fold, scratch),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Inst {
+    Accept,
+    Byte(u8, usize),
+    Any(bool, usize),
+    Class(Class, usize),
+    Star(bool, usize),
+    Fork(usize, usize),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Program {
+    code: Vec<Inst>,
+    start: usize,
+    pub(super) extension: Option<Vec<u8>>,
+}
+
+fn required_extension(tokens: &[Token]) -> Option<Vec<u8>> {
+    let mut ext = Vec::new();
+    for token in tokens.iter().rev() {
+        let Token::Literal(byte) = token else {
+            return None;
+        };
+        if *byte == b'/' {
+            return None;
+        }
+        ext.push(*byte);
+        if *byte == b'.' {
+            ext.reverse();
+            return Some(ext);
+        }
+    }
+    None
+}
+
+/// Reusable NFA state. Keep one per worker when comparing large batches
+/// of paths. Memory use is bounded by the largest compiled pattern seen.
+#[derive(Default, Debug)]
+pub struct Scratch {
+    marks: Vec<usize>,
+    current: Vec<usize>,
+    next: Vec<usize>,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Program {
+    fn emit(&mut self, inst: Inst) -> usize {
+        let id = self.code.len();
+        self.code.push(inst);
+        id
+    }
+
+    /// Accept an optional path prefix ending with a directory separator.
+    fn prefix(&mut self, next: usize) -> usize {
+        let slash = self.emit(Inst::Byte(b'/', next));
+        let tree = self.emit(Inst::Star(false, slash));
+        self.emit(Inst::Fork(next, tree))
+    }
+
+    fn compile(&mut self, tokens: Vec<Token>, mut next: usize, options: &Options) -> usize {
+        let separator = options.separator;
+        for token in tokens.into_iter().rev() {
+            next = match token {
+                Token::Empty => next,
+                Token::Any => self.emit(Inst::Any(separator, next)),
+                Token::Star => self.emit(Inst::Star(separator, next)),
+                Token::Literal(b) => self.emit(Inst::Byte(b, next)),
+                Token::Class(set) => {
+                    self.emit(Inst::Class(set.compile(options.fold, separator), next))
+                }
+                Token::Prefix => self.prefix(next),
+                Token::Between => {
+                    let prefix = self.prefix(next);
+                    self.emit(Inst::Byte(b'/', prefix))
+                }
+                Token::Suffix => {
+                    let tree = self.emit(Inst::Star(false, next));
+                    self.emit(Inst::Byte(b'/', tree))
+                }
+                Token::Alternatives(choices) => {
+                    let mut branches = choices.into_iter();
+                    let mut first = self.compile(branches.next().unwrap(), next, options);
+                    for branch in branches {
+                        let entry = self.compile(branch, next, options);
+                        first = self.emit(Inst::Fork(first, entry));
+                    }
+                    first
+                }
+            }
+        }
+        next
+    }
+
+    fn run(&self, bytes: &[u8], fold: bool, scratch: &mut Scratch) -> bool {
+        let Scratch {
+            marks,
+            current,
+            next,
+        } = scratch;
+        marks.clear();
+        marks.resize(self.code.len(), usize::MAX);
+        current.clear();
+        current.push(self.start);
+        next.clear();
+        for offset in 0..=bytes.len() {
+            if current.is_empty() {
+                return false;
+            }
+            let c = bytes.get(offset).copied().unwrap_or(0);
+            while let Some(pc) = current.pop() {
+                if marks[pc] == offset {
+                    continue;
+                }
+                marks[pc] = offset;
+                match self.code[pc] {
+                    Inst::Accept if offset == bytes.len() => return true,
+                    Inst::Byte(b, to) if c == b || (fold && c.eq_ignore_ascii_case(&b)) => {
+                        next.push(to)
+                    }
+                    Inst::Any(sep, to) if !sep || c != b'/' => next.push(to),
+                    Inst::Class(set, to) if set.contains(c) => next.push(to),
+                    Inst::Star(sep, to) => {
+                        current.push(to);
+                        if !sep || c != b'/' {
+                            next.push(pc)
+                        }
+                    }
+                    Inst::Fork(a, b) => {
+                        current.push(a);
+                        current.push(b)
+                    }
+                    _ => {}
+                }
+            }
+            std::mem::swap(current, next);
+        }
+        false
+    }
+}

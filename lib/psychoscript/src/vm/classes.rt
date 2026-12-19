@@ -1,0 +1,331 @@
+#![dialect(Rust)]
+
+//! Class evaluation builds the constructor and prototype before any static
+//! field runs. Constructors, field initializers and accessors all use the
+//! ordinary VM stack, so a host wait in any of them can be checkpointed.
+
+mod construct;
+mod error;
+mod validate;
+
+use super::{Vm, properties::Access, realm::ERRORS};
+use crate::bytecode::{MethodKind, Op};
+use crate::error::{Fault, Result};
+use crate::object::{Callable, Class, Descriptor, Field, Kind};
+use crate::task::{Action, Frame, Invoke, Script};
+use crate::value::Value;
+use rattle_serde::Serde;
+use std::mem::size_of;
+
+/// Arrows made before super() capture this cell. Binding it once makes the
+/// receiver available to all of them, including after a suspension.
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Receiver {
+    class: Value,
+    value: Value,
+    target: Value,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum Continuation {
+    Constructor(Value),
+    Super(Value),
+    Field(Initialization),
+    Error(error::Resume),
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Initialization {
+    class: Value,
+    receiver: Value,
+    index: usize,
+    statics: bool,
+    /// Base-class fields run before the constructor body.
+    body: Option<Invoke>,
+}
+
+impl Continuation {
+    /// The fixed frame allocation covers the receiver and the next
+    /// operation. A constructor waiting on a field also owns its arguments.
+    pub(super) fn bytes(&self) -> usize {
+        match self {
+            Self::Constructor(_) | Self::Super(_) => 0,
+            Self::Field(state) => state.body.as_ref().map_or(0, |body| {
+                body.args.len() * size_of::<Value>()
+                    + body.args.iter().map(Value::bytes).sum::<usize>()
+            }),
+            Self::Error(step) => step.bytes(),
+        }
+    }
+}
+
+impl Vm<'_> {
+    pub(crate) fn class_op(&mut self, frame: &mut Script, op: Op) -> Result<()> {
+        let value = match op {
+            Op::Class(name, constructor, derived, _, _) => {
+                let base = self.pop(frame)?;
+                self.make_class(frame, name, base, constructor, derived)?
+            }
+            Op::DefineMethod(statics, kind) => {
+                let function = self.pop(frame)?;
+                let property = self.pop(frame)?;
+                let key = self.key(&property)?;
+                let class = self.pop(frame)?;
+                let target = self.home(&class, statics, &key)?;
+                self.bind_method(&target, &key, function, kind)?;
+                class
+            }
+            Op::DefineField(statics) => {
+                let initializer = self.pop(frame)?;
+                let property = self.pop(frame)?;
+                let key = self.key(&property)?;
+                let class = self.pop(frame)?;
+                let target = self.home(&class, statics, &key)?;
+                self.set_home(&initializer, target)?;
+                self.reserve(size_of::<Field>() + key.len())?;
+                let Kind::Class(info) = &mut self.record_mut(&class)?.kind else {
+                    return Err(Fault::type_error("Expected a class."))
+                };
+                let fields = if statics {
+                    &mut info.static_fields
+                } else {
+                    &mut info.fields
+                };
+                fields.push(Field { key, initializer });
+                class
+            }
+            Op::InitClass => {
+                let class = self.pop(frame)?;
+                self.initialize_fields(Initialization {
+                    receiver: class.clone(),
+                    class,
+                    index: 0,
+                    statics: true,
+                    body: None,
+                })?
+            }
+            Op::GetSuper => {
+                let property = self.pop(frame)?;
+                let key = self.key(&property)?;
+                let receiver = self.this_value(&frame.receiver)?;
+                let base = self.super_base(&frame.home)?;
+                match self.access(&base, &receiver, &key)? {
+                    Access::Data(value) => value,
+                    Access::Getter(call) => self.defer(Action::Call(call), Vec::new())?,
+                }
+            }
+            Op::SetSuper => {
+                let value = self.pop(frame)?;
+                let property = self.pop(frame)?;
+                let key = self.key(&property)?;
+                let receiver = self.this_value(&frame.receiver)?;
+                let base = self.super_base(&frame.home)?;
+                if let Some(call) = self.assign(&base, &receiver, &key, value.clone())? {
+                    self.defer(Action::Call(call), vec![Frame::Set(value)])?
+                } else {
+                    value
+                }
+            }
+            Op::DeleteSuper => return Err(Fault::reference("Unsupported reference to 'super'.")),
+            Op::SuperCall(count) => {
+                let args = self.arguments(frame, count)?;
+                self.super_call(frame, args)?
+            }
+            Op::SuperSpread => {
+                let array = self.pop(frame)?;
+                let args = self.elements(&array)?;
+                self.super_call(frame, args)?
+            }
+            _ => return Err(Fault::type_error("Invalid class instruction.")),
+        };
+        self.push(frame, value)
+    }
+
+    fn class_info(&self, class: &Value) -> Result<&Class> {
+        let Kind::Class(info) = &self.record(class)?.kind else {
+            return Err(Fault::type_error("Expected a class."))
+        };
+        Ok(info)
+    }
+
+    fn super_base(&self, home: &Value) -> Result<Value> {
+        let base = self.prototype(home)?;
+        if base.is_nullish() {
+            return Err(Fault::type_error(
+                "Cannot use 'super' here: the home object has no prototype.",
+            ))
+        }
+        Ok(base)
+    }
+
+    fn heritage(&self, base: &Value) -> Result<()> {
+        if *base == Value::Null {
+            return Err(Fault::type_error("Classes extending null are not supported."))
+        }
+        if self.class_info(base).is_ok() {
+            return Ok(())
+        }
+        if let Some(name) = self.native_name(base) {
+            if ERRORS.contains(&name) {
+                return Ok(())
+            }
+            if self.state.prototypes.contains_key(name) {
+                return Err(Fault::type_error(
+                    format!("Extending the built-in {name} is not supported. Only classes and Error types can be extended."),
+                ))
+            }
+        }
+        let kind = match self.typeof_value(base) {
+            "undefined" => "undefined".to_owned(),
+            "object" => "an object".to_owned(),
+            other => format!("a {other}"),
+        };
+        Err(Fault::type_error(format!("Class extends value {kind} is not a constructor or null.")))
+    }
+
+    fn make_class(
+        &mut self,
+        frame: &Script,
+        name: String,
+        base: Value,
+        index: Option<usize>,
+        derived: bool,
+    ) -> Result<Value> {
+        let (parent, inherited) = if derived {
+            self.heritage(&base)?;
+            (base.clone(), self.get(&base, "prototype")?)
+        } else {
+            (
+                self.class_prototype("Function")?,
+                self.class_prototype("Object")?,
+            )
+        };
+        let prototype = self.create(inherited)?;
+        let (constructor, length) = if let Some(id) = index {
+            let body = self.closure(frame, id)?;
+            self.set_home(&body, prototype.clone())?;
+            let length = self.get(&body, "length")?;
+            (body, length)
+        } else {
+            (Value::Undefined, Value::Number(0.0))
+        };
+        self.reserve(name.len())?;
+        let class = self.allocate(
+            "Function",
+            parent,
+            Kind::Class(Class {
+                name: name.clone(),
+                program: frame.program,
+                function: frame.function,
+                pc: frame.pc - 1,
+                base,
+                constructor,
+                derived,
+                fields: Vec::new(),
+                static_fields: Vec::new(),
+            }),
+        )?;
+        self.define(
+            &class,
+            "name",
+            Descriptor {
+                value: Value::String(name),
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )?;
+        self.define(
+            &class,
+            "length",
+            Descriptor {
+                value: length,
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )?;
+        self.define(
+            &class,
+            "prototype",
+            Descriptor {
+                value: prototype.clone(),
+                ..Descriptor::default()
+            },
+        )?;
+        self.define(&prototype, "constructor", Descriptor::hidden(class.clone()))?;
+        Ok(class)
+    }
+
+    fn home(&mut self, class: &Value, statics: bool, key: &str) -> Result<Value> {
+        if statics {
+            if key == "prototype" {
+                return Err(Fault::type_error(
+                    "Classes may not have a static property named 'prototype'.",
+                ))
+            }
+            Ok(class.clone())
+        } else {
+            self.get(class, "prototype")
+        }
+    }
+
+    pub(super) fn set_home(&mut self, function: &Value, target: Value) -> Result<()> {
+        let Kind::Function(Callable::Script(body)) = &mut self.record_mut(function)?.kind else {
+            return Err(Fault::type_error("Expected a method."))
+        };
+        body.home = target;
+        Ok(())
+    }
+
+    fn bind_method(
+        &mut self,
+        target: &Value,
+        key: &str,
+        function: Value,
+        kind: MethodKind,
+    ) -> Result<()> {
+        self.set_home(&function, target.clone())?;
+        let name = match self.key_value(key) {
+            Value::Symbol(id) => self
+                .state
+                .symbols
+                .get(id)
+                .and_then(|symbol| symbol.description.as_ref())
+                .map_or_else(String::new, |name| format!("[{name}]")),
+            Value::String(text) => text,
+            _ => unreachable!(),
+        };
+        let name = match kind {
+            MethodKind::Get => format!("get {name}"),
+            MethodKind::Set => format!("set {name}"),
+            MethodKind::Method => name,
+        };
+        self.define(
+            &function,
+            "name",
+            Descriptor {
+                value: Value::String(name),
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )?;
+        let descriptor = if kind == MethodKind::Method {
+            Descriptor::hidden(function)
+        } else {
+            let mut pair = self
+                .descriptor(target, key)?
+                .filter(Descriptor::accessor)
+                .unwrap_or_default();
+            pair.configurable = true;
+            if kind == MethodKind::Get {
+                pair.get = Some(function)
+            } else {
+                pair.set = Some(function)
+            }
+            pair
+        };
+        self.define(target, key, descriptor)
+    }
+}
+
+#[cfg(test)]
+mod tests;

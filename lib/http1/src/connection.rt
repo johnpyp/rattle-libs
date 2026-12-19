@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+use std::io::{BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Instant;
+use crate::socket::{self, Socket};
+use crate::{Error, Limits, Request, Response, Result, codec, encode, head};
+
+/// One persistent connection to an origin. No implicit retries: a failed
+/// send may already have had effects at the peer.
+pub struct Connection {
+    authority: String,
+    limits: Limits,
+    input: Option<BufReader<Socket>>,
+}
+
+impl Connection {
+    /// Examples: localhost:8080, 127.0.0.1:80, [::1]:8080. Default port 80.
+    pub fn connect(authority: &str, limits: Limits) -> Result<Self> {
+        let (host, port) = head::authority(authority)?;
+        let addresses = (host, port).to_socket_addrs()?;
+        let started = Instant::now();
+        let mut last = Error::Host;
+        for addr in addresses {
+            let timeout = socket::remaining(started, limits.connect_timeout)?;
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(stream) => {
+                    let socket = Socket::new(stream, &limits, None)?;
+                    return Ok(Self {
+                        authority: String::from(authority),
+                        limits,
+                        input: Some(BufReader::new(socket)),
+                    });
+                }
+                Err(e) => last = e.into(),
+            }
+        }
+        Err(last)
+    }
+
+    /// True when framing permits another request. The peer can still close
+    /// an idle connection independently.
+    pub fn reusable(&self) -> bool {
+        self.input.is_some()
+    }
+
+    pub fn get(&mut self, target: &str) -> Result<Response> {
+        self.request(Request::new("GET", target))
+    }
+
+    pub fn request(&mut self, request: Request) -> Result<Response> {
+        let mut bytes = Vec::new();
+        let mut response = self.request_into(request, &mut bytes)?;
+        response.body = bytes;
+        Ok(response)
+    }
+
+    /// Stream decoded bytes to a sink. The returned response contains
+    /// headers and trailers, with an empty body. On error the sink may
+    /// contain a prefix; use request() to buffer until fully validated.
+    pub fn request_into(
+        &mut self,
+        mut request: Request,
+        sink: &mut impl Write,
+    ) -> Result<Response> {
+        let len = request.body.len();
+        let frame = self.prepare(&mut request, Some(len))?;
+        self.exchange(&request.method, &frame, sink, |socket| {
+            frame.write_body(socket, &request.body)
+        })
+    }
+
+    /// Use a reader instead of request.body. Some(n) sends exactly n bytes;
+    /// None sends chunked data until EOF. Trailers also select chunked.
+    pub fn upload(
+        &mut self,
+        request: Request,
+        source: &mut impl Read,
+        length: Option<usize>,
+    ) -> Result<Response> {
+        let mut bytes = Vec::new();
+        let mut response = self.upload_into(request, source, length, &mut bytes)?;
+        response.body = bytes;
+        Ok(response)
+    }
+
+    /// Stream the upload and route the response through the same sink
+    /// interface as request_into(). A final reply before 100 Continue
+    /// leaves the source untouched.
+    pub fn upload_into(
+        &mut self,
+        mut request: Request,
+        source: &mut impl Read,
+        length: Option<usize>,
+        sink: &mut impl Write,
+    ) -> Result<Response> {
+        if !request.body.is_empty() {
+            return Err(Error::UnexpectedBody);
+        }
+        let frame = self.prepare(&mut request, length)?;
+        let limits = self.limits;
+        self.exchange(&request.method, &frame, sink, |socket| {
+            frame.write_upload(socket, source, length, &limits)
+        })
+    }
+
+    fn prepare(&self, request: &mut Request, length: Option<usize>) -> Result<encode::Frame> {
+        if request.headers.get("host").is_none() {
+            request.headers.append("host", &self.authority);
+        }
+        if length.is_none() && request.headers.get("transfer-encoding").is_none() {
+            request.headers.append("transfer-encoding", "chunked");
+        }
+        encode::request(request, length.unwrap_or(0), &self.limits)
+    }
+
+    fn exchange(
+        &mut self,
+        method: &str,
+        frame: &encode::Frame,
+        sink: &mut impl Write,
+        mut send: impl FnMut(&mut Socket) -> Result<()>,
+    ) -> Result<Response> {
+        // Put the connection back only after receiving a complete response.
+        let mut input = self.input.take().ok_or(Error::Closed)?;
+        let socket = input.get_mut();
+        socket.start_write();
+        socket.write_all(&frame.head)?;
+        let mut waiting = frame.plan.expect_continue;
+        if waiting {
+            socket.flush()?;
+        } else {
+            send(socket)?;
+        }
+        socket.start_read();
+        let mut remaining = self.limits.max_informational;
+        let mut close = frame.plan.close;
+        loop {
+            let (mut reply, plan) = codec::response_head(&mut input, method, &self.limits)?;
+            close = close || plan.close;
+            if reply.status >= 200 {
+                reply.trailers = codec::response_body(
+                    &mut input,
+                    sink,
+                    reply.status,
+                    plan,
+                    &self.limits,
+                )?;
+                // No pipelined requests are outstanding. Unsolicited bytes
+                // must never become the response to a future request.
+                if !waiting && !close && input.buffer().is_empty() {
+                    self.input = Some(input);
+                }
+                return Ok(reply);
+            }
+            remaining = remaining.checked_sub(1).ok_or(Error::InformationalLimit)?;
+            if waiting && reply.status == 100 {
+                let socket = input.get_mut();
+                socket.start_write();
+                send(socket)?;
+                socket.start_read();
+                waiting = false;
+            }
+        }
+    }
+}

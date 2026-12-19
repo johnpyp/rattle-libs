@@ -1,0 +1,186 @@
+#![dialect(Rust)]
+
+//! The upstream fixture host. Each input line runs in a new realm.
+//! Reference results are kept outside the probe.
+
+use rattle_json::{Deserialize, Json, Serialize, from_str, json, to_string, to_value};
+use rattle_psychoscript::{
+    Call, CompileOptions, Diagnostic, Limits, Run, Runtime, Step, Translate,
+};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+
+#[derive(Deserialize)]
+struct Input {
+    source: String,
+    bindings: BTreeMap<String, Json>,
+    checkpoint: bool,
+    // The TypeScript suite includes plain JavaScript control cases.
+    typescript: Option<bool>,
+    #[serde(default)]
+    translate: Translate,
+}
+
+#[derive(Serialize)]
+struct Output {
+    ok: bool,
+    value: Json,
+    kind: Option<String>,
+    message: Option<String>,
+    logs: Vec<String>,
+}
+
+fn upload(value: &Json) -> u64 {
+    let Some(values) = value.as_array() else {
+        return 0;
+    };
+    values
+        .iter()
+        .flat_map(|item| {
+            let n = item.as_f64().unwrap_or(f64::NAN);
+            (n as f32).to_le_bytes()
+        })
+        .map(u64::from)
+        .sum::<u64>()
+        % 1000003
+}
+
+fn reply(run: &mut Run, call: &Call) -> Result<(), Diagnostic> {
+    if let Some(length) = call.random_bytes {
+        // The recordings check shape and aliasing only. No entropy is
+        // required or supplied by this deterministic fixture host.
+        return run.resolve_random_bytes(call.id, &vec![0xa5; length]);
+    }
+    if call.name == "tools.echo"
+        && let Some(data) = call.binary.get("/0/id")
+    {
+        return run.resolve_binary(call.id, data.clone());
+    }
+    if call.name == "tools.upload"
+        && let Some(data) = call.binary.get("/0")
+    {
+        let sum = data.as_bytes().iter().map(|b| u64::from(*b)).sum::<u64>() % 1000003;
+        return run.resolve(call.id, json!(sum));
+    }
+    let first = call.args.first().unwrap_or(&Json::Null);
+    match call.name.as_str() {
+        "tools.echo" => run.resolve(call.id, first.get("id").clone()),
+        "double" => match first
+            .as_f64()
+            .and_then(|value| to_value(&(value * 2.0)).ok())
+        {
+            Some(value) => run.resolve(call.id, value),
+            None => run.reject(call.id, "Expected a finite number."),
+        },
+        "tools.git.status" => run.resolve(call.id, json!({"branch":"main","dirty":true})),
+        "tools.fail" => run.reject(call.id, "boom"),
+        "tools.upload" => run.resolve(call.id, json!(upload(first))),
+        name => run.reject(call.id, &format!("No function at {name}.")),
+    }
+}
+
+fn execute(input: Input, logs: &mut Vec<String>) -> Result<Json, Diagnostic> {
+    // Include the large numeric-loop and 1,000-way fan-out benchmarks.
+    let limits = Limits {
+        max_heap_bytes: 256 * 1024 * 1024,
+        // The Buffer and BigInt fixtures retain tens of MiB at completion.
+        max_snapshot_bytes: 64 * 1024 * 1024,
+        max_string_bytes: 1 << 24,
+        max_array_length: u32::MAX as usize,
+        max_objects: 750_000,
+        max_pending_calls: 4096,
+        max_tasks: 16384,
+        max_call_depth: 100_000,
+        max_steps: 50_000_000,
+        ..Limits::default()
+    };
+    let translate = Translate {
+        binary: true,
+        ..input.translate
+    };
+    let options = CompileOptions::new()
+        .last_expression(true)
+        .typescript(input.typescript.unwrap_or(false));
+    let runtime = Runtime::new()
+        .translate(translate)
+        .compile_options(options)
+        .console(true)
+        .modules(true)
+        .limits(limits);
+    let mut runtime = if input.typescript.is_some() {
+        runtime
+            .sync("double")
+            .global("mod", json!({"a":10, "b":20}))
+    } else {
+        runtime
+            .web_crypto(true)
+            .namespace("tools")
+            .function("tools.echo")
+            .function("tools.git.status")
+            .function("tools.fail")
+            .sync("tools.upload")
+    };
+    for (name, value) in input.bindings {
+        runtime = runtime.global(&name, value);
+    }
+    let mut run = if input.typescript.is_some() && input.checkpoint {
+        runtime.program(&runtime.compile(&input.source)?)?
+    } else {
+        runtime.start(&input.source)?
+    };
+    if input.checkpoint {
+        // Exercise restore even for programs with no host calls.
+        run = runtime.restore(&run.snapshot()?)?;
+    }
+    loop {
+        let mut result = run.advance(|| false);
+        if input.checkpoint {
+            let steps = run.steps();
+            let heap = run.heap_bytes();
+            let pending = run.pending();
+            run = runtime.restore(&run.snapshot()?)?;
+            assert_eq!(run.pending(), pending);
+            let repeated = run.advance(|| false);
+            assert_eq!(repeated, result);
+            assert_eq!((run.steps(), run.heap_bytes()), (steps, heap));
+            result = repeated;
+        }
+        *logs = run.logs().to_vec();
+        let calls = match result? {
+            Step::Done(value) => return Ok(value),
+            Step::Waiting(calls) => calls,
+            Step::Sync(call) => vec![call],
+        };
+        for call in calls {
+            reply(&mut run, &call)?;
+        }
+    }
+}
+
+fn run(input: Input) -> Output {
+    let mut logs = Vec::new();
+    match execute(input, &mut logs) {
+        Ok(value) => Output {
+            ok: true,
+            value,
+            logs,
+            kind: None,
+            message: None,
+        },
+        Err(error) => Output {
+            ok: false,
+            value: Json::Null,
+            logs,
+            kind: Some(format!("{:?}", error.kind)),
+            message: Some(error.to_string()),
+        },
+    }
+}
+
+fn main() {
+    for line in io::stdin().lock().lines() {
+        let input = from_str::<Input>(&line.unwrap()).unwrap();
+        println!("{}", to_string(&run(input)).unwrap());
+        io::stdout().flush().unwrap();
+    }
+}

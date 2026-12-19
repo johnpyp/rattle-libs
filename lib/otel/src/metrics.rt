@@ -1,0 +1,548 @@
+#![dialect(Rust)]
+
+//! Instruments are immutable handles. A single consumer owns all cumulative
+//! aggregates, including one overflow series per instrument.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
+use std::time::Instant;
+use rattle_json::{Json, json, n, obj, s};
+use crate::{Context, Fields, Scope, Signal, now};
+use crate::fields::double;
+use crate::worker::Record;
+
+const DEFAULT_BOUNDS: &[f64] = &[
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0,
+];
+const SECONDS: &[f64] = &[
+    0.0, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+];
+const OVERFLOW: &str = "otel.metric.overflow";
+const INSTRUMENTS: usize = 512;
+const STORAGE: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, PartialEq)]
+enum Kind {
+    Counter,
+    UpDown,
+    Gauge,
+    Histogram(Cow<'static, [f64]>),
+}
+
+#[derive(Clone)]
+struct Descriptor {
+    name: Arc<str>,
+    canonical: Arc<str>,
+    unit: String,
+    description: String,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy)]
+enum Sample {
+    Integer(i64),
+    Double(f64),
+}
+
+impl Sample {
+    fn write(self, data: &mut Json) {
+        match self {
+            Self::Integer(v) => data.put("asInt", Json::String(v.to_string())),
+            Self::Double(v) => data.put("asDouble", double(v)),
+        }
+    }
+}
+
+pub(crate) struct Measurement {
+    descriptor: Arc<Descriptor>,
+    sample: Sample,
+    at: u64,
+    fields: Fields,
+    exemplar: Option<Context>,
+}
+
+#[derive(Clone)]
+struct Handle {
+    scope: Scope,
+    descriptor: Option<Arc<Descriptor>>,
+}
+
+/// Cache only immutable base descriptors. Per-handle customizations use
+/// copy-on-write and cannot change another call site's unit or bounds.
+#[derive(Default)]
+pub(super) struct Instruments(Mutex<BTreeMap<Arc<str>, Arc<Descriptor>>>);
+
+impl Instruments {
+    fn get(&self, name: &str, kind: Kind, unit: &str) -> Option<Arc<Descriptor>> {
+        let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(desc) = entries.get(name)
+            && desc.kind == kind
+            && desc.unit == unit
+        {
+            return Some(desc.clone());
+        }
+        if name.len() > 255
+            || name.is_empty()
+            || !name.as_bytes()[0].is_ascii_alphabetic()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-/".contains(&c))
+        {
+            return None;
+        }
+        let name: Arc<str> = Arc::from(name);
+        let canonical = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Arc::from(name.to_ascii_lowercase())
+        } else {
+            name.clone()
+        };
+        let desc = Arc::new(Descriptor {
+            name: name.clone(),
+            canonical,
+            unit: unit.to_owned(),
+            description: String::new(),
+            kind,
+        });
+        if entries.len() < INSTRUMENTS {
+            entries.entry(name).or_insert_with(|| desc.clone());
+        }
+        Some(desc)
+    }
+}
+
+impl Handle {
+    fn new(scope: &Scope, name: &str, kind: Kind, unit: &str) -> Self {
+        let descriptor = scope.active(Signal::Metrics).and_then(|active| {
+            let descriptor = active.instruments.get(name, kind, unit);
+            if descriptor.is_none() {
+                active.client.invalid();
+            }
+            descriptor
+        });
+        Self {
+            scope: scope.clone(),
+            descriptor,
+        }
+    }
+
+    fn update(&mut self, valid: bool, apply: impl FnOnce(&mut Descriptor)) {
+        if let Some(descriptor) = &mut self.descriptor {
+            if valid {
+                apply(Arc::make_mut(descriptor));
+            } else {
+                self.descriptor = None;
+                if let Some(scope) = self.scope.active(Signal::Metrics) {
+                    scope.client.invalid();
+                }
+            }
+        }
+    }
+
+    fn record(&self, value: Option<Sample>, fields: Fields) {
+        let Some(descriptor) = &self.descriptor else {
+            return
+        };
+        let Some(scope) = self.scope.active(Signal::Metrics) else {
+            return
+        };
+        let Some(sample) = value else {
+            scope.client.invalid();
+            return;
+        };
+        // Dropping a label can merge two unrelated time series.
+        if fields.dropped() != 0 || fields.get(OVERFLOW).is_some() {
+            scope.client.invalid();
+            return;
+        }
+        let weight = fields.weight() + 1024 + descriptor.name.len() + descriptor.description.len();
+        let measurement = Measurement {
+            descriptor: descriptor.clone(),
+            sample,
+            at: now(),
+            fields,
+            exemplar: Context::current().filter(Context::sampled),
+        };
+        scope
+            .client
+            .submit(&scope.name, Record::Metric(measurement), weight);
+    }
+}
+
+/// A typed measurement target. The numeric type belongs to the instrument,
+/// so generic code never converts an integer count to a floating point value.
+pub trait Instrument {
+    type Number;
+    fn enabled(&self) -> bool;
+    fn measure(&self, value: Self::Number, fields: Fields);
+}
+
+macro_rules! instrument {
+    ($ty:ident, $make:ident, $kind:expr, $number:ty, $method:ident) => {
+        #[derive(Clone)]
+        pub struct $ty(Handle);
+
+        impl Scope {
+            pub fn $make(&self, name: &str) -> $ty {
+                $ty(Handle::new(self, name, $kind, ""))
+            }
+        }
+
+        impl Instrument for $ty {
+            type Number = $number;
+
+            fn enabled(&self) -> bool {
+                self.enabled()
+            }
+
+            fn measure(&self, value: $number, fields: Fields) {
+                self.$method(value, fields);
+            }
+        }
+
+        impl $ty {
+            pub fn unit(mut self, unit: &str) -> Self {
+                let valid = unit.len() <= 63 && unit.bytes().all(|c| c.is_ascii_graphic());
+                self.0.update(valid, |d| d.unit = unit.to_owned());
+                self
+            }
+
+            pub fn description(mut self, description: &str) -> Self {
+                self.0.update(description.len() <= 1024, |d| d.description = description.to_owned());
+                self
+            }
+
+            pub fn enabled(&self) -> bool {
+                self.0.descriptor.is_some() && self.0.scope.records(Signal::Metrics)
+            }
+        }
+    };
+}
+
+instrument!(Counter, counter, Kind::Counter, u64, add);
+instrument!(UpDownCounter, up_down_counter, Kind::UpDown, i64, add);
+instrument!(Gauge, gauge, Kind::Gauge, f64, set);
+instrument!(Histogram, histogram, Kind::Histogram(Cow::Borrowed(DEFAULT_BOUNDS)), f64, record);
+
+impl Scope {
+    /// A duration histogram in seconds with boundaries from 5 ms to 10 s.
+    /// Pair with Histogram::time or record an elapsed duration in seconds.
+    pub fn timer(&self, name: &str) -> Histogram {
+        Histogram(Handle::new(self, name, Kind::Histogram(Cow::Borrowed(SECONDS)), "s"))
+    }
+}
+
+impl Counter {
+    pub fn add(&self, value: u64, fields: Fields) {
+        self.0
+            .record(i64::try_from(value).ok().map(Sample::Integer), fields);
+    }
+
+    pub fn increment(&self) {
+        self.add(1, Fields::new());
+    }
+}
+
+impl UpDownCounter {
+    pub fn add(&self, value: i64, fields: Fields) {
+        self.0.record(Some(Sample::Integer(value)), fields);
+    }
+}
+
+impl Gauge {
+    pub fn set(&self, value: f64, fields: Fields) {
+        self.0
+            .record(value.is_finite().then_some(Sample::Double(value)), fields);
+    }
+}
+
+impl Histogram {
+    pub fn bounds(mut self, bounds: &[f64]) -> Result<Self, String> {
+        if bounds.len() > 128
+            || !bounds.iter().all(|b| b.is_finite())
+            || bounds.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(
+                "Invalid histogram. Supply at most 128 strictly increasing finite bounds.".into(),
+            );
+        }
+        self.0.update(
+            true,
+            |d| d.kind = Kind::Histogram(Cow::Owned(bounds.to_vec())),
+        );
+        Ok(self)
+    }
+
+    pub fn record(&self, value: f64, fields: Fields) {
+        self.0.record(
+            (value.is_finite() && value >= 0.0).then_some(Sample::Double(value)),
+            fields,
+        );
+    }
+
+    /// Measure a synchronous operation in seconds, preserving its return type.
+    pub fn time<T>(&self, fields: Fields, body: impl FnOnce() -> T) -> T {
+        if !self.enabled() {
+            return body();
+        }
+        let start = Instant::now();
+        let result = body();
+        self.record(start.elapsed().as_secs_f64(), fields);
+        result
+    }
+}
+
+enum Total {
+    Sum(i64),
+    Gauge(f64),
+    Distribution {
+        count: u64,
+        sum: f64,
+        min: f64,
+        max: f64,
+        buckets: Vec<u64>,
+    },
+}
+
+impl Total {
+    fn new(kind: &Kind) -> Self {
+        match kind {
+            Kind::Histogram(bounds) => Self::Distribution {
+                count: 0,
+                sum: 0.0,
+                min: f64::MAX,
+                max: 0.0,
+                buckets: vec![0; bounds.len() + 1],
+            },
+            Kind::Gauge => Self::Gauge(0.0),
+            _ => Self::Sum(0),
+        }
+    }
+
+    fn add(&mut self, kind: &Kind, sample: Sample) -> bool {
+        match (self, kind, sample) {
+            (Self::Sum(sum), _, Sample::Integer(n)) => {
+                let Some(total) = sum.checked_add(n) else {
+                    return false
+                };
+                *sum = total;
+            }
+            (Self::Gauge(last), _, Sample::Double(n)) => *last = n,
+            (
+                Self::Distribution {
+                    count,
+                    sum,
+                    min,
+                    max,
+                    buckets,
+                },
+                Kind::Histogram(bounds),
+                Sample::Double(n),
+            ) => {
+                if *count == u64::MAX || !(*sum + n).is_finite() {
+                    return false;
+                }
+                // Explicit histogram bounds are upper-inclusive.
+                let index = bounds.partition_point(|edge| *edge < n);
+                buckets[index] += 1;
+                *count += 1;
+                *sum += n;
+                *min = n.min(*min);
+                *max = n.max(*max);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn write(&self, kind: &Kind, point: &mut Json) {
+        match self {
+            Self::Sum(value) => Sample::Integer(*value).write(point),
+            Self::Gauge(value) => Sample::Double(*value).write(point),
+            Self::Distribution {
+                count,
+                sum,
+                min,
+                max,
+                buckets,
+            } => {
+                point.put("count", Json::String(count.to_string()));
+                point.put("sum", double(*sum));
+                point.put("min", double(*min));
+                point.put("max", double(*max));
+                point.put(
+                    "bucketCounts",
+                    Json::Array(
+                        buckets
+                            .iter()
+                            .map(|v| Json::String(v.to_string()))
+                            .collect(),
+                    ),
+                );
+                if let Kind::Histogram(bounds) = kind {
+                    point.put(
+                        "explicitBounds",
+                        Json::Array(bounds.iter().map(|v| double(*v)).collect()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct Point {
+    fields: Json,
+    start: u64,
+    total: Total,
+    dirty: bool,
+    exemplar: Option<(u64, Sample, Context)>,
+}
+
+impl Point {
+    fn wire(&mut self, kind: &Kind, end: u64) -> Json {
+        let mut data = obj(vec![
+            ("attributes", self.fields.clone()),
+            ("timeUnixNano", Json::String(self.start.max(end).to_string())),
+        ]);
+        if !matches!(kind, Kind::Gauge) {
+            data.put("startTimeUnixNano", Json::String(self.start.to_string()));
+        }
+        self.total.write(kind, &mut data);
+        if let Some((time, sample, context)) = self.exemplar.take() {
+            let mut exemplar = json!({
+                "timeUnixNano": time.to_string(),
+                "traceId": context.trace_id(),
+                "spanId": context.span_id(),
+            });
+            sample.write(&mut exemplar);
+            data.put("exemplars", Json::Array(vec![exemplar]));
+        }
+        self.dirty = false;
+        data
+    }
+}
+
+struct Series {
+    descriptor: Arc<Descriptor>,
+    points: BTreeMap<String, Point>,
+}
+
+impl Series {
+    fn wire(&mut self, end: u64) -> Option<(Json, usize)> {
+        let meta = &self.descriptor;
+        let mut points = Vec::new();
+        for point in self.points.values_mut() {
+            if point.dirty {
+                points.push(point.wire(&meta.kind, end));
+            }
+        }
+        let count = points.len();
+        if count == 0 {
+            return None;
+        }
+        let mut data = obj(vec![("dataPoints", Json::Array(points))]);
+        if meta.kind != Kind::Gauge {
+            data.put("aggregationTemporality", n(2));
+        }
+        let key = match &meta.kind {
+            Kind::Gauge => "gauge",
+            Kind::Histogram(_) => "histogram",
+            Kind::Counter | Kind::UpDown => {
+                data.put("isMonotonic", Json::Bool(meta.kind == Kind::Counter));
+                "sum"
+            }
+        };
+        Some((
+            obj(vec![
+            ("name", s(&meta.name)), ("unit", s(&meta.unit)), ("description", s(&meta.description)),
+            (key, data),
+        ]),
+            count,
+        ))
+    }
+}
+
+pub(crate) enum Admission {
+    Recorded,
+    Overflow,
+    Invalid,
+}
+
+pub(crate) struct Registry {
+    instruments: BTreeMap<(Arc<str>, Arc<str>), Series>,
+    limit: usize,
+    bytes: usize,
+}
+
+impl Registry {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            instruments: BTreeMap::new(),
+            limit,
+            bytes: 0,
+        }
+    }
+
+    pub fn record(&mut self, scope: Arc<str>, value: Measurement) -> Admission {
+        let meta = value.descriptor;
+        let key = (scope, meta.canonical.clone());
+        if self.instruments.len() >= INSTRUMENTS && !self.instruments.contains_key(&key) {
+            return Admission::Invalid;
+        }
+        let series = self.instruments.entry(key).or_insert_with(|| Series {
+            descriptor: meta.clone(),
+            points: BTreeMap::new(),
+        });
+        if !Arc::ptr_eq(&series.descriptor, &meta)
+            && (series.descriptor.kind != meta.kind || series.descriptor.unit != meta.unit)
+        {
+            return Admission::Invalid;
+        }
+        let mut fields = value.fields.wire();
+        let mut key = if value.fields.is_empty() {
+            String::new()
+        } else {
+            fields.encode()
+        };
+        let mut overflow = false;
+        if !series.points.contains_key(&key) {
+            let size = key.len() * 2 + value.fields.weight() + 2048;
+            if series.points.len() >= self.limit - 1 || self.bytes + size > STORAGE {
+                fields = Fields::new().with(OVERFLOW, true).wire();
+                key = fields.encode();
+                overflow = true;
+            } else {
+                self.bytes += size;
+            }
+        }
+        let point = series.points.entry(key).or_insert_with(|| Point {
+            fields,
+            start: value.at,
+            total: Total::new(&meta.kind),
+            dirty: false,
+            exemplar: None,
+        });
+        if !point.total.add(&meta.kind, value.sample) {
+            return Admission::Invalid;
+        }
+        point.dirty = true;
+        if let Some(context) = value.exemplar {
+            point.exemplar = Some((value.at, value.sample, context));
+        }
+        if overflow {
+            Admission::Overflow
+        } else {
+            Admission::Recorded
+        }
+    }
+
+    pub fn collect(&mut self, mut emit: impl FnMut(&Arc<str>, Json, usize)) {
+        let end = now();
+        for ((scope, _), series) in &mut self.instruments {
+            if let Some((metric, count)) = series.wire(end) {
+                emit(scope, metric, count);
+            }
+        }
+    }
+}

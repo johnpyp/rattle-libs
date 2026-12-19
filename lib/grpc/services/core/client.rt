@@ -1,0 +1,339 @@
+#![dialect(Rust)]
+
+mod call;
+
+use crate::error::internal;
+use crate::{CallId, Code, Config, Error, Http2Code, Metadata, Method, Request, Result, Status};
+use rattle_grpc::{Connection, Event};
+use rattle_serde::Serialize;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A successful response to a unary or client-streaming call. Failed RPCs
+/// return Error::Status, including the peer's trailers and status details.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Response<T> {
+    pub metadata: Metadata,
+    pub message: T,
+    pub trailers: Metadata,
+}
+
+/// Notifications for multiplexed drivers. Data stays with the typed call.
+/// A unary response is readable only after successful trailers arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientEvent {
+    Metadata(CallId),
+    Readable(CallId),
+    Finished(CallId),
+    Goaway { last_id: CallId, code: Http2Code },
+    Pong([u8; 8]),
+}
+
+struct Inbox {
+    token: Arc<()>,
+    streaming: bool,
+    metadata: Option<Metadata>,
+    data: Option<Vec<u8>>,
+    status: Option<Status>,
+    read: bool,
+}
+
+/// Owns a single multiplexed gRPC connection, without a network or task runtime.
+pub struct Client {
+    connection: Connection,
+    authority: String,
+    https: bool,
+    calls: BTreeMap<CallId, Inbox>,
+    timeout: Option<Duration>,
+    interceptors: Vec<Box<dyn Fn(&mut Request) -> Result<()> + Send + Sync>>,
+}
+
+/// A unique call handle. Its token prevents using a stream ID on the wrong
+/// connection. Dropping the handle cancels an open RPC on the next client turn.
+#[must_use]
+#[derive(Debug)]
+pub struct Call<I, O> {
+    id: CallId,
+    token: Arc<()>,
+    method: Method<I, O>,
+}
+
+impl Client {
+    connection_api!();
+
+    pub fn new(authority: impl Into<String>) -> Self {
+        Self::create(authority.into(), Connection::client())
+    }
+
+    pub fn with_config(authority: impl Into<String>, config: Config) -> Result<Self> {
+        Ok(Self::create(authority.into(), Connection::client_with(config)?))
+    }
+
+    fn create(authority: String, connection: Connection) -> Self {
+        Self {
+            connection,
+            authority,
+            https: false,
+            calls: BTreeMap::new(),
+            timeout: None,
+            interceptors: Vec::new(),
+        }
+    }
+
+    /// Set :scheme for an already secured transport. The caller supplies TLS.
+    pub fn https(mut self) -> Self {
+        self.https = true;
+        self
+    }
+
+    /// A default deadline for generated and manually prepared calls.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Apply call options to generated and manually prepared calls. Hooks
+    /// run in registration order before the transport opens a stream.
+    pub fn intercept(
+        &mut self,
+        apply: impl Fn(&mut Request) -> Result<()> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.interceptors.push(Box::new(apply));
+        self
+    }
+
+    /// Customize metadata, deadline or request compression before opening the call.
+    pub fn prepare<I, O>(&self, method: &Method<I, O>) -> Request {
+        let mut request = Request::new(&self.authority, method.path());
+        request.timeout = self.timeout;
+        if self.https { request.https() } else { request }
+    }
+
+    pub fn request<I: Serialize, O>(
+        &mut self,
+        method: &Method<I, O>,
+        input: &I,
+    ) -> Result<Call<I, O>> {
+        self.request_with(method, input, self.prepare(method))
+    }
+
+    /// Unary and server-streaming calls encode before opening the stream.
+    pub fn request_with<I: Serialize, O>(
+        &mut self,
+        method: &Method<I, O>,
+        input: &I,
+        request: Request,
+    ) -> Result<Call<I, O>> {
+        if method.kind().client_streaming() {
+            return Err(Error::WrongKind);
+        }
+        let data = method.request_codec().encode(input)?;
+        let limit = self.connection.config().max_message_size;
+        if data.len() > limit {
+            return Err(rattle_grpc::Error::MessageTooLarge {
+                size: data.len(),
+                limit,
+            }
+            .into());
+        }
+        let call = self.start(method, request)?;
+        if let Err(error) = self
+            .connection
+            .send(call.id, data)
+            .and_then(|()| self.connection.half_close(call.id))
+        {
+            self.calls.remove(&call.id);
+            let _ = self.connection.cancel(call.id);
+            return Err(error.into());
+        }
+        Ok(call)
+    }
+
+    pub fn stream<I, O>(&mut self, method: &Method<I, O>) -> Result<Call<I, O>> {
+        self.stream_with(method, self.prepare(method))
+    }
+
+    /// Open a client-streaming or bidirectional call. Send zero or more
+    /// messages with Call::send, then signal completion with Call::half_close.
+    pub fn stream_with<I, O>(
+        &mut self,
+        method: &Method<I, O>,
+        request: Request,
+    ) -> Result<Call<I, O>> {
+        if !method.kind().client_streaming() {
+            return Err(Error::WrongKind);
+        }
+        self.start(method, request)
+    }
+
+    fn start<I, O>(&mut self, method: &Method<I, O>, mut request: Request) -> Result<Call<I, O>> {
+        for apply in &self.interceptors {
+            apply(&mut request)?;
+        }
+        if !request.is_protobuf() {
+            return Err(rattle_grpc::Error::InvalidRequest("Expected Protobuf messages").into());
+        }
+        if request.path != method.path() {
+            return Err(Error::InvalidPath(request.path));
+        }
+        self.reap();
+        let id = self.connection.open(&request)?;
+        let token = Arc::new(());
+        self.calls.insert(
+            id,
+            Inbox {
+                token: token.clone(),
+                streaming: method.kind().server_streaming(),
+                metadata: None,
+                data: None,
+                status: None,
+                read: false,
+            },
+        );
+        Ok(Call {
+            id,
+            token,
+            method: method.clone(),
+        })
+    }
+
+    fn reap(&mut self) {
+        let connection = &mut self.connection;
+        self.calls.retain(|&id, state| {
+            if Arc::strong_count(&state.token) > 1 {
+                return true;
+            }
+            if state.status.is_none() && connection.is_open(id) {
+                // A full transport queue must not orphan the stream.
+                if connection.cancel(id).is_err() {
+                    return true;
+                }
+            }
+            false
+        });
+    }
+
+    /// Drive all available events. Invoke with an empty slice after draining
+    /// output, reading a streaming response, or reaching next_deadline().
+    pub fn receive(&mut self, input: &mut &[u8]) -> Result<()> {
+        self.reap();
+        while self.advance(input)?.is_some() {}
+        Ok(())
+    }
+
+    /// Like receive, but yield after one notification so callers can service
+    /// active streams without polling every handle.
+    pub fn next_event(&mut self, input: &mut &[u8]) -> Result<Option<ClientEvent>> {
+        self.reap();
+        self.advance(input)
+    }
+
+    fn advance(&mut self, input: &mut &[u8]) -> Result<Option<ClientEvent>> {
+        while let Some(event) = self.connection.next_event(input)? {
+            match event {
+                Event::Metadata { id, metadata } => {
+                    if let Some(state) = self.calls.get_mut(&id) {
+                        state.metadata = Some(metadata);
+                        return Ok(Some(ClientEvent::Metadata(id)));
+                    }
+                }
+                Event::Message { id, data } => {
+                    let Some(state) = self.calls.get_mut(&id) else {
+                        continue
+                    };
+                    if state.status.is_some() {
+                        continue;
+                    }
+                    if state.data.is_some() {
+                        state.data = None;
+                        state.status = Some(internal(
+                            "More than one response to a single-response RPC",
+                        ));
+                        if self.connection.is_open(id) {
+                            self.connection.cancel(id)?;
+                        }
+                        return Ok(Some(ClientEvent::Finished(id)));
+                    }
+                    state.data = Some(data);
+                    if state.streaming {
+                        self.connection.pause(id)?;
+                        return Ok(Some(ClientEvent::Readable(id)));
+                    }
+                }
+                Event::Finished { id, mut status } => {
+                    let Some(state) = self.calls.get_mut(&id) else {
+                        continue
+                    };
+                    if state.status.is_some() {
+                        continue;
+                    }
+                    if !state.streaming {
+                        if status.is_ok() && state.data.is_none() {
+                            status = internal("Missing response to a single-response RPC");
+                        }
+                        if !status.is_ok() {
+                            state.data = None;
+                        }
+                    }
+                    state.status = Some(status);
+                    return Ok(Some(ClientEvent::Finished(id)));
+                }
+                Event::Goaway { last_id, code } => return Ok(Some(ClientEvent::Goaway {
+                    last_id,
+                    code,
+                })),
+                Event::Pong(data) => return Ok(Some(ClientEvent::Pong(data))),
+                Event::Request { .. } | Event::HalfClosed { .. } => return Err(
+                    rattle_grpc::Error::WrongRole.into(),
+                ),
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.reap();
+        self.connection.take_output()
+    }
+
+    pub fn ping(&mut self, opaque: [u8; 8]) -> Result<()> {
+        Ok(self.connection.ping(opaque)?)
+    }
+
+    pub fn disconnected(&mut self) -> Result<()> {
+        self.connection.disconnected();
+        self.receive(&mut &[][..])
+    }
+}
+
+impl rattle_grpc::Endpoint for Client {
+    type Event = ClientEvent;
+    type Error = Error;
+
+    fn next_event(&mut self, input: &mut &[u8]) -> Result<Option<ClientEvent>> {
+        Client::next_event(self, input)
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        Client::take_output(self)
+    }
+
+    fn pending_output(&self) -> usize {
+        Client::pending_output(self)
+    }
+
+    fn is_closed(&self) -> bool {
+        Client::is_closed(self)
+    }
+
+    fn is_drained(&self) -> bool {
+        Client::is_drained(self)
+    }
+
+    fn disconnected(&mut self) -> Result<()> {
+        // Let Driver report each interrupted call as a Finished event.
+        self.connection.disconnected();
+        Ok(())
+    }
+}

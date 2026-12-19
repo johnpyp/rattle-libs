@@ -1,0 +1,522 @@
+#![dialect(Rust)]
+
+//! Execute one instruction. Calls and waits leave a complete return address
+//! in the current script before yielding to the scheduling loop.
+
+use super::{Vm, engine::Turn, keys::string_key, properties::Access, stack::invalid};
+use crate::bytecode::Op;
+use crate::error::{Fault, Result};
+use crate::object::Descriptor;
+use crate::task::{Action, Control, Frame, Handler, Invoke, Script, Task};
+use crate::value::Value;
+
+fn peek(script: &Script, below: usize) -> Result<Value> {
+    let n = script
+        .stack
+        .len()
+        .checked_sub(below.saturating_add(1))
+        .ok_or_else(invalid)?;
+    Ok(script.stack[n].clone())
+}
+
+impl Vm<'_> {
+    pub(super) fn instruction(&mut self, id: usize, task: &mut Task) -> Result<Turn> {
+        use Op::*;
+        let Some(Frame::Script(frame)) = task.frames.last_mut() else {
+            return Err(invalid());
+        };
+        let function = &self.programs[frame.program].program.functions[frame.function];
+        let op = function.ops.get(frame.pc).ok_or_else(invalid)?.clone();
+        let is_async = function.is_async;
+        let method = matches!(op, DefineElem | DefineAccessor(_))
+            && matches!(function.ops.get(frame.pc.saturating_sub(1)), Some(Closure(_)));
+        frame.pc += 1;
+        self.prepare_operands(frame, &op)?;
+        let result = match op {
+            Nop => None,
+            Pop => {
+                self.pop(frame)?;
+                None
+            }
+            PopN(n) => {
+                let keep = frame.stack.len().checked_sub(n).ok_or_else(invalid)?;
+                self.truncate(frame, keep)?;
+                None
+            }
+            Dup => Some(peek(frame, 0)?),
+            Pick(n) => Some(peek(frame, n)?),
+            Dup2 => {
+                let a = peek(frame, 1)?;
+                let b = peek(frame, 0)?;
+                self.push(frame, a)?;
+                Some(b)
+            }
+            Swap | Rot3 | Rot3Back => {
+                let n = if op == Swap { 2 } else { 3 };
+                let start = frame.stack.len().checked_sub(n).ok_or_else(invalid)?;
+                if op == Rot3Back {
+                    frame.stack[start..].rotate_left(1);
+                } else {
+                    frame.stack[start..].rotate_right(1);
+                }
+                None
+            }
+            Undef => Some(Value::Undefined),
+            Null => Some(Value::Null),
+            Bool(b) => Some(Value::Bool(b)),
+            Number(n) => Some(Value::Number(n)),
+            String(s) => Some(Value::String(s)),
+            BigInt(decimal) => Some(Value::BigInt(decimal)),
+            Regex(pattern, flags) => {
+                let mut call = Invoke::new(
+                    self.global("RegExp")?,
+                    Value::Undefined,
+                    vec![Value::String(pattern), Value::String(flags)],
+                );
+                call.construct = true;
+                task.action = Action::Call(call);
+                return Ok(Turn::Continue);
+            }
+            This => Some(self.this_value(&frame.receiver)?),
+            NewTarget => return Err(Fault::syntax("new.target is not supported.")),
+            Callee => Some(frame.callee.clone()),
+            Arguments => Some(self.arguments_object(&frame.args)?),
+            Argument(n) => Some(frame.args.get(n).cloned().unwrap_or_default()),
+            Rest(n) => Some(self.array(frame.args.get(n..).unwrap_or_default().to_vec())?),
+            EnterVariables => {
+                frame.scope = self.enter_variables(frame.scope)?;
+                None
+            }
+            EnterScope => {
+                frame.scope = self.enter(Some(frame.scope))?;
+                None
+            }
+            LeaveScope => {
+                if frame.root == frame.scope {
+                    return Err(invalid());
+                }
+                frame.scope = self.leave(frame.scope)?;
+                None
+            }
+            ReloadScope => {
+                frame.scope = self.reload(frame.scope)?;
+                None
+            }
+            Variable(name, parameter) => {
+                self.variable(frame.scope, &name, parameter)?;
+                None
+            }
+            Declare(name, mutable) => {
+                self.declare(frame.scope, &name, Value::Hole, mutable)?;
+                None
+            }
+            Initialize(name) => {
+                let value = self.pop(frame)?;
+                self.write(frame.scope, &name, value, true)?;
+                None
+            }
+            Get(name) => Some(self.read(frame.scope, &name, false)?),
+            GetOptional(name) => Some(self.read(frame.scope, &name, true)?),
+            Set(name) => {
+                if let Some(call) = self.write(frame.scope, &name, peek(frame, 0)?, false)? {
+                    let value = self.pop(frame)?;
+                    self.add_frame(task, Frame::Set(value))?;
+                    task.action = Action::Call(call);
+                    return Ok(Turn::Continue);
+                }
+                None
+            }
+            Closure(index) => Some(self.closure(frame, index)?),
+            Unary(operator) => {
+                let input = self.pop(frame)?;
+                Some(self.unary(operator, input)?)
+            }
+            Binary(operator) => {
+                let b = self.pop(frame)?;
+                let a = self.pop(frame)?;
+                Some(self.binary(operator, a, b)?)
+            }
+            Jump(target) => {
+                frame.pc = target;
+                None
+            }
+            JumpIfFalse(target)
+            | JumpIfTrue(target)
+            | JumpIfNullish(target)
+            | JumpIfNotNullish(target)
+            | JumpIfUndefined(target)
+            | JumpIfNotUndefined(target) => {
+                let test = self.pop(frame)?;
+                let take = match op {
+                    JumpIfFalse(_) => !test.truthy(),
+                    JumpIfTrue(_) => test.truthy(),
+                    JumpIfNullish(_) => test.is_nullish(),
+                    JumpIfNotNullish(_) => !test.is_nullish(),
+                    JumpIfUndefined(_) => test == Value::Undefined,
+                    _ => test != Value::Undefined,
+                };
+                if take {
+                    frame.pc = target;
+                }
+                None
+            }
+            NewObject => Some(self.object(Vec::new())?),
+            NewArray => Some(self.array(Vec::new())?),
+            ArrayPush | ArrayHole => {
+                let value = if op == ArrayHole {
+                    Value::Hole
+                } else {
+                    self.pop(frame)?
+                };
+                self.append_items(&peek(frame, 0)?, vec![value])?;
+                None
+            }
+            ArraySpread => {
+                let source = self.pop(frame)?;
+                let target = peek(frame, 0)?;
+                return self.spread(task, source, target);
+            }
+            ObjectSpread => {
+                let source = self.pop(frame)?;
+                let target = peek(frame, 0)?;
+                self.enumerable(&source, "Object spread")?;
+                return self.copy_members(task, source, target, None);
+            }
+            ObjectRest(count) => {
+                let keys = self.arguments(frame, count)?;
+                let except = keys
+                    .iter()
+                    .map(|value| self.key(value))
+                    .collect::<Result<Vec<_>>>()?;
+                let source = self.pop(frame)?;
+                let object = self.object(Vec::new())?;
+                return self.copy_members(task, source, object, Some(&except));
+            }
+            RequireCoercible => {
+                let source = peek(frame, 0)?;
+                if source.is_nullish() {
+                    let name = self.string(&source)?;
+                    return Err(Fault::type_error(
+                        format!("Cannot destructure {name} as it is {name}."),
+                    ));
+                }
+                self.enumerable(&source, "Object destructuring")?;
+                None
+            }
+            GetProp(_) | GetElem => {
+                let key = self.property_key(frame, op)?;
+                let object = self.pop(frame)?;
+                match self.guest_read(&object, &key)? {
+                    Access::Data(value) => Some(value),
+                    Access::Getter(call) => {
+                        task.action = Action::Call(call);
+                        return Ok(Turn::Continue);
+                    }
+                }
+            }
+            SetProp(_) | SetElem => {
+                let value = self.pop(frame)?;
+                let key = self.property_key(frame, op)?;
+                let object = self.pop(frame)?;
+                if object.is_nullish() {
+                    self.guest_read(&object, &key)?;
+                }
+                if self.is_promise(&object) && !self.has(&object, &key)? {
+                    return Err(super::namespace::unawaited());
+                }
+                if let Some(call) = self.assign(&object, &object, &key, value.clone())? {
+                    self.add_frame(task, Frame::Set(value))?;
+                    task.action = Action::Call(call);
+                    return Ok(Turn::Continue);
+                }
+                Some(value)
+            }
+            DeleteName => return Err(Fault::type_error("Only data fields may be deleted.")),
+            DeleteProp(_) | DeleteElem => {
+                let key = self.property_key(frame, op)?;
+                let object = self.pop(frame)?;
+                if object.is_nullish() {
+                    self.guest_read(&object, &key)?;
+                }
+                if !matches!(object, Value::Object(_)) || self.namespace_path(&object).is_some() {
+                    return Err(Fault::type_error("Only data fields may be deleted."));
+                }
+                if !self.delete(&object, &key)? {
+                    return Err(Fault::type_error(format!("Cannot delete property '{key}'.")));
+                }
+                Some(Value::Bool(true))
+            }
+            DefineProp(_) | DefineElem | DefineAccessor(_) => {
+                let value = self.pop(frame)?;
+                let setter = if let DefineAccessor(setter) = op {
+                    Some(setter)
+                } else {
+                    None
+                };
+                let key = self.property_key(frame, op)?;
+                let object = peek(frame, 0)?;
+                if method {
+                    self.bind_literal_method(&object, &value, &key, setter)?;
+                }
+                let descriptor = if let Some(set) = setter {
+                    let mut d = self
+                        .descriptor(&object, &key)?
+                        .filter(Descriptor::accessor)
+                        .unwrap_or_else(|| Descriptor {
+                            enumerable: true,
+                            configurable: true,
+                            ..Descriptor::default()
+                        });
+                    if set {
+                        d.set = Some(value);
+                    } else {
+                        d.get = Some(value);
+                    }
+                    d
+                } else {
+                    Descriptor::data(value)
+                };
+                self.define(&object, &key, descriptor)?;
+                None
+            }
+            Call(_) | CallSpread | Eval(_) | EvalSpread | Construct(_) | ConstructSpread => {
+                let construct = matches!(op, Construct(_) | ConstructSpread);
+                let args = match op {
+                    Call(count) | Eval(count) | Construct(count) => self.arguments(frame, count)?,
+                    _ => {
+                        let source = self.pop(frame)?;
+                        self.elements(&source)?
+                    }
+                };
+                let callee = self.pop(frame)?;
+                let receiver = if construct {
+                    Value::Undefined
+                } else {
+                    self.pop(frame)?
+                };
+                if matches!(op, Eval(_) | EvalSpread) && self.native_name(&callee) == Some("eval") {
+                    return self.evaluate(task, args, true);
+                }
+                let mut call = Invoke::new(callee, receiver, args);
+                call.construct = construct;
+                task.action = Action::Call(call);
+                return Ok(Turn::Continue);
+            }
+            Try(catch, finally, end) => {
+                frame.handlers.push(Handler {
+                    catch,
+                    finally,
+                    end,
+                    scope: frame.scope,
+                    depth: frame.stack.len(),
+                    pending: None,
+                });
+                None
+            }
+            EndTry => return self.control(task, Control::Normal),
+            EndFinally => {
+                let handler = frame.handlers.pop().ok_or_else(invalid)?;
+                match handler.pending.ok_or_else(invalid)? {
+                    Control::Normal => {
+                        frame.pc = handler.end;
+                        None
+                    }
+                    flow => return self.control(task, flow),
+                }
+            }
+            Break(pc, scopes, handlers) => {
+                let transfer = self.transfer(frame, pc, scopes, handlers)?;
+                return self.control(task, transfer);
+            }
+            Throw | Return => {
+                let value = self.pop(frame)?;
+                let flow = if op == Return {
+                    Control::Return(value)
+                } else {
+                    Control::Throw(value)
+                };
+                return self.control(task, flow);
+            }
+            Await => {
+                let input = self.pop(frame)?;
+                return self.wait(id, task, input);
+            }
+            PatternIterator
+            | Iterator(_)
+            | Next(_)
+            | AsyncIterator
+            | AsyncNext(_)
+            | IterValue
+            | IterRest
+            | IterClose => {
+                return self.iteration(task, op);
+            }
+            GeneratorStart => {
+                let Frame::Script(script) = self.drop_frame(task)? else {
+                    return Err(invalid());
+                };
+                let generator = self.generator(script, is_async)?;
+                task.action = Action::Return(generator);
+                return Ok(Turn::Continue);
+            }
+            Yield | YieldStar => return self.suspend_generator(task, op),
+            Class(..)
+            | InitClass
+            | DefineMethod(..)
+            | DefineField(_)
+            | GetSuper
+            | SetSuper
+            | DeleteSuper
+            | SuperCall(_)
+            | SuperSpread => {
+                self.class_op(frame, op)?;
+                None
+            }
+            Template(cooked, raw) => Some(self.template(frame, cooked, raw)?),
+            Import(name, namespace) => Some(self.import(&name, namespace)?),
+            DynamicImport => {
+                let value = self.pop(frame)?;
+                let name = self.string(&value)?;
+                let promise = match self.import(&name, true) {
+                    Ok(module) => self.as_promise(module)?,
+                    Err(fault) => {
+                        let reason = self.exception(fault)?;
+                        let id = self.new_promise()?;
+                        self.settle(id, crate::promise::Outcome::Rejected(reason))?;
+                        id
+                    }
+                };
+                Some(Value::Object(promise))
+            }
+            Unsupported(feature) => return Err(Fault::syntax(match feature.as_str() {
+                "PrivateIdentifier" =>
+                    "Private class members (#name) are not supported. Use a regular property instead.".into(),
+                "StaticBlock" =>
+                    "Class static blocks are not supported. Assign static fields instead.".into(),
+                "MetaProperty" => "new.target is not supported.".into(),
+                "SuperPattern" => "Destructuring into super.x is not supported.".into(),
+                "Super" => "'super' is only supported in class methods.".into(),
+                _ => format!("Syntax '{feature}' is not supported."),
+            })),
+        };
+        if let Some(value) = result {
+            self.push(frame, value)?;
+        }
+        Ok(Turn::Continue)
+    }
+
+    fn bind_literal_method(
+        &mut self,
+        object: &Value,
+        function: &Value,
+        key: &str,
+        setter: Option<bool>,
+    ) -> Result<()> {
+        let crate::object::Kind::Function(crate::object::Callable::Script(body)) = &self
+            .record(function)?
+            .kind
+        else {
+            return Ok(());
+        };
+        if body.receiver.is_none() {
+            self.set_home(function, object.clone())?;
+        }
+        if self.get(function, "name")? != Value::String(String::new()) {
+            return Ok(());
+        }
+        let name = match self.key_value(key) {
+            Value::Symbol(id) => self
+                .state
+                .symbols
+                .get(id)
+                .and_then(|s| s.description.as_ref())
+                .map_or_else(String::new, |name| format!("[{name}]")),
+            Value::String(name) => name,
+            _ => return Err(invalid()),
+        };
+        let name = match setter {
+            Some(true) => format!("set {name}"),
+            Some(false) => format!("get {name}"),
+            None => name
+        };
+        self.define(
+            function,
+            "name",
+            Descriptor {
+                value: Value::String(name),
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )
+    }
+
+    fn property_key(&mut self, frame: &mut Script, op: Op) -> Result<String> {
+        match op {
+            Op::GetProp(name) | Op::SetProp(name) | Op::DeleteProp(name) | Op::DefineProp(name) =>
+                Ok(string_key(&name)),
+            _ => {
+                let value = self.pop(frame)?;
+                self.key(&value)
+            }
+        }
+    }
+
+    pub(super) fn append_items(&mut self, target: &Value, items: Vec<Value>) -> Result<()> {
+        let Value::Number(length) = self.get(target, "length")? else {
+            return Err(invalid());
+        };
+        let start = length as usize;
+        self.check_array_length(start.saturating_add(items.len()))?;
+        for (i, value) in items.into_iter().enumerate() {
+            self.define(target, &(start + i).to_string(), Descriptor::data(value))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_properties(
+        &mut self,
+        source: &Value,
+        target: &Value,
+        except: &[String],
+    ) -> Result<()> {
+        for key in self.own_keys(source)? {
+            if except.contains(&key)
+                || !self.descriptor(source, &key)?.is_some_and(|d| d.enumerable)
+            {
+                continue;
+            }
+            let value = self.get(source, &key)?;
+            self.define(target, &key, Descriptor::data(value))?;
+        }
+        Ok(())
+    }
+
+    fn template(
+        &mut self,
+        frame: &Script,
+        cooked: Vec<Option<String>>,
+        raw: Vec<String>,
+    ) -> Result<Value> {
+        let key = format!("{}:{}:{}", frame.program, frame.function, frame.pc);
+        if let Some(value) = self.state.templates.get(&key) {
+            return Ok(value.clone());
+        }
+        let strings = self.array(
+            cooked
+                .into_iter()
+                .map(|s| s.map_or(Value::Undefined, Value::String))
+                .collect(),
+        )?;
+        let raw = self.array(raw.into_iter().map(Value::String).collect())?;
+        self.define(
+            &strings,
+            "raw",
+            Descriptor {
+                value: raw,
+                ..Descriptor::default()
+            },
+        )?;
+        self.state.templates.insert(key, strings.clone());
+        Ok(strings)
+    }
+}

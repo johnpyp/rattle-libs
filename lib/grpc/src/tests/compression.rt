@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_http2::{self as h2, Headers};
+
+#[test]
+fn asymmetric_message_compression_and_per_message_opt_out() -> Result<()> {
+    for (out, back) in [
+        (Encoding::Gzip, Encoding::Deflate),
+        (Encoding::Deflate, Encoding::Gzip),
+    ] {
+        let mut client = Connection::client();
+        let mut server = Connection::server_with(Config {
+            response_encoding: back,
+            ..Config::default()
+        })?;
+        let request = req().encoding(out);
+        let id = client.open(&request)?;
+        let data = vec![42; 8_192];
+        client.send(id, data.clone())?;
+        client.send_uncompressed(id, data.clone())?;
+        client.send(id, vec![])?;
+        client.half_close(id)?;
+        assert_eq!(server.receive(&client.take_output())?, vec![
+            Event::Request { id, request },
+            Event::Message { id, data: data.clone() },
+            Event::Message { id, data: data.clone() },
+            Event::Message { id, data: vec![] },
+            Event::HalfClosed { id },
+        ]);
+        server.send(id, data.clone())?;
+        server.send_uncompressed(id, vec![])?;
+        server.finish(id, Status::ok())?;
+        assert_eq!(client.receive(&server.take_output())?, vec![
+            Event::Metadata { id, metadata: Metadata::new() },
+            Event::Message { id, data },
+            Event::Message { id, data: vec![] },
+            Event::Finished { id, status: Status::ok() },
+        ]);
+    }
+    Ok(())
+}
+
+#[test]
+fn wire_encodings_use_zlib_and_gzip_with_fresh_contexts() -> Result<()> {
+    for encoding in [Encoding::Gzip, Encoding::Deflate] {
+        let mut client = Connection::client();
+        let mut peer = h2::Connection::server();
+        let data = vec![65; 2048];
+        let id = client.open(&req().encoding(encoding))?;
+        client.send(id, data.clone())?;
+        client.send_uncompressed(id, data.clone())?;
+        client.send(id, data.clone())?;
+        let mut payloads = Vec::new();
+        for frame in peer.receive(&client.take_output())? {
+            if let h2::Event::Data { data, .. } = frame {
+                payloads.push(data);
+            }
+        }
+        assert_eq!(payloads[0], payloads[2]);
+        assert_eq!(payloads[0][0], 1);
+        let length = u32::from_be_bytes(payloads[0][1..5].try_into().unwrap()) as usize;
+        assert_eq!(length + 5, payloads[0].len());
+        let coded = &payloads[0][5..];
+        if encoding == Encoding::Deflate {
+            assert_eq!(rattle_compression::zlib::decompress(coded, data.len()).unwrap(), data);
+        } else {
+            assert_eq!(&coded[..2], &[31,139]);
+            assert_eq!(rattle_compression::gzip::decompress_single(coded, data.len()).unwrap(), data);
+        }
+        assert_eq!(&payloads[1][..5], &[0,0,0,8,0]);
+        assert_eq!(&payloads[1][5..], &data);
+    }
+    Ok(())
+}
+
+#[test]
+fn disable_unsupported_response_encoding_when_not_advertised() -> Result<()> {
+    let mut client = Connection::client_with(Config {
+        accept_gzip: false,
+        ..Config::default()
+    })?;
+    let mut server = Connection::server_with(Config {
+        response_encoding: Encoding::Gzip,
+        ..Config::default()
+    })?;
+    let id = client.open(&req())?;
+    let events = server.receive(&client.take_output())?;
+    let Event::Request { request, .. } = &events[0] else {
+        panic!()
+    };
+    assert_eq!(request.accepted_encodings, vec![Encoding::Identity, Encoding::Deflate]);
+    server.respond_with(id, &Metadata::new(), Encoding::Gzip)?;
+    server.send(id, vec![])?;
+    server.finish(id, Status::ok())?;
+    assert!(outcome(&client.receive(&server.take_output())?, id).is_ok());
+    Ok(())
+}
+
+#[test]
+fn unsupported_response_coding_is_internal_request_is_unimplemented() -> Result<()> {
+    let mut peer = h2::Connection::server();
+    let mut client = Connection::client();
+    let id = client.open(&req())?;
+    peer.receive(&client.take_output())?;
+    let mut response = Headers::response(200);
+    response.append("content-type", "application/grpc");
+    response.append("grpc-encoding", "unknown");
+    peer.send_headers(id, &response, false)?;
+    assert_eq!(outcome(&client.receive(&peer.take_output())?, id).code, Code::Internal);
+    let mut server = Connection::server_with(Config {
+        accept_gzip: false,
+        ..Config::default()
+    })?;
+    let mut client = Connection::client();
+    let id = client.open(&req().encoding(Encoding::Gzip))?;
+    assert!(server.receive(&client.take_output())?.is_empty());
+    let events = client.receive(&server.take_output())?;
+    let status = outcome(&events, id);
+    assert_eq!(status.code, Code::Unimplemented);
+    assert!(status.message.contains("deflate"));
+    Ok(())
+}
+
+#[test]
+fn malformed_compression_and_decode_expansion_are_bounded() -> Result<()> {
+    let mut client = Connection::client();
+    let mut server = Connection::server_with(Config {
+        max_message_size: 1024,
+        ..Config::default()
+    })?;
+    let id = client.open(&req().encoding(Encoding::Gzip))?;
+    client.send(id, vec![0; 32_768])?;
+    let compressed = client.take_output();
+    assert!(compressed.len() < 1024);
+    let events = server.receive(&compressed)?;
+    assert_eq!(outcome(&events,id).code, Code::ResourceExhausted);
+    assert_eq!(outcome(&client.receive(&server.take_output())?,id).code, Code::ResourceExhausted);
+
+    let mut peer = h2::Connection::client();
+    let mut server = Connection::server();
+    let id = peer.open(
+        &req()
+            .encoding(Encoding::Deflate)
+            .headers(Config::default())?,
+        false,
+    )?;
+    peer.send_data(id, &[1, 0, 0, 0, 1, 255], true)?;
+    assert_eq!(outcome(&server.receive(&peer.take_output())?, id).code, Code::Internal);
+    Ok(())
+}
+
+#[test]
+fn outbound_limits_are_checked_before_committing_headers() -> Result<()> {
+    let mut client = Connection::client();
+    let mut server = Connection::server_with(Config {
+        max_message_size: 8,
+        ..Config::default()
+    })?;
+    let id = client.open(&req())?;
+    server.receive(&client.take_output())?;
+    let before = server.pending_output();
+    assert_eq!(server.send(id, vec![0; 9]), Err(Error::MessageTooLarge { size: 9, limit: 8 }));
+    assert_eq!(server.pending_output(), before);
+    server.respond_with(id, &Metadata::new(), Encoding::Gzip)?;
+    assert!(matches!(server.send(id, vec![0]), Err(Error::MessageTooLarge { .. })));
+    server.send_uncompressed(id, vec![0; 8])?;
+    server.finish(id, Status::ok())?;
+    assert!(outcome(&client.receive(&server.take_output())?, id).is_ok());
+    Ok(())
+}

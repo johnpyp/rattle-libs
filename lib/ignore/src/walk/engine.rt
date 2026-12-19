@@ -1,0 +1,446 @@
+#![dialect(Rust)]
+
+//! One work item visits one path. Its children share an immutable scope.
+//! Serial and parallel traversal differ only in scheduling these items.
+
+use super::{Error, Filters, Sort, WalkBuilder, filters::Scope};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, AsPath, FileType, Metadata};
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct DirEntry {
+    path: PathBuf,
+    actual: PathBuf,
+    depth: usize,
+    kind: Option<FileType>,
+    inode: Option<u64>,
+    symlink: bool,
+    error: Option<Error>,
+}
+
+impl DirEntry {
+    fn stdin() -> Self {
+        Self {
+            path: PathBuf::from("<stdin>"),
+            actual: PathBuf::new(),
+            depth: 0,
+            kind: None,
+            inode: None,
+            symlink: false,
+            error: None,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    pub fn path_is_symlink(&self) -> bool {
+        self.symlink
+    }
+
+    pub fn is_stdin(&self) -> bool {
+        self.kind.is_none()
+    }
+
+    pub fn file_type(&self) -> Option<FileType> {
+        self.kind
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.kind.is_some_and(|f| f.is_dir())
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.kind.is_some_and(|f| f.is_file())
+    }
+
+    pub fn file_name(&self) -> &OsStr {
+        self.path.file_name().unwrap_or(self.path.as_os_str())
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub fn ino(&self) -> Option<u64> {
+        self.inode
+    }
+
+    pub fn error(&self) -> Option<&Error> {
+        self.error.as_ref()
+    }
+
+    pub fn metadata(&self) -> Result<Metadata, Error> {
+        let result = if self.is_stdin() {
+            Err(std::io::Error::other("standard input has no file metadata"))
+        } else if self.kind.is_some_and(|kind| kind.is_symlink()) {
+            fs::symlink_metadata(&self.actual)
+        } else {
+            fs::metadata(&self.actual)
+        };
+        result.map_err(|e| Error::Io(e).at(&self.path).at_depth(self.depth))
+    }
+}
+
+/// Children hold the directory context, never an open descriptor.
+pub(super) struct Directory {
+    display: PathBuf,
+    actual: PathBuf,
+    scope: Scope,
+    depth: usize,
+    device: u64,
+}
+
+pub(super) struct Child {
+    name: OsString,
+    kind: FileType,
+    inode: u64,
+}
+
+pub(super) struct Prepared {
+    entry: DirEntry,
+    metadata: Metadata,
+}
+
+pub(super) enum Task {
+    Root(PathBuf),
+    Ready(Box<Prepared>),
+    Stdin,
+    Child(Arc<Directory>, Child),
+    Issue(Error),
+}
+
+pub(super) fn roots(paths: &[PathBuf]) -> Vec<Task> {
+    paths
+        .iter()
+        .rev()
+        .map(|path| Task::Root(path.clone()))
+        .collect()
+}
+
+pub(super) struct Step {
+    pub entry: Option<Result<DirEntry, Error>>,
+    pub children: Vec<Task>,
+}
+
+impl Step {
+    fn one(entry: Result<DirEntry, Error>) -> Self {
+        Self {
+            entry: Some(entry),
+            children: Vec::new(),
+        }
+    }
+
+    fn skip() -> Self {
+        Self {
+            entry: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+fn identity(info: &Metadata) -> (u64, u64) {
+    (info.dev(), info.ino())
+}
+
+impl Filters {
+    pub(super) fn visit(&self, task: Task) -> Step {
+        let result = match task {
+            Task::Root(path) => match self.prepare(path) {
+                Ok(ready) => return self.visit(ready),
+                Err(error) => Err(error),
+            },
+            Task::Ready(prepared) => Ok(self.root(*prepared)),
+            Task::Stdin => Ok(Step::one(Ok(DirEntry::stdin()))),
+            Task::Child(parent, child) => self.child(&parent, child),
+            Task::Issue(error) => Err(error),
+        };
+        result.unwrap_or_else(|e| Step::one(Err(e)))
+    }
+
+    pub(super) fn prepare(&self, path: PathBuf) -> Result<Task, Error> {
+        if !self.settings.files_only && path.as_os_str().as_encoded_bytes() == b"-" {
+            return Ok(Task::Stdin);
+        }
+        let actual = self.settings.actual(&path);
+        let problem = |e| Error::Io(e).at(&path).at_depth(0);
+        let mut metadata = fs::symlink_metadata(&actual).map_err(problem)?;
+        let symlink = metadata.is_symlink();
+        if symlink {
+            metadata = fs::metadata(&actual).map_err(problem)?
+        }
+        let entry = DirEntry {
+            path,
+            actual,
+            depth: 0,
+            kind: Some(metadata.file_type()),
+            inode: Some(metadata.ino()),
+            symlink,
+            error: None,
+        };
+        Ok(Task::Ready(Box::new(Prepared { entry, metadata })))
+    }
+
+    fn root(&self, prepared: Prepared) -> Step {
+        let Prepared {
+            mut entry,
+            metadata,
+        } = prepared;
+        if self.settings.options.skip_stdout && self.settings.stdout == Some(identity(&metadata)) {
+            self.settings.skip(&entry.path, "standard output");
+            return Step::skip();
+        }
+        let mut scope = Scope::default();
+        if entry.is_dir() {
+            entry.actual = fs::canonicalize(&entry.actual).unwrap_or(entry.actual);
+            let mut warnings = Vec::new();
+            scope = Scope::parents(self, &entry.actual, &mut warnings);
+            entry.error = Error::collect(warnings);
+        }
+        self.finish(entry, &scope, metadata.dev(), Some(&metadata))
+    }
+
+    fn child(&self, parent: &Directory, child: Child) -> Result<Step, Error> {
+        let settings = &self.settings;
+        let options = &settings.options;
+        let path = parent.display.join(&child.name);
+        let actual = parent.actual.join(&child.name);
+        let depth = parent.depth + 1;
+        let symlink = child.kind.is_symlink();
+        let mut kind = child.kind;
+        let mut inode = child.inode;
+        let mut info = None;
+        if symlink && options.follow {
+            let meta = match fs::metadata(&actual) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    if self
+                        .decision(&parent.scope, &path, &actual, false)
+                        .is_ignore()
+                    {
+                        return Ok(Step::skip());
+                    }
+                    return Err(Error::Io(error).at(&path).at_depth(depth));
+                }
+            };
+            if meta.is_dir()
+                && let Some(ancestor) = parent.scope.ancestor(identity(&meta))
+            {
+                return Err(Error::Loop {
+                    ancestor: ancestor.to_owned(),
+                    child: path,
+                }
+                .at_depth(depth));
+            }
+            kind = meta.file_type();
+            inode = meta.ino();
+            info = Some(meta);
+        }
+        if self
+            .decision(&parent.scope, &path, &actual, kind.is_dir())
+            .is_ignore()
+        {
+            return Ok(Step::skip());
+        }
+        if settings.files_only && !kind.is_dir() && !kind.is_file() {
+            settings.skip(
+                &path,
+                if symlink {
+                    "symbolic link"
+                } else {
+                    "special file"
+                },
+            );
+            return Ok(Step::skip());
+        }
+        let entry = DirEntry {
+            path,
+            actual,
+            depth,
+            kind: Some(kind),
+            inode: Some(inode),
+            symlink,
+            error: None,
+        };
+        let need_metadata = if kind.is_dir() {
+            options.follow || options.one_file_system
+        } else {
+            options.max_filesize.is_some() || settings.stdout.is_some_and(|(_, ino)| ino == inode)
+        };
+        if need_metadata && info.is_none() {
+            info = Some(entry.metadata()?)
+        }
+        if !kind.is_dir()
+            && let Some(metadata) = &info
+        {
+            if settings.stdout == Some(identity(metadata)) {
+                settings.skip(&entry.path, "standard output");
+                return Ok(Step::skip());
+            }
+            if options
+                .max_filesize
+                .is_some_and(|limit| metadata.len() > limit)
+            {
+                settings.skip(&entry.path, "file size limit");
+                return Ok(Step::skip());
+            }
+        }
+        if settings.filter.as_ref().is_some_and(|f| !f(&entry)) {
+            settings.skip(&entry.path, "entry filter");
+            return Ok(Step::skip());
+        }
+        Ok(self.finish(entry, &parent.scope, parent.device, info.as_ref()))
+    }
+
+    fn finish(
+        &self,
+        mut entry: DirEntry,
+        scope: &Scope,
+        device: u64,
+        metadata: Option<&Metadata>,
+    ) -> Step {
+        let settings = &self.settings;
+        let options = &settings.options;
+        let mut children = Vec::new();
+        if entry.is_dir()
+            && options.max_depth.is_none_or(|max| entry.depth < max)
+            && (!options.one_file_system || metadata.is_some_and(|m| m.dev() == device))
+        {
+            match self.children(&mut entry, scope, device, metadata) {
+                Ok(items) => children = items,
+                Err(e) => children.push(Task::Issue(e)),
+            }
+        }
+        let entry = if settings.min_depth.is_none_or(|min| entry.depth >= min) {
+            Some(Ok(entry))
+        } else {
+            entry.error.take().map(Err)
+        };
+        Step { entry, children }
+    }
+
+    fn children(
+        &self,
+        entry: &mut DirEntry,
+        scope: &Scope,
+        device: u64,
+        metadata: Option<&Metadata>,
+    ) -> Result<Vec<Task>, Error> {
+        let settings = &self.settings;
+        let entries = fs::read_dir(&entry.actual).map_err(|e| Error::Io(e)
+            .at(&entry.path)
+            .at_depth(entry.depth))?;
+        let mut tasks = Vec::new();
+        let mut files = Vec::new();
+        for item in entries {
+            match item.and_then(|item| {
+                Ok(Child {
+                    name: item.file_name(),
+                    kind: item.file_type()?,
+                    inode: item.ino(),
+                })
+            }) {
+                Ok(child) => files.push(child),
+                Err(e) => tasks.push(Task::Issue(
+                    Error::Io(e).at(&entry.path).at_depth(entry.depth + 1),
+                )),
+            }
+        }
+        let mut scope = scope.clone();
+        let mut warnings = Vec::new();
+        if let Some(old) = entry.error.take() {
+            warnings.push(old)
+        }
+        let present = |name: &OsStr| files.iter().any(|item| item.name.as_os_str() == name);
+        let key = if settings.options.follow {
+            metadata.map(identity)
+        } else {
+            None
+        };
+        scope.push(
+            settings,
+            &entry.path,
+            &entry.actual,
+            key,
+            Some(&present),
+            &mut warnings,
+        );
+        entry.error = Error::collect(warnings);
+        match &settings.sorter {
+            Some(Sort::Names(compare)) => files.sort_by(|a, b| compare(&a.name, &b.name)),
+            Some(Sort::Paths(compare)) => {
+                // Construct each full path once, even with costly comparators.
+                let mut paths = files
+                    .into_iter()
+                    .map(|file| (entry.path.join(&file.name), file))
+                    .collect::<Vec<_>>();
+                paths.sort_by(|a, b| compare(&a.0, &b.0));
+                files = paths.into_iter().map(|(_, file)| file).collect();
+            }
+            None if settings.options.sort_by_name => files.sort_by(|a, b| a.name.cmp(&b.name)),
+            None => {}
+        }
+        let parent = Arc::new(Directory {
+            display: entry.path.clone(),
+            actual: entry.actual.clone(),
+            scope,
+            depth: entry.depth,
+            device,
+        });
+        tasks.reserve(files.len());
+        // Popping the stack must preserve the order of equivalent keys.
+        for file in files.into_iter().rev() {
+            tasks.push(Task::Child(parent.clone(), file))
+        }
+        Ok(tasks)
+    }
+}
+
+/// Lazy, depth-first directory iterator. Dropping it abandons untouched
+/// directories and leaves no open directory streams.
+pub struct Walk {
+    filters: Filters,
+    stack: Vec<Task>,
+}
+
+impl Walk {
+    pub fn new(path: impl AsPath) -> Self {
+        WalkBuilder::new(path).build()
+    }
+
+    pub fn from_iter<P: AsPath>(paths: impl IntoIterator<Item = P>) -> Self {
+        WalkBuilder::from_iter(paths).build()
+    }
+
+    pub(super) fn start(filters: Filters, paths: &[PathBuf]) -> Self {
+        Self {
+            filters,
+            stack: roots(paths),
+        }
+    }
+}
+
+impl Iterator for Walk {
+    type Item = Result<DirEntry, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(task) = self.stack.pop() {
+            let result = self.filters.visit(task);
+            self.stack.extend(result.children);
+            if result.entry.is_some() {
+                return result.entry;
+            }
+        }
+        None
+    }
+}
+
+impl std::iter::FusedIterator for Walk {}

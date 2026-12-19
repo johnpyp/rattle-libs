@@ -1,0 +1,323 @@
+#![dialect(Rust)]
+
+//! One ordered set of ignore rules. Nested files are combined by the walker.
+//! Directories are tested on entry, before any of their children are read.
+
+use super::{Decision, Error};
+use rattle_glob::{Candidate, Glob, GlobBuilder, GlobSet};
+use std::fs::{AsPath, File};
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct Rule {
+    pub line: usize,
+    pub original: String,
+    pub decision: Decision,
+    pub directories_only: bool,
+    source: Option<Arc<PathBuf>>,
+    actual: String,
+}
+
+/// Git only removes unescaped trailing ASCII spaces. Scan once to distinguish
+/// a literal backslash before a space from a backslash escaping that space.
+fn trim(line: &str) -> &str {
+    let mut end = 0;
+    let mut escape = false;
+    for (i, byte) in line.bytes().enumerate() {
+        if byte != b' ' || escape {
+            end = i + 1;
+        }
+        escape = byte == b'\\' && !escape;
+    }
+    &line[..end]
+}
+
+impl Rule {
+    pub fn from(&self) -> Option<&Path> {
+        self.source.as_ref().map(|p| p.as_path())
+    }
+
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+
+    pub fn actual(&self) -> &str {
+        &self.actual
+    }
+
+    pub fn is_whitelist(&self) -> bool {
+        self.decision.is_include()
+    }
+
+    pub fn is_only_dir(&self) -> bool {
+        self.directories_only
+    }
+
+    fn parse(
+        line: &str,
+        number: usize,
+        source: Option<Arc<PathBuf>>,
+        fold: bool,
+        unclosed: bool,
+    ) -> Result<Option<(Self, Glob)>, Error> {
+        let original = trim(line);
+        if original.is_empty() || original.starts_with('#') {
+            return Ok(None);
+        }
+        let (decision, pattern) = if let Some(body) = original.strip_prefix('!') {
+            (Decision::Include, body)
+        } else {
+            (Decision::Ignore, original)
+        };
+        let pattern = if pattern.starts_with("\\!") || pattern.starts_with("\\#") {
+            &pattern[1..]
+        } else {
+            pattern
+        };
+        let anchored = pattern.starts_with('/');
+        let mut pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+        if pattern.is_empty() {
+            return Ok(None);
+        }
+        let directories_only = pattern.ends_with('/');
+        if let Some(body) = pattern.strip_suffix('/') {
+            pattern = body.strip_suffix('\\').unwrap_or(body);
+        }
+        let basename = !anchored && !pattern.contains('/');
+        let adjusted;
+        if pattern.ends_with("/**") {
+            adjusted = format!("{pattern}/*");
+            pattern = &adjusted;
+        }
+        let actual = if basename && pattern != "**" {
+            format!("**/{pattern}")
+        } else {
+            pattern.to_owned()
+        };
+        let glob = GlobBuilder::new(&actual)
+            .literal_separator(true)
+            .case_insensitive(fold)
+            .allow_unclosed_class(unclosed)
+            .build()
+            .map_err(|e| Error::Glob {
+                glob: Some(original.to_owned()),
+                err: e.into_reason(),
+            })?;
+        let rule = Self {
+            line: number,
+            source,
+            actual,
+            original: original.to_owned(),
+            decision,
+            directories_only,
+        };
+        Ok(Some((rule, glob)))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RuleSet {
+    root: PathBuf,
+    rules: Vec<Rule>,
+    globs: GlobSet,
+    ignores: u64,
+    fold: bool,
+    unclosed: bool,
+    lines: usize,
+}
+
+impl RuleSet {
+    pub fn new(root: impl AsPath) -> Self {
+        let root = Path::new(std::ffi::OsStr::from_bytes(clean(root.as_ref()))).to_owned();
+        Self {
+            root,
+            rules: Vec::new(),
+            globs: GlobSet::empty(),
+            ignores: 0,
+            fold: false,
+            unclosed: true,
+            lines: 0,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn num_ignores(&self) -> u64 {
+        self.ignores
+    }
+
+    pub fn num_whitelists(&self) -> u64 {
+        self.rules.len() as u64 - self.num_ignores()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn case_insensitive(&mut self, yes: bool) -> &mut Self {
+        self.fold = yes;
+        self
+    }
+
+    pub fn allow_unclosed_class(&mut self, yes: bool) -> &mut Self {
+        self.unclosed = yes;
+        self
+    }
+
+    pub fn add_line(&mut self, line: &str) -> Result<&mut Self, Error> {
+        self.insert(None, line)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        source: Option<Arc<PathBuf>>,
+        line: &str,
+    ) -> Result<&mut Self, Error> {
+        self.lines += 1;
+        let text = if self.lines == 1 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        if let Some((rule, glob)) = Rule::parse(text, self.lines, source, self.fold, self.unclosed)?
+        {
+            if !rule.is_whitelist() {
+                self.ignores += 1
+            }
+            self.globs.add(glob);
+            self.rules.push(rule);
+        }
+        Ok(self)
+    }
+
+    /// Read valid lines even if another line has a syntax or UTF-8 error.
+    /// Return the I/O error if reading stops early.
+    pub fn add_file(&mut self, path: impl AsPath, mut issue: impl FnMut(&str)) -> io::Result<()> {
+        let path = path.as_ref();
+        self.read(path, path, |error| issue(&error.to_string()))
+    }
+
+    pub(crate) fn load(&mut self, path: &Path) -> Option<Error> {
+        self.load_as(path, path)
+    }
+
+    /// Read the resolved file while reporting the path used for this walk.
+    pub(crate) fn load_as(&mut self, actual: &Path, path: &Path) -> Option<Error> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.read(actual, path, |error| errors.push(error)) {
+            errors.push(Error::from(error).at(path));
+        }
+        Error::collect(errors)
+    }
+
+    fn read(&mut self, actual: &Path, path: &Path, mut issue: impl FnMut(Error)) -> io::Result<()> {
+        let mut file = BufReader::new(File::open(actual)?);
+        let source = Arc::new(path.to_owned());
+        let mut bytes = Vec::new();
+        self.lines = 0;
+        loop {
+            bytes.clear();
+            if file.read_until(b'\n', &mut bytes)? == 0 {
+                break;
+            }
+            if bytes.last() == Some(&b'\n') {
+                bytes.pop();
+                if bytes.last() == Some(&b'\r') {
+                    bytes.pop();
+                }
+            }
+            let result = match std::str::from_utf8(&bytes) {
+                Ok(text) => self.insert(Some(source.clone()), text).map(|_| ()),
+                Err(_) => {
+                    self.lines += 1;
+                    Err(Error::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stream did not contain valid UTF-8",
+                    )))
+                }
+            };
+            if let Err(error) = result {
+                issue(error.at_line(self.lines).at(path));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn matched(&self, path: impl AsPath, is_dir: bool) -> Decision {
+        self.matching_rule(path, is_dir)
+            .map_or(Decision::None, |rule| rule.decision)
+    }
+
+    pub fn matched_path_or_any_parents(&self, path: impl AsPath, is_dir: bool) -> Decision {
+        self.matching_ancestor(path.as_ref(), is_dir)
+            .map_or(Decision::None, |rule| rule.decision)
+    }
+
+    pub(crate) fn matching_ancestor(&self, cursor: &Path, is_dir: bool) -> Option<&Rule> {
+        let mut bytes = self.strip(cursor);
+        let mut directory = is_dir;
+        while !bytes.is_empty() {
+            if let Some(rule) = self.matching_bytes(bytes, directory) {
+                return Some(rule);
+            }
+            let slash = bytes.iter().rposition(|&b| b == b'/')?;
+            bytes = &bytes[..slash];
+            directory = true;
+        }
+        None
+    }
+
+    pub fn matching_rule(&self, path: impl AsPath, is_dir: bool) -> Option<&Rule> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        let original = path.as_ref();
+        let bytes = self.strip(original);
+        // A caller walking above the root can encounter the root itself.
+        // Preserve the name in this case for unanchored directory rules.
+        let candidate = if bytes.is_empty() {
+            original.as_os_str().as_encoded_bytes()
+        } else {
+            bytes
+        };
+        self.matching_bytes(candidate, is_dir)
+    }
+
+    /// A path is a byte string here, not a normalized list of components.
+    /// In particular an interior "./" remains visible to anchored rules.
+    fn strip<'a>(&self, path: &'a Path) -> &'a [u8] {
+        let bytes = clean(path);
+        let root = self.root.as_os_str().as_encoded_bytes();
+        if root != b"."
+            && bytes.contains(&b'/')
+            && let Some(rest) = bytes.strip_prefix(root)
+            && (root.is_empty()
+                || root.last() == Some(&b'/')
+                || rest.is_empty()
+                || rest.first() == Some(&b'/'))
+        {
+            return rest.strip_prefix(b"/").unwrap_or(rest);
+        }
+        bytes
+    }
+
+    fn matching_bytes(&self, bytes: &[u8], is_dir: bool) -> Option<&Rule> {
+        let path = Candidate::from_bytes(bytes);
+        self.globs
+            .last_match_where(&path, |id| is_dir || !self.rules[id].directories_only)
+            .map(|id| &self.rules[id])
+    }
+}
+
+fn clean(path: &Path) -> &[u8] {
+    let raw = path.as_os_str().as_encoded_bytes();
+    raw.strip_prefix(b"./").unwrap_or(raw)
+}

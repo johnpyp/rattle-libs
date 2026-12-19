@@ -1,0 +1,275 @@
+#![dialect(Rust)]
+
+//! An open fence is already tokenized. Move its events into the visible
+//! document, add temporary end tags, then reclaim them before the next
+//! committed line. The body allocation travels with the block.
+
+use super::{Frame, Leaf, Open, References};
+use crate::{Append, Block, Document, Event, Tag, TagEnd};
+
+#[derive(Clone, Copy)]
+enum Partial {
+    Prefix,
+    Candidate { marker: u8, remaining: usize, space: bool },
+    Literal,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FencePreview {
+    pub event: usize,
+    committed: usize,
+    state: Partial,
+}
+
+impl FencePreview {
+    pub fn pending_container(&self) -> bool {
+        self.event > 1 && matches!(self.state, Partial::Prefix)
+    }
+
+    pub fn retract(self, open: &mut Open, block: Block) -> Append {
+        open.events = block.events;
+        open.events.truncate(self.event + 1);
+        let Event::Text(text) = &mut open.events[self.event] else { unreachable!() };
+        let offset = text.len();
+        text.truncate(self.committed);
+        Append { event: self.event, offset }
+    }
+
+    pub fn extend(
+        &mut self,
+        open: &Open,
+        block: &mut Block,
+        line: &str,
+        previous: usize,
+        end: usize,
+    ) -> Option<Append> {
+        block.range.end = end;
+        let Event::Text(text) = &mut block.events[self.event] else { unreachable!() };
+        let offset = text.len();
+        let suffix = &line[previous..];
+        match self.state {
+            Partial::Literal => text.push_str(suffix),
+            Partial::Prefix => self.initial(open, line, text),
+            Partial::Candidate { marker, mut remaining, mut space } => {
+                for c in suffix.bytes() {
+                    if c == marker && !space {
+                        remaining = remaining.saturating_sub(1);
+                    } else if (c == b' ' || c == b'\t') && remaining == 0 {
+                        space = true;
+                    } else {
+                        self.initial(open, line, text);
+                        return Some(Append { event: self.event, offset });
+                    }
+                }
+                self.state = Partial::Candidate { marker, remaining, space };
+            }
+        }
+        Some(Append { event: self.event, offset })
+    }
+
+    fn initial(&mut self, open: &Open, line: &str, text: &mut String) {
+        let Leaf::Fence(fence) = open.leaf else { unreachable!() };
+        let (depth, mut cursor, _) = open.prefix(line);
+        if depth < open.frames.len() {
+            return;
+        }
+        if let Some(rest) = cursor.content() {
+            if rest.is_empty() {
+                return;
+            }
+            let n = rest.bytes().take_while(|c| *c == fence.byte).count();
+            let after = &rest[n..];
+            if n > 0 && (after.is_empty() || (n >= fence.count && super::trim_start(after).is_empty())) {
+                self.state = Partial::Candidate {
+                    marker: fence.byte,
+                    remaining: fence.count.saturating_sub(n),
+                    space: !after.is_empty(),
+                };
+                return;
+            }
+        }
+        cursor.spaces(fence.indent);
+        cursor.append(text);
+        self.state = Partial::Literal;
+    }
+}
+
+impl Open {
+    pub fn preview_fence(&mut self, line: &str, end: usize) -> Option<(Block, FencePreview)> {
+        if !matches!(self.leaf, Leaf::Fence(_)) {
+            return None;
+        }
+        if !self.frames.is_empty() {
+            let (depth, cursor, _) = self.prefix(line);
+            if depth < self.frames.len() && !cursor.blank() {
+                return None;
+            }
+        }
+        let mut events = std::mem::take(&mut self.events);
+        let event = events.len() - 1;
+        let Event::Text(text) = &mut events[event] else { unreachable!() };
+        let mut preview = FencePreview { event, committed: text.len(), state: Partial::Prefix };
+        preview.initial(self, line, text);
+        events.push(Event::End(TagEnd::CodeBlock));
+        for frame in self.frames.iter().rev() {
+            match frame {
+                Frame::Quote => events.push(Event::End(TagEnd::BlockQuote)),
+                Frame::Item { .. } => {
+                    events.push(Event::End(TagEnd::Item));
+                    events.push(Event::End(TagEnd::List));
+                }
+            }
+        }
+        Some((Block { range: self.start..end, events }, preview))
+    }
+}
+
+/// Only the active leaf and its ancestors can be modified by one
+/// speculative line. Move the event vector into the preview and save the
+/// few fields the line can change. A huge list or table stays in place.
+pub(crate) struct Rollback {
+    count: usize,
+    tight: Vec<usize>,
+    tail: Option<(usize, String)>,
+}
+
+impl Rollback {
+    pub fn retained(&self) -> usize {
+        self.tight.first().copied().unwrap_or(self.count - self.tail.is_some() as usize)
+    }
+
+    pub fn retract(self, open: &mut Open, block: &mut Block) {
+        let mut events = std::mem::take(&mut block.events);
+        events.truncate(self.count);
+        for index in self.tight {
+            if let Event::Start(Tag::List { tight, .. }) = &mut events[index] {
+                *tight = true;
+            }
+        }
+        if let Some((n, tail)) = self.tail {
+            if let Some(Event::Text(s) | Event::Html(s)) = events.last_mut() {
+                s.truncate(n);
+                s.push_str(&tail);
+            }
+        }
+        open.events = events;
+    }
+}
+
+impl Open {
+    pub fn preview(
+        &mut self,
+        line: &str,
+        start: usize,
+        end: usize,
+        doc: &mut Document,
+        refs: &mut References,
+    ) -> Option<Rollback> {
+        let count = self.events.len();
+        let mut tight = Vec::new();
+        if self.blank {
+            for frame in &self.frames {
+                if let Frame::Item { list, .. } = frame {
+                    if let Event::Start(Tag::List { tight: true, .. }) = &self.events[*list] {
+                        tight.push(*list);
+                    }
+                }
+            }
+        }
+        let tail = match (self.leaf, self.events.last()) {
+            (Leaf::Indented(n), Some(Event::Text(s))) => Some((n, s[n..].to_owned())),
+            (Leaf::Html(_), Some(Event::Html(s))) => Some((s.len(), String::new())),
+            _ => None,
+        };
+        let mut snapshot = Open {
+            start: self.start,
+            end: self.end,
+            last_line: self.last_line,
+            leaf: self.leaf,
+            text: self.text.clone(),
+            events: std::mem::take(&mut self.events),
+            frames: self.frames.clone(),
+            blank: self.blank,
+            ..Open::default()
+        };
+        refs.preview = true;
+        if !line.is_empty() {
+            snapshot.line(line, start..end, doc, refs);
+        }
+        snapshot.finish(doc, refs);
+        refs.preview = false;
+        if count == 0 { None } else { Some(Rollback { count, tight, tail }) }
+    }
+}
+
+/// Compute a preview of a long top-level paragraph. Its source spans
+/// committed lines and a possibly incomplete final line. Only materialize
+/// the slice following the last balanced checkpoint.
+impl Open {
+    pub fn paragraph_preview(
+        &self,
+        line: &str,
+        start: usize,
+        end: usize,
+        cached: Option<(crate::inline::Checkpoint, Block)>,
+        doc: &mut Document,
+        refs: &mut References,
+    ) -> Option<(crate::inline::Checkpoint, usize, usize)> {
+        use crate::inline::{Checkpoint, WINDOW};
+        if !self.frames.is_empty() || self.text.len() + line.len() < WINDOW {
+            return None;
+        }
+        let line = if start == 0 { line.strip_prefix('\u{feff}').unwrap_or(line) } else { line };
+        let (first, prefix, tail) = match self.leaf {
+            Leaf::Paragraph => (self.start, self.text.as_str(), super::trim_start(line)),
+            Leaf::None => {
+                let cursor = super::Line::new(line);
+                let Some(s) = cursor.content() else { return None };
+                if cached.is_none()
+                    && (super::interrupt(cursor, true, doc.options) || crate::raw::block(s, false).is_some())
+                {
+                    return None;
+                }
+                (start, "", s)
+            }
+            _ => return None,
+        };
+        let len = prefix.len() + tail.len() + (!prefix.is_empty() && !tail.is_empty()) as usize;
+        let mut events = Vec::new();
+        let mut checkpoint = Checkpoint::default();
+        if let Some((saved, mut block)) = cached {
+            if block.range.start == first && saved.bytes <= len {
+                block.events.truncate(saved.events);
+                events = block.events;
+                checkpoint = saved;
+            }
+        }
+        let retained = events.len();
+        if retained == 0 {
+            events.push(Event::Start(Tag::Paragraph))
+        }
+        let from = checkpoint.bytes;
+        let mut joined = String::new();
+        let source = if prefix.is_empty() {
+            &tail[from..]
+        } else if tail.is_empty() {
+            &prefix[from..]
+        } else if from > prefix.len() {
+            &tail[from - prefix.len() - 1..]
+        } else {
+            joined.push_str(&prefix[from..]);
+            joined.push('\n');
+            joined.push_str(tail);
+            joined.as_str()
+        };
+        let mut suffix = Vec::new();
+        let next = refs.segment(&mut suffix, super::trim_end(source), doc.options);
+        if next.bytes != 0 {
+            checkpoint = Checkpoint { bytes: from + next.bytes, events: events.len() + next.events };
+        }
+        events.append(&mut suffix);
+        events.push(Event::End(TagEnd::Paragraph));
+        doc.blocks.push(Block { range: first..end, events });
+        Some((checkpoint, retained, source.len()))
+    }
+}

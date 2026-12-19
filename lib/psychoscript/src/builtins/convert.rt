@@ -1,0 +1,339 @@
+#![dialect(Rust)]
+
+//! ToPrimitive can execute a getter, call the returned function, and then
+//! repeat with the other hint. Every such call is made by the interpreter.
+//! Keep the operation needing the result in the frame immediately below us.
+
+use crate::builtins::validate::{Check, Checked, require};
+use super::{Continuation, symbol_key};
+use crate::error::{Fault, Result};
+use crate::task::{Action, Frame};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+/// Only take the synchronous path for an intact, understood native method
+/// pair. An own shadow, non-callable override or accessor can change which
+/// second method is called. Merely checking must not read a user getter.
+pub(crate) fn needs_primitive(vm: &Vm, object: &Value, hint: &str) -> Result<bool> {
+    if !matches!(object, Value::Object(_)) || vm.opaque(object) {
+        return Ok(false);
+    }
+    if let Some(key) = vm.known_key("toPrimitive") {
+        if let Some(desc) = vm.lookup(object, &key)? {
+            if desc.accessor() || !desc.value.is_nullish() {
+                return Ok(true);
+            }
+        }
+    }
+    let Some(method) = vm.lookup(object, "toString")? else {
+        return Ok(true);
+    };
+    if method.accessor() {
+        return Ok(true);
+    }
+    match vm.native_name(&method.value) {
+        Some("Object.prototype.toString") => {
+            if let Some(key) = vm.known_key("toStringTag") {
+                if vm.has(object, &key)? {
+                    return Ok(true);
+                }
+            }
+        }
+        // Even a native join may read a user getter or convert object
+        // elements. Let Join handle cycles and asynchronous conversion.
+        Some("Array.prototype.toString") => return Ok(true),
+        Some("Function.prototype.toString") if vm.is_callable(object) => {}
+        Some("RegExp.prototype.toString") if vm.data(object).is_some() => {}
+        Some("Error.prototype.toString") => {
+            for key in ["name", "message"] {
+                if vm
+                    .lookup(object, key)?
+                    .is_some_and(|d| d.accessor() || matches!(d.value,Value::Object(_)))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        _ => return Ok(true),
+    }
+    if hint == "string" {
+        return Ok(false);
+    }
+    let Some(method) = vm.lookup(object, "valueOf")? else {
+        return Ok(true);
+    };
+    Ok(method.accessor() || vm.native_name(&method.value) != Some("Object.prototype.valueOf"))
+}
+
+#[derive(Clone, Copy, Debug, Serde)]
+enum Phase {
+    Read,
+    Invoke,
+    Returned,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Convert {
+    object: Value,
+    hint: String,
+    string_first: bool,
+    method: usize,
+    phase: Phase,
+}
+
+pub(crate) fn to_primitive(vm: &mut Vm, object: Value, hint: &str, next: Frame) -> Result<Value> {
+    if !matches!(object, Value::Object(_)) {
+        return vm.defer(Action::Return(object), vec![next]);
+    }
+    if vm.opaque(&object) {
+        let text = vm.string(&object)?;
+        return vm.defer(Action::Return(Value::String(text)), vec![next]);
+    }
+    let string_first = hint == "string" || (hint == "default" && vm.class_name(&object) == "Date");
+    let state = Convert {
+        object,
+        hint: hint.to_string(),
+        string_first,
+        method: 0,
+        phase: Phase::Read,
+    };
+    vm.defer(
+        Action::Return(Value::Undefined),
+        vec![next, Frame::Builtin(Continuation::Convert(state))],
+    )
+}
+
+impl Convert {
+    pub(super) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match self.phase {
+            Phase::Read => {}
+            Phase::Invoke => {
+                if vm.is_callable(&value) {
+                    let args = if self.method == 0 {
+                        vec![Value::String(self.hint.clone())]
+                    } else {
+                        vec![]
+                    };
+                    self.phase = Phase::Returned;
+                    return vm.invoke(
+                        value,
+                        self.object.clone(),
+                        args,
+                        Continuation::Convert(self),
+                    );
+                }
+                if self.method == 0 && !value.is_nullish() {
+                    return Err(Fault::type_error("Symbol.toPrimitive must be a function."));
+                }
+                self.method += 1;
+            }
+            Phase::Returned => {
+                if !matches!(value, Value::Object(_)) {
+                    return Ok(value);
+                }
+                if self.method == 0 {
+                    return Err(Fault::type_error("Cannot convert object to primitive value."));
+                }
+                self.method += 1;
+            }
+        }
+        let key = match self.method {
+            0 => symbol_key(vm, "toPrimitive")?,
+            1 | 2 if (self.method == 1) == self.string_first => "toString".to_string(),
+            1 | 2 => "valueOf".to_string(),
+            _ => return Err(Fault::type_error("Cannot convert object to primitive value.")),
+        };
+        self.phase = Phase::Invoke;
+        let object = self.object.clone();
+        vm.get_async(&object, &key, Continuation::Convert(self))
+    }
+}
+
+/// A builtin converts just the inputs it consumes. This matters for a method
+/// used as a callback, which also receives an index and the source array.
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Prepare {
+    name: String,
+    this: Value,
+    args: Vec<Value>,
+    construct: bool,
+    slot: usize,
+    length: Option<usize>,
+}
+
+pub(super) fn call(
+    vm: &mut Vm,
+    name: &str,
+    this: Value,
+    args: Vec<Value>,
+    construct: bool,
+) -> Result<Value> {
+    if this.is_nullish() && name.starts_with("String.prototype.") {
+        return super::dispatch(vm, name, this, args, construct);
+    }
+    if let Some((slot, hint)) = conversion(vm, name, &this, &args, 0)? {
+        let length = if name == "Array.prototype.copyWithin" && vm.is_array(&this) {
+            Some(super::length(vm, &this)?)
+        } else {
+            None
+        };
+        let state = Prepare {
+            name: name.to_string(),
+            this,
+            args,
+            construct,
+            slot,
+            length,
+        };
+        return state.convert(vm, hint);
+    }
+    super::dispatch(vm, name, this, args, construct)
+}
+
+impl Prepare {
+    pub(crate) fn bytes(&self) -> usize {
+        self.name.len() + self.this.bytes()
+            + std::mem::size_of::<Value>() * self.args.len()
+            + self.args.iter().map(Value::bytes).sum::<usize>()
+    }
+
+    fn convert(self, vm: &mut Vm, hint: &str) -> Result<Value> {
+        let value = if self.slot == 0 {
+            self.this.clone()
+        } else {
+            self.args[self.slot - 1].clone()
+        };
+        to_primitive(vm, value, hint, Frame::Builtin(Continuation::Prepare(self)))
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        if self.slot == 0 {
+            self.this = value;
+        } else {
+            self.args[self.slot - 1] = value;
+        }
+        if let Some((slot, hint)) = conversion(
+            vm,
+            &self.name,
+            &self.this,
+            &self.args,
+            self.slot,
+        )? {
+            self.slot = slot;
+            return self.convert(vm, hint);
+        }
+        if let Some(len) = self.length {
+            return super::array::copy_within(vm, self.this, len, &self.args);
+        }
+        super::dispatch(vm, &self.name, self.this, self.args, self.construct)
+    }
+}
+
+/// Slot zero is the receiver. Arguments start at one.
+fn conversion(
+    vm: &mut Vm,
+    name: &str,
+    this: &Value,
+    args: &[Value],
+    from: usize,
+) -> Result<Option<(usize, &'static str)>> {
+    for slot in from..=args.len() {
+        let value = if slot == 0 { this } else { &args[slot - 1] };
+        // A failed conversion must not run a later argument's getter.
+        if slot != 0 && matches!(value, Value::Symbol(_)) && super::function_constructor(name) {
+            return Err(Fault::type_error("Cannot convert a Symbol to a string."));
+        }
+        if !matches!(value, Value::Object(_)) {
+            continue;
+        }
+        let Some(hint) = hint_for(vm, name, slot, value) else {
+            continue;
+        };
+        vm.charge(1)?;
+        if needs_primitive(vm, value, hint)? {
+            return Ok(Some((slot, hint)));
+        }
+    }
+    Ok(None)
+}
+
+fn hint_for(vm: &Vm, name: &str, slot: usize, value: &Value) -> Option<&'static str> {
+    if super::web::string_argument(name, slot) {
+        return Some("string");
+    }
+    if let Some(hint) = super::buffer::hint(name, slot) {
+        return Some(hint);
+    }
+    let number = Some("number");
+    let string = Some("string");
+    if let Some(op) = name.strip_prefix("String.prototype.") {
+        return super::string::hint(vm, op, slot, value);
+    }
+    if slot == 0 {
+        return None;
+    }
+    if let Some(op) = name.strip_prefix("Math.") {
+        return match op {
+            "random" | "sumPrecise" => None,
+            "hypot" | "min" | "max" => number,
+            "pow" | "imul" | "atan2" if slot <= 2 => number,
+            _ if slot == 1 => number,
+            _ => None,
+        };
+    }
+    match (name, slot) {
+        _ if super::function_constructor(name) => string,
+        ("Number" | "BigInt" | "isFinite" | "isNaN", 1)
+        | ("parseInt" | "Number.parseInt", 2)
+        | (
+            "Number.prototype.toString"
+            | "Number.prototype.toFixed"
+            | "Number.prototype.toExponential"
+            | "Number.prototype.toPrecision"
+            | "BigInt.prototype.toString",
+            1,
+        )
+        | ("Array.prototype.copyWithin", 1..=3) => number,
+        (
+            "String"
+            | "parseFloat"
+            | "Number.parseFloat"
+            | "parseInt"
+            | "Number.parseInt"
+            | "Object.prototype.hasOwnProperty"
+            | "Object.prototype.propertyIsEnumerable"
+            | "Array.prototype.join"
+            | "RegExp.prototype.exec"
+            | "RegExp.prototype.test",
+            1,
+        )
+        | ("Object.hasOwn" | "Object.defineProperty" | "Object.getOwnPropertyDescriptor", 2) =>
+            string,
+        ("RegExp", 1) if vm.class_name(value) != "RegExp" => string,
+        _ => None,
+    }
+}
+
+impl Convert {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.object)?;
+        require(
+            self.method <= 2 && matches!(self.hint.as_str(), "default" | "string" | "number"),
+            "primitive hint",
+        )
+    }
+}
+
+impl Prepare {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.value(&self.this)?;
+        check.values(&self.args)?;
+        require(
+            self.slot <= self.args.len()
+                && self.length.is_none_or(|n| n <= check.limits().max_array_length
+                    && self.name == "Array.prototype.copyWithin"),
+            "conversion cursor",
+        )
+    }
+}

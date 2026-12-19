@@ -1,0 +1,286 @@
+#![dialect(Rust)]
+
+//! The location of an exception is fixed at creation. Its JS-facing stack
+//! header reflects name and message at first read and does not run getters.
+//! A diagnostic exposes its message and frames separately to the host.
+
+use super::{Vm, stack::invalid};
+use crate::error::{Diagnostic, DiagnosticKind, Fault, Result};
+use crate::object::{Descriptor, Exception, Kind, Object};
+use crate::promise::Listener;
+use crate::task::{Finish, Frame, Task};
+use crate::value::Value;
+
+const TRACE_DEPTH: usize = 10;
+
+impl Vm<'_> {
+    pub fn exception(&mut self, fault: Fault) -> Result<Value> {
+        match fault {
+            Fault::Invalid(message) => self.failure(
+                "TypeError",
+                message,
+                DiagnosticKind::InvalidDataValue,
+            ),
+            Fault::Error(name, message) => self.error_value(name, message),
+            Fault::Throw(value) => Ok(value),
+            stop => Err(stop),
+        }
+    }
+
+    pub(crate) fn error_value(&mut self, name: &str, message: String) -> Result<Value> {
+        self.failure(name, message, DiagnosticKind::ExecutionFailure)
+    }
+
+    pub(super) fn failure(
+        &mut self,
+        name: &str,
+        message: String,
+        kind: DiagnosticKind,
+    ) -> Result<Value> {
+        self.make_error(name, Some(message), kind)
+    }
+
+    pub(super) fn make_error(
+        &mut self,
+        name: &str,
+        message: Option<String>,
+        kind: DiagnosticKind,
+    ) -> Result<Value> {
+        let prototype = self.class_prototype(name)?;
+        let slots = Exception {
+            kind,
+            trace: String::new(),
+        };
+        let error = self.allocate(name, prototype, Kind::Exception(slots))?;
+        if let Some(message) = message {
+            self.define(
+                &error,
+                "message",
+                Descriptor::hidden(Value::String(message)),
+            )?;
+        }
+        self.define(&error, "stack", Descriptor::hidden(Value::Hole))?;
+        if let Value::Object(id) = error {
+            self.new_errors.push(id);
+        }
+        Ok(error)
+    }
+
+    pub(super) fn call_trace(&self, task: &Task) -> String {
+        let mut lines = Vec::new();
+        self.stack_lines(task, false, &mut lines);
+        for &id in self.state.active.iter().rev().skip(1) {
+            if let Some(Some(parent)) = self.state.tasks.get(id) {
+                self.stack_lines(parent, false, &mut lines);
+            }
+            if lines.len() >= TRACE_DEPTH {
+                break;
+            }
+        }
+        let mut child = task;
+        for _ in 0..TRACE_DEPTH {
+            if lines.len() >= TRACE_DEPTH {
+                break;
+            }
+            let Finish::Resolve(promise) = child.finish else {
+                break;
+            };
+            let Some(object) = self.state.heap.objects.get(promise) else {
+                break;
+            };
+            let Kind::Promise(state) = &object.kind else {
+                break;
+            };
+            let Some(parent) = state.listeners.iter().find_map(|listener| match listener {
+                Listener::Wake(id) => self.state.tasks.get(*id).and_then(Option::as_ref),
+                _ => None,
+            })
+            else {
+                break;
+            };
+            self.stack_lines(parent, true, &mut lines);
+            child = parent;
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn capture_errors(&mut self, task: &Task) -> Result<()> {
+        self.attach_trace(self.call_trace(task))
+    }
+
+    pub(super) fn attach_trace(&mut self, trace: String) -> Result<()> {
+        self.check_string_length(trace.len())?;
+        self.reserve(trace.len().saturating_mul(self.new_errors.len()))?;
+        for id in std::mem::take(&mut self.new_errors) {
+            let Kind::Exception(slots) = &mut self.state.heap.objects[id].kind else {
+                return Err(invalid());
+            };
+            slots.trace = trace.clone();
+        }
+        Ok(())
+    }
+
+    fn stack_lines(&self, task: &Task, asynchronous: bool, output: &mut Vec<String>) {
+        for frame in task.frames.iter().rev() {
+            if output.len() >= TRACE_DEPTH {
+                break;
+            }
+            let Frame::Script(script) = frame else {
+                continue;
+            };
+            let Some(program) = self.programs.get(script.program) else {
+                continue;
+            };
+            let Some(function) = program.program.functions.get(script.function) else {
+                continue;
+            };
+            let offset = function
+                .offsets
+                .get(script.pc.saturating_sub(1))
+                .copied()
+                .unwrap_or(function.start);
+            let position = program.locations.get(program.source(), offset);
+            let label = match program.goal {
+                crate::compiler::Goal::Cell => "<program>",
+                crate::compiler::Goal::Eval(_) => "<eval>",
+                crate::compiler::Goal::Function(_) => "<Function>",
+            };
+            let address = format!("{label}:{}:{}", position.line, position.column);
+            let prefix = if asynchronous { "async " } else { "" };
+            if script.function == 0 {
+                output.push(format!("    at {prefix}{address}"));
+                continue;
+            }
+            let name = match self
+                .record(&script.callee)
+                .ok()
+                .and_then(|object| object.props.get("name"))
+            {
+                Some(
+                    Descriptor {
+                        value: Value::String(name),
+                        ..
+                    },
+                ) => name.as_str(),
+                _ => &function.name,
+            };
+            let name = if name.is_empty() { "<anonymous>" } else { name };
+            let name = crate::strings::prefix(name, 256);
+            output.push(format!("    at {prefix}{name} ({address})"));
+        }
+    }
+
+    pub(super) fn stack_value(&self, object: &Object) -> Result<Value> {
+        let Kind::Exception(error) = &object.kind else {
+            return Err(invalid());
+        };
+        let name = match object.props.get("name").map(|d| &d.value) {
+            Some(Value::String(name)) => name.as_str(),
+            _ => &object.class,
+        };
+        let message = match object.props.get("message").map(|d| &d.value) {
+            Some(Value::String(text)) => text.as_str(),
+            _ => "",
+        };
+        let mut text = String::from(name);
+        if !message.is_empty() {
+            if !text.is_empty() {
+                text.push_str(": ");
+            }
+            text.push_str(message);
+        }
+        if !error.trace.is_empty() {
+            text.push('\n');
+            text.push_str(&error.trace);
+        }
+        self.check_string_length(text.len())?;
+        Ok(Value::String(text))
+    }
+
+    pub(super) fn cache_stack(&mut self, value: &Value) -> Result<()> {
+        let Ok(object) = self.record(value) else {
+            return Ok(());
+        };
+        if !object
+            .props
+            .get("stack")
+            .is_some_and(|d| d.value == Value::Hole)
+        {
+            return Ok(());
+        }
+        let text = self.stack_value(object)?;
+        self.reserve(text.bytes())?;
+        self.record_mut(value)?
+            .props
+            .get_mut("stack")
+            .ok_or_else(invalid)?
+            .value = text;
+        Ok(())
+    }
+
+    pub(super) fn script_diagnostic(&mut self, fault: Fault, task: Option<&Task>) -> Diagnostic {
+        let mut diagnostic = match fault {
+            Fault::Stop(diagnostic) => diagnostic,
+            Fault::Invalid(message) => Diagnostic::new(DiagnosticKind::InvalidDataValue, message),
+            Fault::Error(name, message) => Diagnostic::new(
+                DiagnosticKind::ExecutionFailure,
+                format!("{name}: {message}"),
+            ),
+            Fault::Throw(value) => {
+                let message = self
+                    .string(&value)
+                    .unwrap_or_else(|_| "Uncaught exception".into());
+                if let Ok(Kind::Exception(error)) = self.record(&value).map(|o| &o.kind) {
+                    let mut diagnostic = Diagnostic::new(error.kind, message);
+                    diagnostic.stack = error.trace.lines().map(str::to_owned).collect();
+                    diagnostic
+                } else {
+                    Diagnostic::new(DiagnosticKind::ExecutionFailure, message)
+                }
+            }
+            Fault::Deferred => Diagnostic::new(
+                DiagnosticKind::ExecutionFailure,
+                "Missing callback continuation.",
+            ),
+        };
+        if let Some(task) = task {
+            if diagnostic.stack.is_empty() {
+                self.stack_lines(task, false, &mut diagnostic.stack);
+            }
+            if diagnostic.line == 0 {
+                for frame in task.frames.iter().rev() {
+                    let Frame::Script(script) = frame else {
+                        continue;
+                    };
+                    let Some(program) = self.programs.get(script.program) else {
+                        continue;
+                    };
+                    let Some(function) = program.program.functions.get(script.function) else {
+                        continue;
+                    };
+                    let offset = function
+                        .offsets
+                        .get(script.pc.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(function.start);
+                    diagnostic = diagnostic.at(program.source(), offset);
+                    break;
+                }
+            }
+        }
+        diagnostic
+    }
+
+    /// A thrown guest error may be captured before the task unwinds. Only
+    /// the final handoff to the embedder converts its text to Unicode.
+    pub(crate) fn diagnostic(&mut self, fault: Fault, task: Option<&Task>) -> Diagnostic {
+        let mut diagnostic = self.script_diagnostic(fault, task);
+        diagnostic.message = crate::strings::host_text(diagnostic.message);
+        for line in &mut diagnostic.stack {
+            if crate::strings::has_mark(line) {
+                *line = crate::strings::to_unicode_lossy(line).into_owned();
+            }
+        }
+        diagnostic
+    }
+}

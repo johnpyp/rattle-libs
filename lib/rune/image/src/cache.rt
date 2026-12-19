@@ -1,0 +1,445 @@
+#![dialect(Rust)]
+
+use super::{AnimationControl, FrameRgba, Image, ImageError, ImageLimits, Result, SurfaceFit};
+use super::decode::{Decoded, Target};
+use std::fs::AsPath;
+use std::sync::{Arc, OnceLock};
+use rune_runtime::{Cx, LiveRev};
+
+mod input;
+mod worker;
+
+use input::{Request, Source, Fonts};
+use worker::Pool;
+pub use worker::CacheStats;
+
+pub type ImageId = [u8; 32];
+
+/// Admission limits count active as well as queued requests. Decoded
+/// storage is retained in access order, excluding handles the app keeps.
+#[derive(Clone, Copy, Debug)]
+pub struct CacheConfig {
+    pub workers: usize,
+    pub max_pending: usize,
+    pub max_source_bytes: usize,
+    pub max_entries: usize,
+    pub max_decoded_bytes: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            workers: 2,
+            max_pending: 64,
+            max_source_bytes: 64 * 1024 * 1024,
+            max_entries: 512,
+            max_decoded_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ImageCache {
+    pool: Arc<Pool>,
+    fonts: Option<Fonts>,
+    limits: ImageLimits,
+}
+
+impl Default for ImageCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn pixels(size: f32, scale: f32) -> u32 {
+    let value = size * scale;
+    if !value.is_finite() || size <= 0.0 || scale <= 0.0 {
+        return 1
+    }
+    value.ceil().clamp(1.0, 8192.0) as u32
+}
+
+impl ImageCache {
+    pub fn new() -> Self {
+        Self::create(CacheConfig::default())
+    }
+
+    fn create(config: CacheConfig) -> Self {
+        Self {
+            pool: Arc::new(Pool::new(config)),
+            fonts: None,
+            limits: ImageLimits::new(),
+        }
+    }
+
+    pub fn with_config(config: CacheConfig) -> Result<Self> {
+        if !(1..=16).contains(&config.workers)
+            || config.max_entries == 0
+            || config.max_pending == 0
+            || config.max_pending > 65_536
+        {
+            return Err(ImageError::Invalid("image worker configuration"))
+        }
+        Ok(Self::create(config))
+    }
+
+    /// Explicit SVG font data is shared between requests. Rune never
+    /// consults a host font directory when decoding an SVG document.
+    pub fn with_svg_fonts(mut self, fonts: Arc<crate::FontSet>) -> Self {
+        self.fonts = Some(Fonts::new(fonts));
+        self
+    }
+
+    pub fn with_default_limits(mut self, limits: ImageLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn default_limits(&self) -> ImageLimits {
+        self.limits
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        self.pool.stats()
+    }
+
+    pub fn clear(&self) {
+        self.pool.clear()
+    }
+
+    pub fn evict(&self, id: ImageId) -> bool {
+        self.pool.evict(id)
+    }
+
+    fn bytes(
+        &self,
+        bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>,
+        target: Target,
+        limits: ImageLimits,
+    ) -> ImageHandle {
+        if let Err(error) = limits.check_bytes(bytes.as_ref().len()) {
+            return ImageHandle::failed([0; 32], error)
+        }
+        self.pool.request(Request {
+            fonts: self
+                .fonts
+                .as_ref()
+                .filter(|_| {
+                    matches!(target,Target::Vector(_)) || rattle_svg::sniff(bytes.as_ref())
+                })
+                .cloned(),
+            source: Source::Bytes(bytes.into()),
+            target,
+            limits,
+        })
+    }
+
+    /// Submit once, then keep the handle in application state. Hashing runs
+    /// on the caller. Identical in-flight requests share the same result.
+    pub fn load(&self, bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>) -> ImageHandle {
+        self.load_with_limits(bytes, self.limits)
+    }
+
+    pub fn load_with_limits(
+        &self,
+        bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>,
+        limits: ImageLimits,
+    ) -> ImageHandle {
+        self.bytes(bytes, Target::Original, limits)
+    }
+
+    pub fn load_scaled(
+        &self,
+        bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>,
+        size_pt: f32,
+        scale: f32,
+    ) -> ImageHandle {
+        self.load_scaled_with_limits(bytes, size_pt, scale, self.limits)
+    }
+
+    pub fn load_scaled_with_limits(
+        &self,
+        bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>,
+        size_pt: f32,
+        scale: f32,
+        limits: ImageLimits,
+    ) -> ImageHandle {
+        self.bytes(bytes, Target::Scaled(pixels(size_pt, scale)), limits)
+    }
+
+    pub fn load_resized(
+        &self,
+        bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>,
+        size: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+    ) -> ImageHandle {
+        self.load_resized_with_limits(bytes, size, scale, fit, self.limits)
+    }
+
+    pub fn load_resized_with_limits(
+        &self,
+        bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>,
+        size: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+        limits: ImageLimits,
+    ) -> ImageHandle {
+        self.bytes(
+            bytes,
+            Target::Resized(pixels(size[0], scale), pixels(size[1], scale), fit),
+            limits,
+        )
+    }
+    /// Rasterize an SVG or SVGZ to fit a square in device pixels.
+    pub fn svg(
+        &self,
+        bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>,
+        size_pt: f32,
+        scale: f32,
+    ) -> ImageHandle {
+        self.bytes(bytes, Target::Vector(pixels(size_pt, scale)), self.limits)
+    }
+
+    pub fn load_mime(
+        &self,
+        bytes: impl Into<Arc<[u8]>> + AsRef<[u8]>,
+        mime: &str,
+        size_pt: f32,
+        scale: f32,
+    ) -> ImageHandle {
+        let kind = mime.split(';').next().unwrap_or_default().trim();
+        if kind.eq_ignore_ascii_case("image/svg+xml") {
+            self.svg(bytes, size_pt, scale)
+        } else {
+            self.load(bytes)
+        }
+    }
+
+    pub fn rgba(&self, width: u32, height: u32, rgba: impl Into<Vec<u8>>) -> ImageHandle {
+        self.pool.request(Request {
+            fonts: None,
+            source: Source::Rgba(FrameRgba {
+                width,
+                height,
+                rgba: rgba.into(),
+            }),
+            target: Target::Original,
+            limits: self.limits,
+        })
+    }
+
+    fn path(&self, path: impl AsPath, target: Target, limits: ImageLimits) -> ImageHandle {
+        self.pool.request(Request {
+            fonts: self.fonts.clone(),
+            source: Source::File(path.as_ref().to_path_buf()),
+            target,
+            limits,
+        })
+    }
+
+    /// Read an explicitly requested local file on the decode worker. Size and
+    /// scale only affect vectors. Evict the handle ID to reread an edited file.
+    pub fn file(&self, path: impl AsPath, size_pt: f32, scale: f32) -> ImageHandle {
+        self.file_with_limits(path, size_pt, scale, self.limits)
+    }
+
+    pub fn file_with_limits(
+        &self,
+        path: impl AsPath,
+        size_pt: f32,
+        scale: f32,
+        limits: ImageLimits,
+    ) -> ImageHandle {
+        self.path(path, Target::Vector(pixels(size_pt, scale)), limits)
+    }
+
+    pub fn file_scaled(&self, path: impl AsPath, size_pt: f32, scale: f32) -> ImageHandle {
+        self.path(path, Target::Scaled(pixels(size_pt, scale)), self.limits)
+    }
+
+    pub fn file_resized(
+        &self,
+        path: impl AsPath,
+        size: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+    ) -> ImageHandle {
+        self.path(
+            path,
+            Target::Resized(pixels(size[0], scale), pixels(size[1], scale), fit),
+            self.limits,
+        )
+    }
+}
+
+struct Slot {
+    id: ImageId,
+    changed: LiveRev,
+    auto: OnceLock<AnimationControl>,
+    value: OnceLock<Result<Decoded>>,
+}
+
+impl Slot {
+    fn new(id: ImageId) -> Self {
+        Self {
+            id,
+            changed: LiveRev::new(),
+            auto: OnceLock::new(),
+            value: OnceLock::new(),
+        }
+    }
+}
+
+/// A single admission, independent of later cache eviction.
+#[derive(Clone)]
+pub struct ImageHandle(Arc<Slot>);
+
+impl ImageHandle {
+    fn failed(id: ImageId, error: ImageError) -> Self {
+        let slot = Arc::new(Slot::new(id));
+        let _ = slot.value.set(Err(error));
+        Self(slot)
+    }
+
+    pub fn id(&self) -> ImageId {
+        self.0.id
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.0.value.get().is_none()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.decoded().is_some()
+    }
+
+    pub fn error(&self) -> Option<ImageError> {
+        self.0.value.get()?.as_ref().err().copied()
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.error() == Some(ImageError::Io(std::io::ErrorKind::NotFound))
+    }
+
+    pub(crate) fn decoded(&self) -> Option<&Decoded> {
+        self.0.value.get()?.as_ref().ok()
+    }
+
+    pub fn image(&self) -> Option<Image> {
+        self.frame(0)
+    }
+
+    pub fn frame(&self, index: usize) -> Option<Image> {
+        self.decoded()?.frames.get(index).cloned()
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.decoded().map_or(0, |d| d.frames.len())
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.frame_count() > 1
+    }
+
+    pub fn size(&self) -> Option<[u32; 2]> {
+        Some(self.decoded()?.frames.first()?.size())
+    }
+
+    pub fn intrinsic_size(&self) -> Option<[f32; 2]> {
+        Some(self.decoded()?.intrinsic)
+    }
+
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded().map_or(0, |d| d.bytes())
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        self.frame_ends()?.last().copied()
+    }
+
+    pub fn frame_ends(&self) -> Option<&[f64]> {
+        let data = self.decoded()?;
+        (data.frames.len() > 1).then_some(data.ends.as_slice())
+    }
+
+    pub fn loop_count(&self) -> Option<u32> {
+        Some(self.decoded()?.loops)
+    }
+
+    /// Block until ready. Reserve this for offline work or a test.
+    pub fn wait(&self) -> Result<Image> {
+        let data = self.0.value.wait().as_ref().map_err(|e| *e)?;
+        Ok(data.frames[0].clone())
+    }
+
+    fn observe<S>(&self, cx: &mut Cx<S>) -> Option<&Decoded> {
+        if self.is_loading() {
+            cx.watch_revision(&self.0.changed);
+        }
+        self.decoded()
+    }
+
+    /// Subscribe while loading, then show the first frame without starting a clock.
+    pub fn poster<S>(&self, cx: &mut Cx<S>) -> Option<Image> {
+        self.observe(cx)?.frames.first().cloned()
+    }
+
+    /// Subscribe before testing readiness. A completion racing the first
+    /// view can never strand a placeholder.
+    /// With reduced motion, automatic playback stays on the first frame.
+    pub fn draw<S>(&self, cx: &mut Cx<S>) -> Option<Image> {
+        if cx.reduced_motion() {
+            if let Some(auto) = self.0.auto.get() {
+                auto.suspend(cx);
+            }
+            return self.poster(cx)
+        }
+        let data = self.observe(cx)?;
+        if data.frames.len() == 1 {
+            return self.image()
+        }
+        Some(
+            self.0
+                .auto
+                .get_or_init(AnimationControl::new)
+                .draw(cx, data),
+        )
+    }
+
+    /// Explicit transport controls choose whether to play, even if reduced
+    /// motion has disabled automatic playback.
+    pub fn controlled<S>(&self, cx: &mut Cx<S>, control: &AnimationControl) -> Option<Image> {
+        let data = self.observe(cx)?;
+        if data.frames.len() == 1 {
+            return self.image()
+        }
+        Some(control.draw(cx, data))
+    }
+}
+
+#[test]
+fn image_completion_wakes_a_sleeping_view_once() {
+    use rune_runtime::{Runtime,Env,Color,image,el};
+    let handle = ImageHandle(Arc::new(Slot::new([1; 32])));
+    let mut rt = Runtime::new(
+        handle.clone(),
+        |s, cx| {
+            match s.draw(cx) {
+                None => el().size(2.0, 2.0),
+                Some(ready) => image(ready).size(2.0, 2.0),
+            }
+        },
+        (2.0, 2.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.next_wake(),None);
+    let ready = Image::from_rgba(2, 2, vec![255;16]).unwrap();
+    let _ = handle.0.value.set(Ok(Decoded::still(ready, [2.0; 2])));
+    handle.0.changed.bump();
+    assert_eq!(rt.next_wake(),Some(0.0));
+    rt.frame(0.0);
+    assert_eq!(rt.display_list().render(2,2,1.0,Color::BLACK).unwrap().rgba,vec![255;16]);
+    assert_eq!(rt.next_wake(),None);
+}

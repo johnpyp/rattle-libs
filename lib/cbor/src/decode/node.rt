@@ -1,0 +1,219 @@
+#![dialect(Rust)]
+
+//! The typed view retains source offsets. Ordinary integers and floats stay
+//! binary, including signed zero and NaN payloads. Format a number only for
+//! visitors asking for its decimal spelling.
+
+use super::build::Build;
+use crate::{Error, ErrorKind, MAX_DEPTH, Result, Value, number};
+use rattle_serde::{
+    Deserialize, Deserializer, View, Error as DataError, ErrorKind as DataKind,
+    Result as DataResult,
+};
+use std::{cell::OnceCell, collections::BTreeMap};
+
+type Object = BTreeMap<String, Node>;
+
+pub(super) struct Node {
+    at: usize,
+    value: Kind,
+}
+
+enum Kind {
+    Null,
+    Bool(bool),
+    Integer(i128, OnceCell<String>),
+    Float(f64, OnceCell<String>),
+    Big(String),
+    Decimal(String),
+    Text(String),
+    Bytes(Vec<u8>),
+    Array(Vec<Node>),
+    Object(Object),
+}
+
+impl Node {
+    pub fn project(value: &Value, depth: usize) -> Result<Self> {
+        if depth >= MAX_DEPTH && matches!(value, Value::Tag(..) | Value::Array(_) | Value::Map(_)) {
+            return Err(ErrorKind::DepthLimit.into())
+        }
+        match value {
+            Value::Array(items) => {
+                let children = items
+                    .iter()
+                    .map(|item| Self::project(item, depth + 1))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Self::array(children, 0))
+            }
+            Value::Map(items) => {
+                let mut fields = Object::new();
+                for (key, item) in items {
+                    Self::entry(
+                        &mut fields,
+                        Self::project(key, depth + 1)?,
+                        Self::project(item, depth + 1)?,
+                        0,
+                    )?;
+                }
+                Ok(Self::map(fields, 0))
+            }
+            Value::Tag(tag, inner) => Self::tag(*tag, Self::project(inner, depth + 1)?, 0),
+            atom => Self::atom(atom.clone(), 0),
+        }
+    }
+
+    pub fn read<T: Deserialize>(&self) -> Result<T> {
+        T::deserialize(self).map_err(|e| {
+            let at = e.nearest(self).at;
+            Error::at(ErrorKind::Data(e), at)
+        })
+    }
+}
+
+fn unsupported(at: usize, reason: &str) -> Error {
+    Error::at(ErrorKind::Data(DataError::custom(reason)), at)
+}
+
+impl Build for Node {
+    type Map = Object;
+
+    fn atom(value: Value, at: usize) -> Result<Self> {
+        let value = match value {
+            Value::Null => Kind::Null,
+            Value::Bool(b) => Kind::Bool(b),
+            Value::Integer(n) => Kind::Integer(n, OnceCell::new()),
+            Value::Float(x) => Kind::Float(x, OnceCell::new()),
+            Value::Bytes(bytes) => Kind::Bytes(bytes),
+            Value::Text(s) => Kind::Text(s),
+            _ => return Err(unsupported(
+                at,
+                "Use a native CBOR value for undefined or simple values.",
+            )),
+        };
+        Ok(Self { at, value })
+    }
+
+    fn tag(tag: u64, node: Self, at: usize) -> Result<Self> {
+        let invalid = || Error::at(ErrorKind::InvalidTag, at);
+        let value = match tag {
+            55799 => return Ok(node),
+            2 | 3 => {
+                let Kind::Bytes(bytes) = node.value else {
+                    return Err(invalid())
+                };
+                let n = number::bignum(tag == 3, &bytes).map_err(|e| Error::at(
+                    ErrorKind::Data(e),
+                    at,
+                ))?;
+                Kind::Big(n)
+            }
+            4 => {
+                let Kind::Array(pair) = node.value else {
+                    return Err(invalid())
+                };
+                let [power, coefficient] = pair.as_slice() else {
+                    return Err(invalid())
+                };
+                let Kind::Integer(exponent, _) = power.value else {
+                    return Err(invalid())
+                };
+                let text = match &coefficient.value {
+                    Kind::Integer(n, _) => format!("{n}e{exponent}"),
+                    Kind::Big(n) => format!("{n}e{exponent}"),
+                    _ => return Err(invalid()),
+                };
+                Kind::Decimal(text)
+            }
+            _ => return Err(unsupported(
+                at,
+                "Use a native CBOR value to handle this semantic tag.",
+            )),
+        };
+        Ok(Self { at, value })
+    }
+
+    fn array(items: Vec<Self>, at: usize) -> Self {
+        Self {
+            at,
+            value: Kind::Array(items),
+        }
+    }
+
+    fn entry(map: &mut Object, key: Self, value: Self, at: usize) -> Result<()> {
+        let Kind::Text(name) = key.value else {
+            return Err(unsupported(
+                at,
+                "Serde records require text keys. Use a native CBOR map for other keys.",
+            ))
+        };
+        if map.insert(name, value).is_some() {
+            return Err(Error::at(ErrorKind::DuplicateKey, at))
+        }
+        Ok(())
+    }
+
+    fn map(map: Object, at: usize) -> Self {
+        Self {
+            at,
+            value: Kind::Object(map),
+        }
+    }
+}
+
+fn range() -> DataError {
+    DataError::new(DataKind::Range, "Number outside the requested range.")
+}
+
+impl Deserializer for Node {
+    fn view(&self) -> View<'_, Self> {
+        match &self.value {
+            Kind::Null => View::Null,
+            Kind::Bool(v) => View::Bool(*v),
+            Kind::Integer(n, text) => View::Number(text.get_or_init(|| n.to_string())),
+            Kind::Float(n, text) => View::Number(text.get_or_init(|| format!("{n:?}"))),
+            Kind::Big(text) | Kind::Decimal(text) => View::Number(text),
+            Kind::Text(text) => View::String(text),
+            Kind::Bytes(bytes) => View::Bytes(bytes),
+            Kind::Array(items) => View::Array(items),
+            Kind::Object(fields) => View::Object(fields),
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self.value, Kind::Null)
+    }
+
+    fn signed(&self) -> DataResult<i128> {
+        match &self.value {
+            Kind::Integer(n, _) => Ok(*n),
+            Kind::Big(text) => text.parse().map_err(|_| range()),
+            _ => Err(DataError::expected("an integer")),
+        }
+    }
+
+    fn unsigned(&self) -> DataResult<u128> {
+        match &self.value {
+            Kind::Integer(n, _) => u128::try_from(*n).map_err(|_| range()),
+            Kind::Big(text) => text.parse().map_err(|_| range()),
+            _ => Err(DataError::expected("an unsigned integer")),
+        }
+    }
+
+    fn float(&self, bits: u8) -> DataResult<f64> {
+        match &self.value {
+            Kind::Float(n, _) => Ok(*n),
+            Kind::Integer(n, _) if bits == 32 => Ok(*n as f32 as f64),
+            Kind::Integer(n, _) => Ok(*n as f64),
+            Kind::Big(text) | Kind::Decimal(text) => {
+                let n = if bits == 32 {
+                    text.parse::<f32>().map(|n| n as f64)
+                } else {
+                    text.parse::<f64>()
+                }
+                .map_err(|_| range())?;
+                if n.is_finite() { Ok(n) } else { Err(range()) }
+            }
+            _ => Err(DataError::expected("a number")),
+        }
+    }
+}

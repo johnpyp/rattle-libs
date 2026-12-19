@@ -1,0 +1,184 @@
+#![dialect(Rust)]
+
+use crate::builtins::validate::{Check, Checked, require, values};
+use super::{flatten, label, push, sparse};
+use crate::builtins::buffer;
+use crate::builtins::{Continuation, arg, callback, index_value, length};
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+/// Only the source, cursor, pending input and partial result survive a
+/// suspension. Re-reading the input after a callback would observe mutations.
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Each {
+    source: Value,
+    op: String,
+    callback: Value,
+    receiver: Value,
+    len: usize,
+    visited: usize,
+    written: usize,
+    pending: Value,
+    result: Value,
+    reading: bool,
+}
+
+impl Each {
+    pub(crate) fn start(vm: &mut Vm, source: Value, op: &str, args: Vec<Value>) -> Result<Value> {
+        if op == "toLocaleString" {
+            return super::Join::start(vm, source, true, &args);
+        }
+        let reduce = matches!(op, "reduce" | "reduceRight");
+        let function = arg(&args, 0).clone();
+        callback(vm, &function, &format!("{}.{op}", label(vm, &source)))?;
+        let len = match vm.array_size(&source) {
+            Some(len) => len,
+            None => length(vm, &source)?,
+        };
+        let result = match op {
+            "map" if vm.indexed_length(&source).is_some() => buffer::allocate_like(
+                vm, &source, len,
+            )?,
+            "map" => sparse(vm, len)?,
+            "filter" | "flatMap" => vm.array(vec![])?,
+            "reduce" | "reduceRight" => args.get(1).cloned().unwrap_or(Value::Hole),
+            "every" => Value::Bool(true),
+            "some" => Value::Bool(false),
+            "findIndex" | "findLastIndex" => Value::Number(-1.0),
+            _ => Value::Undefined,
+        };
+        let receiver = if reduce {
+            Value::Undefined
+        } else {
+            arg(&args, 1).clone()
+        };
+        Self {
+            source,
+            op: op.to_string(),
+            callback: function,
+            receiver,
+            len,
+            visited: 0,
+            written: 0,
+            pending: Value::Undefined,
+            result,
+            reading: false,
+        }
+        .advance(vm, None)
+    }
+
+    fn index(&self, visited: usize) -> usize {
+        if matches!(self.op.as_str(), "reduceRight" | "findLast" | "findLastIndex") {
+            self.len - visited - 1
+        } else {
+            visited
+        }
+    }
+
+    fn advance(mut self, vm: &mut Vm, mut resumed: Option<Value>) -> Result<Value> {
+        while self.visited < self.len {
+            vm.charge(1)?;
+            let i = self.index(self.visited);
+            let item = if let Some(value) = resumed.take() {
+                value
+            } else {
+                let key = i.to_string();
+                let desc = if self.op.starts_with("find") {
+                    vm.lookup(&self.source, &key)?.unwrap_or_default()
+                } else if let Some(own) = vm.descriptor(&self.source, &key)? {
+                    own
+                } else {
+                    self.visited += 1;
+                    continue;
+                };
+                if desc.accessor() {
+                    self.reading = true;
+                    return vm.get_async(&self.source.clone(), &key, Continuation::Each(self));
+                }
+                desc.value
+            };
+            self.visited += 1;
+            let mut args = Vec::new();
+            if matches!(self.op.as_str(), "reduce" | "reduceRight") {
+                if matches!(self.result, Value::Hole) {
+                    self.result = item;
+                    continue;
+                }
+                args.push(std::mem::replace(&mut self.result, Value::Undefined));
+            }
+            if matches!(self.op.as_str(), "filter" | "find" | "findLast") {
+                self.pending = item.clone();
+            }
+            args.push(item);
+            args.push(index_value(i));
+            args.push(self.source.clone());
+            return vm.invoke(
+                self.callback.clone(),
+                self.receiver.clone(),
+                args,
+                Continuation::Each(self),
+            );
+        }
+        if matches!(self.result, Value::Hole) {
+            return Err(Fault::type_error(
+                format!("{}.{} of an empty array with no initial value.", label(vm, &self.source), self.op),
+            ));
+        }
+        if self.op == "filter" && vm.indexed_length(&self.source).is_some() {
+            return buffer::from_like(vm, &self.source, &self.result);
+        }
+        Ok(self.result)
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        if std::mem::take(&mut self.reading) {
+            return self.advance(vm, Some(value));
+        }
+        let i = self.index(self.visited - 1);
+        match self.op.as_str() {
+            "map" => vm.set(&self.result, &i.to_string(), value)?,
+            "filter" if value.truthy() => {
+                let item = std::mem::replace(&mut self.pending, Value::Undefined);
+                push(vm, &self.result, &mut self.written, item)?;
+            }
+            "flatMap" => {
+                if vm.is_array(&value) {
+                    flatten(vm, value, 0, &self.result, &mut self.written)?;
+                } else {
+                    push(vm, &self.result, &mut self.written, value)?;
+                }
+            }
+            "find" | "findLast" if value.truthy() => return Ok(self.pending),
+            "findIndex" | "findLastIndex" if value.truthy() => return Ok(index_value(i)),
+            "some" if value.truthy() => return Ok(Value::Bool(true)),
+            "every" if !value.truthy() => return Ok(Value::Bool(false)),
+            "reduce" | "reduceRight" => self.result = value,
+            _ => {}
+        }
+        self.advance(vm, None)
+    }
+}
+
+impl Each {
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.source)?;
+        values(
+            check,
+            &[&self.callback, &self.receiver, &self.result, &self.pending],
+        )?;
+        require(
+            (if self.reading {
+                self.visited < self.len
+            } else {
+                self.visited != 0
+            }) && self.visited <= self.len
+                && self.len <= check.limits().max_array_length
+                && self.written <= check.limits().max_array_length
+                && matches!(self.op.as_str(), "map" | "forEach" | "filter" | "some" | "every" | "find"
+                | "findIndex" | "findLast" | "findLastIndex" | "reduce" | "reduceRight" | "flatMap"),
+            "array callback cursor",
+        )
+    }
+}

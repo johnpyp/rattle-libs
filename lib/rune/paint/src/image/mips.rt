@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+
+//! Linear-light area filtering, adapted from Rune's rune-image/src/mips.
+//! Sum premultiplied linear samples and keep each published frame in the
+//! painter's public straight-alpha sRGB format. Both renderers use these
+//! bytes, including when the original file carried its own mip chain.
+
+use super::{Error, FrameRgba};
+use rune_core::color::srgb_decode;
+use std::sync::OnceLock;
+
+struct Transfer {
+    linear: [u16; 256],
+    encoded: Vec<u8>,
+}
+
+fn transfer() -> &'static Transfer {
+    static TABLE: OnceLock<Transfer> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut linear = [0u16; 256];
+        let mut encoded = Vec::with_capacity(65536);
+        for i in 0..256usize {
+            linear[i] = (srgb_decode(i as f32 / 255.0) * 65535.0).round() as u16;
+            // The transition to code n is the decoded midpoint n - 1/2.
+            let end = if i == 255 {
+                65536
+            } else {
+                (srgb_decode((i as f32 + 0.5) / 255.0) * 65535.0).ceil() as usize
+            };
+            encoded.resize(end, i as u8);
+        }
+        Transfer { linear, encoded }
+    })
+}
+
+pub fn mip_chain_bytes(mut width: u32, mut height: u32) -> usize {
+    if width == 0 || height == 0 {
+        return 0
+    }
+    let mut total = 0usize;
+    loop {
+        let bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        total = total.saturating_add(bytes);
+        if width == 1 && height == 1 {
+            return total
+        }
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+}
+
+#[derive(Default)]
+struct Sum {
+    alpha:u64,
+    red:u64,
+    green:u64,
+    blue:u64,
+}
+
+impl Sum {
+    #[inline]
+    fn add(&mut self, pixel: &[u8], weight: u32, table: &Transfer) {
+        let a = u64::from(pixel[3]) * u64::from(weight);
+        self.alpha += a;
+        self.red += u64::from(table.linear[pixel[0] as usize]) * a;
+        self.green += u64::from(table.linear[pixel[1] as usize]) * a;
+        self.blue += u64::from(table.linear[pixel[2] as usize]) * a;
+    }
+
+    #[inline]
+    fn rgba(&self, total: u64, table: &Transfer) -> [u8; 4] {
+        let a = ((self.alpha + total / 2) / total) as u8;
+        if a == 0 {
+            return [0; 4]
+        }
+        let channel = |sum: u64| table.encoded[((sum + self.alpha / 2) / self.alpha) as usize];
+        [
+            channel(self.red),
+            channel(self.green),
+            channel(self.blue),
+            a,
+        ]
+    }
+}
+
+impl FrameRgba {
+    /// Shrink an image using exact area coverage, with no full-frame
+    /// intermediate. Even a 1 × N strip and the last texel of an odd-sized
+    /// image participate in the average.
+    pub fn downsample(&self, width: u32, height: u32) -> Result<Self, Error> {
+        self.validate()?;
+        if width > self.width || height > self.height {
+            return Err(Error::Dimensions)
+        }
+        let bytes = Self::byte_len(width, height)?;
+        if width == self.width && height == self.height {
+            return Ok(self.clone())
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(bytes).map_err(|_| Error::Limit)?;
+        let table = transfer();
+        let stride = self.width as usize * 4;
+        if self.width == 2 * width && self.height == 2 * height {
+            for rows in self.rgba.chunks_exact(stride * 2) {
+                let (a, b) = rows.split_at(stride);
+                for (p, q) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+                    let mut sum = Sum::default();
+                    sum.add(p, 1, table);
+                    sum.add(&p[4..], 1, table);
+                    sum.add(q, 1, table);
+                    sum.add(&q[4..], 1, table);
+                    out.extend_from_slice(&sum.rgba(4, table));
+                }
+            }
+        } else {
+            // Fractions along each axis use the destination size as their
+            // denominator. The sum of all overlap products for a destination
+            // pixel is the source area. The frame limit bounds this at 2^24.
+            let total = u64::from(self.width) * u64::from(self.height);
+            for y in 0..height {
+                let top = y * self.height;
+                let bottom = top + self.height;
+                for x in 0..width {
+                    let left = x * self.width;
+                    let right = left + self.width;
+                    let mut sum = Sum::default();
+                    for j in top / height..bottom.div_ceil(height) {
+                        let wy = bottom.min((j + 1) * height) - top.max(j * height);
+                        for i in left / width..right.div_ceil(width) {
+                            let wx = right.min((i + 1) * width) - left.max(i * width);
+                            let at = j as usize * stride + i as usize * 4;
+                            sum.add(&self.rgba[at..at + 4], wx * wy, table);
+                        }
+                    }
+                    out.extend_from_slice(&sum.rgba(total, table));
+                }
+            }
+        }
+        Self::new(width, height, out)
+    }
+}

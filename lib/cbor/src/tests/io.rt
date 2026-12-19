@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+use super::bytes;
+use crate::{
+    from_reader, from_slice, to_writer, parse, Decoder, Encoder, ErrorKind, Limits, Value,
+};
+use std::io::{self, Read, Write};
+
+struct Trickle<'a> {
+    input: &'a [u8],
+    interrupted: bool,
+}
+
+impl Read for Trickle<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if !self.interrupted {
+            self.interrupted = true;
+            return Err(io::ErrorKind::Interrupted.into())
+        }
+        if buffer.is_empty() {
+            return Ok(0)
+        }
+        self.input.read(&mut buffer[..1])
+    }
+}
+
+struct Disconnect;
+
+impl Read for Disconnect {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
+}
+
+#[test]
+fn one_item_or_a_sequence() {
+    let input = bytes("1a0001000063e6b0b4f6c1186419ff");
+    let mut stream = Decoder::new(Trickle {
+        input: &input,
+        interrupted: false,
+    });
+    assert_eq!(stream.read::<u32>().unwrap(), Some(65536));
+    assert_eq!(stream.offset(), 5);
+    assert_eq!(stream.read::<String>().unwrap().as_deref(), Some("水"));
+    assert_eq!(stream.read::<Option<String>>().unwrap(), Some(None));
+    assert_eq!(stream.read_value().unwrap(), Some(Value::tagged(1, Value::Integer(100))));
+    let error = stream.read_value().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Eof);
+    assert_eq!(error.offset, Some(input.len()));
+    assert!(stream.read::<u32>().unwrap().is_none());
+    assert_eq!(parse(&input).unwrap_err().kind, ErrorKind::TrailingData);
+    assert_eq!(from_slice::<u32>(&input).unwrap_err().offset, Some(5));
+    assert_eq!(from_reader::<u32>(&input[..5]).unwrap(), 65536);
+    let mut stream = Decoder::new(&input[..5]);
+    assert_eq!(stream.read::<u32>().unwrap(), Some(65536));
+    assert_eq!(stream.read::<u32>().unwrap(), None);
+    assert!(stream.into_inner().is_empty());
+}
+
+#[test]
+fn the_stream_does_not_look_past_the_item() {
+    let single = &b"\x01"[..];
+    let mut decoder = Decoder::new(single.chain(Disconnect));
+    assert_eq!(decoder.read::<u8>().unwrap(), Some(1));
+    let failure = decoder.read_value().unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Read(io::ErrorKind::ConnectionReset));
+    assert_eq!(failure.offset, Some(1));
+    assert_eq!(from_reader::<u8>(single.chain(Disconnect)).unwrap_err(), failure);
+    let mut rejected = Decoder::new(&b"\xff\x01"[..]);
+    assert_eq!(rejected.read_value().unwrap_err().kind, ErrorKind::UnexpectedBreak);
+    assert_eq!(rejected.read_value().unwrap(), None);
+    assert_eq!(rejected.into_inner(), b"\x01");
+    let mut valid = Decoder::new(&b"\x01\x02"[..]);
+    assert!(valid.read::<String>().is_err());
+    assert_eq!(valid.read::<u8>().unwrap(), Some(2));
+}
+
+#[test]
+fn per_item_limits_count_keys_tags_and_indefinite_chunks() {
+    let input = bytes("a16161820102");
+    let limits = Limits {
+        max_bytes: input.len(),
+        max_depth: 2,
+        max_values: 5,
+    };
+    let first = limits.parse(&input).unwrap();
+    assert_eq!(Encoder::new().with_limits(limits).encode(&first).unwrap(), input);
+    for (small, expected) in [
+        (
+            Limits {
+                max_depth: 1,
+                ..limits
+            },
+            ErrorKind::DepthLimit,
+        ),
+        (
+            Limits {
+                max_bytes: input.len() - 1,
+                ..limits
+            },
+            ErrorKind::ByteLimit,
+        ),
+        (
+            Limits {
+                max_values: 4,
+                ..limits
+            },
+            ErrorKind::ValueLimit,
+        ),
+    ] {
+        assert_eq!(small.parse(&input).unwrap_err().kind, expected);
+        assert_eq!(Encoder::new().with_limits(small).encode(&first).unwrap_err().kind, expected);
+    }
+    let two = [input.clone(), input.clone()].concat();
+    let mut sequence = Decoder::new(two.as_slice()).with_limits(limits);
+    assert_eq!(sequence.read_value().unwrap().as_ref(), Some(&first));
+    assert_eq!(sequence.read_value().unwrap().as_ref(), Some(&first));
+    assert_eq!(sequence.read_value().unwrap(), None);
+    let scalar = Limits {
+        max_values: 1,
+        max_depth: 0,
+        ..limits
+    };
+    assert_eq!(scalar.parse(&[0]).unwrap(), Value::Integer(0));
+    for code in ["80", "a0", "c000", "9fff", "7fff", "5fff", "bfff"] {
+        assert_eq!(scalar.parse(&bytes(code)).unwrap_err().kind, ErrorKind::DepthLimit);
+    }
+    let two = Limits {
+        max_values: 2,
+        ..limits
+    };
+    assert_eq!(two.parse(&bytes("7f6060ff")).unwrap_err().kind, ErrorKind::ValueLimit);
+    assert_eq!(two.parse(&bytes("c0c000")).unwrap_err().kind, ErrorKind::ValueLimit);
+    let custom = Limits {
+        max_depth: usize::MAX,
+        ..Limits::default()
+    };
+    assert_eq!(custom.parse(&[0x81; 129]).unwrap_err().kind, ErrorKind::DepthLimit);
+    assert_eq!(custom.parse(&[0xc0; 129]).unwrap_err().kind, ErrorKind::DepthLimit);
+}
+
+#[test]
+fn advertised_length_never_drives_an_unbounded_allocation() {
+    let unlimited = Limits {
+        max_bytes: usize::MAX,
+        ..Limits::default()
+    };
+    for head in [0x5b, 0x7b, 0x9b, 0xbb] {
+        let mut huge = [0xffu8; 9];
+        huge[0] = head;
+        assert!(unlimited.parse(&huge).is_err());
+        assert!(parse(&huge).is_err());
+    }
+    let tiny = Limits {
+        max_bytes: 0,
+        ..Limits::default()
+    };
+    assert_eq!(tiny.parse(&[0]).unwrap_err().kind, ErrorKind::ByteLimit);
+    let mut stream = &b"\x65hello"[..];
+    let result = Limits {
+        max_bytes: 5,
+        ..tiny
+    }
+    .from_reader::<String>(&mut stream);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::ByteLimit);
+    assert_eq!(stream, b"hello");
+}
+
+struct ShortWriter {
+    left: usize,
+    written: Vec<u8>,
+}
+
+impl Write for ShortWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Err(io::ErrorKind::BrokenPipe.into())
+        }
+        if data.is_empty() {
+            return Ok(0)
+        }
+        self.written.push(data[0]);
+        self.left -= 1;
+        Ok(1)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        panic!("Only the caller may flush this writer.")
+    }
+}
+
+#[test]
+fn write_all_after_successful_validation() {
+    let mut writer = ShortWriter {
+        left: 5,
+        written: Vec::new(),
+    };
+    to_writer(&mut writer, &"abc").unwrap();
+    assert_eq!(writer.written, b"\x63abc".to_vec());
+    let tiny = Limits {
+        max_bytes: 3,
+        ..Limits::default()
+    };
+    let err = Encoder::new()
+        .with_limits(tiny)
+        .to_writer(&mut writer, &"abc")
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ByteLimit);
+    assert_eq!(writer.left, 1);
+    let err = to_writer(&mut writer, &"abc").unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Write(io::ErrorKind::BrokenPipe));
+    assert_eq!(writer.written, b"\x63abc\x63".to_vec());
+}

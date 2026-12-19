@@ -1,0 +1,387 @@
+#![dialect(Rust)]
+
+use crate::{
+    Append, Block, Document, Event, Options, Tag, Update,
+    block::{FencePreview, Open, References, Rollback},
+    inline::Checkpoint,
+};
+use std::str;
+
+/// Cumulative work counters for tracing how much document history a
+/// stream revisits. Input positions always count the original raw bytes.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    pub input_bytes: usize,
+    pub lines: usize,
+    pub inline_bytes: usize,
+    pub amendment_bytes: usize,
+    pub preview_bytes: usize,
+    pub extended_bytes: usize,
+}
+
+/// A Markdown document fed with arbitrary bytes. Partial UTF-8 is held
+/// until the next chunk, with U+FFFD for invalid input and NUL. Byte
+/// offsets are measured before replacement and line-ending normalization.
+pub struct Stream {
+    doc: Document,
+    open: Open,
+    refs: References,
+    stable: usize,
+    line_start: usize,
+    line: String,
+    utf8: Vec<u8>,
+    cr: bool,
+    done: bool,
+    fence: Option<FencePreview>,
+    rollback: Option<Rollback>,
+    checkpoint: Option<Checkpoint>,
+    plain: bool,
+    work: Work,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Self::new(Options::default())
+    }
+}
+
+impl Stream {
+    pub fn new(options: Options) -> Self {
+        Self {
+            doc: Document { blocks: Vec::new(), options },
+            open: Open::default(),
+            refs: References::default(),
+            stable: 0,
+            line_start: 0,
+            line: String::new(),
+            utf8: Vec::new(),
+            cr: false,
+            done: false,
+            fence: None,
+            rollback: None,
+            checkpoint: None,
+            plain: false,
+            work: Work::default(),
+        }
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.doc
+    }
+
+    pub fn stable(&self) -> usize {
+        self.stable
+    }
+
+    pub fn work(&self) -> Work {
+        Work { inline_bytes: self.refs.inline_bytes, amendment_bytes: self.refs.amendment_bytes, ..self.work }
+    }
+
+    fn push_valid(&mut self, valid: &str) {
+        if valid.as_bytes().contains(&0) {
+            self.line.push_str(&valid.replace('\0', "\u{fffd}"));
+        } else {
+            self.line.push_str(valid);
+        }
+    }
+
+    fn decode(&mut self, mut bytes: &[u8], final_line: bool) {
+        if !self.utf8.is_empty() {
+            let n = self.utf8.len();
+            let len = match self.utf8[0] {
+                0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                _ => 4,
+            };
+            let take = (len - n).min(bytes.len());
+            self.utf8.extend_from_slice(&bytes[..take]);
+            match str::from_utf8(&self.utf8) {
+                Ok(s) => {
+                    self.line.push_str(s);
+                    bytes = &bytes[take..];
+                }
+                Err(err) => {
+                    if let Some(bad) = err.error_len() {
+                        bytes = &bytes[bad - n..];
+                    } else if !final_line {
+                        return;
+                    } else {
+                        bytes = &[];
+                    }
+                    self.line.push('\u{fffd}');
+                }
+            }
+            self.utf8.clear();
+        }
+        while !bytes.is_empty() {
+            match str::from_utf8(bytes) {
+                Ok(s) => {
+                    self.push_valid(s);
+                    break;
+                }
+                Err(err) => {
+                    let n = err.valid_up_to();
+                    self.push_valid(str::from_utf8(&bytes[..n]).unwrap());
+                    bytes = &bytes[n..];
+                    if let Some(bad) = err.error_len() {
+                        self.line.push('\u{fffd}');
+                        bytes = &bytes[bad..];
+                    } else {
+                        if final_line {
+                            self.line.push('\u{fffd}')
+                        } else {
+                            self.utf8.extend_from_slice(bytes)
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn complete(&mut self, bytes: &[u8], end: usize) {
+        self.work.lines += 1;
+        let range = self.line_start..end;
+        self.line_start = end;
+        if self.line.is_empty() && self.utf8.is_empty() && !bytes.contains(&0) {
+            if let Ok(s) = str::from_utf8(bytes) {
+                self.open.line(s, range, &mut self.doc, &mut self.refs);
+                return;
+            }
+        }
+        self.decode(bytes, true);
+        self.open.line(&self.line, range, &mut self.doc, &mut self.refs);
+        self.line.clear();
+    }
+
+    fn feed(&mut self, bytes: &[u8], finish: bool) {
+        let start = self.work.input_bytes;
+        self.work.input_bytes += bytes.len();
+        let mut from = 0;
+        if self.cr {
+            self.cr = false;
+            if bytes.first() == Some(&b'\n') {
+                from = 1
+            }
+            self.complete(&[], start + from);
+        }
+        let mut i = from;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c != b'\n' && c != b'\r' {
+                i += 1;
+                continue;
+            }
+            let last = i;
+            i += 1;
+            if c == b'\r' {
+                if i == bytes.len() && !finish {
+                    self.cr = true;
+                    self.decode(&bytes[from..last], true);
+                    return;
+                }
+                if bytes.get(i) == Some(&b'\n') {
+                    i += 1
+                }
+            }
+            self.complete(&bytes[from..last], start + i);
+            from = i;
+        }
+        if finish {
+            if self.line_start < self.work.input_bytes {
+                self.complete(&bytes[from..], self.work.input_bytes);
+            }
+            self.open.finish(&mut self.doc, &mut self.refs);
+        } else {
+            self.decode(&bytes[from..], false);
+        }
+    }
+
+    fn preview(&mut self, cached: Option<(Checkpoint, Block)>) -> usize {
+        self.plain = false;
+        let end = self.work.input_bytes;
+        if let Some((block, fence)) = self.open.preview_fence(&self.line, end) {
+            self.fence = Some(fence);
+            self.doc.blocks.push(block);
+            self.work.preview_bytes += self.line.len();
+            return 0;
+        }
+        if let Some((checkpoint, retained, bytes)) = self.open.paragraph_preview(
+            &self.line,
+            self.line_start,
+            end,
+            cached,
+            &mut self.doc,
+            &mut self.refs,
+        ) {
+            if checkpoint.bytes > 0 {
+                self.checkpoint = Some(checkpoint)
+            }
+            self.work.preview_bytes += bytes;
+            return retained;
+        }
+        self.work.preview_bytes += self.line.len();
+        self.rollback = self.open.preview(&self.line, self.line_start, end, &mut self.doc, &mut self.refs);
+        if self.doc.blocks.len() == self.stable + 1 {
+            let events = &self.doc.blocks[self.stable].events;
+            if let [Event::Start(Tag::Paragraph), Event::Text(s), Event::End(_)] = events.as_slice() {
+                self.plain = s == &self.line
+                    && s.chars().next().is_some_and(|c| c.is_alphabetic())
+                    && !s.bytes().any(inline_special)
+                    && !s.contains("www.");
+            }
+        }
+        0
+    }
+
+    /// No line boundary arrived. Reuse known literal tails, including
+    /// previously hidden backticks that become code when text follows.
+    fn extend(&mut self, bytes: &[u8]) -> Option<Append> {
+        if self.fence.is_none() && !self.plain {
+            return None;
+        }
+        if self.fence.is_some_and(|fence| fence.pending_container()) {
+            return None;
+        }
+        if self.cr || bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+            return None;
+        }
+        if self.fence.is_none() && (bytes.iter().any(|c| inline_special(*c)) || starts_url(&self.line, bytes))
+        {
+            return None;
+        }
+        let previous = self.line.len();
+        self.decode(bytes, false);
+        self.work.input_bytes += bytes.len();
+        self.work.extended_bytes += bytes.len();
+        let block = &mut self.doc.blocks[self.stable];
+        if let Some(fence) = &mut self.fence {
+            return fence.extend(&self.open, block, &self.line, previous, self.work.input_bytes);
+        }
+        let Event::Text(text) = &mut block.events[1] else { unreachable!() };
+        block.range.end = self.work.input_bytes;
+        text.push_str(&self.line[previous..]);
+        Some(Append { event: 1, offset: previous })
+    }
+
+    fn update(&mut self, bytes: &[u8], finish: bool) -> Update {
+        if self.done || (!finish && bytes.is_empty()) {
+            return Update {
+                unchanged: self.doc.blocks.len(),
+                retained_events: 0,
+                stable: self.stable,
+                amended: Vec::new(),
+                append: None,
+            };
+        }
+        let unchanged = self.stable;
+        if !finish {
+            if let Some(append) = self.extend(bytes) {
+                return Update {
+                    unchanged,
+                    retained_events: append.event,
+                    stable: self.stable,
+                    amended: Vec::new(),
+                    append: Some(append),
+                };
+            }
+        }
+        let mut append =
+            self.fence.take().map(|preview| preview.retract(&mut self.open, self.doc.blocks.pop().unwrap()));
+        let mut retained_events = append.map_or(0, |a| a.event - 1);
+        if let Some(rollback) = self.rollback.take() {
+            retained_events = rollback.retained();
+            rollback.retract(&mut self.open, &mut self.doc.blocks[self.stable]);
+        }
+        let cached = self.checkpoint.take().map(|checkpoint| (checkpoint, self.doc.blocks.pop().unwrap()));
+        self.doc.blocks.truncate(self.stable);
+        self.feed(bytes, finish);
+        self.stable = self.doc.blocks.len();
+        let amended = self.refs.amend(&mut self.doc, unchanged);
+        if finish {
+            self.done = true;
+            self.line = String::new();
+            self.refs.clear();
+        } else {
+            let previous = if self.stable == unchanged { cached } else { None };
+            retained_events = retained_events.max(self.preview(previous));
+        }
+        retained_events = self.open.retain(retained_events);
+        if self.refs.revised_tail {
+            retained_events = 0
+        }
+        if let Some(rollback) = &self.rollback {
+            retained_events = retained_events.min(rollback.retained());
+        }
+        if let Some(change) = append {
+            // A nested fence may have closed and been followed by another
+            // item, another block, or a list becoming loose.
+            if change.event != 1
+                && (self.stable != unchanged || !self.fence.is_some_and(|f| f.event == change.event))
+            {
+                append = None;
+            }
+        }
+        Update { unchanged, retained_events, stable: self.stable, amended, append }
+    }
+
+    /// Update the current document, including a provisional open tail.
+    /// Calls after [Self::finish] leave the document unchanged.
+    pub fn push(&mut self, bytes: &[u8]) -> Update {
+        self.update(bytes, false)
+    }
+
+    /// Resolve EOF and all still-pending input. Idempotent.
+    pub fn finish(&mut self) -> Update {
+        self.update(&[], true)
+    }
+
+    pub fn into_document(mut self) -> Document {
+        self.finish();
+        self.doc
+    }
+
+    pub(crate) fn parse_bytes(mut self, bytes: &[u8]) -> Document {
+        self.update(bytes, true);
+        self.doc
+    }
+
+    pub(crate) fn parse(mut self, text: &str) -> Document {
+        use core::slice::words::find_byte;
+        let b = text.as_bytes();
+        if find_byte(0, b).is_some() || find_byte(b'\r', b).is_some() {
+            self.update(b, true);
+        } else {
+            // A complete &str is already valid UTF-8. Borrow entire lines
+            // directly, with the same block engine as incremental input.
+            let mut from = 0;
+            while from < b.len() {
+                let n = find_byte(b'\n', &b[from..]).unwrap_or(b.len() - from);
+                let end = (from + n + 1).min(b.len());
+                self.open.line(&text[from..from + n], from..end, &mut self.doc, &mut self.refs);
+                from = end;
+            }
+            self.open.finish(&mut self.doc, &mut self.refs);
+            self.refs.amend(&mut self.doc, 0);
+        }
+        self.doc
+    }
+}
+
+fn inline_special(c: u8) -> bool {
+    matches!(c, b'*' | b'_' | b'~' | b'&' | b'!' | b'[' | b']' | b'<' | b'\\' | b'`' | b'$' | b':' | b'@')
+}
+
+fn starts_url(previous: &str, suffix: &[u8]) -> bool {
+    if !suffix.contains(&b'.') {
+        return false;
+    }
+    let mut run = previous.as_bytes().iter().rev().take(3).take_while(|c| **c == b'w' || **c == b'W').count();
+    for c in suffix {
+        if *c == b'.' && run >= 3 {
+            return true;
+        }
+        run = if *c == b'w' || *c == b'W' { run + 1 } else { 0 };
+    }
+    false
+}

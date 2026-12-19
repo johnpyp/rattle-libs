@@ -1,0 +1,304 @@
+#![dialect(Rust)]
+
+//! Resolve pattern sources and input paths in command-line order. Exactly
+//! one source may claim stdin, including a path read from another file.
+
+use crate::options::{Args, InputSource, Mode, PatternSource};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+
+pub struct Inputs {
+    pub roots: Vec<PathBuf>,
+    pub patterns: Vec<String>,
+    pub implicit: bool,
+    pub single: bool,
+}
+
+impl InputSource {
+    fn uses_stdin(&self) -> bool {
+        match self {
+            Self::PositionalArgument(value) => stdin(Path::new(value)),
+            Self::LineTerminated(path) | Self::NulTerminated(path) => stdin(path),
+        }
+    }
+}
+
+impl Inputs {
+    pub fn only_stdin(&self) -> bool {
+        self.roots.len() == 1 && stdin(&self.roots[0])
+    }
+
+    pub fn resolve(args: &mut Args) -> Result<Self, String> {
+        let mut source = Sources::default();
+        let patterns = match args.mode {
+            Mode::Search(_) => source.patterns(args)?,
+            _ => Vec::new(),
+        };
+        let mut roots = Vec::new();
+        let mut implicit = false;
+        if matches!(args.mode, Mode::Search(_) | Mode::Files) {
+            if source.consumed && args.inputs.iter().any(InputSource::uses_stdin) {
+                return Err(
+                    "error: attempted to read patterns or input file paths from stdin while also searching stdin".into(),
+                )
+            }
+            let path_list = !args.inputs.is_empty()
+                && args
+                    .inputs
+                    .iter()
+                    .all(|item| !matches!(item, InputSource::PositionalArgument(_)));
+            for input in std::mem::take(&mut args.inputs) {
+                source.paths(input, &mut roots)?;
+            }
+            if roots.is_empty() {
+                if path_list {
+                    return Err(
+                        "when --in or --in0 are used, ripgrep requires at least one path".into(),
+                    );
+                }
+                let pipe = matches!(args.mode, Mode::Search(_))
+                    && !source.consumed
+                    && readable_stdin();
+                roots.push(PathBuf::from(if pipe { "-" } else { "./" }));
+                implicit = true;
+            }
+        }
+        let single = roots.len() == 1 && (stdin(&roots[0]) || !roots[0].is_dir());
+        Ok(Self {
+            roots,
+            patterns,
+            implicit,
+            single,
+        })
+    }
+}
+
+pub fn stdin(path: &Path) -> bool {
+    path.as_os_str().as_bytes() == b"-"
+}
+
+fn readable_stdin() -> bool {
+    fs::metadata("/proc/self/fd/0").is_ok_and(|md| {
+        let kind = md.file_type();
+        kind.is_file() || kind.is_fifo() || kind.is_socket()
+    })
+}
+
+// Preserve non-ASCII text and escape individual invalid bytes, so the
+// reported offset can be located even in a file containing binary patterns.
+fn escape_pattern(mut bytes: &[u8]) -> String {
+    let mut text = String::new();
+    loop {
+        let (valid, tail) = match std::str::from_utf8(bytes) {
+            Ok(s) => (s, &[][..]),
+            Err(e) => {
+                let (prefix, rest) = bytes.split_at(e.valid_up_to());
+                (std::str::from_utf8(prefix).unwrap(), rest)
+            }
+        };
+        for c in valid.chars() {
+            match c {
+                '\0' => text.push_str(r"\0"),
+                '\t' => text.push_str(r"\t"),
+                '\r' => text.push_str(r"\r"),
+                '\n' => text.push_str(r"\n"),
+                '\\' => text.push_str(r"\\"),
+                c if c.is_ascii_control() => text.push_str(&format!(r"\x{:02X}",c as u8)),
+                _ => text.push(c),
+            }
+        }
+        let Some((&byte, rest)) = tail.split_first() else {
+            break
+        };
+        text.push_str(&format!(r"\x{byte:02X}"));
+        bytes = rest;
+    }
+    text
+}
+
+enum StdinUse {
+    Search,
+    Patterns,
+    Paths(&'static str),
+    ListedDash(&'static str),
+}
+
+#[derive(Default)]
+struct Sources {
+    consumed: bool,
+}
+
+impl Sources {
+    fn claim(&mut self, source: StdinUse) -> Result<(), String> {
+        if self.consumed {
+            let operation = match source {
+                StdinUse::Search => String::from("error: attempted to read"),
+                StdinUse::Patterns => String::from("error reading -f/--file"),
+                StdinUse::Paths(flag) => format!("error: attempted to read {flag}"),
+                StdinUse::ListedDash(flag) =>
+                    format!("error: attempted to read `-` line in {flag}"),
+            };
+            return Err(format!("{operation} from stdin: stdin has already been consumed"));
+        }
+        self.consumed = true;
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        path: &Path,
+        source: StdinUse,
+        delimiter: u8,
+        visit: impl FnMut(&mut Sources, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if stdin(path) {
+            self.claim(source)?;
+            return self.records(io::stdin().lock(), delimiter, visit)
+        }
+        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.records(file, delimiter, visit)
+    }
+
+    fn records(
+        &mut self,
+        input: impl Read,
+        delimiter: u8,
+        mut visit: impl FnMut(&mut Sources, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut records = BufReader::new(input);
+        let mut bytes = Vec::new();
+        while records
+            .read_until(delimiter, &mut bytes)
+            .map_err(|e| e.to_string())?
+            > 0
+        {
+            if bytes.last() == Some(&delimiter) {
+                bytes.pop();
+                if delimiter == b'\n' && bytes.last() == Some(&b'\r') {
+                    bytes.pop();
+                }
+            }
+            visit(self, &bytes)?;
+            bytes.clear();
+        }
+        Ok(())
+    }
+
+    fn patterns(&mut self, args: &mut Args) -> Result<Vec<String>, String> {
+        if args.patterns.is_empty() {
+            let Some(index) = args
+                .inputs
+                .iter()
+                .position(|v| matches!(v, InputSource::PositionalArgument(_)))
+            else {
+                return Err("ripgrep requires at least one pattern to execute a search".into());
+            };
+            let InputSource::PositionalArgument(word) = args.inputs.remove(index) else {
+                unreachable!()
+            };
+            let pattern = word
+                .into_string()
+                .map_err(|_| String::from("pattern given is not valid UTF-8"))?;
+            return Ok(vec![pattern])
+        }
+        let mut seen = BTreeSet::new();
+        let mut patterns = Vec::new();
+        let mut add = |value: String| {
+            if seen.insert(value.clone()) {
+                patterns.push(value);
+            }
+        };
+        for source in std::mem::take(&mut args.patterns) {
+            match source {
+                PatternSource::Regexp(pattern) => add(pattern),
+                PatternSource::File(path) => {
+                    let mut line = 0;
+                    self.read(&path, StdinUse::Patterns, b'\n', |_, bytes| {
+                        line += 1;
+                        let pattern = std::str::from_utf8(bytes).map_err(|e| {
+                            let file = if stdin(&path) {
+                                String::from("<stdin>")
+                            } else {
+                                path.display().to_string()
+                            };
+                            let offset = e.valid_up_to();
+                            let pattern = escape_pattern(bytes);
+                            format!(r"{file}:{line}: found invalid UTF-8 in pattern at byte offset {offset}: {pattern} (disable Unicode mode and use hex escape sequences to match arbitrary bytes in a pattern, e.g., '(?-u)\xFF')")
+                        })?;
+                        add(pattern.to_owned());
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        Ok(patterns)
+    }
+
+    fn paths(&mut self, input: InputSource, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let (path, flag, delimiter) = match input {
+            InputSource::PositionalArgument(arg) => {
+                let path = PathBuf::from(arg);
+                if stdin(&path) {
+                    self.claim(StdinUse::Search)?;
+                }
+                out.push(path);
+                return Ok(())
+            }
+            InputSource::LineTerminated(path) => (path, "--in", b'\n'),
+            InputSource::NulTerminated(path) => (path, "--in0", 0),
+        };
+        self.read(&path, StdinUse::Paths(flag), delimiter, |source, bytes| {
+            if bytes.contains(&0) {
+                let file = if stdin(&path) {
+                    String::from("stdin")
+                } else {
+                    path.display().to_string()
+                };
+                return Err(
+                    format!("{file}: file contains a NUL byte, did you intend to use --in0 instead of --in?"),
+                )
+            }
+            if bytes == b"-" {
+                source.claim(StdinUse::ListedDash(flag))?;
+            }
+            out.push(PathBuf::from(OsStr::from_bytes(bytes)));
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn input_order_and_deduplication() {
+    let mut args = Args::new();
+    args.patterns = vec![
+        PatternSource::Regexp("z".into()),
+        PatternSource::Regexp("a".into()),
+        PatternSource::Regexp("z".into()),
+    ];
+    args.inputs
+        .push(InputSource::PositionalArgument("-".into()));
+    let result = Inputs::resolve(&mut args).unwrap();
+    assert_eq!(result.patterns, vec![String::from("z"), String::from("a")]);
+    assert!(result.only_stdin() && result.single && !result.implicit);
+}
+
+#[test]
+fn raw_paths_and_line_endings() {
+    let mut records = Vec::new();
+    Sources::default()
+        .records(&b"one\r\ntwo\n\nthr\xffee"[..], b'\n', |_, bytes| {
+            records.push(bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(records, vec![b"one".to_vec(), b"two".to_vec(), vec![], b"thr\xffee".to_vec()]);
+}
+
+#[test]
+fn invalid_bytes_retain_their_context() {
+    assert_eq!(escape_pattern(b"\x08\t\0\\\r\xff\xc3\xa9"),r"\x08\t\0\\\r\xFFé");
+}

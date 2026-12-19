@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+//! One coalescing slot for frames and a bounded queue of UI operations.
+//! No D-Bus handle crosses this boundary. Locks cover only ownership
+//! transfers, never tree construction, rendering, I/O or user code.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
+use rune_runtime::{Accessible, AccessibleLayout, AccessibilityRequest, Size};
+use crate::Status;
+
+pub(super) const MAX_PENDING: usize = 32;
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Window {
+    pub title: String,
+    pub origin: Option<[i32; 2]>,
+    pub focused: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Frame {
+    pub size: Size,
+    pub scale: f32,
+    pub nodes: Vec<Accessible>,
+    pub layouts: Vec<(u64, AccessibleLayout)>,
+}
+
+struct Request {
+    id: u64,
+    body: Option<AccessibilityRequest>,
+    expires: Instant,
+    answer: Option<bool>,
+}
+
+#[derive(Default)]
+pub(super) struct Changes {
+    pub window: Option<Window>,
+    pub frame: Option<Frame>,
+}
+
+struct State {
+    status: Status,
+    name: Option<String>,
+    changes: Changes,
+    layouts: Vec<(u64, AccessibleLayout)>,
+    requests: VecDeque<Request>,
+    serial: u64,
+    activation: u64,
+}
+
+pub(super) struct Exchange {
+    state: Mutex<State>,
+    stopping: AtomicBool,
+}
+
+impl Exchange {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                status: Status::Starting,
+                name: None,
+                changes: Changes::default(),
+                layouts: Vec::new(),
+                requests: VecDeque::new(),
+                serial: 0,
+                activation: 0,
+            }),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    pub fn status(&self) -> Status {
+        self.lock().status
+    }
+
+    pub fn activation(&self) -> Option<u64> {
+        let state = self.lock();
+        (state.status == Status::Active).then_some(state.activation)
+    }
+
+    pub fn name(&self) -> Option<String> {
+        self.lock().name.clone()
+    }
+
+    pub fn transition(&self, status: Status, name: Option<String>) {
+        let mut state = self.lock();
+        if status == Status::Active {
+            state.activation = state.activation.wrapping_add(1);
+        }
+        state.status = status;
+        state.name = name;
+        let changes = std::mem::take(&mut state.changes);
+        let layouts = std::mem::take(&mut state.layouts);
+        let requests = std::mem::take(&mut state.requests);
+        drop(state);
+        drop((changes, layouts, requests));
+    }
+
+    pub fn window(&self, window: Window) {
+        let mut state = self.lock();
+        if state.status == Status::Active {
+            state.changes.window = Some(window);
+        }
+    }
+
+    pub fn layouts(&self, layouts: Vec<(u64, AccessibleLayout)>) {
+        let mut state = self.lock();
+        if state.status == Status::Active {
+            state.layouts = layouts;
+        }
+    }
+
+    pub fn present(&self, mut frame: Frame) {
+        let mut state = self.lock();
+        if state.status != Status::Active {
+            return;
+        }
+        frame.layouts = std::mem::take(&mut state.layouts);
+        let previous = state.changes.frame.replace(frame);
+        drop(state);
+        drop(previous);
+    }
+
+    pub fn take(&self) -> Changes {
+        std::mem::take(&mut self.lock().changes)
+    }
+
+    pub fn submit(&self, body: AccessibilityRequest, expires: Instant) -> Option<u64> {
+        let mut state = self.lock();
+        if state.status != Status::Active || state.requests.len() >= MAX_PENDING {
+            return None;
+        }
+        state.serial = state.serial.wrapping_add(1);
+        let id = state.serial;
+        state.requests.push_back(Request {
+            id,
+            body: Some(body),
+            expires,
+            answer: None,
+        });
+        Some(id)
+    }
+
+    /// Transfer at most one live request. Enqueued operations which expire
+    /// before the UI catches up must not be executed late.
+    pub fn poll(&self) -> Option<(u64, AccessibilityRequest)> {
+        let now = Instant::now();
+        let mut state = self.lock();
+        for request in &mut state.requests {
+            if now < request.expires
+                && let Some(body) = request.body.take()
+            {
+                return Some((request.id, body));
+            }
+        }
+        None
+    }
+
+    pub fn reply(&self, id: u64, accepted: bool) {
+        if let Some(request) = self.lock().requests.iter_mut().find(|it| it.id == id) {
+            if request.body.is_none() && request.answer.is_none() {
+                request.answer = Some(accepted);
+            }
+        }
+    }
+
+    pub fn answered(&self) -> Option<(u64, bool)> {
+        let now = Instant::now();
+        let mut state = self.lock();
+        let index = state
+            .requests
+            .iter()
+            .position(|it| it.answer.is_some() || it.expires <= now)?;
+        let request = state.requests.remove(index)?;
+        Some((request.id, request.answer.unwrap_or(false)))
+    }
+}

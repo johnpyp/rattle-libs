@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+//! Preserve explicit root order and file names. Implicit roots alone lose
+//! the "./" prefix. Only timestamp sorts and reverse path sort buffer a walk.
+
+use crate::input::{self, Inputs};
+use crate::options::{Args, Mode, SortMode, SortModeKind, TypeChange};
+use rattle_ignore::{Entry, Options, TypeChange as Change, Walker};
+use std::cmp::Ordering;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+pub struct Target {
+    pub path: PathBuf,
+    pub explicit: bool,
+    pub stdin: bool,
+}
+
+impl Target {
+    fn from_entry(entry: Entry, implicit: bool) -> Self {
+        let explicit = entry.depth == 0;
+        let path = if implicit
+            && let Ok(name) = entry.path.strip_prefix("./")
+        {
+            name.to_path_buf()
+        } else {
+            entry.path
+        };
+        Self {
+            path,
+            explicit,
+            stdin: false,
+        }
+    }
+
+    fn time(&self, kind: SortModeKind) -> Option<SystemTime> {
+        if self.stdin || kind == SortModeKind::Path {
+            return None
+        }
+        let meta = self.path.metadata().ok()?;
+        match kind {
+            SortModeKind::LastModified => meta.modified().ok(),
+            SortModeKind::LastAccessed => meta.accessed().ok(),
+            SortModeKind::Created => meta.created().ok(),
+            SortModeKind::Path => None,
+        }
+    }
+}
+
+fn change(arg: TypeChange) -> Change {
+    match arg {
+        TypeChange::Clear { name } => Change::Clear(name),
+        TypeChange::Add { def } => Change::Add(def),
+        TypeChange::Select { name } => Change::Select(name),
+        TypeChange::Negate { name } => Change::Negate(name),
+    }
+}
+
+pub struct Files {
+    walker: Walker,
+    sort: Option<SortMode>,
+}
+
+impl Files {
+    pub fn new(args: &mut Args, threads: usize) -> Result<Self, String> {
+        let mut walker = Walker::new(Options {
+            skip_stdout: matches!(args.mode,Mode::Search(_)),
+            follow: args.follow,
+            hidden: args.hidden,
+            io_context: threads == 1,
+            globs: std::mem::take(&mut args.globs),
+            iglobs: std::mem::take(&mut args.iglobs),
+            glob_case_insensitive: args.glob_case_insensitive,
+            ignore_file: std::mem::take(&mut args.ignore_file),
+            ignore_file_case_insensitive: args.ignore_file_case_insensitive,
+            no_ignore_dot: args.no_ignore_dot,
+            custom_ignore: if args.no_ignore_dot {
+                Vec::new()
+            } else {
+                vec![".rgignore".into()]
+            },
+            no_ignore_exclude: args.no_ignore_exclude || args.no_ignore_vcs,
+            no_ignore_files: args.no_ignore_files,
+            no_ignore_global: args.no_ignore_global || args.no_ignore_vcs,
+            no_ignore_parent: args.no_ignore_parent,
+            no_ignore_vcs: args.no_ignore_vcs,
+            no_require_git: args.no_require_git,
+            one_file_system: args.one_file_system,
+            max_depth: args.max_depth,
+            max_filesize: args.max_filesize,
+            type_changes: std::mem::take(&mut args.type_changes)
+                .into_iter()
+                .map(change)
+                .collect(),
+            sort_by_name: matches!(args.sort,Some(SortMode {kind:SortModeKind::Path, reverse:false})),
+            ..Options::default()
+        })
+        .map_err(|error| error.to_string())?;
+        if args.logging.is_some() {
+            walker = walker.on_skip(|path, reason| {
+                let _ =
+                    writeln!(io::stderr(),"rg: DEBUG|ignore|skipping {}: {reason}",path.display());
+            });
+        }
+        Ok(Self {
+            walker,
+            sort: args.sort,
+        })
+    }
+
+    pub fn types(&self) -> String {
+        self.walker.type_list()
+    }
+
+    // Sorted inputs and streams are kept in order by the serial walker.
+    pub fn walk_parallel<V>(
+        &self,
+        paths: &Inputs,
+        threads: usize,
+        mut make: impl FnMut() -> V,
+        issue: impl Fn(&str, bool) + Sync,
+    )
+    where
+        V: FnMut(Target) -> bool + Send,
+    {
+        self.walker.walk_parallel(
+            &paths.roots,
+            threads,
+            || {
+                let mut visit = make();
+                move |entry| visit(Target::from_entry(entry, paths.implicit))
+            },
+            issue,
+        )
+    }
+
+    fn unsorted(
+        &self,
+        paths: &Inputs,
+        mut emit: impl FnMut(Target) -> bool,
+        mut issue: impl FnMut(&str, bool),
+    ) {
+        let mut begin = 0;
+        for index in 0..=paths.roots.len() {
+            if index < paths.roots.len() && !input::stdin(&paths.roots[index]) {
+                continue
+            }
+            if begin < index {
+                let mut next = true;
+                self.walker.walk(
+                    &paths.roots[begin..index],
+                    |entry| {
+                        next = emit(Target::from_entry(entry, paths.implicit));
+                        next
+                    },
+                    &mut issue,
+                );
+                if !next {
+                    return
+                }
+            }
+            if index < paths.roots.len()
+                && !emit(Target {
+                    path: PathBuf::from("<stdin>"),
+                    explicit: true,
+                    stdin: true,
+                })
+            {
+                return
+            }
+            begin = index + 1;
+        }
+    }
+
+    pub fn walk(
+        &self,
+        paths: &Inputs,
+        mut visit: impl FnMut(Target) -> bool,
+        issue: impl FnMut(&str, bool),
+    ) {
+        let Some(sort) = self
+            .sort
+            .filter(|s| s.reverse || s.kind != SortModeKind::Path)
+        else {
+            self.unsorted(paths, visit, issue);
+            return
+        };
+        let mut entries = Vec::new();
+        self.unsorted(
+            paths,
+            |target| {
+                let timestamp = target.time(sort.kind);
+                entries.push((target, timestamp));
+                true
+            },
+            issue,
+        );
+        entries.sort_by(|(a, ta), (b, tb)| {
+            let order = if sort.kind == SortModeKind::Path {
+                a.path.cmp(&b.path)
+            } else {
+                match (ta, tb) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            };
+            if sort.reverse { order.reverse() } else { order }
+        });
+        for (target, _) in entries {
+            if !visit(target) {
+                break
+            }
+        }
+    }
+}
+
+#[test]
+fn dash_is_always_a_stdin_source() {
+    let mut args = Args::new();
+    args.mode = Mode::Files;
+    let paths = Inputs {
+        roots: vec![PathBuf::from("-")],
+        patterns: vec![],
+        implicit: false,
+        single: true,
+    };
+    let mut seen = false;
+    Files::new(&mut args, 1).unwrap().walk(
+        &paths,
+        |target| {
+            assert!(target.explicit && target.stdin);
+            assert_eq!(target.path,PathBuf::from("<stdin>"));
+            seen = true;
+            true
+        },
+        |_, _| panic!("unexpected traversal error"),
+    );
+    assert!(seen);
+}

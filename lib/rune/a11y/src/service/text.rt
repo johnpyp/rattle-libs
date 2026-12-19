@@ -1,0 +1,265 @@
+#![dialect(Rust)]
+
+//! Text replies and mutations. Invalid character indices never become
+//! valid UTF-16 positions by truncation. Clipboard operations stay local.
+
+use std::io;
+use std::ops::Range;
+use rune_runtime::{AccessibilityRequest, Action};
+use super::{Answer, Error, Result, Service, rect};
+use crate::bus::Message;
+use crate::tree::{Node, Text};
+
+const MAX_EDIT_BYTES: usize = 64 * 1024;
+
+impl Service {
+    pub(super) fn text(
+        &self,
+        node: &Node,
+        method: &str,
+        call: &mut Message,
+        mut out: Message,
+    ) -> Result<Answer> {
+        let text = node.text.as_ref().ok_or(Error::Interface)?;
+        let offset = |kind| self.tree.offset(node, kind).ok_or(Error::Unsupported);
+        match method {
+            "GetText" => {
+                let start = call.read_int()?;
+                let end = call.read_int()?;
+                out.string(text.slice(start..end).ok_or(Error::Invalid)?)?;
+            }
+            "GetCharacterAtOffset" => out.int(
+                text.char_at(call.read_int()?).map_or(-1, |c| c as i32),
+            )?,
+            "GetStringAtOffset"
+            | "GetTextBeforeOffset"
+            | "GetTextAtOffset"
+            | "GetTextAfterOffset" => {
+                let index = call.read_int()?;
+                let kind = call.read_uint()?;
+                let delta = match method {
+                    "GetTextBeforeOffset" => -1,
+                    "GetTextAfterOffset" => 1,
+                    _ => 0
+                };
+                if let Some(range) = text.segment(index, kind, method != "GetStringAtOffset", delta)
+                {
+                    out.string(text.slice(range.clone()).ok_or(Error::Invalid)?)?;
+                    out.int(range.start)?;
+                    out.int(range.end)?;
+                } else {
+                    out.string("")?;
+                    out.int(-1)?;
+                    out.int(-1)?;
+                }
+            }
+            "GetDefaultAttributes" | "GetDefaultAttributeSet" => out.group(
+                b'a',
+                "{ss}",
+                |_| Ok(()),
+            )?,
+            "GetAttributeValue" => out.string("")?,
+            "GetAttributes" | "GetAttributeRun" => {
+                out.group(b'a', "{ss}", |_| Ok(()))?;
+                out.int(0)?;
+                out.int(text.count())?;
+            }
+            "GetNSelections" => out.int(i32::from(text.selected().is_some()))?,
+            "GetSelection" => {
+                if call.read_int()? != 0 {
+                    return Err(Error::Invalid);
+                }
+                let [start, end] = text.selected().ok_or(Error::Invalid)?;
+                out.int(start)?;
+                out.int(end)?;
+            }
+            "SetCaretOffset" | "AddSelection" | "SetSelection" | "RemoveSelection" => {
+                if text.selection.is_none() || node.disabled {
+                    return Ok(Answer::boolean(call, false)?);
+                }
+                if matches!(method, "SetSelection" | "RemoveSelection")
+                    && (call.read_int()? != 0 || text.selected().is_none())
+                {
+                    return Ok(Answer::boolean(call, false)?);
+                }
+                if method == "AddSelection" && text.selected().is_some() {
+                    return Ok(Answer::boolean(call, false)?);
+                }
+                let (a, b) = match method {
+                    "RemoveSelection" => (text.caret(), text.caret()),
+                    "SetCaretOffset" => {
+                        let position = call.read_int()?;
+                        (position, position)
+                    }
+                    _ => (call.read_int()?, call.read_int()?),
+                };
+                let request = text.units(a).zip(text.units(b)).zip(node.id()).map(|(
+                    (anchor, focus),
+                    id,
+                )| { AccessibilityRequest::Select { id, anchor, focus } });
+                return Answer::request(call, request);
+            }
+            "GetCharacterExtents" | "GetRangeExtents" => {
+                let start = call.read_int()?;
+                let end = if method == "GetRangeExtents" {
+                    call.read_int()?
+                } else {
+                    start.saturating_add(1)
+                };
+                let origin = offset(call.read_uint()?)?;
+                let bounds = text.bounds(start..end).ok_or(Error::Unsupported)?;
+                rect(&mut out, self.tree.physical(bounds, origin))?;
+            }
+            "GetOffsetAtPoint" => {
+                let (x, y) = (call.read_int()?, call.read_int()?);
+                let point = self.tree.logical(x, y, offset(call.read_uint()?)?);
+                out.int(text.hit(point).unwrap_or(-1))?;
+            }
+            "GetBoundedRanges" => {
+                let bounds = [
+                    call.read_int()?,
+                    call.read_int()?,
+                    call.read_int()?,
+                    call.read_int()?,
+                ];
+                let origin = offset(call.read_uint()?)?;
+                let clip = [call.read_uint()?, call.read_uint()?];
+                if clip.iter().any(|&mode| mode > 3) || bounds[2] < 0 || bounds[3] < 0 {
+                    return Err(Error::Invalid);
+                }
+                if text.layout.is_none() {
+                    return Err(Error::Unsupported);
+                }
+                self.bounded(text, origin, bounds, clip, &mut out)?;
+            }
+            "ScrollSubstringTo" => {
+                let (a, b) = (call.read_int()?, call.read_int()?);
+                let kind = call.read_uint()?;
+                if kind <= 6 && text.slice(a..b).is_some() {
+                    return Answer::action(call, node, Action::Show);
+                }
+                out.boolean(false)?;
+            }
+            "ScrollSubstringToPoint" => out.boolean(false)?,
+            _ => return Err(Error::Method),
+        }
+        Ok(Answer::Immediate(out))
+    }
+
+    fn bounded(
+        &self,
+        text: &Text,
+        origin: [i32; 2],
+        bounds: [i32; 4],
+        clip: [u32; 2],
+        out: &mut Message,
+    ) -> io::Result<()> {
+        let intersects = |rect: [i32; 4]| (0..2).all(|axis| {
+            let start = rect[axis];
+            let end = start.saturating_add(rect[axis + 2]);
+            let min = bounds[axis];
+            let max = min.saturating_add(bounds[axis + 2]);
+            min < max && end > min && start < max
+        });
+        let contained = |rect: [i32; 4], modes: [u32; 2]| (0..2).all(|axis| {
+            let start = rect[axis];
+            let end = start.saturating_add(rect[axis + 2]);
+            let min = bounds[axis];
+            let max = min.saturating_add(bounds[axis + 2]);
+            (modes[axis] & 1 == 0 || start >= min) && (modes[axis] & 2 == 0 || end <= max)
+        });
+
+        // Most visual lines are fully included or excluded. Subdivide only
+        // across region boundaries, keeping logical order even in bidi text.
+        let mut ranges: Vec<Range<i32>> = Vec::new();
+        let mut stack = Vec::new();
+        for line in text.rows() {
+            stack.push(line);
+            while let Some((span, logical)) = stack.pop() {
+                let rect = self.tree.physical(logical, origin);
+                if span.is_empty() || !intersects(rect) {
+                    continue;
+                }
+                let chars = span.end - span.start;
+                if chars > 1 && !contained(rect, [3, 3]) {
+                    let mid = span.start + chars / 2;
+                    for part in [mid..span.end, span.start..mid] {
+                        if let Some(bounds) = text.bounds(part.clone()) {
+                            stack.push((part, bounds));
+                        }
+                    }
+                } else if contained(rect, clip) {
+                    if let Some(last) = ranges.last_mut()
+                        && last.end == span.start
+                    {
+                        last.end = span.end;
+                    } else {
+                        ranges.push(span);
+                    }
+                }
+            }
+        }
+
+        out.group(b'a', "(iisv)", |out| {
+            for range in ranges {
+                out.group(b'r', "iisv", |out| {
+                    out.int(range.start)?;
+                    out.int(range.end)?;
+                    out.string(text.slice(range).unwrap_or_default())?;
+                    out.group(b'v', "i", |out| out.int(0))
+                })?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn edit(&self, node: &Node, method: &str, call: &mut Message) -> Result<Answer> {
+        let text = node
+            .text
+            .as_ref()
+            .filter(|t| t.editable)
+            .ok_or(Error::Interface)?;
+        let id = node.id().ok_or(Error::Object)?;
+        let (start, end, replacement) = match method {
+            "SetTextContents" => {
+                let Some(value) = call.read_bounded(MAX_EDIT_BYTES)? else {
+                    return Ok(Answer::boolean(call, false)?);
+                };
+                (0, text.count(), value)
+            }
+            "DeleteText" => (call.read_int()?, call.read_int()?, String::new()),
+            "InsertText" => {
+                let at = call.read_int()?;
+                let Some(mut input) = call.read_bounded(MAX_EDIT_BYTES)? else {
+                    return Ok(Answer::boolean(call, false)?);
+                };
+                let bytes = call.read_int()?;
+                if bytes < -1 {
+                    return Err(Error::Invalid);
+                }
+                if bytes >= 0 && (bytes as usize) < input.len() {
+                    if !input.is_char_boundary(bytes as usize) {
+                        return Err(Error::Invalid);
+                    }
+                    input.truncate(bytes as usize);
+                }
+                (at, at, input)
+            }
+            "CopyText" => return Err(Error::Unsupported),
+            "CutText" | "PasteText" => return Ok(Answer::boolean(call, false)?),
+            _ => return Err(Error::Method),
+        };
+        if start > end {
+            return Ok(Answer::boolean(call, false)?);
+        }
+        let request = text.units(start).zip(text.units(end)).map(|(anchor, focus)| {
+            AccessibilityRequest::Replace {
+                id,
+                anchor,
+                focus,
+                text: replacement,
+            }
+        });
+        Answer::request(call, request)
+    }
+}

@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+
+//! Only ArrayBuffer owns bytes. Every view, including a Node Buffer,
+//! points at an arena object and records its byte interval. No native
+//! pointers or duplicated memory appear in a suspended execution.
+
+use super::{Kind, codec::utf8_text, element};
+use crate::builtins::Data as Builtin;
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::{Vm, convert::number_string};
+use rattle_serde::{Bytes, Serde};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum Data {
+    Storage(Bytes),
+    View(View),
+    Encoder,
+    Decoder(Decoder),
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Decoder {
+    pub fatal: bool,
+    pub ignore_bom: bool,
+    pub seen: bool,
+    pub queue: Bytes,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct View {
+    pub kind: Kind,
+    pub buffer: Value,
+    pub offset: usize,
+    pub size: usize,
+}
+
+pub(super) const MAX_BYTES: usize = 10_000_000;
+
+pub(super) fn check_size(vm: &Vm, size: usize) -> Result<()> {
+    if size > MAX_BYTES {
+        return Err(Fault::range("Invalid array length"));
+    }
+    vm.check_array_length(size)
+}
+
+pub(super) fn data<'a>(vm: &'a Vm, value: &Value) -> Option<&'a Data> {
+    match vm.data(value)? {
+        Builtin::Buffer(data) => Some(data),
+        _ => None,
+    }
+}
+
+pub(super) fn view<'a>(vm: &'a Vm, value: &Value) -> Option<&'a View> {
+    match data(vm, value)? {
+        Data::View(view) => Some(view),
+        _ => None,
+    }
+}
+
+pub(super) fn storage(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value> {
+    check_size(vm, bytes.len())?;
+    vm.reserve(bytes.len())?;
+    vm.builtin("ArrayBuffer", Builtin::Buffer(Data::Storage(Bytes(bytes))))
+}
+
+pub(super) fn new_storage(vm: &mut Vm, size: usize) -> Result<Value> {
+    check_size(vm, size)?;
+    vm.reserve(size)?;
+    vm.builtin(
+        "ArrayBuffer",
+        Builtin::Buffer(Data::Storage(Bytes(vec![0; size]))),
+    )
+}
+
+pub(super) fn allocate(vm: &mut Vm, kind: Kind, length: usize) -> Result<Value> {
+    let size = length.saturating_mul(kind.size());
+    let buffer = new_storage(vm, size)?;
+    View {
+        kind,
+        buffer,
+        offset: 0,
+        size,
+    }
+    .create(vm)
+}
+
+pub(super) fn owned(vm: &mut Vm, kind: Kind, bytes: Vec<u8>) -> Result<Value> {
+    let size = bytes.len();
+    let buffer = storage(vm, bytes)?;
+    View {
+        kind,
+        buffer,
+        offset: 0,
+        size,
+    }
+    .create(vm)
+}
+
+pub(super) fn invalid() -> Fault {
+    Fault::type_error("Invalid binary view.")
+}
+
+impl View {
+    pub fn create(self, vm: &mut Vm) -> Result<Value> {
+        self.bytes(vm)?;
+        if self.offset % self.kind.size() != 0 || self.size % self.kind.size() != 0 {
+            return Err(invalid());
+        }
+        vm.builtin(self.kind.name(), Builtin::Buffer(Data::View(self)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.size / self.kind.size()
+    }
+
+    pub fn bytes<'a>(&self, vm: &'a Vm) -> Result<&'a [u8]> {
+        let Some(Data::Storage(bytes)) = data(vm, &self.buffer) else {
+            return Err(invalid());
+        };
+        bytes
+            .0
+            .get(self.offset..)
+            .and_then(|b| b.get(..self.size))
+            .ok_or_else(invalid)
+    }
+
+    pub fn bytes_mut<'a>(&self, vm: &'a mut Vm) -> Result<&'a mut [u8]> {
+        let Some(Builtin::Buffer(Data::Storage(bytes))) = vm.data_mut(&self.buffer) else {
+            return Err(invalid());
+        };
+        bytes
+            .0
+            .get_mut(self.offset..)
+            .and_then(|b| b.get_mut(..self.size))
+            .ok_or_else(invalid)
+    }
+
+    pub fn get(&self, vm: &Vm, index: usize) -> Result<Value> {
+        if index >= self.len() {
+            return Ok(Value::Undefined);
+        }
+        let width = self.kind.size();
+        let at = index * width;
+        Ok(self.kind.decode(&self.bytes(vm)?[at..at + width], true))
+    }
+
+    pub fn write(&self, vm: &mut Vm, index: usize, bits: u64) -> Result<()> {
+        if index >= self.len() {
+            return Err(invalid());
+        }
+        let width = self.kind.size();
+        let at = index * width;
+        element::write(&mut self.bytes_mut(vm)?[at..at + width], bits, true);
+        Ok(())
+    }
+
+    pub fn join(&self, vm: &Vm, separator: &str) -> Result<String> {
+        let mut out = String::new();
+        for (i, bytes) in self.bytes(vm)?.chunks_exact(self.kind.size()).enumerate() {
+            let item = match self.kind.decode(bytes, true) {
+                Value::Number(n) => number_string(n),
+                Value::BigInt(text) => text,
+                _ => return Err(invalid()),
+            };
+            let sep = if i == 0 { "" } else { separator };
+            vm.check_string_length(
+                out.len()
+                    .saturating_add(sep.len())
+                    .saturating_add(item.len()),
+            )?;
+            out.push_str(sep);
+            out.push_str(&item);
+        }
+        Ok(out)
+    }
+}
+
+impl Vm<'_> {
+    pub(crate) fn indexed_length(&self, object: &Value) -> Option<usize> {
+        let target = view(self, object)?;
+        target.kind.typed().then(|| target.len())
+    }
+
+    pub(crate) fn read_element(&self, object: &Value, index: usize) -> Result<Option<Value>> {
+        let Some(target) = view(self, object) else {
+            return Ok(None);
+        };
+        if !target.kind.typed() || index >= target.len() {
+            return Ok(None);
+        }
+        Ok(Some(target.get(self, index)?))
+    }
+
+    pub(crate) fn write_element(
+        &mut self,
+        object: &Value,
+        index: usize,
+        value: Value,
+    ) -> Result<bool> {
+        let Some(target) = view(self, object).cloned() else {
+            return Ok(false);
+        };
+        if !target.kind.typed() {
+            return Ok(false);
+        }
+        let bits = target.kind.encode(self, &value)?;
+        if index >= target.len() {
+            return Ok(false);
+        }
+        target.write(self, index, bits)?;
+        Ok(true)
+    }
+}
+
+pub(crate) fn view_bytes<'a>(vm: &'a Vm, value: &Value) -> Result<Option<&'a [u8]>> {
+    Ok(match data(vm, value) {
+        Some(Data::Storage(bytes)) => Some(&bytes.0),
+        Some(Data::View(target)) => Some(target.bytes(vm)?),
+        _ => None,
+    })
+}
+
+pub(crate) fn as_text(vm: &Vm, value: &Value) -> Result<Option<String>> {
+    let Some(target) = view(vm, value) else {
+        return Ok(None);
+    };
+    match target.kind {
+        Kind::DataView => Ok(None),
+        Kind::Buffer => {
+            let text = utf8_text(target.bytes(vm)?);
+            vm.check_string_length(text.len())?;
+            Ok(Some(text))
+        }
+        _ => Ok(Some(target.join(vm, ",")?)),
+    }
+}
+
+/// Clone each backing store once, no matter which view is visited first.
+pub(crate) fn copy(
+    vm: &mut Vm,
+    source: &Value,
+    memo: &mut BTreeMap<usize, Value>,
+) -> Result<Value> {
+    let Value::Object(id) = source else {
+        return Err(invalid());
+    };
+    if let Some(value) = memo.get(id) {
+        return Ok(value.clone());
+    }
+    let result = match data(vm, source) {
+        Some(Data::Storage(bytes)) => {
+            let duplicate = bytes.0.clone();
+            storage(vm, duplicate)?
+        }
+        Some(Data::View(target)) => {
+            let mut target = target.clone();
+            target.buffer = copy(vm, &target.buffer, memo)?;
+            target.kind = target.kind.array();
+            target.create(vm)?
+        }
+        _ => return Err(Fault::type_error("Value cannot be cloned.")),
+    };
+    memo.insert(*id, result.clone());
+    Ok(result)
+}

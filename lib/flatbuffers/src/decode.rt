@@ -1,0 +1,305 @@
+#![dialect(Rust)]
+
+mod node;
+
+use crate::read::Location;
+use crate::schema::{signed_value, Kind, Mode, Plan, Schema};
+use crate::{Budget, Error, ErrorKind, Limits, Options, Result, Table};
+use node::{Node, Number};
+use rattle_serde::Deserialize;
+use std::collections::BTreeMap;
+
+pub(crate) fn verify<'a>(
+    schema: &Schema,
+    options: Options,
+    limits: Limits,
+    input: &'a [u8],
+) -> Result<Table<'a>> {
+    let mut reader = Reader {
+        schema,
+        budget: Budget(limits),
+        materialize: false,
+    };
+    let table = reader.root(options, input)?;
+    reader.record(Source::Table(table), 0, 1)?;
+    Ok(table)
+}
+
+pub(crate) fn buffer<T: Deserialize>(
+    schema: &Schema,
+    options: Options,
+    limits: Limits,
+    input: &[u8],
+) -> Result<T> {
+    let mut reader = Reader {
+        schema,
+        budget: Budget(limits),
+        materialize: true,
+    };
+    let table = reader.root(options, input)?;
+    let node = reader.record(Source::Table(table), 0, 1)?;
+    T::deserialize(&node).map_err(|e| Error::typed(ErrorKind::Decode, e))
+}
+
+struct Reader<'s> {
+    schema: &'s Schema,
+    budget: Budget,
+    materialize: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Table(Table<'a>),
+    Inline(Location<'a>),
+}
+
+impl Source<'_> {
+    fn position(self) -> usize {
+        match self {
+            Self::Table(table) => table.position(),
+            Self::Inline(location) => location.at,
+        }
+    }
+}
+
+impl Reader<'_> {
+    fn root<'a>(&self, options: Options, input: &'a [u8]) -> Result<Table<'a>> {
+        if input.len() > self.budget.0.max_bytes {
+            return Err(Error::limit());
+        }
+        options.root(input)
+    }
+
+    fn check_record(&mut self, source: Source<'_>, index: usize, depth: usize) -> Result<()> {
+        let record = &self.schema.records[index];
+        let mut slots = record.slots.last().map_or(0, |i| i + 1);
+        if let Source::Table(table) = source {
+            slots = slots.max(table.slots())
+        }
+        self.budget
+            .record(depth, record.inline, slots)
+            .map_err(|e| e.at(source.position()))?;
+        if let Source::Table(table) = source {
+            // Unknown fields have no wire type. Validate their inline start,
+            // then ignore them unless this record opts into strict handling.
+            for i in 0..table.slots() {
+                if !record.slots.contains(&i) && table.has(i)? && record.strict {
+                    return Err(
+                        Error::new(ErrorKind::UnknownField, "Unexpected table field.")
+                            .at(table.position())
+                            .slot(i),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record<'a>(&mut self, source: Source<'a>, index: usize, depth: usize) -> Result<Node<'a>> {
+        self.check_record(source, index, depth)?;
+        let record = &self.schema.records[index];
+        let mut fields = BTreeMap::new();
+        for &plan in &record.fields {
+            let node = self
+                .member(source, plan, depth)
+                .map_err(|e| e.field(plan.name).slot(plan.slot).at(source.position()))?;
+            if self.materialize {
+                if let Some(node) = node {
+                    fields.insert(plan.name.to_owned(), node);
+                }
+            }
+        }
+        Ok(Node::Object(fields))
+    }
+
+    fn member<'a>(
+        &mut self,
+        source: Source<'a>,
+        plan: Plan,
+        depth: usize,
+    ) -> Result<Option<Node<'a>>> {
+        let (size, align) = plan.layout(self.schema);
+        let location = match source {
+            Source::Inline(base) => Some(base.child(plan.offset)),
+            Source::Table(table) => {
+                let field = table.field(plan.slot, size, align)?;
+                if let Kind::Union(index) = plan.kind {
+                    let tag = table.get(plan.slot - 1, 0u8)?;
+                    if tag != 0 || field.is_some() {
+                        let Some(payload) = field.filter(|_| tag != 0) else {
+                            return Err(Error::new(
+                                ErrorKind::Union,
+                                "Union tag and payload must appear together.",
+                            ));
+                        };
+                        let Some(&(name, table_index)) = self.schema.unions[index].tags.get(&tag)
+                        else {
+                            return Err(Error::new(
+                                ErrorKind::UnknownVariant,
+                                "Unknown union tag.",
+                            ));
+                        };
+                        let node = self
+                            .item(payload, Kind::Table(table_index), depth)
+                            .map_err(|e| e.field(name))?;
+                        return Ok(Some(self.variant(name, node)));
+                    }
+                }
+                field
+            }
+        };
+        let Some(loc) = location else {
+            if let Some(bits) = plan.default {
+                return self.scalar(plan.kind, bits).map(Some);
+            }
+            if plan.optional {
+                return Ok(None);
+            }
+            return Err(Error::new(
+                ErrorKind::MissingField,
+                "Missing required FlatBuffers field.",
+            ));
+        };
+        match plan.mode {
+            Mode::Single => self.item(loc, plan.kind, depth).map(Some),
+            Mode::Map => self.map(loc, plan.kind, depth).map(Some),
+            mode => {
+                let (stride, align) = plan.kind.layout(self.schema);
+                let (first, len) = match mode {
+                    Mode::Array(len) => (loc, len),
+                    Mode::Vector(fixed) => {
+                        let span = loc.vector(stride, align)?;
+                        if fixed.is_some_and(|n| n != span.len) {
+                            return Err(Error::new(
+                                ErrorKind::Length,
+                                "Wrong number of vector elements.",
+                            )
+                            .at(loc.at));
+                        }
+                        (span.first, span.len)
+                    }
+                    Mode::Single | Mode::Map => unreachable!(),
+                };
+                self.budget.values(len).map_err(|e| e.at(loc.at))?;
+                let mut nodes = Vec::new();
+                if self.materialize {
+                    nodes
+                        .try_reserve(len.min(4096))
+                        .map_err(|_| Error::limit())?;
+                } else if matches!(
+                    plan.kind,
+                    Kind::Signed(_) | Kind::Unsigned(_) | Kind::Float(_)
+                ) {
+                    // Every bit pattern is valid and the whole span was checked.
+                    return Ok(None);
+                }
+                for i in 0..len {
+                    let child = first.child(i * stride);
+                    let node = self.item(child, plan.kind, depth).map_err(|e| e.index(i))?;
+                    if self.materialize {
+                        nodes.push(node)
+                    }
+                }
+                Ok(Some(Node::Array(nodes)))
+            }
+        }
+    }
+
+    fn map<'a>(&mut self, loc: Location<'a>, kind: Kind, depth: usize) -> Result<Node<'a>> {
+        let Kind::Table(index) = kind else {
+            unreachable!()
+        };
+        let record = &self.schema.records[index];
+        let span = loc.vector(4, 4)?;
+        self.budget.values(span.len).map_err(|e| e.at(loc.at))?;
+        let mut fields = BTreeMap::new();
+        let mut previous: Option<&str> = None;
+        for i in 0..span.len {
+            let table = span.element(i)?.table().map_err(|e| e.index(i))?;
+            let source = Source::Table(table);
+            self.check_record(source, index, depth + 1)
+                .map_err(|e| e.index(i))?;
+            let Some(Node::Text(key)) = self
+                .member(source, record.fields[0], depth + 1)
+                .map_err(|e| e.field("key").index(i).at(table.position()).slot(0))?
+            else {
+                unreachable!()
+            };
+            if previous.is_some_and(|prior| prior >= key) {
+                return Err(
+                    Error::new(ErrorKind::Field, "Map keys must be unique and sorted.")
+                        .field("key")
+                        .index(i)
+                        .slot(0)
+                        .at(table.position()),
+                );
+            }
+            previous = Some(key);
+            let value = self
+                .member(source, record.fields[1], depth + 1)
+                .map_err(|e| {
+                    e.field("value")
+                        .index(i)
+                        .at(table.position())
+                        .slot(record.fields[1].slot)
+                })?;
+            if self.materialize {
+                if let Some(node) = value {
+                    fields.insert(key.to_owned(), node);
+                }
+            }
+        }
+        Ok(Node::Object(fields))
+    }
+
+    fn item<'a>(&mut self, loc: Location<'a>, kind: Kind, depth: usize) -> Result<Node<'a>> {
+        match kind {
+            Kind::Table(i) => self.record(Source::Table(loc.table()?), i, depth + 1),
+            Kind::Struct(i) => self.record(Source::Inline(loc), i, depth + 1),
+            Kind::String | Kind::Bytes => {
+                let span = loc.vector(1, 1)?;
+                self.budget.bytes(span.len).map_err(|e| e.at(loc.at))?;
+                if kind == Kind::String {
+                    Ok(Node::Text(span.text()?))
+                } else {
+                    Ok(Node::Bytes(span.data()))
+                }
+            }
+            _ => {
+                let (width, _) = kind.layout(self.schema);
+                self.scalar(kind, loc.bits(width)?)
+                    .map_err(|e| e.at(loc.at))
+            }
+        }
+    }
+
+    fn variant<'a>(&self, name: &str, node: Node<'a>) -> Node<'a> {
+        let mut fields = BTreeMap::new();
+        if self.materialize {
+            fields.insert(name.to_owned(), node);
+        }
+        Node::Object(fields)
+    }
+
+    fn scalar<'a>(&self, kind: Kind, bits: u64) -> Result<Node<'a>> {
+        Ok(match kind {
+            Kind::Signed(width) => Node::number(Number::Signed(signed_value(bits, width))),
+            Kind::Unsigned(_) => Node::number(Number::Unsigned(bits)),
+            Kind::Float(4) => Node::number(Number::Float(f32::from_bits(bits as u32) as f64)),
+            Kind::Float(8) => Node::number(Number::Float(f64::from_bits(bits))),
+            Kind::Bool if bits <= 1 => Node::Bool(bits == 1),
+            Kind::Bool => return Err(Error::new(ErrorKind::Boolean, "Invalid boolean byte.")),
+            Kind::Enum(index, _) => {
+                let desc = &self.schema.enums[index];
+                if let Some(&name) = desc.names.get(&(bits as u32)) {
+                    Node::Text(name)
+                } else if let Some(name) = desc.unknown {
+                    self.variant(name, Node::number(Number::Unsigned(bits)))
+                } else {
+                    return Err(Error::new(ErrorKind::UnknownVariant, "Unknown enum value."));
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+}

@@ -1,0 +1,207 @@
+#![dialect(Rust)]
+
+//! A required byte pair can rule out an entire block before matching.
+//! Every pair is picked from a mandatory straight-line part of the syntax
+//! tree. A candidate only advances the lower bound of the next search.
+
+use crate::ast::{Expr, Ranges};
+use crate::control::{Control, scan};
+use core::simd::{Simd, cmp::SimdPartialEq};
+use core::slice::words::rfind_byte;
+
+#[derive(Clone, Copy)]
+struct Byte {
+    value: u8,
+    mask: u8,
+}
+
+impl Byte {
+    fn exact(value: u8) -> Self {
+        Self { value, mask: 255 }
+    }
+
+    fn from_class(class: &Ranges, unicode: bool) -> Option<Self> {
+        match class.0.as_slice() {
+            [(a, b)] if a == b && (*a < 128 || !unicode) => Some(Self::exact(*a as u8)),
+            [(a, b), (c, d)] if a == b && c == d && (65..=90).contains(a) && *c == *a + 32 => {
+                Some(Self {
+                    value: *a as u8,
+                    mask: 0xdf,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pair {
+    first: Byte,
+    tail: Byte,
+    gap: usize,
+}
+
+impl Pair {
+    fn find<C: Control>(&self, hay: &[u8], control: &mut C) -> Result<Option<usize>, C::Error> {
+        let Some(starts) = hay.len().checked_sub(self.gap) else {
+            return Ok(None)
+        };
+        // Each start belongs to one window. Extend its read by the pair
+        // distance so a candidate can straddle a polling boundary.
+        scan(control, starts, |window| {
+            self.find_block(&hay[window.start..window.end + self.gap])
+        })
+    }
+
+    fn find_block(&self, hay: &[u8]) -> Option<usize> {
+        const LANES: usize = 32;
+        type Block = Simd<u8, LANES>;
+        let n = hay.len() - self.gap;
+        let a = Block::splat(self.first.value);
+        let b = Block::splat(self.tail.value);
+        let mask_a = Block::splat(self.first.mask);
+        let mask_b = Block::splat(self.tail.mask);
+        let mut i = 0;
+        while n - i >= LANES {
+            let left = Block::from_slice(&hay[i..]);
+            let right = Block::from_slice(&hay[i + self.gap..]);
+            let candidates = (left & mask_a).simd_eq(a) & (right & mask_b).simd_eq(b);
+            if let Some(index) = candidates.first_set() {
+                return Some(i + index)
+            }
+            i += LANES;
+        }
+        while i < n {
+            if hay[i] & self.first.mask == self.first.value
+                && hay[i + self.gap] & self.tail.mask == self.tail.value
+            {
+                return Some(i)
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+pub(crate) fn literal_pair<C: Control>(
+    needle: &[u8],
+    hay: &[u8],
+    control: &mut C,
+) -> Result<Option<usize>, C::Error> {
+    Pair {
+        first: Byte::exact(needle[0]),
+        tail: Byte::exact(needle[needle.len() - 1]),
+        gap: needle.len() - 1,
+    }
+    .find(hay, control)
+}
+
+pub(crate) struct Filter {
+    pair: Pair,
+    before: usize,
+    separator: Option<u8>,
+}
+
+impl Filter {
+    pub fn new(expr: &Expr, separator: Option<u8>) -> Option<Self> {
+        let mut scan = Scan {
+            offset: 0,
+            run: None,
+            best: None,
+        };
+        scan.visit(expr);
+        let (before, pair) = scan.best?;
+        Some(Self {
+            pair,
+            before,
+            separator,
+        })
+    }
+
+    /// Only a required prefix can be scanned repeatedly without revisiting
+    /// arbitrarily long portions of the input between candidate matches.
+    pub fn is_prefix(&self) -> bool {
+        self.before == 0
+    }
+
+    pub fn earliest_start<C: Control>(
+        &self,
+        hay: &[u8],
+        control: &mut C,
+    ) -> Result<Option<usize>, C::Error> {
+        let Some(pos) = self.pair.find(hay, control)? else {
+            return Ok(None)
+        };
+        if self.before == 0 {
+            return Ok(Some(pos))
+        }
+        let bound = pos.saturating_sub(self.before);
+        if let Some(ch) = self.separator {
+            // Measure distance backwards from pos, keeping the separator
+            // outside the candidate search window.
+            let distance = scan(control, pos - bound, |window| {
+                let block = &hay[pos - window.end..pos - window.start];
+                rfind_byte(ch, block).map(|i| block.len() - 1 - i)
+            })?;
+            if let Some(distance) = distance {
+                return Ok(Some(pos - distance))
+            }
+        }
+        Ok(Some(bound))
+    }
+}
+
+struct Scan {
+    offset: usize,
+    run: Option<(usize, Byte, usize)>,
+    best: Option<(usize, Pair)>,
+}
+
+impl Scan {
+    fn visit(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Concat(parts) => for sub in parts {
+                self.visit(sub)
+            },
+            Expr::Capture(_, sub) => self.visit(sub),
+            Expr::Look(_) | Expr::Empty => {}
+            Expr::Class(class, unicode) => {
+                if let Some(byte) = Byte::from_class(class, *unicode) {
+                    if let Some((before, first, count)) = self.run {
+                        let pair = Pair {
+                            first,
+                            tail: byte,
+                            gap: count,
+                        };
+                        if self.best.is_none_or(|(_, best)| best.gap < pair.gap) {
+                            self.best = Some((before, pair));
+                        }
+                        self.run = Some((before, first, count + 1));
+                    } else {
+                        self.run = Some((self.offset, byte, 1));
+                    }
+                    self.offset = self.offset.saturating_add(1);
+                } else {
+                    self.offset = self.offset.saturating_add(if *unicode { 4 } else { 1 });
+                    self.run = None;
+                }
+            }
+            Expr::Repeat { sub, min, max, .. } => {
+                if *max == Some(0) {
+                    return
+                }
+                if *min > 0 {
+                    self.visit(sub);
+                }
+                if *max != Some(1) || *min == 0 {
+                    self.run = None;
+                    self.offset = usize::MAX;
+                }
+            }
+            Expr::Alt(_) => {
+                self.run = None;
+                self.offset = usize::MAX;
+            }
+        }
+    }
+}

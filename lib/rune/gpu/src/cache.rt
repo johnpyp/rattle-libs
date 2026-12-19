@@ -1,0 +1,201 @@
+#![dialect(Rust)]
+
+//! Immutable image and glyph storage. Entries keep a strong reference to
+//! the keyed allocation so pointer reuse cannot return another image.
+//! A page only grows during a frame. Eviction between frames leaves all
+//! queued texture references valid until their draws have been submitted.
+
+mod tiles;
+
+pub use tiles::Shadow;
+use crate::{Error, device::Texture, gl};
+use rune_paint::{FrameRgba, Error as PaintError};
+use rune_text::Bitmap;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+
+// The same glyph can come from distinct paragraphs or be re-rasterized
+// when a paragraph is used under two transforms. Share the atlas entry
+// whenever the raster bytes and layout are identical.
+#[derive(PartialEq, Eq)]
+struct Ink(Arc<Bitmap>);
+
+impl Hash for Ink {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.width.hash(state);
+        self.0.height.hash(state);
+        self.0.color.hash(state);
+        state.write(&self.0.pixels);
+    }
+}
+
+const PAGE: u32 = 1024;
+const BUDGET: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub struct Slot {
+    pub texture: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+struct Page {
+    texture: Texture,
+    color: bool,
+    x: u32,
+    y: u32,
+    row_height: u32,
+}
+
+impl Page {
+    fn insert(&mut self, bitmap: &Bitmap) -> Result<Option<Slot>, Error> {
+        if self.color != bitmap.color || bitmap.width > self.texture.width {
+            return Ok(None)
+        }
+        let mut x = self.x;
+        let mut y = self.y;
+        if x + bitmap.width > self.texture.width {
+            x = 0;
+            y += self.row_height;
+        }
+        if y + bitmap.height > self.texture.height {
+            return Ok(None)
+        }
+        self.texture
+            .write(x, y, bitmap.width, bitmap.height, &bitmap.pixels)?;
+        self.row_height = if y == self.y {
+            self.row_height.max(bitmap.height)
+        } else {
+            bitmap.height
+        };
+        self.x = x + bitmap.width;
+        self.y = y;
+        Ok(Some(Slot {
+            texture: self.texture.id,
+            x,
+            y,
+        }))
+    }
+}
+
+pub struct Cache {
+    pub limit: u32,
+    pages: Vec<Page>,
+    tiles: Vec<tiles::Record>,
+    glyphs: HashMap<Ink, Slot>,
+    images: HashMap<usize, (Arc<FrameRgba>, Texture)>,
+    bytes: usize,
+    pub uploaded: usize,
+    pub reused: usize,
+    purge: bool,
+}
+
+impl Cache {
+    pub fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            tiles: Vec::new(),
+            pages: Vec::new(),
+            glyphs: HashMap::new(),
+            images: HashMap::new(),
+            bytes: 0,
+            uploaded: 0,
+            reused: 0,
+            purge: false,
+        }
+    }
+
+    pub fn begin(&mut self) {
+        if self.purge {
+            *self = Self::new(self.limit);
+        }
+        self.uploaded = 0;
+        self.reused = 0;
+    }
+
+    fn reserve(&mut self, n: usize) -> bool {
+        if n > BUDGET - self.bytes {
+            self.purge = true;
+            return false
+        }
+        self.bytes += n;
+        true
+    }
+
+    pub fn glyph(&mut self, bitmap: Arc<Bitmap>) -> Result<Option<Slot>, Error> {
+        let key = Ink(bitmap);
+        if let Some(slot) = self.glyphs.get(&key) {
+            self.reused += 1;
+            return Ok(Some(*slot))
+        }
+        if self.glyphs.len() >= 65536 {
+            self.purge = true;
+            return Ok(None)
+        }
+        let bitmap = &key.0;
+        let (w, h) = (bitmap.width, bitmap.height);
+        let channels = if bitmap.color { 4 } else { 1 };
+        if FrameRgba::byte_len(w, h)? / 4 * channels != bitmap.pixels.len() {
+            return Err(PaintError::PixelLength.into())
+        }
+        if w > self.limit || h > self.limit {
+            return Ok(None)
+        }
+        let mut slot = None;
+        for page in &mut self.pages {
+            slot = page.insert(bitmap)?;
+            if slot.is_some() {
+                break
+            }
+        }
+        if slot.is_none() {
+            let width = PAGE.min(self.limit).max(w);
+            let height = PAGE.min(self.limit).max(h);
+            if !self.reserve(width as usize * height as usize * channels) {
+                return Ok(None)
+            }
+            let texture = Texture::allocate(
+                width,
+                height,
+                if bitmap.color { gl::RGBA } else { gl::RED },
+            )?;
+            let mut page = Page {
+                texture,
+                color: bitmap.color,
+                x: 0,
+                y: 0,
+                row_height: 0,
+            };
+            slot = page.insert(bitmap)?;
+            self.pages.push(page);
+        }
+        if let Some(slot) = slot {
+            self.uploaded += bitmap.pixels.len();
+            self.glyphs.insert(key, slot);
+        }
+        Ok(slot)
+    }
+
+    pub fn image(&mut self, image: &Arc<FrameRgba>) -> Result<Option<u32>, Error> {
+        let key = image.rgba.as_ptr() as usize;
+        if let Some((_, texture)) = self.images.get(&key) {
+            self.reused += 1;
+            return Ok(Some(texture.id))
+        }
+        if self.images.len() >= 1024 {
+            self.purge = true;
+            return Ok(None)
+        }
+        let (w, h) = (image.width, image.height);
+        if w > self.limit || h > self.limit || !self.reserve(image.rgba.len()) {
+            return Ok(None)
+        }
+        let texture = Texture::allocate(w, h, gl::RGBA)?;
+        texture.write(0, 0, w, h, &image.rgba)?;
+        self.uploaded += image.rgba.len();
+        let id = texture.id;
+        self.images.insert(key, (image.clone(), texture));
+        Ok(Some(id))
+    }
+}

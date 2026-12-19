@@ -1,0 +1,251 @@
+#![dialect(Rust)]
+
+use crate::{DiagnosticKind, Limits, Runtime, Step};
+use rattle_json::{Json, json};
+
+fn run(source: &str) -> Json {
+    let mut run = Runtime::new().start(source).unwrap();
+    let Step::Done(result) = run.advance(|| false).unwrap() else {
+        panic!("unexpected suspension");
+    };
+    result
+}
+
+#[test]
+fn storage_and_overlapping_views_keep_identity_after_restore() {
+    let source = r#"
+        const memory = new ArrayBuffer(12);
+        const bytes = new Uint8Array(memory);
+        const words = new Uint16Array(memory, 2, 3);
+        const data = new DataView(memory, 1, 8);
+        const buffer = Buffer.from(memory, 2, 6);
+        words[0] = 0x0102;
+        data.setUint16(3, 0x4567);
+        const alias = buffer.slice(1, 5);
+        const duplicate = bytes.slice(2, 5);
+        pause(buffer.toString("hex"));
+        alias[0] = 0xaa;
+        buffer.writeUInt16BE(0xcdef, 4);
+        return [words[0], duplicate[1], data.getUint16(3), bytes[7],
+            alias.byteOffset, alias.buffer === memory, words.buffer === buffer.buffer,
+            ArrayBuffer.isView(words), ArrayBuffer.isView(data), ArrayBuffer.isView(memory),
+            bytes.toHex(), buffer.toString("hex")];
+    "#;
+    let runtime = Runtime::new().sync("pause");
+    let mut pending = runtime.start(source).unwrap();
+    let Step::Sync(call) = pending.advance(|| false).unwrap() else {
+        panic!("missing pause");
+    };
+    assert_eq!(call.args, vec![json!("020145670000")]);
+    let mut resumed = runtime.restore(&pending.snapshot().unwrap()).unwrap();
+    resumed.resolve_undefined(call.id).unwrap();
+    assert_eq!(resumed.advance(|| false).unwrap(), Step::Done(json!([
+        43522, 1, 17767, 239, 3, true, true, true, true, false,
+        "000002aa4567cdef00000000", "02aa4567cdef"
+    ])));
+}
+
+#[test]
+fn element_kinds_wrap_clamp_round_and_preserve_endianness() {
+    let value = run(
+        r#"
+        const a = new Int16Array([1, 2, 3, 4]);
+        a.set(a.subarray(0, 3), 1);
+        const b = new Uint8ClampedArray([-1, 1.5, 2.5, NaN, 300]);
+        const c = new Float16Array([1.1, 65519, 1e-8]);
+        const d = new BigUint64Array([-1n, 2n ** 64n + 3n]);
+        const view = new DataView(d.buffer, 8);
+        return [a.join(), b.join(), c.join(), d.join(), "" + view.getBigInt64(0, true),
+            new Uint8Array(a.buffer).toHex(), new Int8Array([128, 255, 256]).join(),
+            "" + new BigInt64Array(d.buffer)[0], new Float32Array([NaN]).includes(NaN)];
+    "#,
+    );
+    assert_eq!(value, json!([
+        "1,1,2,3", "0,2,2,0,255", "1.099609375,65504,0",
+        "18446744073709551615,3", "3", "0100010002000300", "-128,-1,0", "-1", true
+    ]));
+}
+
+#[test]
+fn callbacks_and_buffer_derivations_keep_their_element_kind() {
+    let value = run(
+        r#"
+        const a = new Int8Array([3, 1, 2]);
+        const doubled = a.map(x => x * 100);
+        const filtered = a.filter(x => x !== 2);
+        const sorted = a.toSorted((a, b) => b - a);
+        const b = Buffer.from("abc");
+        const changed = b.map(x => x + 1);
+        return [doubled instanceof Int8Array, doubled.join(), filtered instanceof Int8Array,
+            filtered.join(), sorted.join(), a.join(), Buffer.isBuffer(changed), changed.toString(),
+            b.toString(), Uint16Array.from([3, 4], (v, i) => v + i).join()];
+    "#,
+    );
+    assert_eq!(value, json!([true, "44,100,-56", true, "3,1", "3,2,1", "3,1,2", true, "bcd", "abc", "3,5"]));
+}
+
+#[test]
+fn codecs_report_whole_groups_and_preserve_completed_prefixes() {
+    let value = run(
+        r#"
+        const target = new Uint8Array(4);
+        let error = "";
+        try { target.setFromHex("abzz"); } catch (e) { error += e.name; }
+        const prefix = target.toHex();
+        try { target.setFromBase64("AQID@@@@"); } catch (e) { error += e.name; }
+        const progress = target.setFromBase64("AQIDBA", {lastChunkHandling:"stop-before-partial"});
+        const short = new Uint8Array(2).setFromBase64("AQID");
+        let strict = true;
+        try { Uint8Array.fromBase64("AB==", {lastChunkHandling:"strict"}); } catch (e) { strict = false; }
+        return [prefix, target.toHex(), error, progress, short, strict,
+            Uint8Array.fromBase64(" -_8 ", {alphabet:"base64url"}).toBase64(),
+            Uint8Array.fromHex("ffFE").toBase64({alphabet:"base64url", omitPadding:true}),
+            atob(" aG k "), btoa("ÿ"), Buffer.from("aaz", "hex").toString("hex")];
+    "#,
+    );
+    assert_eq!(value, json!([
+        "ab000000", "01020300", "SyntaxErrorSyntaxError", {"read":4,"written":3},
+        {"read":0,"written":0}, false, "+/8=", "__4", "hi", "/w==", "aa"
+    ]));
+}
+
+#[test]
+fn utf8_streams_resume_mid_character_and_do_not_split_encoded_pairs() {
+    let runtime = Runtime::new().sync("pause");
+    let mut run = runtime
+        .start(
+            r#"
+        const decoder = new TextDecoder("utf8", {fatal:true});
+        const begin = decoder.decode(Uint8Array.fromHex("efbbbfe2"), {stream:true});
+        pause();
+        const end = decoder.decode(Uint8Array.fromHex("82acefbbbf"));
+        const target = new Uint8Array(4);
+        const progress = new TextEncoder().encodeInto("a😀b", target);
+        return [begin, end, progress, target.toHex(), decoder.decode(Uint8Array.fromHex("efbbbf61"))];
+    "#,
+        )
+        .unwrap();
+    let Step::Sync(call) = run.advance(|| false).unwrap() else {
+        panic!("missing pause");
+    };
+    let mut resumed = runtime.restore(&run.snapshot().unwrap()).unwrap();
+    resumed.resolve_undefined(call.id).unwrap();
+    assert_eq!(resumed.advance(|| false).unwrap(), Step::Done(json!([
+        "", "€\u{feff}", {"read":1, "written":1}, "61000000", "a"
+    ])));
+}
+
+#[test]
+fn buffer_integer_operations_validate_before_mutation() {
+    let value = run(
+        r#"
+        const bytes = Buffer.alloc(8);
+        bytes.writeBigInt64BE(-2n);
+        const errors = [];
+        try { bytes.writeBigUInt64BE(-1n); } catch (e) { errors.push([e.name, e.code]); }
+        try { bytes.writeUInt16BE(42, 7); } catch (e) { errors.push([e.name, e.code]); }
+        try { bytes.readUInt8("0"); } catch (e) { errors.push([e.name, e.code]); }
+        const exact = "" + bytes.readBigUInt64BE(0);
+        const short = Buffer.alloc(6);
+        short.writeIntBE(-33, 0, 3);
+        short.writeUIntLE(0x10203, 3, 3);
+        return [exact, errors, short.toString("hex"), short.readIntBE(0, 3), short.readUIntLE(3, 3)];
+    "#,
+    );
+    assert_eq!(value, json!(["18446744073709551614", [
+        ["RangeError", "ERR_OUT_OF_RANGE"], ["RangeError", "ERR_OUT_OF_RANGE"],
+        ["TypeError", "ERR_INVALID_ARG_TYPE"]
+    ], "ffffdf030201", -33, 66051]));
+}
+
+#[test]
+fn guest_byte_limits_are_checked_before_allocation() {
+    let runtime = Runtime::new().limits(Limits {
+        max_array_length: 128,
+        ..Limits::default()
+    });
+    for expression in [
+        "new Uint16Array(65)",
+        "new ArrayBuffer(129)",
+        "Buffer.alloc(129)",
+    ] {
+        let mut run = runtime.start(&format!("return {expression}")).unwrap();
+        let error = run.advance(|| false).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::MemoryLimitExceeded);
+    }
+    let value = run(
+        r#"
+        try { new BigUint64Array(2 ** 52); } catch (e) { return e.name; }
+    "#,
+    );
+    assert_eq!(value, json!("RangeError"));
+}
+
+#[test]
+fn buffer_array_like_lengths_are_bounded_after_truncation() {
+    let result = run(
+        r#"
+        return [Buffer.from({length:-1}).length, Buffer.from({length:NaN}).length,
+                Buffer.from({length:2.5, 0:65, 1:66, 2:67}).toString()];
+    "#,
+    );
+    assert_eq!(result, json!([0, 0, "AB"]));
+}
+
+#[test]
+fn unpaired_units_are_preserved_by_utf16_and_replaced_in_utf8() {
+    let encoded = run(
+        r#"
+        const s = Buffer.from("610000d8630000dc", "hex").toString("utf16le");
+        const small = Buffer.alloc(3, 255);
+        const even = Buffer.alloc(5, 255);
+        const target = new Uint8Array(4);
+        const encoder = new TextEncoder();
+        let error;
+        try { btoa(s); } catch (e) { error = e.name; }
+        return [
+            Buffer.byteLength(s), Buffer.byteLength(s, "utf16le"), Buffer.byteLength(s, "ascii"),
+            Buffer.from(s).toString("hex"), Buffer.from(s, "utf16le").toString("hex"),
+            Buffer.from(s, "latin1").toString("hex"), encoder.encode(s).toHex(),
+            small.write(s), small.toString("hex"), even.write(s, "utf16le"), even.toString("hex"),
+            encoder.encodeInto(s, target), target.toHex(), error
+        ];
+    "#,
+    );
+    assert_eq!(encoded, json!([
+        8, 8, 4, "61efbfbd63efbfbd", "610000d8630000dc", "61006300", "61efbfbd63efbfbd",
+        1, "61ffff", 4, "610000d8ff", {"read":2, "written":4}, "61efbfbd", "TypeError"
+    ]));
+}
+
+#[test]
+fn literal_marker_next_to_payload_survives_streaming_and_checkpointing() {
+    let runtime = Runtime::new().sync("pause");
+    let mut run = runtime
+        .start(
+            r#"
+        const source = Buffer.from("f48fbfbff48f8080", "hex");
+        const decoder = new TextDecoder("utf8", {fatal:true});
+        const head = decoder.decode(source.subarray(0, 6), {stream:true});
+        const raw = source.toString();
+        const lone = Buffer.from("00d8", "hex").toString("utf16le");
+        pause();
+        const restored = head + decoder.decode(source.subarray(6));
+        const out = new Uint8Array(7);
+        const encoder = new TextEncoder();
+        return [raw === restored, String(source) === raw, Buffer.byteLength(raw),
+                encoder.encode(restored).toHex(), Buffer.from(raw, "utf16le").toString("hex"),
+                encoder.encodeInto(raw, out), out.toHex(), Buffer.from(lone, "utf16le").toString("hex")];
+    "#,
+        )
+        .unwrap();
+    let Step::Sync(call) = run.advance(|| false).unwrap() else {
+        panic!("missing pause");
+    };
+    let mut resumed = runtime.restore(&run.snapshot().unwrap()).unwrap();
+    resumed.resolve_undefined(call.id).unwrap();
+    assert_eq!(resumed.advance(|| false).unwrap(), Step::Done(json!([
+        true, true, 8, "f48fbfbff48f8080", "ffdbffdffcdb00dc",
+        {"read":2,"written":4}, "f48fbfbf000000", "00d8"
+    ])));
+}

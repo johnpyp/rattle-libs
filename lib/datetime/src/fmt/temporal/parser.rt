@@ -1,0 +1,259 @@
+#![dialect(Rust)]
+
+//! Parse once into syntax-level fields. Each destination then decides how
+//! to interpret a missing time, an explicit Z, or a conflicting numeric offset.
+
+use super::{Pieces, TimeZoneAnnotation, scan::{OffsetSyntax, ParsedOffset}};
+use crate::civil::{Date, DateTime, ISOWeekDate, Time};
+use crate::fmt::{FormatBytes, input::Input};
+use crate::tz::{self, Disambiguation, Offset, OffsetConflict, TimeZone, TimeZoneDatabase};
+use crate::{Error, Timestamp, Unit, ZonedDateTime};
+
+#[derive(Clone, Copy, Debug)]
+pub struct DateTimeParser {
+    conflict: OffsetConflict,
+    disambiguation: Disambiguation,
+}
+
+impl Default for DateTimeParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DateTimeParser {
+    pub const fn new() -> Self {
+        Self {
+            conflict: OffsetConflict::Reject,
+            disambiguation: Disambiguation::Compatible,
+        }
+    }
+
+    pub const fn offset_conflict(mut self, strategy: OffsetConflict) -> Self {
+        self.conflict = strategy;
+        self
+    }
+
+    pub const fn disambiguation(mut self, strategy: Disambiguation) -> Self {
+        self.disambiguation = strategy;
+        self
+    }
+
+    pub fn parse_zoned_datetime<I: AsRef<[u8]>>(&self, input: I) -> Result<ZonedDateTime, Error> {
+        self.parse_zoned_datetime_with(tz::db(), input)
+    }
+
+    pub fn parse_zoned_datetime_with<I: AsRef<[u8]>>(
+        &self,
+        db: &TimeZoneDatabase,
+        input: I,
+    ) -> Result<ZonedDateTime, Error> {
+        let fields = parse(input.as_ref())?;
+        let zone = fields
+            .zone
+            .ok_or_else(|| Error::new(
+                "failed to find time zone annotation in square brackets, which is required for parsing a zoned datetime",
+            ))?
+            .to_time_zone_with(db)?;
+        let Some(time) = fields.time else {
+            return fields.date.to_zoned_datetime(zone);
+        };
+        let dt = DateTime::from_parts(fields.date, time);
+        let resolved = match fields.offset {
+            None => zone.into_ambiguous_zoned_datetime(dt),
+            Some(ParsedOffset::Zulu) => {
+                OffsetConflict::AlwaysOffset.resolve(dt, Offset::UTC, zone)?
+            }
+            Some(offset) => {
+                // Historical offsets often have seconds, while RFC 3339
+                // permits only minutes. Accept the rounded candidate only
+                // if the user omitted the offset's seconds component.
+                let equal = |parsed: Offset, candidate: Offset| {
+                    parsed == candidate
+                        || !offset.has_seconds()
+                            && candidate.seconds() % 60 != 0
+                            && candidate
+                                .round(Unit::Minute)
+                                .is_ok_and(|rounded| rounded == parsed)
+                };
+                self.conflict
+                    .resolve_with(dt, offset.offset()?, zone, equal)?
+            }
+        };
+        resolved.disambiguate(self.disambiguation)
+    }
+
+    pub fn parse_timestamp<I: AsRef<[u8]>>(&self, input: I) -> Result<Timestamp, Error> {
+        let fields = parse(input.as_ref())?;
+        let time = fields.time.ok_or_else(|| {
+            Error::new("failed to find time component, which is required for parsing a timestamp")
+        })?;
+        let offset = fields.offset.ok_or_else(|| {
+            Error::new("failed to find offset component, which is required for parsing a timestamp")
+        })?;
+        let dt = DateTime::from_parts(fields.date, time);
+        Timestamp::from_nanosecond(dt.epoch_nanos() - offset.nanos())
+    }
+
+    pub fn parse_datetime<I: AsRef<[u8]>>(&self, input: I) -> Result<DateTime, Error> {
+        let fields = parse(input.as_ref())?;
+        civil(fields.offset)?;
+        Ok(DateTime::from_parts(fields.date, fields.time.unwrap_or(Time::midnight())))
+    }
+
+    pub fn parse_date<I: AsRef<[u8]>>(&self, input: I) -> Result<Date, Error> {
+        let fields = parse(input.as_ref())?;
+        civil(fields.offset)?;
+        Ok(fields.date)
+    }
+
+    pub fn parse_time<I: AsRef<[u8]>>(&self, input: I) -> Result<Time, Error> {
+        let bytes = input.as_ref();
+        let mut cursor = Input { rest: bytes };
+        let explicit = cursor.take(b'T') || cursor.take(b't');
+        if !explicit {
+            let mut date = cursor;
+            if let Ok(fields) = date.datetime() {
+                civil(fields.offset)?;
+                date.finish()?;
+                return fields.time.ok_or_else(|| {
+                    Error::new("successfully parsed date, but no time component was found")
+                });
+            }
+        }
+        let (time, extended) = cursor.clock()?;
+        civil(cursor.offset(OffsetSyntax::DateTime)?)?;
+        if !explicit
+            && !extended
+            && Input::looks_like_date(&bytes[..bytes.len() - cursor.rest.len()])
+        {
+            return Err(Error::new("ambiguous clock time, add a leading T or a colon"));
+        }
+        cursor.annotations()?;
+        cursor.finish()?;
+        Ok(time)
+    }
+
+    pub fn parse_time_zone<I: AsRef<[u8]>>(&self, input: I) -> Result<TimeZone, Error> {
+        self.parse_time_zone_with(tz::db(), input)
+    }
+
+    pub fn parse_time_zone_with<I: AsRef<[u8]>>(
+        &self,
+        db: &TimeZoneDatabase,
+        input: I,
+    ) -> Result<TimeZone, Error> {
+        let mut cursor = Input {
+            rest: input.as_ref(),
+        };
+        if let Some(offset) = cursor.offset(OffsetSyntax::Zone)? {
+            cursor.finish()?;
+            return Ok(TimeZone::fixed(offset.offset()?));
+        }
+        let name = std::str::from_utf8(cursor.rest).map_err(|_| Error::new(
+            "time-zone name must be UTF-8",
+        ))?;
+        if name.is_empty() || cursor.rest.iter().any(|b| b.is_ascii_whitespace()) {
+            return Err(Error::new("expected a single time-zone name or POSIX rule"));
+        }
+        if cursor.rest.iter().any(|b| b.is_ascii_digit()) {
+            if let Ok(tz) = TimeZone::posix(name) {
+                return Ok(tz);
+            }
+        }
+        db.get(name)
+    }
+
+    pub fn parse_pieces<'i>(&self, input: impl FormatBytes<'i>) -> Result<Pieces<'i>, Error> {
+        let fields = parse(input.format_bytes())?;
+        let mut pieces = Pieces::from(fields.date);
+        if let Some(time) = fields.time {
+            pieces = pieces.with_time(time);
+        }
+        if let Some(offset) = fields.offset {
+            pieces = pieces.with_offset(offset.pieces()?);
+        }
+        Ok(match fields.zone {
+            Some(ann) => pieces.with_time_zone_annotation(ann),
+            None => pieces,
+        })
+    }
+
+    pub(crate) fn parse_iso_week_date<I: AsRef<[u8]>>(
+        &self,
+        input: I,
+    ) -> Result<ISOWeekDate, Error> {
+        let mut cursor = Input {
+            rest: input.as_ref(),
+        };
+        let date = cursor.iso_week_date()?;
+        cursor.finish()?;
+        Ok(date)
+    }
+}
+
+fn civil(offset: Option<ParsedOffset>) -> Result<(), Error> {
+    if matches!(offset, Some(ParsedOffset::Zulu)) {
+        return Err(Error::new(
+            "cannot parse civil date/time from string with a Zulu offset, parse as a `jiff::Timestamp` first and convert to a civil date/time instead",
+        ));
+    }
+    Ok(())
+}
+
+struct Fields<'a> {
+    date: Date,
+    time: Option<Time>,
+    offset: Option<ParsedOffset>,
+    zone: Option<TimeZoneAnnotation<'a>>,
+}
+
+fn parse(bytes: &[u8]) -> Result<Fields<'_>, Error> {
+    let mut cursor = Input { rest: bytes };
+    let fields = cursor.datetime()?;
+    cursor.finish()?;
+    Ok(fields)
+}
+
+impl<'a> Input<'a> {
+    fn datetime(&mut self) -> Result<Fields<'a>, Error> {
+        let date = self.date()?;
+        let (time, offset) = if self.take(b'T') || self.take(b't') || self.take(b' ') {
+            let (time, _) = self.clock()?;
+            (Some(time), self.offset(OffsetSyntax::DateTime)?)
+        } else {
+            (None, None)
+        };
+        let zone = self.annotations()?;
+        Ok(Fields {
+            date,
+            time,
+            offset,
+            zone,
+        })
+    }
+}
+
+/// Parse a numeric UTC offset independent of a time-zone database.
+/// Accept Z or signed hours with optional minutes and seconds. An
+/// unknown local offset cannot be faithfully represented by Offset.
+impl std::str::FromStr for Offset {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Error> {
+        if matches!(text, "Z"|"z") {
+            return Ok(Offset::UTC);
+        }
+        let mut src = Input {
+            rest: text.as_bytes(),
+        };
+        let raw = src
+            .offset(OffsetSyntax::Zone)?
+            .ok_or_else(|| Error::new("expected Z or a signed UTC offset"))?;
+        src.finish()?;
+        if matches!(raw,ParsedOffset::Numeric { negative:true,nanos:0,.. }) {
+            return Err(Error::new("negative zero denotes an unknown local offset"));
+        }
+        raw.offset()
+    }
+}

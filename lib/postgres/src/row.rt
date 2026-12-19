@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+use std::ffi::CStr;
+use std::slice;
+use super::{DbResult, pq::*};
+
+/// The current PGresult, borrowed by the user's callback. A nested query owns its own result.
+pub struct Row {
+    pub(super) result: *mut Rows,
+    pub(super) index: i32,
+}
+
+impl Drop for Row {
+    fn drop(&mut self) {
+        unsafe { PQclear(self.result) }
+    }
+}
+
+fn column_error() -> String {
+    String::from("Unexpected PostgreSQL column. Check the index, nullability, SQL type and encoding.")
+}
+
+fn statement_error(result: *const Rows) -> String {
+    // SQLSTATE is a server-defined five-character category. Never report the SQL,
+    // parameter data, connection string or free-form server diagnostics.
+    let ptr = unsafe { PQresultErrorField(result, b'C' as i32) };
+    let state = if ptr.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+    };
+    let reason = match state {
+        "40001" | "40P01" => "Transaction conflict. Retry the entire transaction.",
+        "55P03" => "PostgreSQL lock unavailable. Wait for the other writer and retry.",
+        "57014" => "PostgreSQL cancelled the statement. Check its deadline and workload.",
+        "42501" => "PostgreSQL denied this operation. Check the role's permissions.",
+        "42P01" | "42703" => "PostgreSQL schema mismatch. Check the migrations and search path.",
+        "25P02" => "PostgreSQL transaction aborted. Roll back before trying again.",
+        _ if state.starts_with("23") => "PostgreSQL constraint failed. Check values and referenced rows.",
+        _ if state.starts_with("08") => "PostgreSQL connection lost. Check the last commit before reconnecting.",
+        _ => "PostgreSQL statement failed. Check the SQL, parameter types and schema.",
+    };
+    if state.len() == 5 && state.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+        format!("{reason} (SQLSTATE {state})")
+    } else {
+        reason.to_owned()
+    }
+}
+
+impl Row {
+    pub(super) fn take(result: *mut Rows, expected: i32) -> DbResult<Self> {
+        if result.is_null() {
+            return Err("No PostgreSQL result. Check the connection and verify the last commit.".into());
+        }
+        let row = Self { result, index: 0 };
+        if unsafe { PQresultStatus(result) } != expected {
+            return Err(statement_error(result));
+        }
+        Ok(row)
+    }
+
+    pub(super) fn count(&self) -> i32 {
+        unsafe { PQntuples(self.result) }
+    }
+
+    pub(super) fn changes(&self) -> DbResult<u64> {
+        let p = unsafe { PQcmdTuples(self.result) };
+        if !p.is_null() {
+            if let Ok(text) = unsafe { CStr::from_ptr(p) }.to_str() {
+                if text.is_empty() {
+                    return Ok(0);
+                }
+                if let Ok(n) = text.parse::<u64>() {
+                    return Ok(n);
+                }
+            }
+        }
+        Err("Invalid PostgreSQL change count. Check the server and inspect the write.".into())
+    }
+
+    pub fn column_count(&self) -> usize {
+        unsafe { PQnfields(self.result) as usize }
+    }
+
+    pub fn column_name(&self, index: usize) -> DbResult<String> {
+        let col = self.column(index)?;
+        let ptr = unsafe { PQfname(self.result, col) };
+        if ptr.is_null() {
+            return Err(column_error());
+        }
+        let name = unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| column_error())?;
+        Ok(name.to_owned())
+    }
+
+    fn column(&self, index: usize) -> DbResult<i32> {
+        if index >= self.column_count() {
+            return Err(column_error());
+        }
+        Ok(index as i32)
+    }
+
+    /// Resolve an exact result label. Alias duplicate names in the query.
+    pub fn column_index(&self, name: &str) -> DbResult<usize> {
+        rattle_sql::column_index(name, self.column_count(), |i| self.column_name(i))
+    }
+
+    pub fn is_null(&self, index: usize) -> DbResult<bool> {
+        let col = self.column(index)?;
+        Ok(unsafe { PQgetisnull(self.result, self.index, col) } != 0)
+    }
+
+    fn field(&self, index: usize) -> DbResult<(u32, &[u8])> {
+        let col = self.column(index)?;
+        unsafe {
+            if PQgetisnull(self.result, self.index, col) != 0 || PQfformat(self.result, col) != 1 {
+                return Err(column_error());
+            }
+            let ptr = PQgetvalue(self.result, self.index, col);
+            let len = PQgetlength(self.result, self.index, col);
+            if ptr.is_null() || len < 0 {
+                return Err(column_error());
+            }
+            let bytes = slice::from_raw_parts(ptr.cast::<u8>(), len as usize);
+            Ok((PQftype(self.result, col), bytes))
+        }
+    }
+
+    pub fn int(&self, index: usize) -> DbResult<i64> {
+        let (kind, bytes) = self.field(index)?;
+        match kind {
+            BOOL if bytes.len() == 1 && bytes[0] <= 1 => Ok(bytes[0] as i64),
+            INT2 => Ok(i16::from_be_bytes(bytes.try_into().map_err(|_| column_error())?) as i64),
+            INT4 => Ok(i32::from_be_bytes(bytes.try_into().map_err(|_| column_error())?) as i64),
+            INT8 => Ok(i64::from_be_bytes(bytes.try_into().map_err(|_| column_error())?)),
+            _ => Err(column_error()),
+        }
+    }
+
+    pub fn boolean(&self, index: usize) -> DbResult<bool> {
+        let (kind, bytes) = self.field(index)?;
+        if kind != BOOL || bytes.len() != 1 || bytes[0] > 1 {
+            return Err(column_error());
+        }
+        Ok(bytes[0] == 1)
+    }
+
+    pub fn float(&self, index: usize) -> DbResult<f64> {
+        let (kind, bytes) = self.field(index)?;
+        match kind {
+            FLOAT4 => Ok(f32::from_be_bytes(bytes.try_into().map_err(|_| column_error())?) as f64),
+            FLOAT8 => Ok(f64::from_be_bytes(bytes.try_into().map_err(|_| column_error())?)),
+            _ => Err(column_error()),
+        }
+    }
+
+    pub fn text(&self, index: usize) -> DbResult<String> {
+        let (kind, bytes) = self.field(index)?;
+        if !matches!(kind, TEXT | VARCHAR | BPCHAR | NAME | JSON) {
+            return Err(column_error());
+        }
+        String::from_utf8(bytes.to_vec()).map_err(|_| column_error())
+    }
+
+    pub fn blob(&self, index: usize) -> DbResult<Vec<u8>> {
+        let (kind, bytes) = self.field(index)?;
+        if kind != BYTEA {
+            return Err(column_error());
+        }
+        Ok(bytes.to_vec())
+    }
+}

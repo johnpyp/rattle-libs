@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+
+//! The buffers always contain the text alternative. This layer owns only
+//! placements, so selection, overlays and a declined upload all use the same
+//! cells and the normal wide-character diff.
+
+use crate::backend::Backend;
+use crate::buffer::{Buffer, Cell, CellDiffOption, CellWidth};
+use crate::layout::{Rect, Size};
+use rattle_media_codec::Pixels;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
+
+const MAX_IMAGES: usize = 16;
+const MAX_PIXELS: u64 = 4 * 1024 * 1024;
+const MAX_CELLS: u32 = 32768;
+
+#[derive(Debug, Default, Hash)]
+pub(super) struct Graphics {
+    pending: Vec<Request>,
+    visible: Vec<Visible>,
+    serial: u32,
+}
+
+#[derive(Debug, Hash)]
+struct Request {
+    image: Placement,
+    fallback: Vec<Cell>,
+}
+
+#[derive(Debug, Hash)]
+struct Visible {
+    id: u32,
+    image: Placement,
+}
+
+#[derive(Debug, Clone)]
+struct Placement {
+    area: Rect,
+    cell: Size,
+    pixels: Arc<Pixels>,
+}
+
+impl Hash for Placement {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.area.hash(state);
+        self.cell.hash(state);
+        self.pixels.width().hash(state);
+        self.pixels.height().hash(state);
+    }
+}
+
+impl Placement {
+    fn same_as(&self, other: &Self) -> bool {
+        self.area == other.area
+            && self.cell == other.cell
+            && Arc::ptr_eq(&self.pixels, &other.pixels)
+    }
+}
+
+// Reject a rectangle crossing a grapheme, including forced-width cells.
+// Recheck after overlays, which may start a wide glyph one cell to the left.
+fn intact(buffer: &Buffer, area: Rect) -> bool {
+    for y in area.top()..area.bottom() {
+        let mut x = buffer.area.left();
+        while x < area.right() {
+            let end = x.saturating_add(buffer[(x, y)].cell_width().max(1));
+            if x < area.left() && end > area.left() || end > area.right() {
+                return false
+            }
+            x = end;
+        }
+    }
+    true
+}
+
+impl Graphics {
+    pub(super) fn request(
+        &mut self,
+        buffer: &Buffer,
+        area: Rect,
+        cell: Size,
+        pixels: Arc<Pixels>,
+    ) -> bool {
+        if area.is_empty()
+            || area.intersection(buffer.area) != area
+            || self.pending.len() >= MAX_IMAGES
+        {
+            return false
+        }
+        let mut cells = area.area();
+        let mut count = u64::from(pixels.width()) * u64::from(pixels.height());
+        for entry in &self.pending {
+            let other = &entry.image;
+            if area.intersects(other.area) {
+                return false
+            }
+            cells = cells.saturating_add(other.area.area());
+            count = count.saturating_add(
+                u64::from(other.pixels.width()) * u64::from(other.pixels.height()),
+            );
+        }
+        if cells > MAX_CELLS || count > MAX_PIXELS || !intact(buffer, area) {
+            return false
+        }
+        let paper = buffer[area.as_position()].bg;
+        let mut fallback = Vec::with_capacity(area.area() as usize);
+        for pos in area.positions() {
+            let value = &buffer[pos];
+            if value.bg != paper
+                || value.skip
+                || matches!(value.diff_option, CellDiffOption::Skip | CellDiffOption::AlwaysUpdate)
+            {
+                return false
+            }
+            fallback.push(value.clone());
+        }
+        self.pending.push(Request {
+            image: Placement { area, cell, pixels },
+            fallback,
+        });
+        true
+    }
+
+    pub(super) fn cover(&mut self, area: Rect) {
+        self.pending
+            .retain(|entry| !entry.image.area.intersects(area));
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.pending.clear();
+    }
+
+    pub(super) fn clear<B: Backend>(&mut self, backend: &mut B) -> Result<(), B::Error> {
+        self.reset();
+        while let Some(old) = self.visible.last() {
+            backend.remove_image(old.id, old.image.area)?;
+            self.visible.pop();
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare<B: Backend>(
+        &mut self,
+        backend: &mut B,
+        buffers: &mut [Buffer; 2],
+        current: usize,
+    ) -> Result<(), B::Error> {
+        self.pending.retain(|entry| {
+            intact(&buffers[current], entry.image.area)
+                && entry
+                    .image
+                    .area
+                    .positions()
+                    .zip(&entry.fallback)
+                    .all(|(pos, saved)| buffers[current][pos] == *saved)
+        });
+        let previous = 1 - current;
+        let mut n = 0;
+        while n < self.visible.len() {
+            let old = &self.visible[n];
+            if self
+                .pending
+                .iter()
+                .any(|entry| old.image.same_as(&entry.image))
+                && old
+                    .image
+                    .area
+                    .positions()
+                    .all(|pos| buffers[previous][pos] == buffers[current][pos])
+            {
+                n += 1;
+                continue
+            }
+            backend.remove_image(old.id, old.image.area)?;
+            // Even unchanged text needs repainting where pixels used to be.
+            // Invalidating previous cells keeps wide glyphs on the normal path.
+            for pos in old.image.area.positions() {
+                buffers[previous][pos].diff_option = CellDiffOption::AlwaysUpdate;
+            }
+            self.visible.swap_remove(n);
+        }
+        Ok(())
+    }
+
+    pub(super) fn paint<B: Backend>(&mut self, backend: &mut B) -> Result<(), B::Error> {
+        for entry in &self.pending {
+            let image = &entry.image;
+            if self.visible.iter().any(|old| old.image.same_as(image)) {
+                continue
+            }
+            self.serial = self.serial.wrapping_add(1).max(1);
+            if backend.draw_image(self.serial, image.area, &image.pixels, entry.fallback[0].bg)? {
+                self.visible.push(Visible {
+                    id: self.serial,
+                    image: image.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}

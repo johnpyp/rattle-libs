@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+//! Window-owned state, deadlines on the logical frame clock, and a bounded
+//! queue for work completed on other threads. Only the UI thread can apply
+//! an update to application state.
+
+use crate::{Color, Env, Live, LiveRev, LiveText, Point, Rect, Size};
+use rune_state::live::{LiveValue, Source, Subscription, Wake};
+use std::sync::{Arc, Mutex, atomic::Ordering};
+use rune_state::Waker;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::Duration;
+
+type Update<S> = Box<dyn FnOnce(&mut S) + Send>;
+
+/// A thread-safe address for one running window.
+pub struct Handle<S> {
+    sender: SyncSender<Update<S>>,
+    pending: Arc<Wake>,
+}
+
+impl<S> Clone for Handle<S> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            pending: self.pending.clone(),
+        }
+    }
+}
+
+impl<S> Handle<S> {
+    /// Queue an update without waiting for the UI thread. Returns false if the
+    /// window is closed or its queue is full.
+    pub fn update(&self, f: impl FnOnce(&mut S) + Send + 'static) -> bool {
+        if self.sender.try_send(Box::new(f)).is_err() {
+            return false
+        }
+        self.pending.notify();
+        true
+    }
+
+    pub fn wake(&self) -> bool {
+        self.update(|_| {})
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Status {
+    pub rect: Rect,
+    pub offset: Point,
+    pub hovered: bool,
+    pub pressed: bool,
+    pub focused: bool,
+    pub focus_within: bool,
+}
+
+struct Timer<S> {
+    key: String,
+    due: f64,
+    action: Box<dyn FnOnce(&mut S)>,
+}
+
+/// Reads reflect the most recently presented frame. Requests made while
+/// building a view take effect on a later frame, never during layout.
+pub struct Cx<S> {
+    pub env: Env,
+    pub size: Size,
+    pub(super) time: f64,
+    pub(super) reduced_motion: bool,
+    pub(super) foreground: Option<Color>,
+    pub(super) nodes: HashMap<String, Status>,
+    pub(super) redraw: bool,
+    pub(super) reads_interaction: Cell<bool>,
+    pub(super) reads_scroll: Cell<bool>,
+    callback: Arc<Mutex<Option<Waker>>>,
+    handle: Handle<S>,
+    inbox: Receiver<Update<S>>,
+    timers: Vec<Timer<S>>,
+    watch: Watches,
+}
+
+impl<S> Cx<S> {
+    pub(super) fn new(size: Size, env: Env) -> Self {
+        let (sender, inbox) = mpsc::sync_channel(256);
+        let callback = Arc::new(Mutex::new(None));
+        let wake = notifier(&callback);
+        Self {
+            callback,
+            env,
+            size,
+            time: 0.0,
+            reduced_motion: false,
+            foreground: None,
+            nodes: HashMap::new(),
+            redraw: false,
+            reads_interaction: Cell::new(false),
+            reads_scroll: Cell::new(false),
+            handle: Handle { sender, pending: Wake::new(wake.clone()) },
+            inbox,
+            timers: Vec::new(),
+            watch: Watches::new(wake),
+        }
+    }
+
+    pub(super) fn waker(&self) -> Waker {
+        notifier(&self.callback)
+    }
+
+    pub(super) fn set_waker(&mut self, wake: Option<Waker>) {
+        *self.callback.lock().unwrap_or_else(|e| e.into_inner()) = wake;
+    }
+
+    pub(super) fn clear_timers(&mut self) {
+        self.timers.clear();
+    }
+
+    pub(super) fn begin_view(&mut self) {
+        self.watch.reset();
+    }
+    /// Rerun this view only on delivery of a changed value.
+    pub fn watch<T: LiveValue>(&mut self, source: &Live<T>) -> T {
+        self.watch.listen(&source.source);
+        source.get()
+    }
+
+    pub fn watch_text(&mut self, text: &LiveText) -> Arc<str> {
+        self.watch.listen(&text.source);
+        text.get()
+    }
+
+    pub fn watch_revision(&mut self, rev: &LiveRev) -> u64 {
+        self.watch.listen(&rev.source);
+        rev.get()
+    }
+
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+
+    pub fn dark(&self) -> bool {
+        self.env.system_dark
+    }
+
+    /// Current policy for both scene animation and custom controls.
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.env.display_scale()
+    }
+
+    pub fn rect(&self, key: &str) -> Option<Rect> {
+        self.nodes.get(key).map(|s| s.rect)
+    }
+
+    pub fn scroll_offset(&self, key: &str) -> Option<Point> {
+        self.reads_scroll.set(true);
+        self.nodes.get(key).map(|s| s.offset)
+    }
+
+    pub fn hovered(&self, key: &str) -> bool {
+        self.reads_interaction.set(true);
+        self.nodes.get(key).is_some_and(|s| s.hovered)
+    }
+
+    pub fn pressed(&self, key: &str) -> bool {
+        self.reads_interaction.set(true);
+        self.nodes.get(key).is_some_and(|s| s.pressed)
+    }
+
+    pub fn focused(&self, key: &str) -> bool {
+        self.reads_interaction.set(true);
+        self.nodes.get(key).is_some_and(|s| s.focused)
+    }
+
+    /// True for an active focused control and each of its ancestors.
+    pub fn focus_within(&self, key: &str) -> bool {
+        self.reads_interaction.set(true);
+        self.nodes.get(key).is_some_and(|s| s.focus_within)
+    }
+
+    pub fn foreground(&mut self, color: Color) {
+        self.foreground = Some(color);
+    }
+
+    pub fn handle(&self) -> Handle<S> {
+        self.handle.clone()
+    }
+
+    pub fn request_frame(&mut self) {
+        self.redraw = true;
+    }
+    /// A named timer fires once. Rescheduling the same name replaces its action.
+    pub fn after(
+        &mut self,
+        key: impl Into<String>,
+        delay: Duration,
+        f: impl FnOnce(&mut S) + 'static,
+    ) {
+        let key = key.into();
+        self.cancel_timer(&key);
+        self.timers.push(Timer {
+            key,
+            due: self.time + delay.as_secs_f64(),
+            action: Box::new(f),
+        });
+    }
+
+    pub fn cancel_timer(&mut self, key: &str) {
+        self.timers.retain(|t| t.key != key);
+    }
+
+    pub(super) fn next_timer(&self) -> Option<f64> {
+        if self.handle.pending.visible_pending() || self.watch.ready() {
+            return Some(0.0)
+        }
+        self.timers
+            .iter()
+            .map(|t| (t.due - self.time).max(0.0))
+            .min_by(f64::total_cmp)
+    }
+
+    pub(super) fn drain_updates(&mut self, state: &mut S) -> bool {
+        // Clear pending before draining. A concurrent producer can request
+        // another turn even when this turn exhausts the per-frame budget.
+        self.handle.pending.take_visible();
+        let mut changed = false;
+        for _ in 0..256 {
+            let Ok(f) = self.inbox.try_recv() else { break };
+            f(state);
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn poll(&mut self, state: &mut S) -> bool {
+        let mut changed = self.drain_updates(state) | self.watch.take();
+        if self.timers.iter().any(|t| t.due <= self.time) {
+            let mut timers = std::mem::take(&mut self.timers);
+            timers.sort_by(|a, b| a.due.total_cmp(&b.due));
+            for t in timers {
+                if t.due <= self.time {
+                    (t.action)(state);
+                    changed = true;
+                } else {
+                    self.timers.push(t);
+                }
+            }
+        }
+        changed
+    }
+}
+
+fn notifier(callback: &Arc<Mutex<Option<Waker>>>) -> Waker {
+    let weak = Arc::downgrade(callback);
+    Arc::new(move || {
+        if let Some(target) = weak.upgrade() {
+            let current = target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(wake) = current { wake(); }
+        }
+    })
+}
+
+/// One wake per window and one subscription per distinct source.
+pub(super) struct Watches {
+    wake: Arc<Wake>,
+    active: HashMap<u64, Arc<Subscription>>,
+}
+
+impl Default for Watches {
+    fn default() -> Self {
+        Self::new(Arc::new(|| {}))
+    }
+}
+
+impl Watches {
+    pub fn new(wake: Waker) -> Self {
+        Self {
+            wake: Wake::new(wake),
+            active: HashMap::new(),
+        }
+    }
+
+    pub fn listen(&mut self, source: &Arc<Source>) {
+        self.active
+            .entry(source.id())
+            .or_insert_with(|| source.subscribe(&self.wake));
+    }
+
+    pub fn reset(&mut self) {
+        for (_, sub) in self.active.drain() {
+            sub.active.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn take(&self) -> bool {
+        self.wake.take_visible()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.wake.visible_pending()
+    }
+}

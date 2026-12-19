@@ -1,0 +1,250 @@
+#![dialect(Rust)]
+
+//! One UI thread, one owner of S and an independent view per window.
+//! A view is active only for its own turn. Native event collection takes
+//! place before borrowing any application state.
+
+use super::super::{App, Parked};
+use super::handle::{Endpoint, Request};
+use super::spec::Lifecycle;
+use crate::{Event, Surface};
+use rune_host::WindowWake;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+pub(super) enum Outcome {
+    Continue,
+    Retire,
+    Quit,
+}
+
+pub(super) trait Drive {
+    fn wait_ms(&self, visible: bool) -> u32;
+    fn advance(
+        &mut self,
+        surface: &mut dyn Surface,
+        endpoint: &Endpoint,
+        events: Vec<Event>,
+        seconds: f64,
+    ) -> Result<Outcome, String>;
+}
+
+pub(super) struct Owner<S> {
+    app: RefCell<App<S>>,
+    revision: Cell<u64>,
+}
+
+impl<S> Owner<S> {
+    pub fn new(app: App<S>) -> Self {
+        Self {
+            app: RefCell::new(app),
+            revision: Cell::new(0),
+        }
+    }
+}
+
+pub(super) struct Driver<S> {
+    owner: Rc<Owner<S>>,
+    parked: Option<Parked<S>>,
+    life: Lifecycle<S>,
+    seen: u64,
+    wait: u32,
+    exposed: bool,
+}
+
+impl<S: 'static> Driver<S> {
+    pub fn primary(owner: Rc<Owner<S>>, life: Lifecycle<S>) -> Self {
+        Self {
+            owner,
+            life,
+            parked: None,
+            seen: 0,
+            wait: 0,
+            exposed: true,
+        }
+    }
+
+    pub fn secondary(
+        owner: Rc<Owner<S>>,
+        mut view: Parked<S>,
+        life: Lifecycle<S>,
+        reduced: bool,
+        wake: Option<WindowWake>,
+    ) -> Self {
+        {
+            let mut app = owner.app.borrow_mut();
+            view.exchange(&mut app);
+            app.runtime.set_reduced_motion(reduced);
+            app.runtime.set_waker(wake);
+            view.exchange(&mut app);
+        }
+        Self {
+            parked: Some(view),
+            ..Self::primary(owner, life)
+        }
+    }
+
+    fn visibility(
+        &mut self,
+        app: &mut App<S>,
+        surface: &mut dyn Surface,
+        endpoint: &Endpoint,
+        show: bool,
+    ) -> Result<(), String> {
+        if endpoint.handle.is_visible() == show {
+            return Ok(())
+        }
+        surface.set_visible(show)?;
+        endpoint.visibility(show);
+        if show {
+            self.exposed = true;
+            app.runtime.invalidate();
+            if let Some(f) = &mut self.life.on_show {
+                app.runtime.update(f);
+            }
+        } else {
+            app.runtime.event(Event::Focus(false));
+            if let Some(f) = &mut self.life.on_hide {
+                app.runtime.update(f);
+            }
+        }
+        Ok(())
+    }
+
+    fn close(
+        &mut self,
+        app: &mut App<S>,
+        surface: &mut dyn Surface,
+        endpoint: &Endpoint,
+    ) -> Result<Outcome, String> {
+        if let Some(f) = &mut self.life.on_close {
+            app.runtime.update(f);
+        }
+        if !self.life.keep {
+            return Ok(Outcome::Retire)
+        }
+        self.visibility(app, surface, endpoint, false)?;
+        Ok(Outcome::Continue)
+    }
+
+    fn advance_view(
+        &mut self,
+        app: &mut App<S>,
+        surface: &mut dyn Surface,
+        endpoint: &Endpoint,
+        events: Vec<Event>,
+        seconds: f64,
+        touched: &mut bool,
+    ) -> Result<Outcome, String> {
+        if self.seen != self.owner.revision.get() {
+            app.runtime.invalidate();
+        }
+        // UI requests posted from inside a callback belong to the next
+        // turn. Never let a producer monopolize a window's input batch.
+        for request in endpoint
+            .take()
+            .into_iter()
+            .chain(events.into_iter().map(Request::Event))
+        {
+            let event = match request {
+                Request::Quit => return Ok(Outcome::Quit),
+                Request::Close => Event::Close,
+                Request::Show(show) => {
+                    self.visibility(app, surface, endpoint, show)?;
+                    continue
+                }
+                Request::Open => {
+                    self.visibility(app, surface, endpoint, true)?;
+                    surface.raise()?;
+                    continue
+                }
+                Request::Raise => {
+                    if endpoint.handle.is_visible() {
+                        surface.raise()?;
+                    }
+                    continue
+                }
+                Request::Redraw => {
+                    self.exposed = true;
+                    app.runtime.invalidate();
+                    continue
+                }
+                Request::Size(w, h) => {
+                    surface.set_size(w, h)?;
+                    self.exposed = true;
+                    continue
+                }
+                Request::Title(title) => {
+                    app.set_title(surface, title)?;
+                    continue
+                }
+                Request::Event(e) => e,
+            };
+            if !endpoint.handle.is_visible()
+                && !matches!(event,Event::Close|Event::OpenFiles(_)|Event::OpenUrl(_)|Event::Shortcut(_))
+            {
+                continue
+            }
+            self.exposed |= matches!(event,Event::Resize{..}|Event::Focus(true));
+            *touched = true;
+            if !app.dispatch(surface, event)? {
+                let outcome = self.close(app, surface, endpoint)?;
+                if !matches!(outcome,Outcome::Continue) {
+                    return Ok(outcome)
+                }
+            }
+        }
+        let notified = endpoint.notified();
+        if !endpoint.handle.is_visible() {
+            app.runtime.drain_updates();
+            self.wait = if notified { 1000 } else { 50 };
+            return Ok(Outcome::Continue)
+        }
+        let exposed = std::mem::take(&mut self.exposed);
+        if !app.draw(surface, seconds, exposed)? {
+            return self.close(app, surface, endpoint)
+        }
+        self.wait = app.wait_ms(notified);
+        Ok(Outcome::Continue)
+    }
+}
+
+impl<S: 'static> Drive for Driver<S> {
+    fn wait_ms(&self, visible: bool) -> u32 {
+        if visible && self.seen != self.owner.revision.get() {
+            0
+        } else {
+            self.wait
+        }
+    }
+
+    fn advance(
+        &mut self,
+        surface: &mut dyn Surface,
+        endpoint: &Endpoint,
+        events: Vec<Event>,
+        seconds: f64,
+    ) -> Result<Outcome, String> {
+        let owner = self.owner.clone();
+        let mut app = owner.app.borrow_mut();
+        if let Some(view) = &mut self.parked {
+            view.exchange(&mut app);
+        }
+        let before = app.runtime.update_count();
+        let seconds = if endpoint.handle.is_visible() {
+            seconds
+        } else {
+            0.
+        };
+        let mut touched = false;
+        let result = self.advance_view(&mut app, surface, endpoint, events, seconds, &mut touched);
+        if touched || app.runtime.update_count() != before {
+            owner.revision.set(owner.revision.get().wrapping_add(1));
+        }
+        self.seen = owner.revision.get();
+        if let Some(view) = &mut self.parked {
+            view.exchange(&mut app);
+        }
+        result
+    }
+}

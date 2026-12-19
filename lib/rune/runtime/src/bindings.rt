@@ -1,0 +1,479 @@
+#![dialect(Rust)]
+
+//! View-independent updates. A binding belongs to the window where the
+//! element is mounted. Different windows can follow a single live source.
+
+mod tracks;
+
+use tracks::Tracks;
+use crate::cx::Watches;
+use crate::tree::{Id, Node, Tree, encode};
+use crate::{Anim, Color, DisplayList, El, LiveRev, LiveText, Rect, TextLayout, Wrap, canvas};
+use rune_motion::{Animatable, NodeId, Prop, Scene, Vec2, prop};
+use rune_state::live::{Binding, Bound, LatchOp, LiveValue, Property};
+use rune_state::Waker;
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(crate) struct Bindings {
+    properties: Vec<PropertyBinding>,
+    label: Option<Label>,
+    revision: Option<LiveRev>,
+}
+
+struct PropertyBinding {
+    bound: Bound,
+    release: Option<(f64, u128)>,
+}
+
+struct Label {
+    source: LiveText,
+    reflow: bool,
+    seen: Option<u128>,
+    layout: Option<TextLayout>,
+}
+
+/// Time a display list on the window clock without rebuilding the view.
+/// The sampler receives logical seconds, reduced motion and current visibility.
+/// Return the next absolute deadline in seconds, or None for an idle frame.
+/// Offscreen canvases cannot schedule work. Bump the revision on external edits.
+pub fn canvas_animated<S>(
+    revision: &LiveRev,
+    sample: impl Fn(f64, bool, bool) -> Option<f64> + 'static,
+    draw: impl Fn(&mut DisplayList, Rect) + 'static,
+) -> El<S> {
+    let mut node = canvas_with_live(revision, draw);
+    if let Some(paint) = &mut node.canvas {
+        paint.sample = Some(Box::new(sample));
+    }
+    node
+}
+
+/// Paint from a coherent external source. Bumping its revision invalidates
+/// the display list only, leaving layout and authored view state untouched.
+pub fn canvas_with_live<S>(
+    revision: &LiveRev,
+    draw: impl Fn(&mut DisplayList, Rect) + 'static,
+) -> El<S> {
+    canvas(draw).repaint_on(revision)
+}
+
+impl<S> El<S> {
+    pub fn repaint_on(mut self, revision: &LiveRev) -> Self {
+        let links = self
+            .bindings
+            .get_or_insert_with(|| Box::new(Bindings::default()));
+        links.revision = Some(revision.clone());
+        self
+    }
+
+    /// Report the latest target to accessibility, independent of visual easing.
+    pub fn live_range_value(mut self, value: impl Into<Binding<f32>>) -> Self {
+        if self.semantics.range.is_none() {
+            self = self.value_range(0.0, 1.0, 0.0, 0.0);
+        }
+        self.bind(Bound::new(value, Property::RangeValue))
+    }
+
+    fn bind(mut self, bound: Bound) -> Self {
+        let links = self
+            .bindings
+            .get_or_insert_with(|| Box::new(Bindings::default()));
+        links
+            .properties
+            .retain(|p| p.bound.property != bound.property);
+        links.properties.push(PropertyBinding {
+            bound,
+            release: None,
+        });
+        self
+    }
+
+    pub(crate) fn disclosure(&self) -> Option<(bool, Anim)> {
+        let link = self
+            .bindings
+            .as_ref()?
+            .properties
+            .iter()
+            .find(|link| link.bound.is_auto_size())?;
+        Some((
+            link.bound.is_auto_open(),
+            link.bound.enter.unwrap_or(Anim::INSTANT),
+        ))
+    }
+
+    pub fn live_opacity(self, value: impl Into<Binding<f32>>) -> Self {
+        self.bind(Bound::new(value, Property::Opacity))
+    }
+
+    pub fn live_scale(self, value: impl Into<Binding<f32>>) -> Self {
+        self.bind(Bound::new(value, Property::Scale))
+    }
+
+    pub fn live_rotation(self, value: impl Into<Binding<f32>>) -> Self {
+        self.bind(Bound::new(value, Property::Rotation))
+    }
+
+    pub fn live_offset(self, value: impl Into<Binding<[f32; 2]>>) -> Self {
+        self.bind(Bound::new(value, Property::Offset))
+    }
+
+    pub fn live_blur(self, value: impl Into<Binding<f32>>) -> Self {
+        self.bind(Bound::new(value, Property::Blur))
+    }
+
+    pub fn live_fill(self, value: impl Into<Binding<Color>>) -> Self {
+        self.bind(Bound::new(value, Property::Fill))
+    }
+
+    /// Keep the original label's layout box as the text changes.
+    pub fn live_text(self, value: &LiveText) -> Self {
+        self.bind_label(value, false)
+    }
+    /// Re-measure this label and its ancestors without reconstructing the view.
+    pub fn live_text_reflow(self, value: &LiveText) -> Self {
+        self.bind_label(value, true)
+    }
+
+    fn bind_label(mut self, value: &LiveText, reflow: bool) -> Self {
+        let links = self
+            .bindings
+            .get_or_insert_with(|| Box::new(Bindings::default()));
+        links.label = Some(Label {
+            source: value.clone(),
+            reflow,
+            seen: None,
+            layout: None,
+        });
+        if !reflow {
+            self.style.clip = true;
+        }
+        self
+    }
+}
+
+impl Bindings {
+    /// Keep the sampled sequence when an unrelated state change rebuilt this
+    /// node. Re-attaching the same binding must not restart a pulse or spring.
+    pub(crate) fn inherit(&mut self, previous: &Bindings) {
+        for link in &mut self.properties {
+            if let Some(old) = previous
+                .properties
+                .iter()
+                .find(|p| p.bound.same_identity(&link.bound))
+            {
+                link.bound.seen = old.bound.seen;
+                link.release = old.release;
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, property: Property) -> bool {
+        self.properties.iter().any(|p| p.bound.property == property)
+    }
+
+    pub(crate) fn mask(&self) -> Mask {
+        let mut result = Mask::default();
+        for link in &self.properties {
+            result.0 |= 1u64 << link.bound.property as u32;
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Mask(u64);
+
+impl Mask {
+    pub(crate) fn contains(self, property: Property) -> bool {
+        self.0 & (1u64 << property as u32) != 0
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Updates {
+    clock: Arc<()>,
+    watch: Watches,
+    nodes: Vec<usize>,
+    revision_only: bool,
+    running: bool,
+    deadline: Option<f64>,
+    tracks: Tracks,
+    pending: Vec<Delivery>,
+}
+
+impl Updates {
+    pub fn new(wake: Waker) -> Self {
+        Self {
+            watch: Watches::new(wake),
+            ..Self::default()
+        }
+    }
+
+    pub fn environment(&mut self, scale: f32, reduced: bool) {
+        self.tracks.environment(scale, reduced);
+    }
+
+    pub fn deadline(&self, now: f64) -> Option<f64> {
+        self.deadline.map(|t| (t - now).max(0.0))
+    }
+
+    pub fn next(&self, now: f64) -> Option<f64> {
+        if self.watch.ready() || self.running {
+            Some(0.0)
+        } else {
+            self.deadline(now)
+        }
+    }
+
+    pub fn attach<S>(&mut self, tree: &mut Tree<S>, now: f64) {
+        self.watch.reset();
+        self.tracks.detach(tree);
+        self.nodes.clear();
+        self.revision_only = true;
+        for (i, n) in tree.nodes.iter_mut().enumerate() {
+            let Some(links) = &mut n.el.bindings else {
+                continue
+            };
+            if n.el.field.is_some() || n.el.content.is_none() || !n.el.spans.is_empty() {
+                links.label = None;
+            }
+            self.revision_only &= links.revision.is_some()
+                && links.properties.is_empty()
+                && links.label.is_none();
+            if let Some(rev) = &links.revision {
+                self.watch.listen(&rev.source);
+            }
+            if let Some(label) = &links.label {
+                self.watch.listen(&label.source.source);
+            }
+            for link in &links.properties {
+                self.tracks.attach(n.id, link.bound.property);
+                if !link.bound.is_declarative() {
+                    self.watch.listen(&link.bound.source);
+                }
+                link.bound.attach(&self.clock, now);
+            }
+            self.nodes.push(i);
+        }
+    }
+
+    /// A revision listener invalidates only the display list. No change
+    /// can reach geometry, the motion scene or a text run in this case.
+    pub fn repaint_only(&self) -> bool {
+        self.revision_only && !self.nodes.is_empty() && !self.running && self.pending.is_empty()
+    }
+
+    pub fn prepare<S>(&mut self, tree: &mut Tree<S>, now: f64) -> bool {
+        self.watch.take();
+        self.running = false;
+        self.deadline = None;
+        let mut reflow = false;
+        for &i in &self.nodes {
+            let n = &mut tree.nodes[i];
+            let Some(links) = &mut n.el.bindings else {
+                continue
+            };
+            if let Some(label) = links.label.as_mut().filter(|label| label.reflow) {
+                if let Some((text, instant)) = label.source.read_mode(&mut label.seen) {
+                    n.el.content = Some(text.to_string());
+                    n.snap_layout = instant;
+                    if let Some(track) = &mut n.retained.reveal {
+                        track.settle |= instant;
+                    }
+                    reflow = true;
+                }
+            }
+            for link in &mut links.properties {
+                if link.bound.is_auto_size() {
+                    continue
+                }
+                let (change, active) = link.sample(n.id, &self.clock, now);
+                self.running |= active;
+                if let Some(value) = change {
+                    if !self.tracks.send(&value) {
+                        self.pending.push(value);
+                    }
+                }
+                if let Some((until, _)) = link.release {
+                    self.deadline = Some(self.deadline.map_or(until, |t| t.min(until)));
+                }
+            }
+            if links.label.as_ref().is_some_and(|l| l.reflow)
+                && n.retained
+                    .text
+                    .as_ref()
+                    .is_some_and(|old| Some(old.text()) != n.el.content.as_deref())
+            {
+                n.invalidate_text();
+            }
+        }
+        reflow |= self.tracks.tick(tree, now);
+        self.running |= self.tracks.running();
+        reflow
+    }
+
+    pub fn disclosures<S>(&mut self, tree: &mut Tree<S>) -> bool {
+        let constrained = self.tracks.disclosures(tree);
+        self.running |= self.tracks.running();
+        constrained
+    }
+
+    pub fn present<S>(&mut self, tree: &mut Tree<S>) {
+        for value in self.pending.drain(..) {
+            value.present(&mut tree.scene);
+        }
+
+        for &i in &self.nodes {
+            let n = &mut tree.nodes[i];
+            let width = (n.local.w - n.inset[0] - n.inset[2]).max(0.0);
+            let Some(links) = &mut n.el.bindings else {
+                continue
+            };
+            if let Some(label) = &mut links.label {
+                if !label.reflow {
+                    let mut options = n.el.style.text;
+                    if options.wrap != Wrap::None || options.max_lines.is_some() {
+                        options.width = Some(width);
+                    }
+                    let value = label.source.read(&mut label.seen);
+                    if value.is_some()
+                        || label.layout.as_ref().is_none_or(|l| l.options() != options)
+                    {
+                        let value = value.unwrap_or_else(|| label.source.get());
+                        label.layout = Some(TextLayout::rich(&value, n.font, &[], options));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S> Node<S> {
+    pub(crate) fn display_text(&self) -> Option<&TextLayout> {
+        self.el
+            .bindings
+            .as_ref()
+            .and_then(|b| b.label.as_ref())
+            .and_then(|l| l.layout.as_ref())
+            .or(self.retained.text.as_ref())
+    }
+}
+
+struct Delivery {
+    id: Id,
+    property: Property,
+    bits: u128,
+    velocity: Option<u128>,
+    curve: Option<Anim>,
+}
+
+impl PropertyBinding {
+    fn sample(&mut self, id: Id, clock: &Arc<()>, now: f64) -> (Option<Delivery>, bool) {
+        let property = self.bound.property;
+        let previous = self.bound.seen;
+        let (op, active) = self.bound.read(clock, now);
+        if op.is_some() {
+            self.release = None;
+        }
+        let enter = self.bound.enter;
+        let leave = self.bound.leave.or(enter);
+        let direction = |bits| {
+            if !property.is_color()
+                && property != Property::Offset
+                && previous.is_some_and(|(last, _)| f32::decode(bits) < f32::decode(last))
+            {
+                leave
+            } else {
+                enter
+            }
+        };
+        let (bits, velocity, curve) = match op {
+            Some(LatchOp::Snap(bits)) => (bits, None, None),
+            Some(LatchOp::Set(bits)) => (bits, None, direction(bits)),
+            Some(LatchOp::Moving { to, velocity }) => (to, Some(velocity), direction(to)),
+            Some(LatchOp::Pulse { active, rest, hold }) => {
+                if enter.is_some() {
+                    self.release = Some((now + hold, rest));
+                    (active, None, enter)
+                } else {
+                    (rest, None, None)
+                }
+            }
+            None => match self.release {
+                Some((until, bits)) if now >= until => {
+                    self.release = None;
+                    (bits, None, leave)
+                }
+                _ => return (None, active),
+            }
+        };
+        (
+            Some(Delivery {
+                id,
+                property,
+                bits,
+                velocity,
+                curve,
+            }),
+            active,
+        )
+    }
+}
+
+impl Delivery {
+    fn present(self, scene: &mut Scene) {
+        let Self {
+            id,
+            property,
+            bits,
+            velocity,
+            curve,
+        } = self;
+        let id = NodeId(id);
+        let vector = |bits| {
+            let [x, y] = <[f32; 2]>::decode(bits);
+            Vec2::new(x, y)
+        };
+        let scalar = f32::decode(bits);
+        let v = velocity.map(f32::decode);
+        match property {
+            Property::Fill => update(
+                scene,
+                id,
+                prop::FILL,
+                encode(Color::decode(bits)),
+                None,
+                curve,
+            ),
+            Property::Offset => update(
+                scene,
+                id,
+                prop::OFFSET,
+                vector(bits),
+                velocity.map(vector),
+                curve,
+            ),
+            Property::Opacity => update(scene, id, prop::OPACITY, scalar.clamp(0.0, 1.0), v, curve),
+            Property::Scale => update(scene, id, prop::SCALE, scalar.max(0.0), v, curve),
+            Property::Blur => update(scene, id, prop::BLUR, scalar.max(0.0), v, curve),
+            Property::Rotation => update(scene, id, prop::ROTATION, scalar, v, curve),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn update<T: Animatable>(
+    scene: &mut Scene,
+    id: NodeId,
+    prop: Prop<T>,
+    value: T,
+    velocity: Option<T>,
+    curve: Option<Anim>,
+) {
+    match (curve, velocity) {
+        (Some(curve), Some(v)) => scene.animate_with_velocity(id, prop, value, v, curve),
+        (Some(curve), None) => scene.animate(id, prop, value, curve),
+        (None, _) => scene.snap(id, prop, value),
+    }
+}

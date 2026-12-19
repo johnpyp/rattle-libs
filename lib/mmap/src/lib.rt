@@ -1,0 +1,249 @@
+#![dialect(Rust)]
+
+//! Borrow a slice of a file or anonymous memory. Each handle owns the pages
+//! independently of the file descriptor and releases them on drop.
+
+mod advice;
+mod descriptor;
+mod linux;
+mod options;
+
+pub use advice::{Advice, UncheckedAdvice};
+pub use descriptor::{MapIfSafeError, MmapAsRawDesc, MmapRawDescriptor};
+pub use options::{MmapOptions, RemapOptions};
+use linux::{Mapping, Protection};
+use std::ops::{Deref, DerefMut};
+use std::{fmt, io};
+
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+/// A read-only byte window. Share across threads with Arc<Mmap>.
+pub struct Mmap(Mapping);
+
+/// A writable byte window. Only an exclusive borrow can modify the bytes.
+pub struct MmapMut(Mapping);
+
+/// A window for raw pointer access only. It never hands out references.
+/// Keep the owner alive and synchronize every access with all other users.
+pub struct MmapRaw(Mapping);
+
+impl Mmap {
+    /// Map an entire regular file, including a zero-byte file.
+    ///
+    /// # Safety
+    /// Pass a live descriptor. Prevent external writes and truncation for
+    /// the mapping's lifetime. Ensure exclusive access before make_mut.
+    pub unsafe fn map<T: MmapAsRawDesc>(file: T) -> io::Result<Self> {
+        unsafe { MmapOptions::new().map(file) }
+    }
+
+    /// Map a whole sealed memfd or fs-verity file, checking immutability.
+    pub fn map_if_safe<T: MmapAsRawDesc>(file: T) -> Result<Self, MapIfSafeError> {
+        MmapOptions::new().map_if_safe(file)
+    }
+
+    /// Remove execute permission and enable writes. A shared read-only
+    /// file descriptor cannot be upgraded. Private mappings stay private.
+    pub fn make_mut(self) -> io::Result<MmapMut> {
+        self.0.protect(Protection::Write).map(MmapMut)
+    }
+}
+
+impl MmapMut {
+    /// Map an entire file for shared writes.
+    ///
+    /// # Safety
+    /// Pass a live descriptor. Prevent other access and truncation for the
+    /// mapping's lifetime.
+    pub unsafe fn map_mut<T: MmapAsRawDesc>(file: T) -> io::Result<Self> {
+        unsafe { MmapOptions::new().map_mut(file) }
+    }
+
+    /// Allocate zero-filled private memory.
+    pub fn map_anon(len: usize) -> io::Result<Self> {
+        MmapOptions::new().len(len).map_anon()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // Only write-enabled mappings can enter MmapMut.
+        unsafe { self.0.bytes_mut() }
+    }
+
+    /// Revoke write access without copying any bytes.
+    pub fn make_read_only(self) -> io::Result<Mmap> {
+        self.0.protect(Protection::Read).map(Mmap)
+    }
+
+    /// Exchange write permission for execute permission, retaining reads.
+    pub fn make_exec(self) -> io::Result<Mmap> {
+        self.0.protect(Protection::Execute).map(Mmap)
+    }
+}
+
+impl MmapRaw {
+    /// Map a whole file for shared writable pointer access.
+    pub fn map_raw<T: MmapAsRawDesc>(file: T) -> io::Result<Self> {
+        MmapOptions::new().map_raw(file)
+    }
+
+    /// Dereferencing requires a live, in-bounds and synchronized mapping.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.0.ptr() as *const u8
+    }
+
+    /// This does not grant write permission. Never write through a pointer
+    /// obtained from a read-only mapping.
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.0.ptr()
+    }
+}
+
+// All handles own pages. Only typed handles offer references, and only a
+// writable or raw handle exposes a write-back operation.
+macro_rules! pages {
+    ($view:ident) => {
+        impl $view {
+            pub fn len(&self) -> usize {
+                self.0.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.len() == 0
+            }
+
+            /// Apply a hint to the entire mapping.
+            pub fn advise(&self, advice: Advice) -> io::Result<()> {
+                self.advise_range(advice, 0, self.len())
+            }
+
+            /// Apply a hint to pages intersecting this window-relative range.
+            pub fn advise_range(&self, advice: Advice, offset: usize, len: usize) -> io::Result<()> {
+                unsafe { self.0.advise(advice as i32, offset, len) }
+            }
+
+            /// # Safety
+            /// Meet the requirements of unchecked_advise_range for every page.
+            pub unsafe fn unchecked_advise(&self, advice: UncheckedAdvice) -> io::Result<()> {
+                unsafe { self.unchecked_advise_range(advice, 0, self.len()) }
+            }
+
+            /// # Safety
+            /// Exclude all other accesses and outstanding references to every
+            /// affected page, including bytes outside an unaligned window.
+            /// Remove erases whole, aligned file pages. Free may discard data
+            /// later, so do not borrow the affected bytes until rewritten.
+            pub unsafe fn unchecked_advise_range(
+                &self,
+                advice: UncheckedAdvice,
+                offset: usize,
+                len: usize,
+            ) -> io::Result<()> {
+                unsafe { self.0.advise(advice as i32, offset, len) }
+            }
+
+            /// Keep the mapped pages resident, subject to Linux memory limits.
+            pub fn lock(&self) -> io::Result<()> {
+                self.0.lock()
+            }
+
+            /// Release a memory lock. Locks are not reference counted.
+            pub fn unlock(&self) -> io::Result<()> {
+                self.0.unlock()
+            }
+
+            /// Resize without changing the file offset or the file itself.
+            /// Growth is bounded by the file size at construction.
+            ///
+            /// # Safety
+            /// Ensure the new range meets the original mapping requirements.
+            /// Stop using old pointers before the mapping shrinks or moves.
+            pub unsafe fn remap(&mut self, new_len: usize, options: RemapOptions) -> io::Result<()> {
+                unsafe { self.0.remap(new_len, options) }
+            }
+        }
+
+        impl fmt::Debug for $view {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($view)).field("len", &self.len()).finish()
+            }
+        }
+    };
+}
+
+pages!(Mmap);
+pages!(MmapMut);
+pages!(MmapRaw);
+
+macro_rules! writeback {
+    ($view:ident) => {
+        impl $view {
+            /// Wait for write-back of shared file pages. Private writes stay private.
+            pub fn flush(&self) -> io::Result<()> {
+                self.flush_range(0, self.len())
+            }
+
+            /// Request write-back without waiting for completion.
+            pub fn flush_async(&self) -> io::Result<()> {
+                self.flush_async_range(0, self.len())
+            }
+
+            /// Flush all pages touched by a bounded subrange of the visible window.
+            pub fn flush_range(&self, offset: usize, len: usize) -> io::Result<()> {
+                self.0.flush(offset, len, true)
+            }
+
+            /// Request write-back for the given subrange without waiting.
+            pub fn flush_async_range(&self, offset: usize, len: usize) -> io::Result<()> {
+                self.0.flush(offset, len, false)
+            }
+        }
+    };
+}
+
+writeback!(MmapMut);
+writeback!(MmapRaw);
+
+macro_rules! window {
+    ($view:ident) => {
+        impl $view {
+            pub fn as_slice(&self) -> &[u8] {
+                // The typed constructors establish that these bytes remain
+                // readable and stable for the lifetime of this borrow.
+                unsafe { self.0.bytes() }
+            }
+        }
+
+        impl Deref for $view {
+            type Target = [u8];
+            fn deref(&self) -> &[u8] { self.as_slice() }
+        }
+
+        impl AsRef<[u8]> for $view {
+            fn as_ref(&self) -> &[u8] { self.as_slice() }
+        }
+
+        impl From<$view> for MmapRaw {
+            fn from(map: $view) -> Self { Self(map.0) }
+        }
+    };
+}
+
+window!(Mmap);
+window!(MmapMut);
+
+impl DerefMut for MmapMut {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl AsMut<[u8]> for MmapMut {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+#[cfg(test)]
+mod tests;

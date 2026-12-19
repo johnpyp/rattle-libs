@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+//! The same matcher, search options and visitor handle input from a pipe,
+//! file, decoder, memory map or filter process.
+
+use crate::files::Target;
+use crate::filter::{Filters, Source};
+use crate::input::Inputs;
+use crate::options::{Args, EncodingMode, Mode};
+use crate::pattern::{self, Pattern};
+use crate::plan::Plan;
+use rattle_ignore::Overrides;
+use rattle_printer::Stats;
+use rattle_search::{Record, Searcher, Sink, Stats as Counts, sinks::Records};
+use rattle_search_io::{Input, Encoding};
+use std::io::{self, Write};
+
+pub struct Worker {
+    pub plan: Plan,
+    matcher: Pattern,
+    filters: Filters,
+    pre_globs: Overrides,
+    source: Input,
+}
+
+pub struct Report {
+    pub matched: bool,
+    pub stats: Stats,
+}
+
+impl Worker {
+    pub fn new(args: &Args, input: &Inputs, mut plan: Plan) -> Result<Self, String> {
+        let matcher = pattern::compile(args, &input.patterns, plan.search.line_terminator())?;
+        // A matcher confined to one logical record needs neither a
+        // whole-file buffer nor per-capture storage for existence tests.
+        if matcher.line_independent(plan.search.terminator, args.crlf) {
+            plan.search.multiline = false;
+        }
+        plan.search.line_number = plan.printer.options().line_number;
+        plan.search.collect_matches = plan.search.multiline
+            || plan.printer.needs_match_granularity();
+        let filters = Filters::new(args.pre.as_deref(), args.search_zip);
+        let pre_globs = Overrides::new(&args.pre_glob).map_err(|error| error.to_string())?;
+        let source = match &args.encoding {
+            EncodingMode::Disabled => Input::new().raw(),
+            EncodingMode::Auto => Input::new(),
+            EncodingMode::Some(name) => {
+                let encoding = Encoding::for_label(name).ok_or_else(
+                    || format!("unsupported encoding: {name}"),
+                )?;
+                Input::new().encoding(encoding).utf8_passthru(true)
+            }
+        };
+        // As with upstream rg, use --no-mmap when files can change during
+        // a search. The read-only mapping lives only for a single scan.
+        let source = unsafe { source.memory_map(plan.mapped) };
+        Ok(Self {
+            plan,
+            matcher,
+            filters,
+            pre_globs,
+            source,
+        })
+    }
+
+    // Each thread keeps a reusable reader buffer and match storage.
+    pub fn searcher(&self) -> Searcher {
+        Searcher::with_options(self.plan.search)
+    }
+
+    fn search(
+        &self,
+        target: &Target,
+        searcher: &mut Searcher,
+        sink: &mut impl Sink<Error = String>,
+    ) -> Result<Counts, String> {
+        let matcher = self.matcher.as_ref();
+        let path = &target.path;
+        if target.stdin {
+            self.source
+                .search_reader_into(searcher, matcher, io::stdin().lock(), sink)
+        } else {
+            match self.filters.select(path, self.pre_globs.allows(path))? {
+                Source::File => self.source.search_path_into(searcher, matcher, path, sink),
+                Source::Buffered(raw) => self
+                    .source
+                    .search_reader_into(searcher, matcher, raw, sink),
+                Source::Filter(filter) => return filter.read(|rx| self
+                    .source
+                    .search_reader_into(searcher, matcher, rx, sink)
+                    .map_err(|e| e.to_string())),
+            }
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn run(
+        &self,
+        searcher: &mut Searcher,
+        target: &Target,
+        writer: &mut impl Write,
+    ) -> Result<Report, String> {
+        let plan = &self.plan;
+        if plan.mode == Mode::Files {
+            if !plan.first {
+                plan.printer
+                    .print_path(writer, &target.path)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(Report {
+                matched: true,
+                stats: Stats::default(),
+            })
+        }
+        searcher.set_binary_detection(if target.explicit {
+            plan.search.binary
+        } else {
+            plan.implicit_binary
+        });
+        let mut sink = plan.printer.file(
+            writer,
+            Some(&target.path),
+            self.matcher.as_ref(),
+            searcher.options(),
+        );
+        let counts = self.search(
+            target,
+            searcher,
+            &mut Records(|event: Record<'_>| sink.visit(event)),
+        )?;
+        let stats = sink.finish(&counts)?;
+        Ok(Report {
+            matched: plan.matched(&counts, searcher.options()),
+            stats,
+        })
+    }
+}
+
+#[test]
+fn encoded_and_plain_input_share_the_matcher() {
+    let input = Inputs {
+        roots: vec![String::from("-").into()],
+        patterns: vec!["fox".into()],
+        implicit: false,
+        single: true,
+    };
+    let args = Args::new();
+    let plan = Plan::new(&args, &input).unwrap();
+    let worker = Worker::new(&args, &input, plan).unwrap();
+    let run = |bytes: &[u8]| worker
+        .source
+        .search_reader(
+            worker.matcher.as_ref(),
+            bytes,
+            &worker.plan.search,
+            |_| Ok(true),
+        )
+        .unwrap()
+        .matched_records;
+    assert_eq!(run(b"fox\n"),1);
+    assert_eq!(run(b"\xff\xfef\x00o\x00x\x00\n\x00"),1);
+}

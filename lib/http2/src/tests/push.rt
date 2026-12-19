@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_hpack::Encoder;
+
+fn asset() -> Headers {
+    Headers::request("GET", "https", "example.test", "/static/style.css")
+}
+
+#[test]
+fn push_reservation_activation_cancellation_and_parent_independence() -> Result<()> {
+    let config = Config {
+        enable_push: true,
+        max_pending_pushes: 1,
+        ..Config::default()
+    };
+    let (mut c, mut s) = pair(config, config);
+    let parent = open(&mut c, &mut s, true);
+    assert!(s.supports_push());
+    let id = s.push(parent, &asset())?;
+    assert_eq!(id, 2);
+    assert_eq!(s.push(parent, &asset()), Err(Error::TooManyStreams));
+    assert_eq!(s.send_data(id, b"invalid", false), Err(Error::InvalidState));
+    let mut status = Headers::response(200);
+    status.append("content-length", "3");
+    s.send_headers(id, &status, false)?;
+    let cancelled = s.push(parent, &asset())?;
+    s.send_headers(parent, &Headers::response(200), true)?;
+    s.send_data(id, b"css", true)?;
+    let events = c.receive(&s.take_output())?;
+    assert_eq!(events[0], Event::PushPromise { stream_id: parent, promised_id: id, headers: asset() });
+    assert_eq!(events[1], Event::Headers { stream_id: id, headers: status, end_stream: false });
+    assert_eq!(events[4], Event::Data { stream_id: id, data: b"css".to_vec(), end_stream: true });
+    c.reset(cancelled, Code::CANCEL)?;
+    assert_eq!(s.receive(&c.take_output())?, vec![Event::Reset { stream_id: cancelled, code: Code::CANCEL }]);
+    c.finish()?;
+    s.finish()
+}
+
+#[test]
+fn restricted_push_never_assumes_an_unrelated_origin() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let parent = open(&mut c, &mut s, true);
+    assert!(!s.supports_push());
+    assert_eq!(s.push(parent, &asset()), Err(Error::InvalidState));
+    let mut payload = 2u32.to_be_bytes().to_vec();
+    payload.extend(Encoder::new(4096).encode(&asset().0));
+    assert_eq!(c.receive(&wire(frame::PUSH_PROMISE, END_HEADERS, parent, &payload)),
+        Err(Error::Connection(Code::PROTOCOL_ERROR)));
+
+    let (mut c, mut s) = pair(
+        Config {
+            enable_push: true,
+            ..Config::default()
+        },
+        Config::default(),
+    );
+    let parent = open(&mut c, &mut s, true);
+    let mut encoder = Encoder::new(4096);
+    let mut id = 2u32;
+    let mut body = asset();
+    body.append("content-length", "1");
+    for bad in [
+        Headers::request("GET", "http", "example.test", "/other"),
+        Headers::request("GET", "https", "unrelated.test", "/other"),
+        request(),
+        body,
+    ] {
+        assert!(s.push(parent, &bad).is_err());
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.extend(encoder.encode(&bad.0));
+        assert_eq!(c.receive(&wire(frame::PUSH_PROMISE, END_HEADERS, parent, &payload))?,
+            vec![Event::Reset { stream_id: id, code: Code::PROTOCOL_ERROR }]);
+        id += 2;
+    }
+    Ok(())
+}
+
+#[test]
+fn pushed_header_block_can_span_frames() -> Result<()> {
+    let (mut c, mut s) = pair(
+        Config {
+            enable_push: true,
+            ..Config::default()
+        },
+        Config::default(),
+    );
+    let parent = open(&mut c, &mut s, true);
+    let mut fields = asset();
+    fields.append("x-large", &"w".repeat(40_000));
+    let id = s.push(parent, &fields)?;
+    assert_eq!(c.receive(&s.take_output())?, vec![Event::PushPromise {
+        stream_id: parent, promised_id: id, headers: fields
+    }]);
+    Ok(())
+}
+
+#[test]
+fn connect_tunnel_is_full_duplex_and_disallows_trailers() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    assert!(c.open(&Headers::connect("example.test"), false).is_err());
+    let id = c.open(&Headers::connect("example.test:443"), false)?;
+    s.receive(&c.take_output())?;
+    s.send_headers(id, &Headers::response(200), false)?;
+    c.receive(&s.take_output())?;
+    assert_eq!(s.send_trailers(id, &Headers::new()), Err(Error::InvalidState));
+    assert_eq!(c.send_trailers(id, &Headers::new()), Err(Error::InvalidState));
+    c.send_data(id, b"one", true)?;
+    s.receive(&c.take_output())?;
+    s.send_data(id, b"two", true)?;
+    c.receive(&s.take_output())?;
+    s.finish()?;
+    c.finish()
+}
+
+#[test]
+fn extended_connect_requires_explicit_advertisement() -> Result<()> {
+    let connect = Headers::extended_connect("websocket", "https", "example.test", "/socket");
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    assert!(!c.supports_connect_protocol());
+    assert_eq!(c.open(&connect, false), Err(Error::InvalidHeaders));
+    let encoded = Encoder::new(4096).encode(&connect.0);
+    assert_eq!(s.receive(&wire(HEADERS, END_HEADERS, 1, &encoded))?, vec![Event::Reset {
+        stream_id: 1, code: Code::PROTOCOL_ERROR
+    }]);
+    let (mut c, mut s) = pair(
+        Config::default(),
+        Config {
+            enable_connect_protocol: true,
+            ..Config::default()
+        },
+    );
+    assert!(c.supports_connect_protocol());
+    let id = c.open(&connect, false)?;
+    assert_eq!(s.receive(&c.take_output())?, vec![Event::Headers { stream_id: id, headers: connect, end_stream: false }]);
+    s.send_headers(id, &Headers::response(200), false)?;
+    c.receive(&s.take_output())?;
+    let other = open(&mut c, &mut s, true);
+    s.send_headers(other, &Headers::response(200), true)?;
+    s.send_data(id, b"frame", false)?;
+    c.receive(&s.take_output())?;
+    assert!(!c.is_open(other));
+    assert!(c.is_open(id));
+    Ok(())
+}
+
+#[test]
+fn client_concurrency_limit_only_controls_incoming_pushes() -> Result<()> {
+    let client = Config {
+        enable_push: true,
+        max_concurrent_streams: 0,
+        ..Config::default()
+    };
+    let (mut c, mut s) = pair(client, Config::default());
+    let id = open(&mut c, &mut s, true);
+    let promised = s.push(id, &asset())?;
+    c.receive(&s.take_output())?;
+    assert_eq!(s.send_headers(promised, &Headers::response(200), false), Err(Error::TooManyStreams));
+    let block = rattle_hpack::Encoder::new(4096).encode(&Headers::response(200).0);
+    assert_eq!(c.receive(&wire(HEADERS, END_HEADERS, promised, &block))?, vec![Event::Reset {
+        stream_id: promised, code: Code::REFUSED_STREAM
+    }]);
+    let next = c.open(&request(), true)?;
+    assert!(next > id);
+    Ok(())
+}

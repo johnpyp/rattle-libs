@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! Fast line mode asks an independent matcher about a whole read window.
+//! Its first positive line locates both a normal selection and the entire
+//! preceding inverted selection, without a matcher call per negative line.
+
+use super::{LineMatchKind, Match, Scan, SearchError, Sink};
+use crate::{Lines, lines::next_end};
+use std::ops::Range;
+
+impl<S: Sink> Scan<'_, S> {
+    /// Return the first matching line, or an empty range at EOF. Each
+    /// unconfirmed candidate costs one local check and advances by a line.
+    pub(super) fn next_positive(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Range<usize>, SearchError<S::Error>> {
+        let term = self.opts.terminator;
+        let mut from = 0;
+        while from < bytes.len() {
+            let hay = &bytes[from..];
+            let Some(candidate) = self.matcher.find_candidate_line(hay)? else {
+                break;
+            };
+            let (at, confirmed) = match candidate {
+                LineMatchKind::Candidate(at) => (at, false),
+                LineMatchKind::Confirmed(at) => (at, true),
+            };
+            let prefix = hay.get(..at).ok_or_else(|| String::from(
+                "Matcher candidate exceeds the searched input.",
+            ))?;
+            let start = from + core::slice::words::rfind_byte(term, prefix).map_or(0, |i| i + 1);
+            if start == bytes.len() {
+                break;
+            }
+            let end = from + at + next_end(&hay[at..], term);
+            let line = &bytes[start..end];
+            if confirmed || self.matcher.is_match(self.opts.content(line))? {
+                return Ok(start..end);
+            }
+            from = end;
+        }
+        Ok(bytes.len()..bytes.len())
+    }
+
+    pub(super) fn invert_chunk(
+        &mut self,
+        window: &[u8],
+        hits: &mut Vec<Match>,
+    ) -> Result<bool, SearchError<S::Error>> {
+        let mut pos = 0;
+        let term = self.opts.terminator;
+        while pos < window.len() {
+            // Switch to individual line tests after the first inverted
+            // run. The positive delimiter belongs to the preceding scan.
+            if self.opts.stop_on_nonmatch && self.stats.matched_records > 0 {
+                return self.forward(&window[pos..], hits);
+            }
+            if self.exhausted() {
+                return self.inverted_tail(window, pos, window.len(), hits);
+            }
+            let line = self.next_positive(&window[pos..])?;
+            let boundary = pos + line.end;
+            let run_end = pos + line.start;
+            let read_ahead = self.window_start + boundary as u64;
+            for bytes in Lines::new(&window[pos..run_end], term) {
+                if !self.deliver(bytes, &[], true, 1, false)? {
+                    self.stats.bytes_searched = read_ahead;
+                    return Ok(false);
+                }
+                pos += bytes.len();
+                if self.exhausted() {
+                    if self.opts.stop_on_nonmatch && boundary < window.len() {
+                        self.advance(boundary - pos, 0);
+                        if self.after == 0 {
+                            return Ok(self.stop());
+                        }
+                        self.next_line += Lines::new(&window[pos..boundary], term).count() as u64;
+                        return self.forward(&window[boundary..], hits);
+                    }
+                    return self.inverted_tail(window, pos, boundary, hits);
+                }
+            }
+            if run_end == boundary {
+                break;
+            }
+            let positive = &window[run_end..boundary];
+            self.context_hits(positive, hits)?;
+            if self.opts.stop_on_nonmatch
+                && self.stats.matched_records > 0
+                && boundary < window.len()
+            {
+                self.advance(positive.len(), 1);
+                if self.opts.before > 0 {
+                    self.remember(positive, hits)?;
+                }
+                return self.forward(&window[boundary..], hits);
+            }
+            if !self.deliver(positive, hits, false, 1, false)? {
+                return Ok(false);
+            }
+            pos = boundary;
+        }
+        Ok(true)
+    }
+
+    /// The fast inverted cursor is already at the next positive line's
+    /// end. Reclassify trailing context with the real matcher after a
+    /// match limit, including any leading context owed at that cursor.
+    fn inverted_tail(
+        &mut self,
+        window: &[u8],
+        mut pos: usize,
+        boundary: usize,
+        hits: &mut Vec<Match>,
+    ) -> Result<bool, SearchError<S::Error>> {
+        let mut searched = window.len();
+        let term = self.opts.terminator;
+        while pos < window.len() && self.after > 0 {
+            let end = pos + next_end(&window[pos..], term);
+            let line = &window[pos..end];
+            let found = self.matcher.is_match(self.opts.content(line))?;
+            hits.clear();
+            if found {
+                self.context_hits(line, hits)?;
+            } else if end > boundary || boundary == window.len() {
+                searched = end;
+            }
+            if !self.deliver(line, hits, !found, 1, true)? {
+                return Ok(false);
+            }
+            pos = end;
+        }
+        if boundary < window.len() && self.opts.before > 0 && pos < boundary {
+            for line in Lines::new(&window[pos..boundary], term) {
+                self.context_hits(line, hits)?;
+                self.remember(line, hits)?;
+                self.advance(line.len(), 1);
+            }
+            if !self.flush_pending()? {
+                return Ok(false);
+            }
+        }
+        if self.after == 0 {
+            self.stats.bytes_searched = self.window_start + searched as u64;
+            return Ok(self.stop());
+        }
+        Ok(true)
+    }
+
+    fn context_hits(
+        &self,
+        bytes: &[u8],
+        hits: &mut Vec<Match>,
+    ) -> Result<(), SearchError<S::Error>> {
+        hits.clear();
+        if self.opts.collect_matches && (self.opts.before > 0 || self.after > 0) {
+            for hit in self.matcher.matches(self.opts.content(bytes)) {
+                let hit = hit?;
+                if hit.start < bytes.len() {
+                    hits.push(hit)
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,180 @@
+#![dialect(Rust)]
+
+//! A TextSystem owns one bounded, second-chance cache of glyph ink.
+//! Nothing here retains a native font, layout, style, color or source text.
+//! The full layout's most recently positioned glyphs remain its own fast path.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
+use crate::Bitmap;
+
+pub(crate) type Source = Weak<Mutex<Cache>>;
+
+#[derive(Clone, Debug)]
+pub(super) struct Mask {
+    pub left: i32,
+    pub top: i32,
+    pub bitmap: Arc<Bitmap>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Key {
+    Ink {
+        font: usize,
+        scale: u32,
+        glyph: u32,
+        advance: i32,
+        flags: u8,
+        phase: u8,
+    },
+    Rectangle {
+        width: u32,
+        height: u32,
+        radius: u32,
+    },
+}
+
+#[derive(Debug)]
+struct Entry {
+    mask: Mask,
+    recent: bool,
+}
+
+const MAX_ENTRIES: usize = 4096;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+impl Mask {
+    fn charge(&self) -> usize {
+        // Include reserved pixel capacity and an allowance for the Arc,
+        // bitmap, key, hash bucket and clock queue. Bound key count too.
+        self.bitmap.pixels.capacity().saturating_add(192)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Cache {
+    entries: HashMap<Key, Entry>,
+    clock: VecDeque<Key>,
+    used: usize,
+    limit: usize,
+}
+
+impl Cache {
+    pub(crate) fn budget(total: usize) -> usize {
+        if total < 8192 {
+            0
+        } else {
+            (total / 8).min(MAX_BYTES)
+        }
+    }
+
+    pub(crate) fn owner(total: usize) -> Option<Arc<Mutex<Self>>> {
+        let limit = Self::budget(total);
+        (total > 0).then(|| Arc::new(Mutex::new(Self {
+            entries: HashMap::new(),
+            clock: VecDeque::new(),
+            used: 0,
+            limit,
+        })))
+    }
+
+    pub(super) fn get_or_render(
+        &mut self,
+        key: Key,
+        render: impl FnOnce() -> Option<Mask>,
+    ) -> Option<Mask> {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.recent = true;
+            return Some(entry.mask.clone());
+        }
+        let mask = render()?;
+        let charge = mask.charge();
+        if charge > self.limit {
+            return Some(mask);
+        }
+        while self.used > self.limit - charge || self.entries.len() >= MAX_ENTRIES {
+            let oldest = self.clock.pop_front().unwrap();
+            let entry = self.entries.get_mut(&oldest).unwrap();
+            if entry.recent {
+                entry.recent = false;
+                self.clock.push_back(oldest);
+            } else {
+                self.used -= entry.mask.charge();
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            key,
+            Entry {
+                mask: mask.clone(),
+                recent: false,
+            },
+        );
+        self.clock.push_back(key);
+        self.used += charge;
+        Some(mask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(cache: &mut Cache, glyph: u32, bytes: u32) -> Mask {
+        let key = Key::Ink {
+            font: 1,
+            scale: 1f32.to_bits(),
+            glyph,
+            advance: 0,
+            flags: 0,
+            phase: 0,
+        };
+        cache
+            .get_or_render(
+                key,
+                || Some(Mask {
+                    top: 0,
+                    left: 0,
+                    bitmap: Arc::new(Bitmap {
+                        width: bytes,
+                        height: 1,
+                        color: false,
+                        pixels: vec![128; bytes as usize],
+                    }),
+                }),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn hits_get_a_second_chance_and_oversized_ink_never_displaces_them() {
+        let pool = Cache::owner(8192).unwrap();
+        let mut c = pool.lock().unwrap();
+        let a = sample(&mut c, 1, 256);
+        let b = sample(&mut c, 2, 256);
+        assert!(Arc::ptr_eq(&a.bitmap, &sample(&mut c, 1, 256).bitmap));
+        sample(&mut c, 3, 256);
+        assert!(Arc::ptr_eq(&a.bitmap, &sample(&mut c, 1, 256).bitmap));
+        assert!(!Arc::ptr_eq(&b.bitmap, &sample(&mut c, 2, 256).bitmap));
+        let huge = sample(&mut c, 4, 2048);
+        assert!(!Arc::ptr_eq(&huge.bitmap, &sample(&mut c, 4, 2048).bitmap));
+        assert_eq!(c.entries.len(), 2);
+        assert_eq!(c.used, 2 * (256 + 192));
+    }
+
+    #[test]
+    fn allocation_charge_and_slot_count_stay_bounded() {
+        assert!(Cache::owner(0).is_none());
+        for total in [2048, 8192, 131072, usize::MAX] {
+            let owner = Cache::owner(total).unwrap();
+            let mut c = owner.lock().unwrap();
+            for id in 0..10000 {
+                sample(&mut c, id, 1 + id % 120);
+                assert!(c.used <= c.limit && c.limit <= MAX_BYTES);
+                assert!(c.entries.len() <= MAX_ENTRIES);
+                assert_eq!(c.clock.len(), c.entries.len());
+            }
+            assert_eq!(c.used, c.entries.values().map(|entry| entry.mask.charge()).sum::<usize>());
+        }
+    }
+}

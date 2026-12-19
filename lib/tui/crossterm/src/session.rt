@@ -1,0 +1,223 @@
+#![dialect(Rust)]
+
+//! Scoped terminal setup. The backend owns the session so returning early from
+//! an application also restores the terminal.
+
+mod modes;
+
+use crate::CrosstermBackend;
+use crate::graphics::Display;
+use modes::Active;
+use rattle_crossterm::event::KeyboardEnhancementFlags;
+use rattle_tui::{Terminal, TerminalOptions, Viewport};
+use std::io::{self, Stdout};
+use std::sync::{Arc, Mutex};
+
+/// The stdout terminal returned by the initialization helpers.
+pub type DefaultTerminal = Terminal<CrosstermBackend<Stdout>>;
+
+/// Optional input modes. All are off by default. Requested keyboard flags are
+/// pushed only when the terminal answers a short capability probe.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash)]
+pub struct SessionOptions {
+    pub bracketed_paste: bool,
+    pub focus_change: bool,
+    pub mouse_capture: bool,
+    pub keyboard_enhancement: KeyboardEnhancementFlags,
+}
+
+impl CrosstermBackend<Stdout> {
+    /// Input modes enabled for this active session after capability checks.
+    /// A manually constructed backend or a restored session returns None.
+    pub fn session_options(&self) -> Option<SessionOptions> {
+        let session = self.session.as_ref()?;
+        session.active().then_some(session.options)
+    }
+}
+
+impl SessionOptions {
+    /// Enter raw mode and the alternate screen, enabling the selected events.
+    pub fn try_init(self) -> io::Result<DefaultTerminal> {
+        self.start(TerminalOptions::default(), true)
+    }
+
+    /// Use the primary screen with a custom viewport and the selected events.
+    pub fn try_init_with_options(self, options: TerminalOptions) -> io::Result<DefaultTerminal> {
+        self.start(options, false)
+    }
+
+    fn start(mut self, options: TerminalOptions, alternate: bool) -> io::Result<DefaultTerminal> {
+        let mut backend = CrosstermBackend::new(io::stdout());
+        let id = {
+            let mut state = STATE.lock().unwrap();
+            if state.active.is_some() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "terminal already active"));
+            }
+            let active = Active::enter(&mut self, alternate, true)?;
+            if alternate {
+                backend.display = Display::detect(active.sixel);
+            }
+            if state.generation == 0 {
+                install_hook();
+            }
+            state.generation += 1;
+            state.active = Some(active);
+            state.generation
+        };
+        backend.session = Some(Arc::new(Session {
+            id,
+            alternate,
+            options: self,
+            viewport: options.viewport.clone(),
+        }));
+        Terminal::with_options(backend, options)
+    }
+}
+
+/// Initialize a fullscreen stdout terminal, panicking if setup fails.
+pub fn init() -> DefaultTerminal {
+    try_init().expect("failed to initialize terminal")
+}
+
+/// Enter raw mode and the alternate screen. Dropping the terminal restores both.
+pub fn try_init() -> io::Result<DefaultTerminal> {
+    SessionOptions::default().try_init()
+}
+
+/// Initialize a primary-screen terminal, panicking if setup fails.
+pub fn init_with_options(options: TerminalOptions) -> DefaultTerminal {
+    try_init_with_options(options).expect("failed to initialize terminal")
+}
+
+/// Use raw mode on the primary screen, e.g. for an inline viewport.
+pub fn try_init_with_options(options: TerminalOptions) -> io::Result<DefaultTerminal> {
+    SessionOptions::default().try_init_with_options(options)
+}
+
+/// Run an application on the alternate screen and restore the terminal on return.
+pub fn run<F, R>(f: F) -> R
+where
+    F: FnOnce(&mut DefaultTerminal) -> R,
+{
+    let mut terminal = init();
+    let result = f(&mut terminal);
+    restore();
+    result
+}
+
+/// Restore the current managed session, logging any error to stderr.
+pub fn restore() {
+    if let Err(error) = try_restore() {
+        eprintln!("Failed to restore terminal: {error}");
+    }
+}
+
+/// Release the current managed session now. Repeated calls are harmless.
+pub fn try_restore() -> io::Result<()> {
+    STATE.lock().unwrap().leave()
+}
+
+/// Temporarily give the original terminal to an editor or other foreground
+/// program. Stop polling events first. Even if the callback returns an error,
+/// reenter the session and invalidate the old frame before returning.
+pub fn suspend<T>(
+    terminal: &mut DefaultTerminal,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let session = terminal.backend().session.clone().ok_or_else(inactive)?;
+    {
+        let mut state = STATE.lock().unwrap();
+        if state.generation != session.id || state.active.is_none() {
+            return Err(inactive());
+        }
+        state.leave()?;
+    }
+    let result = f();
+    {
+        let mut state = STATE.lock().unwrap();
+        if state.generation != session.id {
+            return Err(inactive());
+        }
+        let mut modes = session.options;
+        state.active = Some(Active::enter(&mut modes, session.alternate, false)?);
+    }
+    let area = match &session.viewport {
+        Viewport::Fixed(area) => *area,
+        _ => terminal.size()?.into(),
+    };
+    terminal.resize(area)?;
+    result
+}
+
+fn inactive() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        "terminal session is not active",
+    )
+}
+
+struct State {
+    generation: u64,
+    active: Option<Active>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    generation: 0,
+    active: None,
+});
+
+impl State {
+    fn leave(&mut self) -> io::Result<()> {
+        if let Some(active) = self.active.take() {
+            active.leave()?;
+        }
+        Ok(())
+    }
+}
+
+// Rattle runs panic hooks but does not unwind. Avoid the stdout lock and
+// delegate termios restoration to the RawModeGuard hook already in the chain.
+fn install_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut state) = STATE.try_lock() {
+            if let Some(active) = &mut state.active {
+                let _ = active.leave_screen();
+            }
+        }
+        previous(info);
+    }));
+}
+
+#[derive(Debug, Eq, PartialEq, Hash)]
+pub(crate) struct Session {
+    id: u64,
+    alternate: bool,
+    options: SessionOptions,
+    viewport: Viewport,
+}
+
+impl Session {
+    pub(crate) fn track_images(&self, update: impl FnOnce(&mut Vec<u32>)) {
+        let mut state = STATE.lock().unwrap();
+        if state.generation == self.id {
+            if let Some(active) = &mut state.active {
+                update(&mut active.images);
+            }
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        let state = STATE.lock().unwrap();
+        state.generation == self.id && state.active.is_some()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut state = STATE.lock().unwrap();
+        if state.generation == self.id {
+            let _ = state.leave();
+        }
+    }
+}

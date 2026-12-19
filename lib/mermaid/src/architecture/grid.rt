@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+
+//! Block, architecture and C4 each specify where nodes belong. They
+//! share the work of fitting those positions to terminal cells. Child
+//! coordinates survive composition so links can reach across frames.
+
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    pub col: usize,
+    pub row: usize,
+    pub span: usize,
+}
+
+impl Slot {
+    pub fn at(col: usize, row: usize) -> Self {
+        Self { col, row, span: 1 }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Frame {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub heading: usize,
+}
+
+pub(super) struct Grid {
+    pub slots: Vec<Slot>,
+    pub sides: Vec<(char, char)>,
+    pub stretch: bool,
+    pub min_width: usize,
+    pub list_relations: bool,
+}
+
+struct Tile {
+    canvas: Canvas,
+    frames: Vec<(usize, Frame)>,
+}
+
+impl Tile {
+    fn new(canvas: Canvas) -> Self {
+        Self {
+            canvas,
+            frames: Vec::new(),
+        }
+    }
+
+    fn include(&mut self, tile: Tile, x: usize, y: usize) {
+        self.canvas.paste(x, y, &tile.canvas);
+        for (node, mut frame) in tile.frames {
+            frame.x += x;
+            frame.y += y;
+            self.frames.push((node, frame));
+        }
+    }
+}
+
+struct Layout<'a> {
+    graph: &'a Graph,
+    grid: &'a Grid,
+    children: Vec<Vec<usize>>,
+    budget: usize,
+}
+
+impl Grid {
+    pub fn new(count: usize) -> Self {
+        Self {
+            slots: vec![Slot::at(0, 0); count],
+            sides: Vec::new(),
+            stretch: false,
+            min_width: 11,
+            list_relations: false,
+        }
+    }
+
+    pub fn draw(&self, graph: &Graph, options: &Options) -> Result<Canvas, Error> {
+        let n = graph.nodes.len();
+        graph.validate(options)?;
+        let mut children = vec![Vec::new(); n+1];
+        for (i, node) in graph.nodes.iter().enumerate() {
+            children[node.parent.unwrap_or(n)].push(i);
+        }
+        if n == 0 {
+            return Ok(Canvas::new());
+        }
+        let columns = options.columns();
+        let mut layout = Layout {
+            graph,
+            grid: self,
+            children,
+            budget: 2 * 1024 * 1024,
+        };
+        let compact = || graph::compact::render(graph, options, &std::collections::BTreeMap::new());
+        let Some(tile) = layout.group(n, columns) else {
+            return compact();
+        };
+        let mut frames = vec![Frame::default(); n];
+        let mut placed = vec![false; n];
+        for (i, frame) in tile.frames {
+            placed[i] = frame.h > 0
+                && frame.x + frame.w <= tile.canvas.width()
+                && frame.y + frame.h <= tile.canvas.height();
+            frames[i] = frame;
+        }
+        if !rattle_mermaid_coverage::covers(n, &placed) || tile.canvas.check(options).is_err() {
+            return compact();
+        }
+        let mut out = tile.canvas;
+        let extra = wires::route(&mut out, graph, &frames, self, columns);
+        if !extra.is_empty() {
+            out.line("", Ink::Text);
+            for i in extra {
+                wires::relation(&mut out, graph, &graph.edges[i], columns);
+            }
+        }
+        if out.check(options).is_err() {
+            return compact();
+        }
+        Ok(out)
+    }
+}
+
+impl Layout<'_> {
+    fn group(&mut self, parent: usize, columns: usize) -> Option<Tile> {
+        if columns < 8 {
+            return None;
+        }
+        let mut children = self.children[parent].clone();
+        let mut slots = &self.grid.slots;
+        let mut reflow;
+        let mut count = children
+            .iter()
+            .map(|&i| slots[i].col + slots[i].span)
+            .max()
+            .unwrap_or(1);
+        let links = !self.graph.edges.is_empty();
+        let gap = if links { 5 } else { 2 };
+        let min_width = self.grid.min_width;
+        if count > 1 && count * (min_width + gap) > columns + gap {
+            // Narrow terminals get a stable row-major reflow. A span may
+            // shrink, but a shape and its text always move as a unit.
+            children.sort_by_key(|&i| (slots[i].row, slots[i].col));
+            count = ((columns + gap) / (min_width + gap)).max(1);
+            reflow = slots.clone();
+            let (mut col, mut row) = (0, 0);
+            for &i in &children {
+                let span = slots[i].span.min(count);
+                if col + span > count {
+                    row += 1;
+                    col = 0;
+                }
+                reflow[i] = Slot { col, row, span };
+                col += span;
+            }
+            slots = &reflow;
+        }
+        let rows = children
+            .iter()
+            .map(|&i| slots[i].row + 1)
+            .max()
+            .unwrap_or(1);
+        let label = self
+            .graph
+            .edges
+            .iter()
+            .filter(|e| {
+                self.graph.nodes[e.from]
+                    .parent
+                    .unwrap_or(self.graph.nodes.len())
+                    == parent
+                    && self.graph.nodes[e.to].parent == self.graph.nodes[e.from].parent
+                    && slots[e.from].row == slots[e.to].row
+            })
+            .map(|e| width(&e.text))
+            .max()
+            .unwrap_or(0);
+        let extra = if count > 1 {
+            columns.saturating_sub(count * min_width) / (count - 1)
+        } else {
+            0
+        };
+        let dx = if label == 0 || self.grid.list_relations {
+            gap
+        } else {
+            gap.max((label + 5).min(26).min(extra))
+        };
+        let dy = if links && children.len() > 1 { 3 } else { 1 };
+        let max_unit = (columns + dx) / count - dx;
+        let mut unit = 1usize;
+        let mut heights = vec![1usize; rows];
+        let mut tiles = Vec::new();
+        for &i in &children {
+            let slot = slots[i];
+            let budget = (max_unit + dx) * slot.span - dx;
+            let tile = self.node(i, budget)?;
+            let w = tile.canvas.width();
+            let h = tile.canvas.height();
+            if w > budget || w * h > self.budget {
+                return None;
+            }
+            self.budget -= w * h;
+            unit = unit.max((w + dx).div_ceil(slot.span).saturating_sub(dx));
+            heights[slot.row] = heights[slot.row].max(h.max(1));
+            tiles.push(tile);
+        }
+        let mut top = Vec::new();
+        let mut height = 0;
+        for h in &heights {
+            top.push(height);
+            height += h + dy;
+        }
+        let w = (unit + dx) * count - dx;
+        let h = height - dy;
+        if h > 65_536 || h * w > 1024 * 1024 {
+            return None;
+        }
+        let mut tile = Tile::new(Canvas::new());
+        tile.canvas.put(w, h - 1, "", Ink::Text);
+        for (&i, mut child) in children.iter().zip(tiles) {
+            let node = &self.graph.nodes[i];
+            let slot = slots[i];
+            let span = (unit + dx) * slot.span - dx;
+            if self.grid.stretch
+                && !node.group
+                && child.canvas.width() < span
+                && node.shape != Shape::Plain
+            {
+                child.canvas = graph::card_sized(node, span, span);
+                child.frames[0].1.w = child.canvas.width();
+                child.frames[0].1.h = child.canvas.height();
+            }
+            let x = slot.col * (unit + dx) + (span / 2).saturating_sub(child.canvas.width() / 2);
+            let y = top[slot.row]
+                + (heights[slot.row] / 2).saturating_sub(child.canvas.height() / 2);
+            tile.include(child, x, y);
+        }
+        Some(tile)
+    }
+
+    fn node(&mut self, i: usize, columns: usize) -> Option<Tile> {
+        let node = &self.graph.nodes[i];
+        let mut heading = 0;
+        let mut tile = if !self.children[i].is_empty() {
+            let child = self.group(i, columns.saturating_sub(4))?;
+            let anonymous = node.text.is_empty();
+            let headings = if anonymous {
+                Vec::new()
+            } else {
+                wrap(&node.text, columns.saturating_sub(4))
+            };
+            let title = headings.iter().map(|row| width(row)).max().unwrap_or(0);
+            let w = child.canvas.width().max(title) + 4;
+            heading = if anonymous { 1 } else { headings.len() + 2 };
+            let h = child.canvas.height() + heading + 1;
+            if w * h > 1024 * 1024 {
+                return None;
+            }
+            let mut tile = Tile::new(Canvas::new());
+            tile.canvas.rect(0, 0, w, h, node.ink);
+            if !anonymous {
+                for (j, text) in headings.iter().enumerate() {
+                    tile.canvas.put(2, j + 1, text, Ink::Title);
+                }
+                tile.canvas.hline(0, w - 1, heading - 1, node.ink);
+            }
+            let x = (w - child.canvas.width()) / 2;
+            tile.include(child, x, heading);
+            tile
+        } else {
+            Tile::new(graph::card(node, columns))
+        };
+        tile.frames.push((
+            i,
+            Frame {
+                x: 0,
+                y: 0,
+                w: tile.canvas.width(),
+                h: tile.canvas.height(),
+                heading,
+            },
+        ));
+        Some(tile)
+    }
+}

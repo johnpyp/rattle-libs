@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+use crate::field::{Kind, List, Literal, Part};
+use crate::integer::Continuation;
+use crate::table::Table;
+use crate::{Error, Header, huffman};
+use std::mem;
+
+/// The purpose of a prefix integer survives arbitrary fragment boundaries.
+#[derive(Clone, Copy)]
+enum Target {
+    Size,
+    Index,
+    Name(Kind),
+    Length(Part, bool),
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Instruction,
+    Integer(Target, Continuation),
+    Length(Part),
+    Data(Part, usize, Option<huffman::Reader>),
+}
+
+/// Inbound state for one connection. Wire data is consumed once, even
+/// across fragments that split integer, literal or Huffman codes.
+pub struct Decoder {
+    table: Table,
+    allowed: usize,
+    required: Option<usize>,
+    updates_left: u8,
+    list_limit: usize,
+    list: List,
+    literal: Literal,
+    state: State,
+    failure: Option<Error>,
+}
+
+impl Decoder {
+    /// Start at the shared table capacity (4096 in HTTP/2). The list
+    /// limit counts decoded name and value bytes plus 32 per field.
+    pub fn new(max_table_size: usize, max_header_list_size: usize) -> Self {
+        Self {
+            table: Table::new(max_table_size),
+            allowed: max_table_size,
+            required: None,
+            updates_left: 2,
+            list_limit: max_header_list_size,
+            list: List::default(),
+            literal: Literal::default(),
+            state: State::Instruction,
+            failure: None,
+        }
+    }
+
+    /// Apply a newly acknowledged SETTINGS_HEADER_TABLE_SIZE between
+    /// blocks. A reduction below the peer's current capacity requires a
+    /// leading size update, even if followed by an increase (RFC 9113 §4.3.1).
+    pub fn set_max_table_size(&mut self, size: usize) {
+        self.allowed = size;
+        if size < self.table.capacity {
+            self.required = Some(self.required.unwrap_or(size).min(size));
+        }
+    }
+
+    /// Set the decoded list limit between blocks.
+    pub fn set_max_header_list_size(&mut self, size: usize) {
+        self.list_limit = size;
+    }
+
+    /// Feed an arbitrary fragment. All errors here are fatal for this
+    /// compression context. List overflow is reported only by finish.
+    pub fn push(&mut self, mut fragment: &[u8]) -> Result<(), Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        while !fragment.is_empty() {
+            match self.step(fragment) {
+                Ok(consumed) => fragment = &fragment[consumed..],
+                Err(error) => {
+                    self.failure = Some(error);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// End a block. HeaderListTooLarge means the block was fully validated
+    /// and all table changes were applied. The next block can still decode.
+    pub fn finish(&mut self) -> Result<Vec<Header>, Error> {
+        if self.failure.is_none() {
+            if !matches!(self.state, State::Instruction) {
+                self.failure = Some(Error::Truncated);
+            } else if self.required.is_some() {
+                self.failure = Some(Error::MissingTableSizeUpdate);
+            }
+        }
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        self.updates_left = 2;
+        mem::take(&mut self.list).finish()
+    }
+
+    /// Feed a complete block and return its ordered fields.
+    pub fn decode(&mut self, block: &[u8]) -> Result<Vec<Header>, Error> {
+        self.push(block)?;
+        self.finish()
+    }
+
+    fn step(&mut self, input: &[u8]) -> Result<usize, Error> {
+        let byte = input[0];
+        match self.state {
+            State::Instruction => self.start(byte)?,
+            State::Integer(target, mut continuation) => {
+                if let Some(value) = continuation.push(byte)? {
+                    self.integer(target, value)?;
+                } else {
+                    self.state = State::Integer(target, continuation);
+                }
+            }
+            State::Length(part) => self.prefix(Target::Length(part, byte & 0x80 != 0), byte, 0x7f)?,
+            State::Data(part, left, mut reader) => {
+                let used = left.min(input.len());
+                let chunk = &input[..used];
+                if let Some(huffman) = &mut reader {
+                    huffman.read(chunk, |b| self.literal.write(part, &[b]))?;
+                } else {
+                    self.literal.write(part, chunk);
+                }
+                if used < left {
+                    self.state = State::Data(part, left - used, reader);
+                } else {
+                    if let Some(huffman) = reader {
+                        huffman.finish()?;
+                    }
+                    self.end_string(part);
+                }
+                return Ok(used);
+            }
+        }
+        Ok(1)
+    }
+
+    fn start(&mut self, byte: u8) -> Result<(), Error> {
+        if byte & 0xe0 == 0x20 {
+            if self.updates_left == 0 {
+                return Err(Error::UnexpectedTableSizeUpdate);
+            }
+            return self.prefix(Target::Size, byte, 0x1f);
+        }
+        if self.required.is_some() {
+            return Err(Error::MissingTableSizeUpdate);
+        }
+        self.updates_left = 0;
+        match byte {
+            0x80.. => self.prefix(Target::Index, byte, 0x7f),
+            0x40.. => self.prefix(Target::Name(Kind::Incremental), byte, 0x3f),
+            0x10.. => self.prefix(Target::Name(Kind::Never), byte, 0x0f),
+            _ => self.prefix(Target::Name(Kind::Without), byte, 0x0f),
+        }
+    }
+
+    fn prefix(&mut self, target: Target, byte: u8, mask: u8) -> Result<(), Error> {
+        let n = byte & mask;
+        if n < mask {
+            self.integer(target, n as usize)
+        } else {
+            self.state = State::Integer(target, Continuation::new(mask));
+            Ok(())
+        }
+    }
+
+    fn integer(&mut self, target: Target, n: usize) -> Result<(), Error> {
+        match target {
+            Target::Size => {
+                if n > self.required.unwrap_or(self.allowed) {
+                    return Err(Error::InvalidTableSize);
+                }
+                self.required = None;
+                self.updates_left -= 1;
+                self.table.resize(n);
+                self.state = State::Instruction;
+            }
+            Target::Index => {
+                let (name, value) = self.table.lookup(n)?;
+                self.list.push(
+                    self.list_limit,
+                    Header::size_of(name, value),
+                    || Header::new(name, value),
+                );
+                self.state = State::Instruction;
+            }
+            Target::Name(kind) => {
+                self.literal = Literal::new(
+                    kind,
+                    self.list.remaining(self.list_limit),
+                    self.table.capacity,
+                );
+                if n == 0 {
+                    self.state = State::Length(Part::Name);
+                } else {
+                    let (name, _) = self.table.lookup(n)?;
+                    self.literal.write(Part::Name, name);
+                    self.state = State::Length(Part::Value);
+                }
+            }
+            Target::Length(part, encoded) => {
+                if n == 0 {
+                    self.end_string(part);
+                } else {
+                    let reader = if encoded {
+                        Some(huffman::Reader::default())
+                    } else {
+                        None
+                    };
+                    self.state = State::Data(part, n, reader);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn end_string(&mut self, part: Part) {
+        if matches!(part, Part::Name) {
+            self.state = State::Length(Part::Value);
+            return;
+        }
+        if let Some(field) = self.literal.field.take() {
+            if self.literal.indexed {
+                self.table.insert(&field);
+            }
+            self.list.push(self.list_limit, field.size(), || field);
+        } else {
+            // The field exceeded both applicable budgets. An incremental
+            // insertion larger than capacity clears the table (§4.4).
+            if self.literal.indexed {
+                self.table.evict_to(0);
+            }
+            self.list.discard();
+        }
+        self.state = State::Instruction;
+    }
+}

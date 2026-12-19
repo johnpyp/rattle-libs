@@ -1,0 +1,595 @@
+#![dialect(Rust)]
+
+//! Semantic controls and their host bridge share live node IDs. Each action
+//! revalidates the target, including its current modal and disabled state.
+
+use super::{Runtime, nonempty};
+use std::ops::Range;
+use crate::tree::Node;
+use crate::tx::byte_at;
+use crate::{KeyEvent, Mods, MouseButton, Point, Rect, Size, TextLayout, Transform, Tx};
+use rattle_json::{Serialize, to_string};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Action {
+    #[serde(rename="focus")] Focus,
+    #[serde(rename="press")] Press,
+    #[serde(rename="show")] Show,
+    #[serde(rename="increment")] Increment,
+    #[serde(rename="decrement")] Decrement,
+    #[serde(rename="secondary_press")] SecondaryPress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ValueRange {
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+    pub value: f32,
+    pub writable: bool,
+}
+
+/// A shared, immutable shape. Queries use displayed UTF-8 byte offsets.
+#[derive(Clone, Debug)]
+pub struct AccessibleLayout {
+    layout: TextLayout,
+    transform: Transform,
+    clip: Rect,
+}
+
+impl AccessibleLayout {
+    pub fn text(&self) -> &str {
+        self.layout.text()
+    }
+    /// UTF-8 ranges and logical bounds of each visual line.
+    pub fn lines(&self) -> impl Iterator<Item = (Range<usize>, Rect)> + '_ {
+        self.layout.lines().iter().map(|line| (
+            line.range.clone(),
+            self.transform.bounds(line.rect),
+        ))
+    }
+
+    pub fn rects(&self, range: Range<usize>) -> Vec<Rect> {
+        self.layout
+            .selection(range)
+            .into_iter()
+            .map(|r| self.transform.bounds(r))
+            .collect()
+    }
+
+    pub fn caret(&self, byte: usize) -> Rect {
+        self.transform.bounds(self.layout.caret(byte))
+    }
+
+    pub fn hit_test(&self, point: Point) -> Option<usize> {
+        if !self.clip.contains(point.x, point.y) {
+            return None
+        }
+        let p = self.transform.inverse()?.apply(point);
+        byte_at(&self.layout, p)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AccessibilityRequest {
+    Action { id:u64, action:Action },
+    Select { id:u64, anchor:usize, focus:usize },
+    Replace { id:u64, anchor:usize, focus:usize, text:String },
+    Value { id:u64, value:f32 },
+}
+
+/// One host-owned accessibility adapter. Methods run on the UI thread and
+/// must not wait for an external client. Positions are in logical points,
+/// except for the optional screen origin in physical pixels.
+pub trait AccessibilityBridge {
+    fn active(&mut self) -> bool;
+    fn poll(&mut self) -> Option<(u64, AccessibilityRequest)>;
+    fn reply(&mut self, request: u64, accepted: bool);
+
+    fn window(&mut self, _title: &str, _origin: Option<[i32; 2]>, _focused: bool) {}
+
+    fn text_layouts(&mut self, _layouts: Vec<(u64, AccessibleLayout)>) {}
+
+    fn present(&mut self, size: Size, scale: f32, nodes: Vec<Accessible>);
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Accessible {
+    pub id: u64,
+    pub parent: Option<u64>,
+    /// Authoring control for content presented under a separate overlay host.
+    pub owner: Option<u64>,
+    pub role: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub value: Option<String>,
+    pub range: Option<ValueRange>,
+    /// Directed [anchor, focus] in UTF-16 units. Password fields are omitted.
+    pub selection: Option<[usize;2]>,
+    pub password: bool,
+    pub read_only: bool,
+    pub multiline: bool,
+    pub checked: Option<bool>,
+    pub expanded: Option<bool>,
+    pub selected: Option<bool>,
+    pub disabled: bool,
+    pub focused: bool,
+    pub rect: [f32;4],
+    pub actions: Vec<Action>,
+}
+
+impl<S> Node<S> {
+    pub(super) fn role(&self) -> &str {
+        let role = &self.el.semantics.role;
+        if !role.is_empty() {
+            role
+        } else if self.el.handlers.press.is_some() || self.el.handlers.accessible_press.is_some() {
+            "button"
+        } else if self
+            .el
+            .projection
+            .as_ref()
+            .is_some_and(|p| p.reading.is_some() || p.alternative.is_some())
+        {
+            "textbox"
+        } else if self.el.content.is_some() {
+            "text"
+        } else if self.el.image.is_some() {
+            "img"
+        } else if self.el.scroll.x || self.el.scroll.y {
+            "scroll"
+        } else {
+            "group"
+        }
+    }
+
+    fn actions(&self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if !self.disabled && !self.hidden {
+            actions.push(Action::Show);
+            if self.accepts_focus() {
+                actions.push(Action::Focus);
+            }
+            if self.el.handlers.press.is_some() || self.el.handlers.accessible_press.is_some() {
+                actions.push(Action::Press);
+            }
+            if self.el.handlers.secondary.is_some() {
+                actions.push(Action::SecondaryPress);
+            }
+            let adjustable = match self.role() {
+                "slider" | "spinbutton" | "scrollbar" => true,
+                "separator" => self.el.handlers.value.is_some()
+                    && self
+                        .el
+                        .semantics
+                        .range
+                        .is_some_and(|range| range.step > 0.0),
+                _ => false,
+            };
+            if self.accepts_focus() && adjustable {
+                actions.push(Action::Increment);
+                actions.push(Action::Decrement);
+            }
+        }
+        actions
+    }
+}
+
+impl<S> Runtime<S> {
+    pub fn window_focused(&self) -> bool {
+        self.active
+    }
+
+    pub fn accessibility_request(&mut self, request: AccessibilityRequest) -> bool {
+        match request {
+            AccessibilityRequest::Action { id, action } => self.accessibility_action(id, action),
+            AccessibilityRequest::Select { id, anchor, focus } => self.accessibility_selection(
+                id, anchor, focus,
+            ),
+            AccessibilityRequest::Replace {
+                id,
+                anchor,
+                focus,
+                text,
+            } => self.accessibility_edit(id, anchor, focus, Some(&text)),
+            AccessibilityRequest::Value { id, value } => self.accessibility_value(id, value),
+        }
+    }
+
+    pub fn accessibility_json(&self) -> Result<String, String> {
+        to_string(&self.accessibility_tree()).map_err(|e| e.to_string())
+    }
+
+    /// A flat parent-indexed tree. Decorative groups disappear while their
+    /// exposed children retain the closest accessible ancestor.
+    pub fn accessibility_tree(&self) -> Vec<Accessible> {
+        let mut result = Vec::new();
+        let nodes = &self.tree.nodes;
+        let mut parents = vec![None;nodes.len()];
+        let mut portals = Vec::new();
+        let root = self.trap().unwrap_or(0);
+        let Some(scope) = nodes.get(root) else {
+            return result
+        };
+        for i in root..scope.end {
+            let n = &nodes[i];
+            if n.hidden {
+                continue
+            }
+            let s = &n.el.semantics;
+            let parent = n.parent.and_then(|j| parents[j]);
+            if i != root
+                && s.role.is_empty()
+                && s.label.is_empty()
+                && n.role() == "group"
+                && !s.focusable
+                && n.el.overlay.is_none()
+            {
+                parents[i] = parent;
+                continue
+            }
+            let label = nonempty(&s.label)
+                .or_else(|| match &n.el.field {
+                    Some(f) => nonempty(&f.placeholder),
+                    None => n.display_text().map(|l| l.text().to_owned())
+                })
+                .unwrap_or_else(|| {
+                    if n.el.handlers.press.is_none() && n.el.handlers.accessible_press.is_none() {
+                        return String::new()
+                    }
+                    // A popup is logically owned by the button, but its
+                    // entire contents do not form part of the button name.
+                    let mut parts = Vec::new();
+                    let mut j = i + 1;
+                    while j < n.end {
+                        let child = &nodes[j];
+                        if child.hidden || child.el.portaled() || child.el.field.is_some() {
+                            j = child.end;
+                            continue
+                        }
+                        if let Some(layout) = child.display_text() {
+                            parts.push(layout.text());
+                        }
+                        j += 1;
+                    }
+                    parts.join(" ")
+                });
+            parents[i] = Some(n.id);
+            let field = n.el.field.as_deref();
+            let reading = n
+                .el
+                .projection
+                .as_ref()
+                .and_then(|p| p.reading.as_ref())
+                .filter(|_| field.is_none());
+            let alternative = if field.is_none() && reading.is_none() {
+                n.el.projection
+                    .as_ref()
+                    .and_then(|p| p.alternative.as_ref())
+                    .and_then(|read| read(&self.state))
+            } else {
+                None
+            };
+            let read_only = reading.is_some() || alternative.is_some();
+            let multiline = alternative.as_ref().is_some_and(|s| s.contains('\n'));
+            let selection = if let Some(r) = reading {
+                selection_units(r.layout.text(), r.anchor, r.focus)
+            } else if alternative.is_some() {
+                Some([0, 0])
+            } else {
+                field.filter(|f| !f.secure).and_then(|f| selection_units(
+                    n.el.text_content()?,
+                    f.anchor,
+                    f.caret,
+                ))
+            };
+            if let Some(host) = n.el.overlay.as_ref().and_then(|o| o.host) {
+                if i != root {
+                    portals.push((result.len(), host));
+                }
+            }
+            result.push(Accessible {
+                id: n.id,
+                parent,
+                owner: None,
+                role: n.role().to_string(),
+                label,
+                description: nonempty(&s.description),
+                value: match &n.el.field {
+                    Some(f) if f.secure => None,
+                    Some(_) => n.el.content.clone(),
+                    None => reading
+                        .map(|r| r.layout.text().to_owned())
+                        .or(alternative)
+                        .or_else(|| nonempty(&s.value))
+                },
+                range: s.range.map(|range| ValueRange {
+                    writable: !n.disabled && n.el.handlers.value.is_some(),
+                    ..range
+                }),
+                selection,
+                password: field.is_some_and(|f| f.secure),
+                read_only: read_only || field.is_some_and(|f| f.readonly),
+                multiline: multiline
+                    || reading.is_some_and(|r| r.layout.lines().len() > 1)
+                    || field.is_some_and(|f| f.multiline),
+                checked: s.checked,
+                expanded: s.expanded,
+                selected: s.selected,
+                disabled: n.disabled,
+                focused: self.active && self.focus == Some(n.id),
+                rect: n.bounds().into(),
+                actions: n.actions(),
+            });
+        }
+        let mut reorder = false;
+        for (i, host) in portals {
+            let item = &mut result[i];
+            item.owner = item.parent;
+            if let Some(parent) = parents[host] {
+                item.parent = Some(parent);
+                reorder = true;
+            }
+        }
+        if reorder {
+            parent_first(result)
+        } else {
+            result
+        }
+    }
+    /// Geometry is available only for exposed, nonsecure text. Deliver it
+    /// separately so serializable snapshots never retain font engine state.
+    pub fn accessibility_layouts(&self, nodes: &[Accessible]) -> Vec<(u64, AccessibleLayout)> {
+        let mut layouts = Vec::new();
+        let scope = self.trap();
+        for item in nodes {
+            let Some(i) = self.tree.index(item.id) else {
+                continue
+            };
+            let n = &self.tree.nodes[i];
+            if scope.is_some_and(|root| i < root || i >= self.tree.nodes[root].end)
+                || n.hidden
+                || n.el.field.as_ref().is_some_and(|field| field.secure)
+            {
+                continue
+            }
+            let reading = n
+                .el
+                .projection
+                .as_ref()
+                .and_then(|p| p.reading.as_ref())
+                .filter(|_| n.el.field.is_none());
+            let Some(layout) = reading.map(|r| &r.layout).or_else(|| n.display_text()) else {
+                continue
+            };
+            let shown = if n.el.field.is_some() || reading.is_some() {
+                item.value.as_deref()
+            } else {
+                Some(item.label.as_str())
+            };
+            if shown != Some(layout.text()) {
+                continue
+            }
+            let origin = reading.map_or_else(
+                || n.text_origin(),
+                |r| Point::new(n.rect.x + r.origin.x, n.rect.y + r.origin.y),
+            );
+            let transform = Transform::translation(origin.x, origin.y).then(n.pose.world);
+            let clip = n.bounds().intersection(n.clip).unwrap_or_default();
+            layouts.push((
+                item.id,
+                AccessibleLayout {
+                    layout: layout.clone(),
+                    transform,
+                    clip,
+                },
+            ));
+        }
+        layouts
+    }
+    /// Apply a directed selection in UTF-16 units to an exposed text field.
+    pub fn accessibility_selection(&mut self, id: u64, anchor: usize, focus: usize) -> bool {
+        self.accessibility_edit(id, anchor, focus, None)
+    }
+
+    fn accessibility_edit(
+        &mut self,
+        id: u64,
+        anchor: usize,
+        focus: usize,
+        replacement: Option<&str>,
+    ) -> bool {
+        let Some(i) = self.accessible_target(id) else {
+            return false
+        };
+        let n = &self.tree.nodes[i];
+        if !n.accepts_focus() {
+            return false
+        }
+        if n.el.field.is_none() {
+            if replacement.is_some() {
+                return false
+            }
+            let Some(r) = n.el.projection.as_ref().and_then(|p| p.reading.as_ref()) else {
+                return false
+            };
+            let Some(a) = byte_index(r.layout.text(), anchor) else {
+                return false
+            };
+            let Some(f) = byte_index(r.layout.text(), focus) else {
+                return false
+            };
+            if !n.el.projection.as_ref().is_some_and(|p| p.select.is_some()) {
+                return false
+            }
+            self.set_focus(Some(i), true);
+            let n = &self.tree.nodes[i];
+            let Some(select) = n.el.projection.as_ref().and_then(|p| p.select.as_ref()) else {
+                return false
+            };
+            let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+            select(&mut self.state, &mut tx, a, f);
+            self.apply_tx(tx);
+            return true
+        }
+        if n.el
+            .field
+            .as_ref()
+            .is_none_or(|f| f.secure || f.readonly && replacement.is_some())
+        {
+            return false
+        }
+        let units = n
+            .el
+            .text_content()
+            .unwrap_or_default()
+            .encode_utf16()
+            .count();
+        if anchor > units || focus > units {
+            return false
+        }
+        self.set_focus(Some(i), true);
+        let n = &self.tree.nodes[i];
+        let field = n.el.field.as_ref().unwrap();
+        let editor = (field.access)(&mut self.state);
+        let revision = editor.content_revision();
+        editor.select_accessible(anchor, focus);
+        if let Some(text) = replacement {
+            editor.insert_user(text);
+        }
+        let changed = editor.content_revision() != revision;
+        if changed {
+            if let Some(f) = &field.change {
+                let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+                f(&mut self.state, &mut tx);
+                self.apply(tx.effects);
+            }
+        }
+        self.invalidate();
+        changed || replacement.is_none() || replacement == Some("") && anchor == focus
+    }
+
+    fn accessibility_value(&mut self, id: u64, value: f32) -> bool {
+        let Some(i) = self.accessible_target(id) else {
+            return false
+        };
+        let n = &self.tree.nodes[i];
+        let Some(range) = n.el.semantics.range else {
+            return false
+        };
+        let Some(change) = &n.el.handlers.value else {
+            return false
+        };
+        if !value.is_finite() || value < range.min || value > range.max {
+            return false
+        }
+        let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+        change(&mut self.state, &mut tx, value);
+        self.apply_tx(tx);
+        true
+    }
+
+    fn accessible_target(&mut self, id: u64) -> Option<usize> {
+        if self.dirty || self.remount {
+            self.rebuild();
+        }
+        let i = self.tree.index(id)?;
+        let n = &self.tree.nodes[i];
+        if n.disabled || n.hidden {
+            return None
+        }
+        if let Some(root) = self.trap() {
+            if i < root || i >= self.tree.nodes[root].end {
+                return None
+            }
+        }
+        Some(i)
+    }
+
+    pub fn accessibility_action(&mut self, id: u64, action: Action) -> bool {
+        let Some(i) = self.accessible_target(id) else {
+            return false
+        };
+        if !self.tree.nodes[i].actions().contains(&action) {
+            return false
+        }
+        match action {
+            Action::Press => {
+                let n = &self.tree.nodes[i];
+                let Some(press) = &n.el.handlers.accessible_press else {
+                    return self.press(i, MouseButton::Left)
+                };
+                let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+                press(&mut self.state, &mut tx);
+                self.apply_tx(tx);
+                true
+            },
+            Action::SecondaryPress => self.press(i, MouseButton::Right),
+            Action::Focus => {
+                self.set_focus(Some(i), true);
+                true
+            }
+            Action::Show => {
+                self.reveal(i);
+                self.painting = true;
+                true
+            }
+            Action::Increment | Action::Decrement => {
+                self.set_focus(Some(i), true);
+                let el = &self.tree.nodes[i].el;
+                if let Some(range) = el.semantics.range {
+                    if el.handlers.value.is_some() && range.step > 0.0 {
+                        let step = if action == Action::Increment {
+                            range.step
+                        } else {
+                            -range.step
+                        };
+                        let value = (range.value + step).clamp(range.min, range.max);
+                        return self.accessibility_value(id, value)
+                    }
+                }
+                let key = if action == Action::Increment {
+                    "ArrowUp"
+                } else {
+                    "ArrowDown"
+                };
+                self.key_down(KeyEvent::new(key, Mods::NONE))
+            }
+        }
+    }
+}
+
+fn selection_units(text: &str, anchor: usize, focus: usize) -> Option<[usize; 2]> {
+    let units = |byte: usize| text.get(..byte).map(|s| s.encode_utf16().count());
+    Some([units(anchor)?, units(focus)?])
+}
+
+fn byte_index(text: &str, mut units: usize) -> Option<usize> {
+    for (i, c) in text.char_indices() {
+        if units == 0 {
+            return Some(i)
+        }
+        units = units.checked_sub(c.len_utf16())?;
+    }
+    (units == 0).then_some(text.len())
+}
+
+/// The native bridge consumes parents before children, but a host may be
+/// declared after its owner. Preserve the authored order wherever possible.
+fn parent_first(items: Vec<Accessible>) -> Vec<Accessible> {
+    use std::collections::HashMap;
+    let indices: HashMap<u64, usize> = items.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    let mut ordered = Vec::with_capacity(items.len());
+    let mut pending = items.into_iter().map(Some).collect::<Vec<_>>();
+    let mut chain = Vec::new();
+    for i in 0..pending.len() {
+        let mut next = Some(i);
+        while let Some(j) = next {
+            let Some(item) = pending[j].take() else { break };
+            next = item.parent.and_then(|id| indices.get(&id).copied());
+            chain.push(item);
+        }
+        ordered.extend(chain.drain(..).rev());
+    }
+    ordered
+}

@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+
+//! Error construction converts the message, reads cause and only then
+//! iterates AggregateError's input. Formatting reads and converts name
+//! before requesting message. Each operation may run a getter, call the
+//! host or throw. Keep only the remaining work in the saved frame.
+
+use super::{Access, Action, Continuation, Descriptor, ERRORS, Frame, Kind, Result, Value, Vm};
+use crate::builtins::{arg, collect, incompatible, to_primitive};
+use crate::snapshot::Check;
+use crate::{Diagnostic, DiagnosticKind};
+use rattle_serde::Serde;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum Resume {
+    Message(Constructor),
+    Cause(Instance),
+    Errors(Value),
+    Read(ErrorPart),
+    Convert(ErrorPart),
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Constructor {
+    name: String,
+    source: Option<Value>,
+    options: Value,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Instance {
+    error: Value,
+    source: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum ErrorPart {
+    Name(Value),
+    Message(String),
+}
+
+impl Resume {
+    fn frame(self) -> Frame {
+        Frame::Class(Continuation::Error(self))
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        match self {
+            Self::Message(input) => input.name.len()
+                + input.options.bytes()
+                + input.source.as_ref().map_or(0, Value::bytes),
+            Self::Cause(instance) => instance.source.as_ref().map_or(0, Value::bytes),
+            Self::Errors(_) => 0,
+            Self::Read(part) | Self::Convert(part) => match part {
+                ErrorPart::Name(_) => 0,
+                ErrorPart::Message(name) => name.len(),
+            },
+        }
+    }
+
+    pub(super) fn resume(self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match self {
+            Self::Message(input) => {
+                let message = vm.string(&value)?;
+                input.create(vm, Some(message))
+            }
+            Self::Cause(instance) => instance.finish(vm, Some(value)),
+            Self::Errors(error) => {
+                vm.define(&error, "errors", Descriptor::hidden(value))?;
+                Ok(error)
+            }
+            Self::Read(part) => part.received(vm, value),
+            Self::Convert(part) => part.converted(vm, value),
+        }
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> std::result::Result<(), Diagnostic> {
+        let invalid = || Diagnostic::snapshot("Invalid error continuation.");
+        match self {
+            Self::Message(input) => {
+                if !ERRORS.contains(&input.name.as_str())
+                    || input.source.is_some() != (input.name == "AggregateError")
+                {
+                    return Err(invalid());
+                }
+                check.value(&input.options)?;
+                if let Some(source) = &input.source {
+                    check.value(source)?;
+                }
+            }
+            Self::Cause(instance) => {
+                if !matches!(check.object(&instance.error)?.kind, Kind::Exception(_)) {
+                    return Err(invalid());
+                }
+                if let Some(source) = &instance.source {
+                    check.value(source)?;
+                }
+            }
+            Self::Errors(error) => {
+                if !matches!(check.object(error)?.kind, Kind::Exception(_)) {
+                    return Err(invalid());
+                }
+            }
+            Self::Read(part) | Self::Convert(part) => match part {
+                ErrorPart::Name(receiver) => {
+                    check.object(receiver)?;
+                }
+                ErrorPart::Message(name) if name.len() > check.limits().max_string_bytes =>
+                    return Err(invalid()),
+                ErrorPart::Message(_) => {}
+            },
+        }
+        Ok(())
+    }
+}
+
+impl Constructor {
+    fn create(self, vm: &mut Vm, message: Option<String>) -> Result<Value> {
+        let error = vm.make_error(&self.name, message, DiagnosticKind::ExecutionFailure)?;
+        let instance = Instance {
+            error,
+            source: self.source,
+        };
+        let options = self.options;
+        if !matches!(options, Value::Object(_)) || !vm.has(&options, "cause")? {
+            return instance.finish(vm, None);
+        }
+        match vm.access(&options, &options, "cause")? {
+            Access::Data(value) => instance.finish(vm, Some(value)),
+            Access::Getter(call) => vm.defer(
+                Action::Call(call),
+                vec![Resume::Cause(instance).frame()],
+            ),
+        }
+    }
+}
+
+impl Instance {
+    fn finish(self, vm: &mut Vm, cause: Option<Value>) -> Result<Value> {
+        if let Some(value) = cause {
+            vm.define(&self.error, "cause", Descriptor::hidden(value))?;
+        }
+        if let Some(source) = self.source {
+            return collect(vm, source, Resume::Errors(self.error).frame());
+        }
+        Ok(self.error)
+    }
+}
+
+impl Vm<'_> {
+    pub(in crate::vm) fn new_error(&mut self, name: &str, args: &[Value]) -> Result<Value> {
+        let aggregate = name == "AggregateError";
+        let index = usize::from(aggregate);
+        let input = Constructor {
+            name: name.to_owned(),
+            source: aggregate.then(|| arg(args, 0).clone()),
+            options: arg(args, index + 1).clone(),
+        };
+        match arg(args, index) {
+            Value::Undefined => input.create(self, None),
+            object @ Value::Object(_) => to_primitive(
+                self,
+                object.clone(),
+                "string",
+                Resume::Message(input).frame(),
+            ),
+            value => {
+                let text = self.string(value)?;
+                input.create(self, Some(text))
+            }
+        }
+    }
+
+    pub(in crate::vm) fn error_string(&mut self, receiver: Value) -> Result<Value> {
+        if !matches!(receiver, Value::Object(_)) {
+            return Err(incompatible(self, "Error.prototype.toString", &receiver));
+        }
+        let name = self.access(&receiver, &receiver, "name")?;
+        ErrorPart::Name(receiver).read(self, name)
+    }
+}
+
+impl ErrorPart {
+    fn read(self, vm: &mut Vm, access: Access) -> Result<Value> {
+        match access {
+            Access::Data(value) => self.received(vm, value),
+            Access::Getter(call) => vm.defer(Action::Call(call), vec![Resume::Read(self).frame()]),
+        }
+    }
+
+    fn received(self, vm: &mut Vm, value: Value) -> Result<Value> {
+        // A missing property has a default. If an object *converts* to
+        // undefined, its string is the literal "undefined" instead.
+        match value {
+            Value::Undefined => {
+                let default = match &self {
+                    Self::Name(_) => "Error",
+                    Self::Message(_) => "",
+                };
+                self.complete(vm, default.to_owned())
+            }
+            Value::Object(_) => to_primitive(vm, value, "string", Resume::Convert(self).frame()),
+            _ => self.converted(vm, value),
+        }
+    }
+
+    fn converted(self, vm: &mut Vm, value: Value) -> Result<Value> {
+        let text = vm.string(&value)?;
+        self.complete(vm, text)
+    }
+
+    fn complete(self, vm: &mut Vm, text: String) -> Result<Value> {
+        vm.check_string_length(text.len())?;
+        match self {
+            Self::Name(receiver) => {
+                let message = vm.access(&receiver, &receiver, "message")?;
+                Self::Message(text).read(vm, message)
+            }
+            Self::Message(name) => {
+                if name.is_empty() {
+                    return Ok(Value::String(text));
+                }
+                if text.is_empty() {
+                    return Ok(Value::String(name));
+                }
+                vm.check_string_length(name.len().saturating_add(2).saturating_add(text.len()))?;
+                Ok(Value::String(format!("{name}: {text}")))
+            }
+        }
+    }
+}

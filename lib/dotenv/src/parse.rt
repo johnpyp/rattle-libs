@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! Keep physical line and column information as we consume the input.
+//! Quoted values can span lines and contain both comments and assignments.
+
+use crate::{Comments, DuplicateKeys, Env, Error, ErrorKind, Options, Result};
+use std::collections::btree_map::Entry;
+
+pub(super) fn document(text: &str, options: Options) -> Result<Env> {
+    let mut input = Parser {
+        rest: text.strip_prefix('\u{feff}').unwrap_or(text),
+        at: Position { line: 1, column: 1 },
+    };
+    let mut env = Env::default();
+    while input.peek()?.is_some() {
+        input.spaces();
+        if !matches!(input.peek()?, None | Some('#' | '\n')) {
+            let (key, start) = input.assignment()?;
+            let value = input.value(options.comments)?;
+            match env.0.entry(key.to_owned()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
+                Entry::Occupied(mut slot) => match options.duplicates {
+                    DuplicateKeys::LastWins => {
+                        slot.insert(value);
+                    }
+                    DuplicateKeys::FirstWins => {}
+                    DuplicateKeys::Reject => return Err(start.error(ErrorKind::DuplicateKey)),
+                },
+            }
+        }
+        input.end_line()?;
+    }
+    Ok(env)
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    line: usize,
+    column: usize,
+}
+
+impl Position {
+    fn error(self, kind: ErrorKind) -> Error {
+        Error::at(kind, self.line, self.column)
+    }
+}
+
+struct Parser<'a> {
+    rest: &'a str,
+    at: Position,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Result<Option<char>> {
+        match self.rest.chars().next() {
+            Some('\0') => Err(self.at.error(ErrorKind::Nul)),
+            Some('\r') => Ok(Some('\n')),
+            next => Ok(next),
+        }
+    }
+
+    // The caller just inspected this scalar. CRLF and bare CR each represent
+    // one line break, including inside multiline strings.
+    fn advance(&mut self, ch: char) {
+        if ch == '\n' {
+            self.rest = self
+                .rest
+                .strip_prefix("\r\n")
+                .unwrap_or_else(|| &self.rest[1..]);
+            self.at.line += 1;
+            self.at.column = 1;
+        } else {
+            self.rest = &self.rest[ch.len_utf8()..];
+            self.at.column += 1;
+        }
+    }
+
+    fn spaces(&mut self) {
+        let before = self.rest.len();
+        self.rest = self.rest.trim_start_matches([' ', '\t']);
+        self.at.column += before - self.rest.len();
+    }
+
+    fn end_line(&mut self) -> Result<()> {
+        self.spaces();
+        if self.peek()? == Some('#') {
+            while let Some(ch) = self.peek()? {
+                if ch == '\n' {
+                    break;
+                }
+                self.advance(ch);
+            }
+        }
+        match self.peek()? {
+            Some('\n') => self.advance('\n'),
+            None => {}
+            _ => return Err(self.at.error(ErrorKind::TrailingCharacters)),
+        }
+        Ok(())
+    }
+
+    fn key(&mut self) -> Result<&'a str> {
+        let start = self.rest;
+        if !self
+            .peek()?
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        {
+            return Err(self.at.error(ErrorKind::InvalidKey));
+        }
+        while let Some(ch) = self.peek()? {
+            if ch == '_' || ch.is_ascii_alphanumeric() {
+                self.advance(ch);
+            } else if matches!(ch, '=' | ' ' | '\t' | '\n' | '#') {
+                break;
+            } else {
+                return Err(self.at.error(ErrorKind::InvalidKey));
+            }
+        }
+        Ok(&start[..start.len() - self.rest.len()])
+    }
+
+    fn assignment(&mut self) -> Result<(&'a str, Position)> {
+        let mut start = self.at;
+        let mut key = self.key()?;
+        self.spaces();
+        if key == "export" && self.peek()? != Some('=') {
+            start = self.at;
+            key = self.key()?;
+            self.spaces();
+        }
+        if self.peek()? != Some('=') {
+            return Err(self.at.error(ErrorKind::MissingEquals));
+        }
+        self.advance('=');
+        self.spaces();
+        Ok((key, start))
+    }
+
+    fn value(&mut self, comments: Comments) -> Result<String> {
+        match self.peek()? {
+            Some(quote @ ('\'' | '"')) => self.quoted(quote),
+            _ => self.unquoted(comments),
+        }
+    }
+
+    fn quoted(&mut self, quote: char) -> Result<String> {
+        let opening = self.at;
+        self.advance(quote);
+        let mut value = String::new();
+        while let Some(ch) = self.peek()? {
+            self.advance(ch);
+            if ch == quote {
+                return Ok(value);
+            }
+            if ch == '\\' {
+                value.push(self.escape(Some(quote))?);
+            } else {
+                value.push(ch);
+            }
+        }
+        Err(opening.error(if quote == '\'' {
+            ErrorKind::UnterminatedSingleQuote
+        } else {
+            ErrorKind::UnterminatedDoubleQuote
+        }))
+    }
+
+    fn unquoted(&mut self, comments: Comments) -> Result<String> {
+        let mut value = String::new();
+        let mut keep = 0;
+        while let Some(ch) = self.peek()? {
+            if ch == '\n'
+                || ch == '#' && (comments == Comments::Anywhere || keep == 0 || keep < value.len())
+            {
+                break;
+            }
+            self.advance(ch);
+            if ch == '\\' {
+                value.push(self.escape(None)?);
+            } else {
+                value.push(ch);
+            }
+            // Preserve escaped trailing spaces, even next to a comment.
+            if !matches!(ch, ' ' | '\t') {
+                keep = value.len();
+            }
+        }
+        value.truncate(keep);
+        Ok(value)
+    }
+
+    // Leave unknown escape sequences intact, including path separators.
+    fn escape(&mut self, quote: Option<char>) -> Result<char> {
+        let Some(next) = self.peek()? else {
+            return Ok('\\')
+        };
+        let escaped = match (quote, next) {
+            (_, '\\') => '\\',
+            (Some(q), ch) if ch == q => ch,
+            (Some('"'), 'n') => '\n',
+            (Some('"'), 'r') => '\r',
+            (Some('"'), 't') => '\t',
+            (Some('"'), '$') => '$',
+            (None, '#' | ' ' | '\t' | '\'' | '"' | '$') => next,
+            _ => return Ok('\\'),
+        };
+        self.advance(next);
+        Ok(escaped)
+    }
+}

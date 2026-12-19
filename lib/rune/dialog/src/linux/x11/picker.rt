@@ -1,0 +1,245 @@
+#![dialect(Rust)]
+
+use super::gtk::{FilterInfo, Gtk, Ptr};
+use crate::{
+    FileDialogRequest, FileDialogKind, FileDialogError as Error, FileDialogOutcome,
+    FileDialogResult, ParentWindow,
+};
+use crate::request::{pattern, Pattern};
+use std::cell::Cell;
+use std::ffi::{CStr, CString, OsString};
+use std::path::PathBuf;
+use std::ptr;
+
+const ACCEPT: i32 = -3;
+const CANCEL: i32 = -6;
+const FILENAME: u32 = 1;
+
+extern "C" fn response(_widget: Ptr, id: i32, user: Ptr) {
+    // The box lives until Picker::drop has disconnected this handler. GTK
+    // invokes it only while the owning thread dispatches the main context.
+    unsafe {
+        (&*user.cast::<Cell<i32>>()).set(id);
+    }
+}
+
+extern "C" fn matches_extension(info: *const FilterInfo, user: Ptr) -> i32 {
+    let info = unsafe { &*info };
+    if info.contains & FILENAME == 0 || info.filename.is_null() {
+        return 0
+    }
+    let bytes = unsafe { CStr::from_ptr(info.filename) }.to_bytes();
+    let extension = unsafe { &*user.cast::<String>() }.as_bytes();
+    let n = bytes.len().saturating_sub(extension.len());
+    i32::from(n != 0 && bytes[n - 1] == b'.' && bytes[n..].eq_ignore_ascii_case(extension))
+}
+
+extern "C" fn release_extension(user: Ptr) {
+    unsafe {
+        drop(Box::from_raw(user.cast::<String>()));
+    }
+}
+
+pub(super) struct Picker<'a> {
+    gtk: &'a Gtk,
+    widget: Ptr,
+    handler: usize,
+    response: Box<Cell<i32>>,
+    multiple: bool,
+}
+
+impl Drop for Picker<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if self.handler != 0
+                && (self.gtk.g_signal_handler_is_connected)(self.widget, self.handler) != 0
+            {
+                (self.gtk.g_signal_handler_disconnect)(self.widget, self.handler);
+            }
+            (self.gtk.gtk_widget_destroy)(self.widget);
+            (self.gtk.g_object_unref)(self.widget);
+        }
+    }
+}
+
+impl<'a> Picker<'a> {
+    pub fn present(gtk: &'a Gtk, request: &FileDialogRequest) -> Result<Self, Error> {
+        let widget = unsafe {
+            (gtk.g_object_new_with_properties)(
+                (gtk.gtk_file_chooser_dialog_get_type)(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if widget.is_null() {
+            return Err(Error::System)
+        }
+        unsafe {
+            (gtk.g_object_ref_sink)(widget);
+        }
+        let mut picker = Self {
+            gtk,
+            widget,
+            handler: 0,
+            response: Box::new(Cell::new(0)),
+            multiple: request.multiple,
+        };
+        let (action, prompt) = match request.kind {
+            FileDialogKind::Open => (0, "Open"),
+            FileDialogKind::Save => (1, "Save"),
+            FileDialogKind::Folder => (2, "Select folder"),
+        };
+        let options = &request.options;
+        let title = CString::new(if options.title.is_empty() {
+            prompt
+        } else {
+            &options.title
+        })
+        .unwrap();
+        let ok = CString::new(options.confirm_label.as_deref().unwrap_or(prompt)).unwrap();
+        let cancel = CString::new("Cancel").unwrap();
+        unsafe {
+            (gtk.gtk_window_set_title)(widget, title.as_ptr());
+            (gtk.gtk_file_chooser_set_action)(widget, action);
+            (gtk.gtk_file_chooser_set_local_only)(widget, 1);
+            (gtk.gtk_file_chooser_set_select_multiple)(widget, i32::from(request.multiple));
+            if request.kind == FileDialogKind::Save {
+                (gtk.gtk_file_chooser_set_do_overwrite_confirmation)(widget, 1);
+            }
+            if let Some(path) = &options.directory {
+                let folder = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                (gtk.gtk_file_chooser_set_current_folder)(widget, folder.as_ptr());
+            }
+            if let Some(name) = &options.file_name {
+                (gtk.gtk_file_chooser_set_current_name)(
+                    widget,
+                    CString::new(name.as_str()).unwrap().as_ptr(),
+                );
+            }
+            (gtk.gtk_dialog_add_button)(widget, cancel.as_ptr(), CANCEL);
+            (gtk.gtk_dialog_add_button)(widget, ok.as_ptr(), ACCEPT);
+            (gtk.gtk_dialog_set_default_response)(widget, ACCEPT);
+        }
+        picker.filters(request)?;
+        if let ParentWindow::X11(id) = request.parent {
+            picker.attach(id)?;
+        }
+        let event = CString::new("response").unwrap();
+        picker.handler = unsafe {
+            (gtk.g_signal_connect_data)(
+                widget,
+                event.as_ptr(),
+                response,
+                ptr::from_mut(picker.response.as_mut()).cast(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if picker.handler == 0 {
+            return Err(Error::System)
+        }
+        unsafe {
+            (gtk.gtk_widget_show)(widget);
+        }
+        Ok(picker)
+    }
+
+    fn filters(&self, request: &FileDialogRequest) -> Result<(), Error> {
+        let gtk = self.gtk;
+        for group in &request.options.filters {
+            let filter = unsafe { (gtk.gtk_file_filter_new)() };
+            if filter.is_null() {
+                return Err(Error::System)
+            }
+            // The chooser takes the filter's floating reference. GTK owns
+            // each suffix through its custom filter's destruction hook.
+            unsafe {
+                (gtk.gtk_file_filter_set_name)(
+                    filter,
+                    CString::new(group.label.as_str()).unwrap().as_ptr(),
+                );
+                for raw in &group.patterns {
+                    match pattern(raw).unwrap() {
+                        Pattern::All => (gtk.gtk_file_filter_add_pattern)(
+                            filter,
+                            CString::new("*").unwrap().as_ptr(),
+                        ),
+                        Pattern::Mime(mime) => (gtk.gtk_file_filter_add_mime_type)(
+                            filter,
+                            CString::new(mime).unwrap().as_ptr(),
+                        ),
+                        Pattern::Extension(ext) => {
+                            let suffix = Box::into_raw(Box::new(ext.to_owned()));
+                            (gtk.gtk_file_filter_add_custom)(
+                                filter,
+                                FILENAME,
+                                matches_extension,
+                                suffix.cast(),
+                                release_extension,
+                            );
+                        }
+                    }
+                }
+                (gtk.gtk_file_chooser_add_filter)(self.widget, filter);
+            }
+        }
+        Ok(())
+    }
+
+    fn attach(&self, xid: u64) -> Result<(), Error> {
+        // A parent can close while an operation is waiting to be shown.
+        // Never substitute a different focused window for a stale XID.
+        unsafe {
+            let gtk = self.gtk;
+            let display = (gtk.gdk_display_get_default)();
+            (gtk.gtk_widget_realize)(self.widget);
+            let window = (gtk.gtk_widget_get_window)(self.widget);
+            if window.is_null() {
+                return Err(Error::System)
+            }
+            (gtk.gdk_x11_display_error_trap_push)(display);
+            let parent = (gtk.gdk_x11_window_foreign_new_for_display)(display, xid as usize);
+            if !parent.is_null() {
+                (gtk.gdk_window_set_transient_for)(window, parent);
+                (gtk.g_object_unref)(parent);
+            }
+            let error = (gtk.gdk_x11_display_error_trap_pop)(display);
+            if parent.is_null() || error != 0 {
+                return Err(Error::Disconnected)
+            }
+        }
+        Ok(())
+    }
+
+    pub fn result(&self) -> Option<FileDialogResult> {
+        match self.response.get() {
+            0 => None,
+            ACCEPT => Some(self.selected()),
+            _ => Some(Ok(FileDialogOutcome::Cancelled)),
+        }
+    }
+
+    fn selected(&self) -> FileDialogResult {
+        let mut paths = Vec::new();
+        unsafe {
+            let list = (self.gtk.gtk_file_chooser_get_filenames)(self.widget);
+            let mut item = list;
+            while !item.is_null() {
+                let data = (*item).data;
+                let bytes = CStr::from_ptr(data).to_bytes().to_vec();
+                (self.gtk.g_free)(data.cast());
+                paths.push(PathBuf::from(OsString::from_vec(bytes)));
+                item = (*item).next;
+            }
+            (self.gtk.g_slist_free)(list);
+        }
+        if paths.is_empty()
+            || (!self.multiple && paths.len() != 1)
+            || paths.iter().any(|p| !p.is_absolute())
+        {
+            return Err(Error::InvalidResponse)
+        }
+        Ok(FileDialogOutcome::Selected(paths))
+    }
+}

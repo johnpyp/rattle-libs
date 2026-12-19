@@ -1,0 +1,215 @@
+#![dialect(Rust)]
+
+//! Lossless low-level command lines. Use this when each flag changes the
+//! meaning of later flags, or an operand may contain non-UTF-8 path bytes.
+//! The caller decides which options take a value as it consumes the tokens.
+
+use std::ffi::{AsOsStr, OsStr, OsString};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Token<'a> {
+    Short(char),
+    Long(&'a OsStr),
+    Value(&'a OsStr),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Error<'a> {
+    MissingValue,
+    UnexpectedValue(&'a OsStr),
+    InvalidShort,
+}
+
+impl fmt::Display for Error<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingValue => "This option requires a value.",
+            Self::UnexpectedValue(_) => "This option does not accept a value.",
+            Self::InvalidShort => "Use a valid UTF-8 character as a short option.",
+        })
+    }
+}
+
+impl fmt::Debug for Error<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Error<'_> {}
+
+/// Borrows argv without the program name. No argument text is copied.
+/// Process Token::Short and Token::Long immediately. Call value() to take
+/// a required value, attached() for an optional attached one, or next()
+/// to continue with the next option or operand.
+pub struct Lexer<'a, S: AsOsStr = OsString> {
+    rest: &'a [S],
+    cluster: &'a [u8],
+    attached: Option<&'a OsStr>,
+    literal: bool,
+}
+
+impl<'a, S: AsOsStr> Lexer<'a, S> {
+    pub fn new(words: &'a [S]) -> Self {
+        Self {
+            rest: words,
+            cluster: &[],
+            attached: None,
+            literal: false,
+        }
+    }
+
+    /// Stop interpreting future words as options, like a standalone "--".
+    /// Tokens still pending in the current word are unaffected.
+    pub fn end_options(&mut self) {
+        self.literal = true;
+    }
+
+    fn word(&mut self) -> Option<&'a OsStr> {
+        let (word, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(word.as_ref())
+    }
+
+    /// Accept --output=file, -o=file or -ofile. Empty values are valid.
+    /// A separate word is never consumed, even when it begins with a dash.
+    pub fn attached(&mut self) -> Option<&'a OsStr> {
+        if self.cluster.is_empty() {
+            return self.attached.take()
+        }
+        Some(OsStr::from_bytes(std::mem::take(&mut self.cluster)))
+    }
+
+    /// Take an attached value or the entire next word, including "--".
+    pub fn value(&mut self) -> Result<&'a OsStr, Error<'a>> {
+        self.attached()
+            .or_else(|| self.word())
+            .ok_or(Error::MissingValue)
+    }
+
+    fn short(&mut self) -> Result<Token<'a>, Error<'a>> {
+        let bytes = std::mem::take(&mut self.cluster);
+        // Decode exactly the option. Its attached operand may be arbitrary bytes.
+        let width = match bytes[0] {
+            0x00..=0x7f => 1,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return Err(Error::InvalidShort),
+        };
+        let ch = bytes
+            .get(..width)
+            .and_then(|part| std::str::from_utf8(part).ok())
+            .and_then(|text| text.chars().next())
+            .ok_or(Error::InvalidShort)?;
+        let tail = &bytes[width..];
+        if let Some(value) = tail.strip_prefix(b"=") {
+            self.attached = Some(OsStr::from_bytes(value));
+        } else {
+            self.cluster = tail;
+        }
+        Ok(Token::Short(ch))
+    }
+}
+
+impl<'a, S: AsOsStr> Iterator for Lexer<'a, S> {
+    type Item = Result<Token<'a>, Error<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(value) = self.attached.take() {
+            return Some(Err(Error::UnexpectedValue(value)))
+        }
+        if !self.cluster.is_empty() {
+            return Some(self.short())
+        }
+        let word = self.word()?;
+        let bytes = word.as_bytes();
+        if self.literal || bytes.len() < 2 || bytes[0] != b'-' {
+            return Some(Ok(Token::Value(word)))
+        }
+        if bytes[1] != b'-' {
+            self.cluster = &bytes[1..];
+            return Some(self.short())
+        }
+        let name = &bytes[2..];
+        if name.is_empty() {
+            self.end_options();
+            return self.word().map(|word| Ok(Token::Value(word)))
+        }
+        let key = if let Some(at) = name.iter().position(|&b| b == b'=') {
+            self.attached = Some(OsStr::from_bytes(&name[at + 1..]));
+            &name[..at]
+        } else {
+            name
+        };
+        Some(Ok(Token::Long(OsStr::from_bytes(key))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::Token::*;
+
+    #[test]
+    fn clusters_attached_values_and_values_starting_with_dashes() {
+        let mut lexer = Lexer::new(&[
+            "-abc=3",
+            "-Δhi",
+            "--mode=x=y",
+            "-o",
+            "--",
+            "--out=",
+            "--",
+            "--file",
+            "-",
+        ]);
+        assert_eq!(lexer.next(), Some(Ok(Short('a'))));
+        assert_eq!(lexer.next(), Some(Ok(Short('b'))));
+        assert_eq!(lexer.next(), Some(Ok(Short('c'))));
+        assert_eq!(lexer.value(), Ok(OsStr::new("3")));
+        assert_eq!(lexer.next(), Some(Ok(Short('Δ'))));
+        assert_eq!(lexer.attached(), Some(OsStr::new("hi")));
+        assert_eq!(lexer.next(), Some(Ok(Long(OsStr::new("mode")))));
+        assert_eq!(lexer.value(), Ok(OsStr::new("x=y")));
+        assert_eq!(lexer.next(), Some(Ok(Short('o'))));
+        assert_eq!(lexer.attached(), None);
+        assert_eq!(lexer.value(), Ok(OsStr::new("--")));
+        assert_eq!(lexer.next(), Some(Ok(Long(OsStr::new("out")))));
+        assert_eq!(lexer.value(), Ok(OsStr::new("")));
+        assert_eq!(lexer.next(), Some(Ok(Value(OsStr::new("--file")))));
+        assert_eq!(lexer.next(), Some(Ok(Value(OsStr::new("-")))));
+        assert_eq!(lexer.next(), None);
+    }
+
+    #[test]
+    fn losses_are_reported_and_values_stay_private() {
+        let mut lexer = Lexer::new(&["--one=private", "-x=private", "-o"]);
+        for _ in 0..2 {
+            assert!(lexer.next().unwrap().is_ok());
+            let error = lexer.next().unwrap().unwrap_err();
+            assert_eq!(error, Error::UnexpectedValue(OsStr::new("private")));
+            assert!(!format!("{error:?}").contains("private"));
+        }
+        assert_eq!(lexer.next(), Some(Ok(Short('o'))));
+        assert_eq!(lexer.value(), Err(Error::MissingValue));
+    }
+
+    #[test]
+    fn raw_bytes_belong_to_values() {
+        let words = [
+            OsString::from_vec(b"-f\xff".to_vec()),
+            OsString::from_vec(b"--file=\xfe".to_vec()),
+            OsString::from_vec(b"\xfd".to_vec()),
+            OsString::from_vec(b"-\xff".to_vec()),
+        ];
+        let mut lexer = Lexer::new(&words);
+        assert_eq!(lexer.next(), Some(Ok(Short('f'))));
+        assert_eq!(lexer.value().unwrap().as_bytes(), b"\xff");
+        assert_eq!(lexer.next(), Some(Ok(Long(OsStr::new("file")))));
+        assert_eq!(lexer.attached().unwrap().as_bytes(), b"\xfe");
+        assert_eq!(lexer.next(), Some(Ok(Value(OsStr::from_bytes(b"\xfd")))));
+        assert_eq!(lexer.next(), Some(Err(Error::InvalidShort)));
+    }
+}

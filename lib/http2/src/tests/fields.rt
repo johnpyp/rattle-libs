@@ -1,0 +1,261 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_hpack::Encoder;
+
+#[test]
+fn bytewise_header_continuations_preserve_repeated_and_raw_fields() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let mut h = request();
+    h.append("x-opaque", &"z".repeat(51_000));
+    h.append_bytes("x-repeat", &[128, 255]);
+    h.append("x-repeat", "two");
+    h.append("authorization", "secret");
+    let id = c.open(&h, true)?;
+    let bytes = c.take_output();
+    assert_eq!(bytes[3], HEADERS);
+    assert_eq!(bytes[4], END_STREAM);
+    assert_eq!(bytes[16_384 + 9 + 3], frame::CONTINUATION);
+    let mut events = Vec::new();
+    for byte in bytes.chunks(1) {
+        events.extend(s.receive(byte)?);
+    }
+    assert_eq!(events, vec![Event::Headers { stream_id: id, headers: h, end_stream: true }]);
+    Ok(())
+}
+
+#[test]
+fn decoded_values_are_ordered_opaque_and_distinct() -> Result<()> {
+    let (mut client, mut server) = pair(Config::default(), Config::default());
+    let id = open(&mut client, &mut server, true);
+    let mut response = Headers::response(200);
+    let cookie = "id=a; Expires=Wed, 21 Oct 2015 07:28:00 GMT";
+    response.append("set-cookie", cookie);
+    response.append_bytes("x-repeat", &[128, 255]);
+    response.append("x-single", "same");
+    response.append("set-cookie", "id=b");
+    response.append("x-repeat", "second");
+    response.append("x-single", "same");
+    response.append_bytes("x-opaque", &[254]);
+    server.send_headers(id, &response, true)?;
+    let events = client.receive(&server.take_output())?;
+    let Event::Headers { headers, .. } = &events[0] else { panic!("missing response") };
+    assert_eq!(headers.get_all_bytes("set-cookie").collect::<Vec<_>>(), [cookie.as_bytes(), &b"id=b"[..]]);
+    assert_eq!(headers.get_all_bytes("x-repeat").collect::<Vec<_>>(), [&[128, 255][..], &b"second"[..]]);
+    assert_eq!(headers.get_bytes("x-repeat"), Some(&[128, 255][..]));
+    assert_eq!(headers.get("x-repeat"), None);
+    assert_eq!(headers.unique_bytes("x-opaque")?, Some(&[254][..]));
+    assert_eq!(headers.unique_bytes("absent")?, None);
+    assert_eq!(headers.unique_bytes("x-single"), Err(Error::InvalidHeaders));
+    assert_eq!(headers.unique_bytes("set-cookie"), Err(Error::InvalidHeaders));
+    Ok(())
+}
+
+#[test]
+fn padded_priority_headers_and_unknown_flags() -> Result<()> {
+    let (_, mut s) = pair(Config::default(), Config::default());
+    let mut payload = vec![1, 0, 0, 0, 0, 3];
+    payload.extend(Encoder::new(4096).encode(&request().0));
+    payload.push(0);
+    let flags = 128 | frame::PADDED | frame::HAS_PRIORITY | END_STREAM | END_HEADERS;
+    assert_eq!(s.receive(&wire(HEADERS, flags, 1, &payload))?, vec![Event::Headers {
+        stream_id: 1, headers: request(), end_stream: true
+    }]);
+    Ok(())
+}
+
+#[test]
+fn continuation_must_be_contiguous_and_bounded() -> Result<()> {
+    for interrupted in [
+        wire(frame::CONTINUATION, END_HEADERS, 3, &[]),
+        wire(PING, 0, 0, b"12345678"),
+        wire(250, 0, 1, &[]),
+    ] {
+        let (_, mut s) = pair(Config::default(), Config::default());
+        s.receive(&wire(HEADERS, 0, 1, &[130]))?;
+        assert_eq!(s.receive(&interrupted), Err(Error::Connection(Code::PROTOCOL_ERROR)));
+    }
+    let (_, mut s) = pair(Config::default(), Config::default());
+    s.receive(&wire(HEADERS, 0, 1, &[]))?;
+    let frame = wire(frame::CONTINUATION, 0, 1, &[]);
+    assert_eq!(s.receive(&frame.repeat(256)), Err(Error::Connection(Code::ENHANCE_YOUR_CALM)));
+    Ok(())
+}
+
+#[test]
+fn hpack_state_survives_reset_mid_block_and_rejected_field_lists() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let id = open(&mut c, &mut s, false);
+    let mut headers = Headers::response(200);
+    headers.append("x-long", &"z".repeat(25_000));
+    headers.append("x-reference", "indexed");
+    s.send_headers(id, &headers, false)?;
+    let bytes = s.take_output();
+    let split = 16_384 + 9;
+    assert!(c.receive(&bytes[..split])?.is_empty());
+    c.reset(id, Code::CANCEL)?;
+    assert!(c.receive(&bytes[split..])?.is_empty());
+    s.receive(&c.take_output())?;
+    let id = open(&mut c, &mut s, true);
+    let mut next = Headers::response(200);
+    next.append("x-reference", "indexed");
+    s.send_headers(id, &next, true)?;
+    assert_eq!(c.receive(&s.take_output())?, vec![Event::Headers { stream_id: id, headers: next, end_stream: true }]);
+
+    let (_, mut s) = pair(
+        Config::default(),
+        Config {
+            max_header_list_size: 300,
+            ..Config::default()
+        },
+    );
+    let mut encoder = Encoder::new(4096);
+    let mut large = request();
+    large.append("x-long", &"z".repeat(1000));
+    large.append("x-reference", "indexed");
+    let bytes = encoder.encode(&large.0);
+    assert_eq!(s.receive(&wire(HEADERS, END_HEADERS, 1, &bytes))?, vec![Event::Reset {
+        stream_id: 1, code: Code::ENHANCE_YOUR_CALM
+    }]);
+    let mut small = request();
+    small.append("x-reference", "indexed");
+    let bytes = encoder.encode(&small.0);
+    assert_eq!(s.receive(&wire(HEADERS, END_HEADERS, 3, &bytes))?, vec![Event::Headers {
+        stream_id: 3, headers: small, end_stream: false
+    }]);
+    Ok(())
+}
+
+#[test]
+fn malformed_messages_reset_only_their_stream() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let mut encoder = Encoder::new(4096);
+    let mut id = 1;
+    for (name, value) in [
+        ("Upper", "case"),
+        ("", "empty"),
+        ("no space", "ok"),
+        ("x", " leading"),
+        ("x", "trailing\t"),
+        ("x", "line\rbreak"),
+        ("content-length", "-1"),
+        ("content-length", "18446744073709551616"),
+        ("connection", "close"),
+        ("keep-alive", "yes"),
+        ("proxy-connection", "x"),
+        ("transfer-encoding", "chunked"),
+        ("upgrade", "h2"),
+        ("te", "chunked"),
+        (":path", "/duplicate"),
+        (":status", "200"),
+        (":unknown", "x"),
+        ("host", "other.test"),
+    ] {
+        let mut h = request();
+        h.append(name, value);
+        assert_eq!(c.open(&h, true), Err(Error::InvalidHeaders));
+        let bytes = encoder.encode(&h.0);
+        assert_eq!(s.receive(&wire(HEADERS, END_HEADERS, id, &bytes))?, vec![Event::Reset {
+            stream_id: id, code: Code::PROTOCOL_ERROR,
+        }]);
+        assert_eq!(s.take_output(), wire(RST_STREAM, 0, id, &1u32.to_be_bytes()));
+        id += 2;
+    }
+    let valid = encoder.encode(&request().0);
+    assert_eq!(s.receive(&wire(HEADERS, END_HEADERS, id, &valid))?, vec![Event::Headers {
+        stream_id: id, headers: request(), end_stream: false
+    }]);
+    assert_eq!(c.open(&request(), true)?, 1);
+    Ok(())
+}
+
+#[test]
+fn response_framing_and_content_length_are_checked_in_both_directions() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    let mut h = request();
+    h.append("content-length", "3");
+    assert_eq!(c.open(&h, true), Err(Error::InvalidLength));
+    let id = c.open(&h, false)?;
+    assert_eq!(c.send_capacity(id), 3);
+    s.receive(&c.take_output())?;
+    assert_eq!(c.send_data(id, b"ab", true), Err(Error::InvalidLength));
+    assert_eq!(c.send_data(id, b"abcd", false), Err(Error::InvalidLength));
+    assert_eq!(c.send_trailers(id, &Headers::new()), Err(Error::InvalidLength));
+    assert_eq!(s.send_headers(id, &Headers::response(101), false), Err(Error::InvalidHeaders));
+    assert_eq!(s.send_headers(id, &Headers::response(103), true), Err(Error::InvalidHeaders));
+    assert_eq!(s.receive(&wire(DATA, END_STREAM, id, b"ab"))?, vec![Event::Reset { stream_id: id, code: Code::PROTOCOL_ERROR }]);
+    c.receive(&s.take_output())?;
+    let head = Headers::request("HEAD", "https", "example.test", "/file");
+    let id = c.open(&head, true)?;
+    s.receive(&c.take_output())?;
+    let mut response = Headers::response(200);
+    response.append("content-length", "667");
+    s.send_headers(id, &response, false)?;
+    assert_eq!(s.send_capacity(id), 0);
+    assert_eq!(s.send_data(id, &[1], false), Err(Error::InvalidLength));
+    s.send_data(id, &[], true)?;
+    c.receive(&s.take_output())?;
+    assert!(!c.is_open(id));
+    Ok(())
+}
+
+#[test]
+fn header_table_reduction_takes_effect_after_ack() -> Result<()> {
+    let config = Config {
+        header_table_size: 0,
+        ..Config::default()
+    };
+    let (mut c, mut s) = pair(config, config);
+    let id = open(&mut c, &mut s, true);
+    s.send_headers(id, &Headers::response(200), true)?;
+    assert_eq!(s.pending_output(), 11);
+    c.receive(&s.take_output())?;
+    let (_, mut s) = pair(Config::default(), config);
+    let block = Encoder::new(4096).encode(&request().0);
+    assert_eq!(s.receive(&wire(HEADERS, END_HEADERS, 1, &block)), Err(Error::Connection(Code::COMPRESSION_ERROR)));
+    Ok(())
+}
+
+#[test]
+fn authority_and_path_syntax_are_checked_without_rewriting_the_target() -> Result<()> {
+    let (mut c, mut s) = pair(Config::default(), Config::default());
+    for authority in [
+        "user@example.test",
+        "[::1",
+        "host:bad",
+        ":80",
+        "x:80000",
+        "a%2",
+        "a b",
+        "a/b",
+    ] {
+        let h = Headers::request("GET", "https", authority, "/");
+        assert_eq!(c.open(&h, true), Err(Error::InvalidHeaders));
+    }
+    for path in ["", "*", "/x%a", "/a#b", "/x%Q1", "a/b", "/x y"] {
+        let h = Headers::request("GET", "https", "example.test", path);
+        assert_eq!(c.open(&h, true), Err(Error::InvalidHeaders));
+    }
+    let mut h = Headers::request("GET", "https", "[::1]:443", "/a%20b?q=one/two?");
+    h.append("host", "[::1]");
+    let id = c.open(&h, true)?;
+    assert_eq!(s.receive(&c.take_output())?, vec![Event::Headers {
+        stream_id: id, headers: h, end_stream: true
+    }]);
+    Ok(())
+}
+
+#[test]
+fn sensitive_fields_stay_redacted_even_if_sender_indexed_them() -> Result<()> {
+    let (_, mut s) = pair(Config::default(), Config::default());
+    let mut h = request();
+    h.0.push(rattle_hpack::Header::new(b"authorization", b"secret"));
+    let block = Encoder::new(4096).encode(&h.0);
+    let events = s.receive(&wire(HEADERS, END_HEADERS, 1, &block))?;
+    let Event::Headers { headers, .. } = &events[0] else {
+        panic!("request missing");
+    };
+    assert!(headers.0.last().unwrap().sensitive);
+    assert_eq!(headers.get("authorization"), Some("secret"));
+    Ok(())
+}

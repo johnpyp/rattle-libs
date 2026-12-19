@@ -1,0 +1,335 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::time::{Duration, Instant};
+
+/// Run both halves to quiescence including retries after output drains.
+fn drive(a: &mut Connection, b: &mut Connection) -> Result<(Vec<Event>, Vec<Event>)> {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for _ in 0..1024 {
+        right.extend(b.receive(&a.take_output())?);
+        left.extend(a.receive(&b.take_output())?);
+        if a.pending_output() == 0 && b.pending_output() == 0 {
+            break;
+        }
+    }
+    assert_eq!(a.pending_output() + b.pending_output(), 0);
+    Ok((left, right))
+}
+
+#[test]
+fn bidirectional_streams_are_independent() -> Result<()> {
+    let (mut client, mut server, id) = pair();
+    server.send(id, vec![1])?;
+    client.send(id, vec![2])?;
+    let (left, right) = drive(&mut client, &mut server)?;
+    assert_eq!(left, vec![Event::Metadata { id, metadata: Metadata::new() }, Event::Message { id, data: vec![1] }]);
+    assert_eq!(right, vec![Event::Message { id, data: vec![2] }]);
+    client.send(id, vec![3])?;
+    client.half_close(id)?;
+    server.send(id, vec![4])?;
+    let (left, right) = drive(&mut client, &mut server)?;
+    assert_eq!(left, vec![Event::Message { id, data: vec![4] }]);
+    assert_eq!(right, vec![Event::Message { id, data: vec![3] }, Event::HalfClosed { id }]);
+    server.send(id, vec![5])?;
+    server.finish(id, Status::ok())?;
+    assert!(outcome(&drive(&mut client, &mut server)?.0, id).is_ok());
+    Ok(())
+}
+
+#[test]
+fn large_messages_survive_tiny_windows_in_both_directions() -> Result<()> {
+    let mut config = Config::default();
+    config.http2.initial_window_size = 1103;
+    let mut client = Connection::client_with(config)?;
+    let mut server = Connection::server_with(config)?;
+    drive(&mut client, &mut server)?;
+    let id = client.open(&req())?;
+    drive(&mut client, &mut server)?;
+    let payload: Vec<u8> = (0..314_159).map(|i| (i % 251) as u8).collect();
+    client.send(id, payload.clone())?;
+    server.send(id, payload.clone())?;
+    assert!(!client.can_send(id));
+    assert_eq!(client.send(id, vec![]), Err(Error::Busy));
+    assert_eq!(server.send(id, vec![]), Err(Error::Busy));
+    client.half_close(id)?;
+    let (left, right) = drive(&mut client, &mut server)?;
+    assert_eq!(left, vec![Event::Metadata { id, metadata: Metadata::new() }, Event::Message { id, data: payload.clone() }]);
+    assert_eq!(right, vec![Event::Message { id, data: payload.clone() }, Event::HalfClosed { id }]);
+    server.send(id, payload.clone())?;
+    server.finish(id, Status::ok())?;
+    assert!(!server.can_send(id));
+    let (events, _) = drive(&mut client, &mut server)?;
+    assert_eq!(events, vec![Event::Message { id, data: payload }, Event::Finished { id, status: Status::ok() }]);
+    assert_eq!(client.active_calls() + server.active_calls(), 0);
+    Ok(())
+}
+
+#[test]
+fn blocked_stream_never_owns_connection_credit() -> Result<()> {
+    let mut config = Config::default();
+    config.http2.connection_window_size = 65_535;
+    let mut client = Connection::client_with(config)?;
+    let mut server = Connection::server_with(config)?;
+    drive(&mut client, &mut server)?;
+    let a = client.open(&req())?;
+    let b = client.open(&req())?;
+    drive(&mut client, &mut server)?;
+    server.pause(a)?;
+    server.pause(a)?;
+    assert!(server.is_paused(a));
+    client.send(a, vec![7; 150_000])?;
+    client.half_close(a)?;
+    client.send(b, vec![9; 200_000])?;
+    client.half_close(b)?;
+    let (_, first) = drive(&mut client, &mut server)?;
+    assert_eq!(first, vec![Event::Message { id: b, data: vec![9; 200_000] }, Event::HalfClosed { id: b }]);
+    server.finish(b, Status::ok())?;
+    assert!(outcome(&drive(&mut client, &mut server)?.0, b).is_ok());
+    server.resume(a)?;
+    server.resume(a)?;
+    let (_, second) = drive(&mut client, &mut server)?;
+    assert_eq!(second, vec![Event::Message { id: a, data: vec![7; 150_000] }, Event::HalfClosed { id: a }]);
+    Ok(())
+}
+
+#[test]
+fn pause_between_messages_in_one_frame_defers_trailers() -> Result<()> {
+    let mut client = Connection::client();
+    let mut server = rattle_http2::Connection::server();
+    let id = client.open(&req())?;
+    client.half_close(id)?;
+    server.receive(&client.take_output())?;
+    let mut headers = rattle_http2::Headers::response(200);
+    headers.append("content-type", "application/grpc");
+    server.send_headers(id, &headers, false)?;
+    server.send_data(id, &[0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 2], false)?;
+    let mut trailers = rattle_http2::Headers::new();
+    Status::ok().write(&mut trailers)?;
+    server.send_trailers(id, &trailers)?;
+    let incoming = server.take_output();
+    let mut bytes = incoming.as_slice();
+    assert!(matches!(client.next_event(&mut bytes)?, Some(Event::Metadata { .. })));
+    assert_eq!(client.next_event(&mut bytes)?, Some(Event::Message { id, data: vec![1] }));
+    client.pause(id)?;
+    assert!(client.next_event(&mut bytes)?.is_none());
+    assert!(bytes.is_empty());
+    client.resume(id)?;
+    assert_eq!(client.receive(&[])?, vec![Event::Message { id, data: vec![2] }, Event::Finished { id, status: Status::ok() }]);
+    Ok(())
+}
+
+#[test]
+fn cancellation_is_immediate_even_while_paused() -> Result<()> {
+    let (mut client, mut server, id) = pair();
+    server.pause(id)?;
+    client.send(id, vec![7; 200_000])?;
+    client.cancel(id)?;
+    assert!(!client.is_open(id));
+    let (a, b) = drive(&mut client, &mut server)?;
+    assert!(a.is_empty());
+    assert_eq!(b.len(), 1);
+    assert_eq!(outcome(&b, id).code, Code::Cancelled);
+    assert_eq!(server.resume(id), Err(Error::Closed));
+    let next = client.open(&req())?;
+    drive(&mut client, &mut server)?;
+    server.cancel(next)?;
+    let (a, b) = drive(&mut client, &mut server)?;
+    assert!(b.is_empty());
+    assert_eq!(outcome(&a, next).code, Code::Cancelled);
+    Ok(())
+}
+
+#[test]
+fn early_status_stops_pending_upload_and_preserves_trailers() -> Result<()> {
+    let (mut client, mut server, id) = pair();
+    client.send(id, vec![1; 200_000])?;
+    let mut status = Status::new(Code::PermissionDenied, "stopped");
+    status.metadata.append("retry", "never")?;
+    server.finish(id, status.clone())?;
+    let (a, b) = drive(&mut client, &mut server)?;
+    assert_eq!(a, vec![Event::Finished { id, status }]);
+    assert!(b.is_empty());
+    assert_eq!(client.active_calls() + server.active_calls(), 0);
+    Ok(())
+}
+
+#[test]
+fn deadlines_are_monotonic_local_and_cancellable() -> Result<()> {
+    let mut client = Connection::client();
+    let mut server = Connection::server();
+    let start = Instant::now();
+    let duration = Duration::from_nanos(100_000_001);
+    let id = client.open_at(&req().timeout(duration), start)?;
+    let later = client.open_at(&req().timeout(Duration::from_secs(5)), start)?;
+    let independent = client.open_at(&req(), start)?;
+    assert_eq!(client.deadline(id), Some(start + duration));
+    assert_eq!(client.next_deadline(), client.deadline(id));
+    assert_eq!(client.deadline(independent), None);
+    let incoming = client.take_output();
+    let mut input = incoming.as_slice();
+    while server.next_event_at(&mut input, start)?.is_some() {}
+    assert_eq!(server.deadline(id), Some(start + Duration::from_micros(100_001)));
+    client.pause(id)?;
+    assert!(client.next_event_at(&mut &[][..], start)?.is_none());
+    let event = client.next_event_at(&mut &[][..], start + duration)?;
+    assert!(matches!(event, Some(Event::Finished { id: 1, status: Status { code: Code::DeadlineExceeded, .. } })));
+    assert_eq!(client.next_deadline(), client.deadline(later));
+    client.cancel(later)?;
+    assert_eq!(client.next_deadline(), None);
+    let events = server.receive(&client.take_output())?;
+    assert_eq!(events.len(), 2);
+    assert_eq!(outcome(&events[..1], id).code, Code::Cancelled);
+    assert_eq!(outcome(&events, later).code, Code::Cancelled);
+    assert!(server.is_open(independent));
+    Ok(())
+}
+
+#[test]
+fn server_deadline_stops_work_and_sends_trailers() -> Result<()> {
+    let mut client = Connection::client();
+    let mut server = Connection::server();
+    let now = Instant::now();
+    let request = req().timeout(Duration::from_secs(2));
+    let id = client.open_at(&request, now)?;
+    let wire = client.take_output();
+    let mut bytes = wire.as_slice();
+    assert_eq!(server.next_event_at(&mut bytes, now)?, Some(Event::Request { id, request }));
+    let expired = server.next_event_at(&mut bytes, now + Duration::from_secs(2))?;
+    assert_eq!(expired, Some(Event::Finished { id, status: Status::timeout() }));
+    assert_eq!(outcome(&client.receive(&server.take_output())?, id).code, Code::DeadlineExceeded);
+    Ok(())
+}
+
+#[test]
+fn graceful_shutdown_allows_accepted_calls_refuses_later_ones() -> Result<()> {
+    let (mut client, mut server, id) = pair();
+    let refused = client.open(&req())?;
+    server.goaway()?;
+    assert!(server.is_draining());
+    let events = client.receive(&server.take_output())?;
+    assert_eq!(events[0], Event::Goaway { last_id: id, code: Http2Code::NO_ERROR });
+    assert_eq!(outcome(&events, refused).code, Code::Unavailable);
+    assert!(client.is_draining());
+    assert_eq!(client.open(&req()), Err(Error::Http2(Http2Error::Draining)));
+    client.half_close(id)?;
+    assert_eq!(server.receive(&client.take_output())?, vec![Event::HalfClosed { id }]);
+    server.finish(id, Status::ok())?;
+    assert!(outcome(&client.receive(&server.take_output())?, id).is_ok());
+    Ok(())
+}
+
+#[test]
+fn transport_failure_finishes_every_live_call_once() -> Result<()> {
+    let (mut client, mut server, id) = pair();
+    let id2 = client.open(&req())?;
+    server.receive(&client.take_output())?;
+    for (mut peer, code) in [(client, Code::Unavailable), (server, Code::Cancelled)] {
+        peer.disconnected();
+        peer.disconnected();
+        assert!(peer.is_closed());
+        let events = peer.receive(&[])?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(outcome(&events[..1], id).code, code);
+        assert_eq!(outcome(&events, id2).code, code);
+        assert!(peer.receive(&[])?.is_empty());
+        assert_eq!(peer.active_calls(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn protocol_failure_closes_all_calls_and_queues_goaway() -> Result<()> {
+    let (mut client, _, id) = pair();
+    let invalid = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(client.receive(&invalid), Err(Error::Http2(Http2Error::Connection(Http2Code::PROTOCOL_ERROR))));
+    assert!(client.is_closed());
+    assert!(client.pending_output() > 0);
+    assert_eq!(outcome(&client.receive(&[])?, id).code, Code::Unavailable);
+    Ok(())
+}
+
+#[test]
+fn local_sequence_errors_leave_calls_usable() -> Result<()> {
+    let (mut client, mut server, id) = pair();
+    assert_eq!(server.open(&req()), Err(Error::WrongRole));
+    assert_eq!(server.half_close(id), Err(Error::WrongRole));
+    assert_eq!(client.finish(id, Status::ok()), Err(Error::WrongRole));
+    client.half_close(id)?;
+    assert_eq!(client.half_close(id), Err(Error::InvalidState));
+    assert_eq!(client.send(id, vec![]), Err(Error::InvalidState));
+    server.respond(id, &Metadata::new())?;
+    assert_eq!(server.respond(id, &Metadata::new()), Err(Error::InvalidState));
+    server.finish(id, Status::ok())?;
+    assert_eq!(server.finish(id, Status::ok()), Err(Error::Closed));
+    assert!(outcome(&drive(&mut client, &mut server)?.0, id).is_ok());
+    Ok(())
+}
+
+#[test]
+fn ping_and_concurrency_limits() -> Result<()> {
+    let mut config = Config::default();
+    config.http2.max_concurrent_streams = 1;
+    let mut client = Connection::client();
+    let mut server = Connection::server_with(config)?;
+    drive(&mut client, &mut server)?;
+    let id = client.open(&req())?;
+    let error = client.open(&req()).unwrap_err();
+    assert_eq!(error, Error::Http2(Http2Error::TooManyStreams));
+    assert!(error.is_retryable());
+    client.ping(*b"letmein!")?;
+    let (a, _) = drive(&mut client, &mut server)?;
+    assert_eq!(a, vec![Event::Pong(*b"letmein!")]);
+    server.finish(id, Status::ok())?;
+    drive(&mut client, &mut server)?;
+    assert_eq!(client.open(&req())?, 3);
+    Ok(())
+}
+
+#[test]
+fn final_status_already_received_survives_eof_and_paused_reads() -> Result<()> {
+    let mut client = Connection::client();
+    let mut server = Connection::server();
+    let now = Instant::now();
+    let id = client.open_at(&req().timeout(Duration::from_secs(10)), now)?;
+    client.half_close(id)?;
+    server.receive(&client.take_output())?;
+    server.send(id, vec![1])?;
+    server.send(id, vec![2])?;
+    server.finish(id, Status::ok())?;
+    client.pause(id)?;
+    let events = client.receive(&server.take_output())?;
+    assert!(matches!(events.as_slice(), [Event::Metadata { .. }]));
+    assert_eq!(client.next_deadline(), None);
+    client.disconnected();
+    assert!(client.receive(&[])?.is_empty());
+    assert!(!client.is_drained());
+    client.resume(id)?;
+    assert_eq!(client.receive(&[])?, vec![
+        Event::Message { id, data: vec![1] },
+        Event::Message { id, data: vec![2] },
+        Event::Finished { id, status: Status::ok() },
+    ]);
+    assert!(client.is_drained());
+    Ok(())
+}
+
+#[test]
+fn a_zero_timeout_never_dispatches_work() -> Result<()> {
+    let mut client = Connection::client();
+    assert_eq!(client.open(&req().timeout(Duration::ZERO)), Err(Error::InvalidTimeout));
+    assert_eq!(client.active_calls(), 0);
+    let mut peer = rattle_http2::Connection::client();
+    let mut server = Connection::server();
+    let mut headers = req().headers(Config::default())?;
+    headers.append("grpc-timeout", "0n");
+    peer.open(&headers, false)?;
+    assert!(server.receive(&peer.take_output())?.is_empty());
+    let frames = peer.receive(&server.take_output())?;
+    assert!(frames.iter().any(|frame| match frame {
+        rattle_http2::Event::Headers { headers, .. } => headers.get("grpc-status") == Some("4"),
+        _ => false,
+    }));
+    Ok(())
+}

@@ -1,0 +1,265 @@
+#![dialect(Rust)]
+
+//! A loopback peer for the independent grpcio exchange in check.py.
+
+use rattle_grpc::{
+    CallId, Code, Connection, Driver, Encoding, Event, Metadata, Request, Status, Step,
+};
+use rattle_serde::{Bytes, Describe, Serde};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+const FAILURE: &str = " bad % value\n🌍 ";
+const BINARY: &[u8] = &[0, 255, 10, 127, 64];
+
+#[derive(Serde, Describe)]
+struct BytesValue {
+    #[serde(id = 1)]
+    value: Bytes,
+}
+
+fn encode(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    Ok(rattle_protobuf::encode(&BytesValue {
+        value: Bytes(bytes),
+    })?)
+}
+
+fn decode(bytes: &[u8]) -> Result<Vec<u8>> {
+    Ok(rattle_protobuf::decode::<BytesValue>(bytes)?.value.0)
+}
+
+fn status() -> Result<Status> {
+    let mut trailers = Metadata::new();
+    trailers.append_bin("echo-bin", BINARY)?;
+    Ok(Status::ok().with_metadata(trailers))
+}
+
+struct Peer {
+    socket: TcpStream,
+    driver: Driver,
+    stop: Instant,
+}
+
+impl Peer {
+    fn new(socket: TcpStream, connection: Connection) -> Result<Self> {
+        socket.set_nodelay(true)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            driver: Driver::new(connection),
+            stop: Instant::now() + Duration::from_secs(30),
+        })
+    }
+
+    fn poll(&mut self) -> Result<Step> {
+        assert!(Instant::now() < self.stop, "test timed out");
+        let step = self.driver.poll(&mut self.socket)?;
+        if step == Step::Pending {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(step)
+    }
+}
+
+fn serve() -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    println!("{}", listener.local_addr()?);
+    std::io::stdout().flush()?;
+    let mut peer = Peer::new(listener.accept()?.0, Connection::server())?;
+    let mut calls: BTreeMap<CallId, (String, Vec<u8>)> = BTreeMap::new();
+    let mut cancelled = false;
+    loop {
+        for &id in calls.keys() {
+            let connection = &mut peer.driver.connection;
+            if connection.can_send(id) && connection.is_paused(id) {
+                connection.resume(id)?;
+            }
+        }
+        let event = match peer.poll()? {
+            Step::Closed => break,
+            Step::Event(event) => event,
+            _ => continue,
+        };
+        let connection = &mut peer.driver.connection;
+        match event {
+            Event::Request { id, request } => {
+                assert!(request.is_protobuf());
+                assert!(request.timeout.is_some());
+                let method = request
+                    .path
+                    .strip_prefix("/interop.Bytes/")
+                    .unwrap()
+                    .to_owned();
+                if method == "Reject" {
+                    connection.finish(
+                        id,
+                        Status::new(Code::InvalidArgument, FAILURE).with_details(vec![8, 3])?,
+                    )?;
+                    continue;
+                }
+                let mut metadata = Metadata::new();
+                metadata.append("echo", request.metadata.get("echo").unwrap())?;
+                assert_eq!(request.metadata.get_bin("echo-bin"), Some(BINARY));
+                let encoding = match request.metadata.get("reply") {
+                    Some("gzip") => Encoding::Gzip,
+                    Some("deflate") => Encoding::Deflate,
+                    _ => Encoding::Identity,
+                };
+                connection.respond_with(id, &metadata, encoding)?;
+                calls.insert(id, (method, Vec::new()));
+            }
+            Event::Message { id, data } => {
+                let (method, bytes) = calls.get_mut(&id).unwrap();
+                match method.as_str() {
+                    "Echo" | "Chat" => {
+                        connection.send(id, data)?;
+                        if !connection.can_send(id) {
+                            connection.pause(id)?;
+                        }
+                    }
+                    "Collect" => bytes.extend(decode(&data)?),
+                    "Expand" => {
+                        for _ in 0..3 {
+                            connection.send(id, data.clone())?;
+                        }
+                    }
+                    "Wait" => connection.send(id, data)?,
+                    _ => panic!("unexpected method"),
+                }
+            }
+            Event::HalfClosed { id } => {
+                let (method, bytes) = calls.remove(&id).unwrap();
+                if method == "Wait" {
+                    continue;
+                }
+                if method == "Collect" {
+                    connection.send(id, encode(bytes)?)?;
+                }
+                connection.finish(id, status()?)?;
+            }
+            Event::Finished { id, status } => {
+                calls.remove(&id);
+                assert!(matches!(status.code, Code::Cancelled | Code::DeadlineExceeded));
+                cancelled = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(cancelled);
+    Ok(())
+}
+
+fn call(
+    peer: &mut Peer,
+    method: &str,
+    values: Vec<Vec<u8>>,
+    encoding: Encoding,
+) -> Result<Vec<Vec<u8>>> {
+    let mut req = Request::new(
+        peer.socket.peer_addr()?.to_string(),
+        format!("/interop.Bytes/{method}"),
+    )
+    .timeout(Duration::from_secs(5))
+    .encoding(encoding);
+    req.metadata.append("echo", "client")?;
+    req.metadata.append_bin("echo-bin", BINARY)?;
+    req.metadata.append("reply", encoding.as_str())?;
+    let c = &mut peer.driver.connection;
+    let id = c.open(&req)?;
+    for value in values {
+        c.send(id, encode(value)?)?;
+    }
+    c.half_close(id)?;
+    let mut messages = Vec::new();
+    let mut initial = false;
+    loop {
+        match peer.poll()? {
+            Step::Event(Event::Metadata { metadata, .. }) => {
+                if method != "Reject" {
+                    assert_eq!(metadata.get("echo"), Some("client"));
+                }
+                initial = true;
+            }
+            Step::Event(Event::Message { data, .. }) => messages.push(decode(&data)?),
+            Step::Event(Event::Finished { id: done, status }) => {
+                assert_eq!(id, done);
+                if method == "Reject" {
+                    assert_eq!(status.code, Code::InvalidArgument, "{status:?}");
+                    assert_eq!(status.message, FAILURE.trim());
+                    assert_eq!(status.details, vec![8, 3]);
+                } else {
+                    assert!(status.is_ok(), "{status}");
+                    assert!(initial);
+                    assert_eq!(status.metadata.get_bin("echo-bin"), Some(BINARY));
+                }
+                return Ok(messages);
+            }
+            Step::Closed => panic!("peer closed before status"),
+            _ => {}
+        }
+    }
+}
+
+fn deadline(peer: &mut Peer) -> Result {
+    let request = Request::new(peer.socket.peer_addr()?.to_string(), "/interop.Bytes/Wait").timeout(
+        Duration::from_millis(500),
+    );
+    let id = peer.driver.connection.open(&request)?;
+    peer.driver.connection.send(id, encode(vec![])?)?;
+    peer.driver.connection.half_close(id)?;
+    loop {
+        match peer.poll()? {
+            Step::Event(Event::Finished { status, .. }) => {
+                assert_eq!(status.code, Code::DeadlineExceeded, "{status}");
+                return Ok(());
+            }
+            Step::Closed => panic!("connection closed before deadline"),
+            _ => {}
+        }
+    }
+}
+
+fn client(address: &str) -> Result {
+    let mut peer = Peer::new(TcpStream::connect(address)?, Connection::client())?;
+    for (encoding, size) in [
+        (Encoding::Identity, 0),
+        (Encoding::Identity, 314159),
+        (Encoding::Gzip, 271828),
+        (Encoding::Deflate, 65536),
+    ] {
+        let input = vec![vec![42; size]];
+        assert_eq!(call(&mut peer, "Echo", input.clone(), encoding)?, input);
+    }
+    let items = vec![vec![], vec![0, 1, 2], vec![255, 254]];
+    assert_eq!(call(&mut peer, "Chat", items.clone(), Encoding::Gzip)?, items);
+    assert_eq!(call(&mut peer, "Expand", vec![vec![1]], Encoding::Identity)?, vec![vec![1]; 3]);
+    assert_eq!(call(&mut peer, "Collect", items, Encoding::Identity)?, vec![vec![0, 1, 2, 255, 254]]);
+    assert!(call(&mut peer, "Reject", vec![vec![]], Encoding::Identity)?.is_empty());
+    deadline(&mut peer)?;
+    assert_eq!(call(&mut peer, "Echo", vec![vec![7]], Encoding::Identity)?, vec![vec![7]]);
+    peer.driver.connection.goaway()?;
+    while peer.driver.wants_write() {
+        if peer.poll()? == Step::Closed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result {
+    match std::env::args().nth(1).unwrap().as_str() {
+        "server" => serve(),
+        "client" => client(&std::env::args().nth(2).unwrap()),
+        _ => panic!("expected server or client ADDRESS"),
+    }
+}
+
+#[test]
+fn bytes_value_wire() {
+    assert_eq!(encode(vec![]).unwrap(), Vec::<u8>::new());
+    assert_eq!(encode(vec![0, 255]).unwrap(), vec![10, 2, 0, 255]);
+    assert_eq!(decode(&[10, 2, 0, 255]).unwrap(), vec![0, 255]);
+}

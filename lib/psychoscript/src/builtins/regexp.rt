@@ -1,0 +1,400 @@
+#![dialect(Rust)]
+
+//! RegExp values keep their source and flags in the realm. Compiled code
+//! and borrowed captures never cross interpreter or snapshot boundaries.
+
+use crate::builtins::validate::{Check, Checked, require};
+use super::{Data, arg, incompatible, index_value, iterators, methods, string, unknown};
+use crate::error::{Fault, Result};
+use crate::object::Descriptor;
+use crate::value::Value;
+use crate::vm::{Vm, convert::to_int32};
+use rattle_serde::Serde;
+
+mod extended;
+mod grammar;
+mod search;
+mod syntax;
+
+pub(super) use search::{Hit, Matches, Span, groups, segment, boundary};
+pub(crate) use syntax::validate_regex;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Pattern {
+    source: String,
+    flags: String,
+    groups: grammar::Groups,
+    #[serde(with = crate::value::bits)]
+    last_index:f64,
+}
+
+impl Pattern {
+    fn source(&self) -> String {
+        if self.source.is_empty() {
+            return "(?:)".to_owned();
+        }
+        let mut output = String::new();
+        let mut escaped = false;
+        let mut class = false;
+        for c in self.source.chars() {
+            match c {
+                '/' if !escaped && !class => output.push_str("\\/"),
+                '\n' => output.push_str("\\n"),
+                '\r' => output.push_str("\\r"),
+                '\u{2028}' => output.push_str("\\u2028"),
+                '\u{2029}' => output.push_str("\\u2029"),
+                _ => output.push(c),
+            }
+            if !escaped && (c == '[' || c == ']') {
+                class = c == '[';
+            }
+            escaped = !escaped && c == '\\';
+        }
+        output
+    }
+
+    pub(super) fn text(&self) -> String {
+        format!("/{}/{}", self.source(), self.flags)
+    }
+}
+
+const FLAGS: &[(&str, char)] = &[
+    ("hasIndices", 'd'),
+    ("global", 'g'),
+    ("ignoreCase", 'i'),
+    ("multiline", 'm'),
+    ("sticky", 'y'),
+    ("unicode", 'u'),
+    ("unicodeSets", 'v'),
+    ("dotAll", 's'),
+];
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    vm.register("RegExp", 2)?;
+    vm.static_method("RegExp", "escape", 1)?;
+    vm.getter("RegExp", "source")?;
+    vm.getter("RegExp", "flags")?;
+    let prototype = vm.class_prototype("RegExp")?;
+    let get = vm.native("RegExp.prototype.lastIndex", 0)?;
+    let set = vm.native("RegExp.prototype.set.lastIndex", 1)?;
+    vm.define(
+        &prototype,
+        "lastIndex",
+        Descriptor {
+            get: Some(get),
+            set: Some(set),
+            configurable: true,
+            ..Descriptor::default()
+        },
+    )?;
+    for &(name, _) in FLAGS {
+        vm.getter("RegExp", name)?;
+    }
+    methods(vm, "RegExp", &[("exec", 1), ("test", 1), ("toString", 0)])
+}
+
+fn create(
+    vm: &mut Vm,
+    input: &Value,
+    flags: &Value,
+    construct: bool,
+    method: Option<&str>,
+) -> Result<Value> {
+    let (source, mut selected) = if let Some(Data::RegExp(pattern)) = vm.data(input) {
+        let pattern = pattern.clone();
+        if !construct && matches!(flags, Value::Undefined) {
+            if vm
+                .lookup(input, "constructor")?
+                .is_some_and(|d| d.accessor())
+            {
+                return vm.get_async(
+                    input,
+                    "constructor",
+                    super::Continuation::RegexConstructor(input.clone()),
+                );
+            }
+            let constructor = vm.get(input, "constructor")?;
+            if vm.native_name(&constructor) == Some("RegExp") {
+                return Ok(input.clone());
+            }
+        }
+        (pattern.source, pattern.flags)
+    } else {
+        let source = if matches!(input, Value::Undefined) {
+            String::new()
+        } else if super::ordinary_prototype(vm, input) && vm.class_name(input) == "RegExp" {
+            "[object Object]".into()
+        } else {
+            vm.string(input)?
+        };
+        (source, String::new())
+    };
+    if !matches!(flags, Value::Undefined) {
+        let Value::String(flags) = flags else {
+            let actual = if matches!(flags,Value::Null) {
+                "null"
+            } else {
+                vm.typeof_value(flags)
+            };
+            return Err(Fault::syntax(
+                format!("RegExp flags must be a string of flag characters (e.g. \"g\", \"gi\"), not {actual}."),
+            ));
+        };
+        selected = flags.clone();
+    }
+    vm.charge(1 + source.len() + selected.len())?;
+    let groups = syntax::validate(&source, &selected, method).map_err(Fault::syntax)?;
+    let flags = syntax::ordered_flags(&selected);
+    vm.reserve(source.len() + flags.len())?;
+    vm.builtin(
+        "RegExp",
+        Data::RegExp(Pattern {
+            source,
+            flags,
+            groups,
+            last_index: 0.0,
+        }),
+    )
+}
+
+pub(super) fn constructor(vm: &mut Vm, regex: Value, method: Value) -> Result<Value> {
+    if vm.native_name(&method) == Some("RegExp") {
+        return Ok(regex);
+    }
+    create(vm, &regex, &Value::Undefined, true, None)
+}
+
+pub(super) fn call(
+    vm: &mut Vm,
+    name: &str,
+    this: Value,
+    args: &[Value],
+    construct: bool,
+) -> Result<Value> {
+    let first = arg(args, 0);
+    match name {
+        "RegExp" => return create(vm, first, arg(args, 1), construct, None),
+        "RegExp.escape" => {
+            let Value::String(text) = first else {
+                return Err(Fault::type_error("RegExp.escape expects a string."));
+            };
+            vm.charge(text.len())?;
+            let escaped = syntax::escape(text);
+            vm.check_string_length(escaped.len())?;
+            return Ok(Value::String(escaped));
+        }
+        _ => {}
+    }
+    let op = name.trim_start_matches("RegExp.prototype.");
+    let pattern = match vm.data(&this) {
+        Some(Data::RegExp(pattern)) => pattern.clone(),
+        _ if this.strict_eq(&vm.class_prototype("RegExp")?) => {
+            return match op {
+                "source" => Ok(Value::String("(?:)".to_owned())),
+                "flags" => Ok(Value::String(String::new())),
+                "toString" => Ok(Value::String("/(?:)/".to_owned())),
+                "exec" | "test" | "lastIndex" | "set.lastIndex" => Err(incompatible(
+                    vm, name, &this,
+                )),
+                _ => Ok(Value::Undefined),
+            };
+        }
+        _ => return Err(incompatible(vm, name, &this)),
+    };
+    match op {
+        "lastIndex" => Ok(Value::Number(pattern.last_index)),
+        "set.lastIndex" => {
+            let number = vm.number(first)?;
+            if let Some(Data::RegExp(pattern)) = vm.data_mut(&this) {
+                pattern.last_index = number;
+            }
+            Ok(Value::Undefined)
+        }
+        "source" => Ok(Value::String(pattern.source())),
+        "flags" => Ok(Value::String(pattern.flags)),
+        "toString" => Ok(Value::String(pattern.text())),
+        "exec" | "test" => {
+            let text = vm.string(first)?;
+            let matches = pattern.execute(vm, &this, &text, false, op == "exec")?;
+            if op == "test" {
+                return Ok(Value::Bool(!matches.hits.is_empty()));
+            }
+            pattern.one(vm, &text, &matches)
+        }
+        _ => {
+            let Some(&(_, flag)) = FLAGS.iter().find(|(key, _)| *key == op) else {
+                return Err(unknown(name));
+            };
+            Ok(Value::Bool(pattern.flags.contains(flag)))
+        }
+    }
+}
+
+impl Pattern {
+    fn one(&self, vm: &mut Vm, input: &str, matches: &Matches) -> Result<Value> {
+        match matches.hits.first() {
+            None => Ok(Value::Null),
+            Some(hit) => hit.value(vm, input, &matches.names, self.flags.contains('d')),
+        }
+    }
+
+    fn execute(
+        &self,
+        vm: &mut Vm,
+        target: &Value,
+        input: &str,
+        all: bool,
+        capture: bool,
+    ) -> Result<Matches> {
+        let sticky = self.flags.contains('y');
+        let indexed = sticky || self.flags.contains('g');
+        let from = if indexed && !all {
+            last_index(vm, target)?
+        } else {
+            0
+        };
+        let matches = self.find(vm, input, from, all, sticky, capture)?;
+        if indexed {
+            let end = if all {
+                0
+            } else {
+                matches.hits.first().map_or(0, |hit| hit.whole.last)
+            };
+            vm.set(target, "lastIndex", index_value(end))?;
+        }
+        Ok(matches)
+    }
+}
+
+fn last_index(vm: &mut Vm, target: &Value) -> Result<usize> {
+    let value = vm.get(target, "lastIndex")?;
+    Ok(vm.number(&value)? as usize)
+}
+
+/// String methods invoke the underlying matcher directly; matchAll and
+/// search observe the original expression without changing its lastIndex.
+pub(super) fn string_method(
+    vm: &mut Vm,
+    op: &str,
+    text: String,
+    pattern: &Value,
+    arg: &Value,
+) -> Result<Value> {
+    let target = if matches!(vm.data(pattern), Some(Data::RegExp(_))) {
+        pattern.clone()
+    } else {
+        let flags = if op == "matchAll" {
+            Value::String("g".to_owned())
+        } else {
+            Value::Undefined
+        };
+        create(vm, pattern, &flags, true, Some(op))?
+    };
+    let Some(Data::RegExp(pattern)) = vm.data(&target) else {
+        return Err(unknown(op));
+    };
+    let pattern = pattern.clone();
+    let global = pattern.flags.contains('g');
+    let sticky = pattern.flags.contains('y');
+    if matches!(op, "replaceAll" | "matchAll") && !global {
+        return Err(Fault::type_error(format!("String.{op} requires a global regular expression.")));
+    }
+    match op {
+        "match" => {
+            let matches = pattern.execute(vm, &target, &text, global, !global)?;
+            if !global {
+                return pattern.one(vm, &text, &matches);
+            }
+            if matches.hits.is_empty() {
+                return Ok(Value::Null);
+            }
+            vm.array(
+                matches
+                    .hits
+                    .iter()
+                    .map(|hit| Value::String(hit.whole.text(&text).into_owned()))
+                    .collect(),
+            )
+        }
+        "matchAll" => {
+            let from = last_index(vm, &target)?;
+            let matches = pattern.find(vm, &text, from, true, sticky, true)?;
+            let mut items = Vec::with_capacity(matches.hits.len());
+            for hit in &matches.hits {
+                items.push(hit.value(vm, &text, &matches.names, pattern.flags.contains('d'))?);
+            }
+            let array = vm.array(items)?;
+            iterators::iterator(vm, array)
+        }
+        "search" => {
+            let matches = pattern.find(vm, &text, 0, false, sticky, false)?;
+            Ok(
+                matches
+                    .hits
+                    .first()
+                    .map_or(Value::Number(-1.0), |hit| index_value(hit.whole.first)),
+            )
+        }
+        "replace" | "replaceAll" => {
+            let matches = pattern.execute(vm, &target, &text, global, true)?;
+            string::replace_regex(vm, text, matches, arg)
+        }
+        "split" => {
+            let limit = if matches!(arg, Value::Undefined) {
+                u32::MAX
+            } else {
+                to_int32(vm.number(arg)?) as u32
+            };
+            split(vm, pattern, text, limit as usize)
+        }
+        _ => Err(unknown(op)),
+    }
+}
+
+fn split(vm: &mut Vm, pattern: Pattern, input: String, limit: usize) -> Result<Value> {
+    if limit == 0 {
+        return vm.array(vec![]);
+    }
+    let matches = pattern.find(vm, &input, 0, true, false, true)?;
+    if input.is_empty() && !matches.hits.is_empty() {
+        return vm.array(vec![]);
+    }
+    let mut parts = Vec::new();
+    let mut offset = 0;
+    for hit in matches.hits {
+        let span = hit.whole;
+        if span.end == offset || span.start == input.len() {
+            continue;
+        }
+        vm.check_array_length(parts.len() + 1)?;
+        parts.push(Value::String(segment(&input, offset, span.start).into_owned()));
+        if parts.len() == limit {
+            return vm.array(parts);
+        }
+        for capture in hit.captures {
+            vm.check_array_length(parts.len() + 1)?;
+            parts.push(capture.map_or(
+                Value::Undefined,
+                |c| Value::String(c.text(&input).into_owned()),
+            ));
+            if parts.len() == limit {
+                return vm.array(parts);
+            }
+        }
+        offset = span.end;
+    }
+    parts.push(Value::String(segment(&input, offset, input.len()).into_owned()));
+    vm.array(parts)
+}
+
+impl Pattern {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        require(
+            self.source.len() <= check.limits().max_string_bytes
+                && self.flags.len() <= 8
+                && syntax::ordered_flags(&self.flags) == self.flags
+                && syntax::validate(&self.source, &self.flags, None) == Ok(self.groups),
+            "regular expression",
+        )
+    }
+}

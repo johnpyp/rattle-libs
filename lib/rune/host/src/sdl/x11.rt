@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! Extra X11 integration for SDL 2. Use the display that owns the window,
+//! even if process environment variables change after SDL initialization.
+
+mod wire;
+mod offer;
+mod source;
+mod preview;
+
+pub(super) use preview::{Client, SYSWM, client};
+use preview::Preview;
+use super::{Window, abi};
+use rune_core::{DragItem, DragOutcome, Event};
+use std::ffi::{CStr, CString, c_char, c_void};
+use wire::Wire;
+use source::Source;
+
+unsafe extern "C" {
+    fn XDisplayString(display: *mut c_void) -> *const c_char;
+    fn XDefaultRootWindow(display: *mut c_void) -> u64;
+    fn XTranslateCoordinates(
+        display: *mut c_void,
+        from: u64,
+        to: u64,
+        x: i32,
+        y: i32,
+        left: *mut i32,
+        top: *mut i32,
+        child: *mut u64,
+    ) -> i32;
+}
+
+struct Atoms {
+    selection: u32,
+    copy: u32,
+    enter: u32,
+    position: u32,
+    status: u32,
+    drop: u32,
+    leave: u32,
+    finished: u32,
+    types: u32,
+    aware: u32,
+    proxy: u32,
+    uri: u32,
+}
+
+impl Atoms {
+    fn new(x: &Wire) -> Option<Self> {
+        Some(Self {
+            selection: x.atom("XdndSelection")?,
+            copy: x.atom("XdndActionCopy")?,
+            enter: x.atom("XdndEnter")?,
+            position: x.atom("XdndPosition")?,
+            status: x.atom("XdndStatus")?,
+            drop: x.atom("XdndDrop")?,
+            leave: x.atom("XdndLeave")?,
+            finished: x.atom("XdndFinished")?,
+            types: x.atom("XdndTypeList")?,
+            aware: x.atom("XdndAware")?,
+            proxy: x.atom("XdndProxy")?,
+            uri: x.atom("text/uri-list")?,
+        })
+    }
+}
+
+pub(super) struct X11 {
+    pub id: u32,
+    display: *mut c_void,
+    name: CString,
+    source: Option<Source>,
+    preview: Option<Preview>,
+}
+
+impl X11 {
+    pub fn identify(window: *mut abi::NativeWindow) -> Option<Self> {
+        let mut info = abi::WindowInfo {
+            version: abi::Version {
+                major: 2,
+                minor: 26,
+                patch: 0,
+            },
+            subsystem: 0,
+            platform: [0; 8],
+        };
+        if unsafe { abi::SDL_GetWindowWMInfo(window, &mut info) } == 0
+            || info.subsystem != 2
+            || info.platform[0] == 0
+        {
+            return None
+        }
+        let id = u32::try_from(info.platform[1]).ok()?;
+        let display = info.platform[0] as usize as *mut c_void;
+        let name = unsafe { XDisplayString(display) };
+        if id == 0 || name.is_null() {
+            return None
+        }
+        let name = unsafe { CStr::from_ptr(name) };
+        if name.to_bytes().is_empty() {
+            return None
+        }
+        Some(Self {
+            id,
+            display,
+            name: name.to_owned(),
+            source: None,
+            preview: None,
+        })
+    }
+
+    /// SDL can retain the requested window position after a ConfigureWindow
+    /// from another client. Translate against the live X11 window hierarchy.
+    pub fn origin(&self) -> Option<[i32; 2]> {
+        let (mut left, mut top, mut child) = (0, 0, 0);
+        let ok = unsafe {
+            XTranslateCoordinates(
+                self.display,
+                self.id as u64,
+                XDefaultRootWindow(self.display),
+                0,
+                0,
+                &mut left,
+                &mut top,
+                &mut child,
+            )
+        };
+        (ok != 0).then_some([left, top])
+    }
+
+    pub fn receive(&mut self, msg: Client, origin: [i32; 2], events: &mut Vec<Event>) {
+        if let Some(preview) = &mut self.preview {
+            let name = &self.name;
+            let id = self.id;
+            preview.receive(msg, origin, events, || Wire::open(name, id));
+        }
+    }
+
+    pub fn pump(&mut self, events: &mut Vec<Event>, own: impl Fn(u32) -> bool) -> bool {
+        if let Some(source) = &mut self.source {
+            let outcome = if let Some(i) = events.iter().position(
+                |event| matches!(event, Event::KeyDown(key) if key.key == "Escape"),
+            ) {
+                events.remove(i);
+                Some(DragOutcome::Escaped)
+            } else if events
+                .iter()
+                .any(|e| matches!(e,Event::Close | Event::Focus(false)))
+            {
+                Some(DragOutcome::Cancelled)
+            } else {
+                source.pump(own)
+            };
+            if let Some(outcome) = outcome {
+                self.source = None;
+                events.push(Event::DragFinished(outcome));
+            }
+        }
+        let waiting = self.preview.as_mut().is_some_and(|p| p.pump(events));
+        self.source.is_some() || waiting
+    }
+}
+
+impl Window {
+    /// X11 transient parent for a file chooser. The ID only names this
+    /// live window. Wayland clients require a separate exported token.
+    pub fn x11_id(&self) -> Option<u64> {
+        self.x11.as_ref().map(|x| x.id as u64)
+    }
+
+    /// Name of this window's X display for an opt-in companion service.
+    pub fn x11_display_name(&self) -> Option<&CStr> {
+        self.x11.as_ref().map(|x| x.name.as_c_str())
+    }
+
+    /// Opt in to file-hover metadata while the pointer is over this window.
+    /// SDL continues to own actual drops. No file is opened by this method.
+    pub fn file_hover(&mut self, enabled: bool) -> Result<(), String> {
+        let x = self.x11.as_mut().ok_or("File hover previews require X11")?;
+        if x.preview.is_some() == enabled {
+            return Ok(())
+        }
+        x.preview = if enabled {
+            Some(
+                Wire::open(&x.name, x.id)
+                    .and_then(|wire| Preview::new(&wire))
+                    .ok_or("Could not initialize file hover previews")?,
+            )
+        } else {
+            None
+        };
+        self.video.observe(self.id, enabled);
+        Ok(())
+    }
+
+    /// Hand off a left-button drag. Nothing is exported when the native
+    /// button is up, the source has no focus or a drag is already active.
+    pub fn drag_out(&mut self, item: DragItem) -> Result<(), DragOutcome> {
+        let x11 = self.x11.as_mut().ok_or(DragOutcome::Unsupported)?;
+        if x11.source.is_some()
+            || item.is_empty()
+            || unsafe { abi::SDL_GetMouseFocus() != self.native.0 }
+        {
+            return Err(DragOutcome::Cancelled)
+        }
+        let x = Wire::open(&x11.name, x11.id).ok_or(DragOutcome::Cancelled)?;
+        let source = Source::start(x, item).ok_or(DragOutcome::Cancelled)?;
+        x11.source = Some(source);
+        self.video.transferring(self.id, true);
+        Ok(())
+    }
+}

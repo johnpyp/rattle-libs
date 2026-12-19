@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! Portable BLAKE3 compression adapted from BLAKE3-team/BLAKE3 1.8.9.
+//! See ../PROVENANCE.md for upstream source, licenses and local changes.
+
+use crate::{BLOCK_LEN, KEY_LEN, OUT_LEN};
+use std::array::from_fn;
+
+pub(super) type Cv = [u32; 8];
+
+const IV: Cv = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+
+const CHUNK_START: u32 = 1;
+const CHUNK_END: u32 = 2;
+const PARENT: u32 = 4;
+const ROOT: u32 = 8;
+const KEYED_HASH: u32 = 16;
+const DERIVE_KEY_CONTEXT: u32 = 32;
+const DERIVE_KEY_MATERIAL: u32 = 64;
+
+const MSG_SCHEDULE: [[usize; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
+
+#[inline(always)]
+fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(x);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(y);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+#[inline(always)]
+fn round(state: &mut [u32; 16], msg: &[u32; 16], round: usize) {
+    let schedule = MSG_SCHEDULE[round];
+
+    // Mix the columns.
+    g(state, 0, 4, 8, 12, msg[schedule[0]], msg[schedule[1]]);
+    g(state, 1, 5, 9, 13, msg[schedule[2]], msg[schedule[3]]);
+    g(state, 2, 6, 10, 14, msg[schedule[4]], msg[schedule[5]]);
+    g(state, 3, 7, 11, 15, msg[schedule[6]], msg[schedule[7]]);
+
+    // Mix the diagonals.
+    g(state, 0, 5, 10, 15, msg[schedule[8]], msg[schedule[9]]);
+    g(state, 1, 6, 11, 12, msg[schedule[10]], msg[schedule[11]]);
+    g(state, 2, 7, 8, 13, msg[schedule[12]], msg[schedule[13]]);
+    g(state, 3, 4, 9, 14, msg[schedule[14]], msg[schedule[15]]);
+}
+
+#[inline]
+fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
+    let (parts, _) = bytes.as_chunks::<4>();
+    from_fn(|i| u32::from_le_bytes(parts[i]))
+}
+
+#[inline]
+fn bytes<const N: usize>(words: &[u32]) -> [u8; N] {
+    debug_assert_eq!(N, words.len() * 4);
+    let mut out = [0; N];
+    for (part, word) in out.chunks_exact_mut(4).zip(words) {
+        part.copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Unchanging initial chaining value and domain for a tree.
+#[derive(Clone, Copy)]
+pub(super) struct Parameters {
+    pub key: Cv,
+    flags: u32,
+}
+
+impl Parameters {
+    pub const HASH: Self = Self { key: IV, flags: 0 };
+    pub const CONTEXT: Self = Self {
+        key: IV,
+        flags: DERIVE_KEY_CONTEXT,
+    };
+
+    pub fn keyed(key: &[u8; KEY_LEN]) -> Self {
+        Self {
+            key: words(key),
+            flags: KEYED_HASH,
+        }
+    }
+
+    pub fn material(key: &[u8; KEY_LEN]) -> Self {
+        Self {
+            key: words(key),
+            flags: DERIVE_KEY_MATERIAL,
+        }
+    }
+
+    pub fn parent(&self, left: Cv, right: Cv) -> Output {
+        let mut block = [0; 16];
+        block[..8].copy_from_slice(&left);
+        block[8..].copy_from_slice(&right);
+        Output {
+            cv: self.key,
+            block,
+            counter: 0,
+            len: BLOCK_LEN as u32,
+            flags: self.flags | PARENT,
+        }
+    }
+
+    pub fn join(&self, left: &[u8; OUT_LEN], right: &[u8; OUT_LEN]) -> Output {
+        self.parent(words(left), words(right))
+    }
+
+    pub fn leaf(
+        &self,
+        cv: Cv,
+        block: &[u8; BLOCK_LEN],
+        used: usize,
+        counter: u64,
+        first: bool,
+        last: bool,
+    ) -> Output {
+        let mut flags = self.flags;
+        if first {
+            flags |= CHUNK_START;
+        }
+        if last {
+            flags |= CHUNK_END;
+        }
+        Output {
+            cv,
+            block: words(block),
+            counter,
+            len: used as u32,
+            flags,
+        }
+    }
+}
+
+/// The last compression waits until its role is known. A parent consumes
+/// the chaining value. At the root the counter indexes 64-byte XOF blocks.
+#[derive(Clone, Copy)]
+pub(super) struct Output {
+    cv: Cv,
+    block: [u32; 16],
+    counter: u64,
+    len: u32,
+    flags: u32,
+}
+
+impl Output {
+    #[inline]
+    fn compress(&self, counter: u64, flags: u32) -> [u32; 16] {
+        let mut state = [
+            self.cv[0],
+            self.cv[1],
+            self.cv[2],
+            self.cv[3],
+            self.cv[4],
+            self.cv[5],
+            self.cv[6],
+            self.cv[7],
+            IV[0],
+            IV[1],
+            IV[2],
+            IV[3],
+            counter as u32,
+            (counter >> 32) as u32,
+            self.len,
+            flags,
+        ];
+        for i in 0..7 {
+            round(&mut state, &self.block, i);
+        }
+        for i in 0..8 {
+            state[i] ^= state[i + 8];
+            state[i + 8] ^= self.cv[i];
+        }
+        state
+    }
+
+    pub fn chaining_value(&self) -> Cv {
+        let state = self.compress(self.counter, self.flags);
+        from_fn(|i| state[i])
+    }
+
+    pub fn chaining_bytes(&self) -> [u8; OUT_LEN] {
+        bytes(&self.chaining_value())
+    }
+
+    pub fn root_hash(&self) -> [u8; OUT_LEN] {
+        let state = self.compress(0, self.flags | ROOT);
+        bytes(&state[..8])
+    }
+
+    pub fn root_block(&self, index: u64) -> [u8; BLOCK_LEN] {
+        bytes(&self.compress(index, self.flags | ROOT))
+    }
+}

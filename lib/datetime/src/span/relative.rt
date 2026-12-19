@@ -1,0 +1,257 @@
+#![dialect(Rust)]
+
+//! Calendar arithmetic has a starting point. Working with the same concrete
+//! type at both ends prevents mixing civil coordinates with Unix timestamps.
+
+use super::options::Reference;
+use super::{DAY, Error, SignedDuration, Span, SpanRelativeTo, Unit};
+use crate::round::nanos;
+use crate::{ZonedDateTime, civil::{Date, DateTime}, delta::Delta};
+use std::cmp::Ordering;
+
+pub(super) trait Anchor: Sized {
+    const ZONED: bool;
+    fn position(&self) -> i128;
+    fn plus(&self, span: Span) -> Result<Self, Error>;
+    fn shift(&self, elapsed: SignedDuration) -> Result<Self, Error>;
+    fn until_unit(&self, end: &Self, largest: Unit) -> Result<Span, Error>;
+
+    fn measure(&self, span: Span) -> Result<i128, Error> {
+        Ok(self.plus(span)?.position())
+    }
+
+    // The step is signed. A time zone might have skipped a day entirely,
+    // leaving both boundaries at exactly the same instant.
+    fn window(&self, base: Span, unit: Unit, step: i64) -> Result<(i128, i128), Error> {
+        let next = base
+            .get_unit(unit)
+            .checked_add(step)
+            .ok_or_else(|| Error::range("calendar increment overflow"))?;
+        let next = base.try_unit(unit, next)?;
+        let start = self.measure(base)?;
+        let end = self.measure(next)?;
+        if start == end {
+            return Err(Error::new(format!(
+                "cannot round or total a span when the {} increment has zero length",
+                unit.singular()
+            )));
+        }
+        Ok((start, end))
+    }
+
+    fn add_pair(&self, lhs: Span, rhs: Delta, largest: Unit) -> Result<Span, Error> {
+        let mid = self.plus(lhs)?;
+        let end = match rhs {
+            Delta::Calendar(span) => mid.plus(span)?,
+            Delta::Elapsed(ns) => mid.shift(duration(ns)?)?,
+        };
+        self.until_unit(&end, largest)
+    }
+
+    fn total(&self, span: Span, unit: Unit) -> Result<f64, Error> {
+        let end = self.plus(span)?;
+        let balanced = self.until_unit(&end, unit)?;
+        if unit < Unit::Day {
+            return Ok(balanced.as_units(unit));
+        }
+        let sign = balanced.signum() as i64;
+        if sign == 0 {
+            return Ok(0.0);
+        }
+        let mut whole = balanced.without_lower(unit);
+        let (mut low, mut high) = self.window(whole, unit, sign)?;
+        let target = end.position();
+        // Month-end clamping may put the next boundary before the target.
+        if unit == Unit::Month && (target - high).signum() == sign as i128 {
+            whole = whole.try_months(whole.get_months() as i64 + sign)?;
+            (low, high) = self.window(whole, unit, sign)?;
+        }
+        let fraction = (target - low) as f64 / (high - low) as f64;
+        Ok(whole.get_unit(unit) as f64 + fraction * sign as f64)
+    }
+}
+
+impl Anchor for DateTime {
+    const ZONED: bool = false;
+
+    fn position(&self) -> i128 {
+        self.epoch_nanos()
+    }
+
+    fn plus(&self, span: Span) -> Result<Self, Error> {
+        self.checked_add(span)
+    }
+
+    fn shift(&self, elapsed: SignedDuration) -> Result<Self, Error> {
+        self.checked_add(elapsed)
+    }
+
+    fn until_unit(&self, end: &Self, largest: Unit) -> Result<Span, Error> {
+        self.until_unrounded(*end, largest)
+    }
+
+    fn measure(&self, span: Span) -> Result<i128, Error> {
+        // The actual destination must be representable, but the next
+        // rounding candidate can fall just outside the civil calendar.
+        // Measure that candidate using the Gregorian 400-year cycle.
+        let fixed = span.invariant_nanos();
+        if span.get_years() == 0 && span.get_months() == 0 {
+            return Ok(self.epoch_nanos() + fixed);
+        }
+        const CYCLE_MONTHS: i32 = 400 * 12;
+        let index = 12 * (self.year() as i32 + span.get_years() as i32) + self.month() as i32 - 1
+            + span.get_months();
+        let cycle = index.div_euclid(CYCLE_MONTHS);
+        let index = index.rem_euclid(CYCLE_MONTHS);
+        let year = (index / 12) as i16;
+        let month = (index % 12 + 1) as i8;
+        let last = Date::new(year, month, 1)?.days_in_month();
+        let local = Date::new(year, month, last.min(self.day()))?.to_datetime(self.time());
+        Ok(local.epoch_nanos() + cycle as i128 * 146_097 * DAY + fixed)
+    }
+}
+
+impl Anchor for ZonedDateTime {
+    const ZONED: bool = true;
+
+    fn position(&self) -> i128 {
+        self.timestamp().as_nanosecond()
+    }
+
+    fn plus(&self, span: Span) -> Result<Self, Error> {
+        self.checked_add(span)
+    }
+
+    fn shift(&self, elapsed: SignedDuration) -> Result<Self, Error> {
+        self.checked_add(elapsed)
+    }
+
+    fn until_unit(&self, end: &Self, largest: Unit) -> Result<Span, Error> {
+        self.until_unrounded(end, largest)
+    }
+}
+
+pub(super) fn reference(
+    relative: Option<SpanRelativeTo<'_>>,
+    largest: Unit,
+) -> Result<Reference<'_>, Error> {
+    if largest < Unit::Day {
+        return Ok(Reference::Fixed);
+    }
+    match relative {
+        None if largest <= Unit::Week => Err(Error::invalid(format!(
+            "using unit '{}' in a span or configuration requires that either a relative reference \
+             time be given or `jiff::SpanRelativeTo::days_are_24_hours()` is used to indicate \
+             invariant 24-hour days, but neither were provided",
+            largest.singular()
+        ))),
+        None => Err(Error::invalid(format!(
+            "using unit '{}' in a span or configuration requires that a relative reference time \
+             be given, but none was provided",
+            largest.singular()
+        ))),
+        Some(SpanRelativeTo(Reference::Fixed)) if largest > Unit::Week => {
+            Err(Error::invalid(format!(
+                "using unit '{}' in span or configuration requires that a relative reference time \
+                 be given (`jiff::SpanRelativeTo::days_are_24_hours()` was given but this only \
+                 permits using days and weeks without a relative reference time)",
+                largest.singular()
+            )))
+        }
+        Some(SpanRelativeTo(value)) => Ok(value),
+    }
+}
+
+fn duration(ns: i128) -> Result<SignedDuration, Error> {
+    SignedDuration::try_from_nanos_i128(ns).ok_or_else(|| Error::range(
+        "elapsed time exceeds the signed duration range",
+    ))
+}
+
+impl Span {
+    /// Apply these fields first, then apply the second operand to that result.
+    /// The largest input unit determines the largest field in the sum.
+    pub fn checked_add<'a, A: Into<super::SpanArithmetic<'a>>>(
+        &self,
+        options: A,
+    ) -> Result<Self, Error> {
+        let options = options.into();
+        self.combine(options.relative, options.operand)
+    }
+
+    /// Add the negated operand. Month-end clamping can make subtraction
+    /// non-invertible, such as one month forward from January 31 and back.
+    pub fn checked_sub<'a, A: Into<super::SpanArithmetic<'a>>>(
+        &self,
+        options: A,
+    ) -> Result<Self, Error> {
+        let options = options.into();
+        // Keep unsigned durations wide until after negation, permitting
+        // subtraction of exactly 2^63 seconds as a signed operand.
+        self.combine(options.relative, options.operand.negate())
+    }
+
+    fn combine(&self, relative: Option<SpanRelativeTo<'_>>, rhs: Delta) -> Result<Self, Error> {
+        let mut largest = self.largest_unit();
+        let elapsed = match rhs {
+            Delta::Calendar(span) => {
+                largest = largest.max(span.largest_unit());
+                span.invariant_nanos()
+            }
+            Delta::Elapsed(ns) => duration(ns)?.as_nanos(),
+        };
+        match reference(relative, largest)? {
+            Reference::Fixed => Self::from_time_nanos(self.invariant_nanos() + elapsed, largest),
+            Reference::Civil(dt) => dt.add_pair(*self, rhs, largest),
+            Reference::Zoned(zdt) => zdt.add_pair(*self, rhs, largest),
+        }
+    }
+
+    /// Order elapsed lengths from the same reference point.
+    pub fn compare<'a, C: Into<super::SpanCompare<'a>>>(
+        &self,
+        options: C,
+    ) -> Result<Ordering, Error> {
+        let options = options.into();
+        let rhs = options.span;
+        let largest = self.largest_unit().max(rhs.largest_unit());
+        let (left, right) = match reference(options.relative, largest)? {
+            Reference::Fixed => (self.invariant_nanos(), rhs.invariant_nanos()),
+            Reference::Civil(dt) => (dt.plus(*self)?.position(), dt.plus(rhs)?.position()),
+            Reference::Zoned(zdt) => (zdt.plus(*self)?.position(), zdt.plus(rhs)?.position()),
+        };
+        Ok(left.cmp(&right))
+    }
+
+    fn as_units(&self, unit: Unit) -> f64 {
+        self.invariant_nanos() as f64 / nanos(unit) as f64
+    }
+
+    /// Express the entire span in one unit, including fractional parts.
+    /// Calendar fractions use the length of the interval containing the end.
+    pub fn total<'a, T: Into<super::SpanTotal<'a>>>(&self, options: T) -> Result<f64, Error> {
+        let options = options.into();
+        let unit = options.unit;
+        let largest = unit.max(self.largest_unit());
+        match reference(options.relative, largest)? {
+            Reference::Fixed => Ok(self.as_units(unit)),
+            Reference::Civil(dt) => Anchor::total(&dt, *self, unit),
+            Reference::Zoned(zdt) => zdt.total(*self, unit),
+        }
+    }
+
+    /// Measure elapsed time, accounting for calendar and offset changes.
+    pub fn to_duration<'a, R: Into<SpanRelativeTo<'a>>>(
+        &self,
+        relative: R,
+    ) -> Result<SignedDuration, Error> {
+        let result = match reference(Some(relative.into()), self.largest_unit())? {
+            Reference::Fixed => self.invariant_nanos(),
+            Reference::Civil(dt) => dt.until_unit(&dt.plus(*self)?, Unit::Second)?.time_nanos(),
+            Reference::Zoned(zdt) => zdt
+                .until_unit(&zdt.plus(*self)?, Unit::Second)?
+                .time_nanos(),
+        };
+        duration(result)
+    }
+}

@@ -1,0 +1,285 @@
+#![dialect(Rust)]
+
+//! The focused field and the renderer share one shape, including wrapping,
+//! selection and preedit. The host receives only a caret rectangle.
+
+use super::{Capture, Runtime};
+use crate::tree::Node;
+use std::iter::once;
+use crate::{
+    Color, DisplayList, EditResult, Effect, Event, KeyCode, MouseButton, Point, Rect, TextLayout, Tx,
+};
+
+// A commit or cancellation may arrive between the physical key down and
+// its release. Neither the repeat nor the release may activate another UI.
+#[derive(Default)]
+pub(super) struct ImeKeys {
+    enter: Option<Held>,
+    escape: Option<Held>,
+}
+
+struct Held(Option<KeyCode>);
+
+impl<S> Runtime<S> {
+    /// Give a focused input method priority over application key handlers.
+    /// Hosts with a key capture phase call this first and stop on true.
+    /// Direct callers of event() get the same routing automatically.
+    pub fn take_ime_key(&mut self, event: &Event) -> bool {
+        let (key, down) = match event {
+            Event::KeyDown(k) => (k, true),
+            Event::KeyUp(k) => (k, false),
+            _ => return false,
+        };
+        if self.dirty || self.remount {
+            self.rebuild();
+        }
+        let composing = self.focus.and_then(|id| self.tree.index(id)).is_some_and(|i| {
+            let el = &self.tree.nodes[i].el;
+            if let Some(field) = &el.field {
+                (field.access)(&mut self.state).is_composing()
+            } else {
+                el.projection.as_ref().is_some_and(|p| p.composing)
+            }
+        });
+        let held = match key.key.as_str() {
+            "Enter" => Some(&mut self.ime_keys.enter),
+            "Escape" => Some(&mut self.ime_keys.escape),
+            _ => None,
+        };
+        let mut claimed = composing;
+        if let Some(slot) = held {
+            if down && !key.repeat {
+                *slot = composing.then_some(Held(key.code));
+            } else if slot.as_ref().is_some_and(|held| held.0 == key.code) {
+                claimed = true;
+                if !down {
+                    *slot = None;
+                }
+            }
+        }
+        if claimed {
+            self.alt_tap = None;
+            self.mods = key.mods;
+        }
+        claimed
+    }
+
+    pub fn ime_area(&self) -> Option<Rect> {
+        let n = &self.tree.nodes[self.tree.index(self.focus?)?];
+        if !self.active {
+            return None
+        }
+        let Some(field) = n.el.field.as_ref() else {
+            let area = n.el.projection.as_ref()?.ime?;
+            let bounds = n.pose.world.bounds(area.translated(n.rect.x, n.rect.y));
+            return bounds.intersection(n.bounds())?.intersection(n.clip)
+        };
+        if field.readonly {
+            return None
+        }
+        let caret = n.retained.text.as_ref()?.caret(field.caret);
+        let origin = n.text_origin();
+        n.pose
+            .world
+            .bounds(caret.translated(origin.x, origin.y))
+            .intersection(n.clip)
+    }
+
+    pub(super) fn edit(
+        &mut self,
+        index: usize,
+        event: &Event,
+        released: Option<Capture>,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        let n = &self.tree.nodes[index];
+        let (Some(field), Some(layout)) = (&n.el.field, &n.retained.text) else {
+            return false
+        };
+        let select = match event {
+            Event::PointerDown {
+                button: MouseButton::Left,
+                mods,
+                ..
+            } => Some(mods.shift),
+            Event::PointerMove { .. }
+            | Event::PointerUp {
+                button: MouseButton::Left,
+                ..
+            } if released.or(self.capture).is_some_and(|c| c.target == n.id
+                && c.button == MouseButton::Left
+                && c.dragged) => Some(true),
+            _ => None,
+        };
+        let editor = (field.access)(&mut self.state);
+        let revision = editor.content_revision();
+        let result = if let Some(extend) = select {
+            let Some(inverse) = n.pose.world.inverse() else {
+                return false
+            };
+            let at = inverse.apply(self.pointer);
+            let origin = n.text_origin();
+            let point = Point::new(at.x - origin.x, at.y - origin.y);
+            let hit = layout.hit_test(point);
+            let clicks = self.capture.map_or(1, |c| 1 + (c.clicks - 1) % 3);
+            if !extend && !field.secure && !editor.is_composing() && self.mods.alt {
+                let at = editor.model_index(hit);
+                if !editor.remove_collapsed_caret_at(at) {
+                    editor.add_caret(at);
+                }
+            } else if !extend && !field.secure && !editor.is_composing() && clicks >= 2 {
+                let range = if clicks == 2 {
+                    layout.word_at(hit)
+                } else {
+                    layout.visual_line(hit)
+                };
+                editor.set_selection(
+                    editor.model_index(range.start),
+                    editor.model_index(range.end),
+                );
+            } else {
+                editor.select_at(hit, extend);
+            }
+            EditResult {
+                handled: true,
+                ..EditResult::default()
+            }
+        } else {
+            editor.handle(event, layout)
+        };
+        let changed = editor.content_revision() != revision;
+        if let Some(text) = result.copy {
+            effects.push(Effect::Copy(text));
+        }
+        let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+        if changed {
+            if let Some(f) = &field.change {
+                f(&mut self.state, &mut tx);
+            }
+        }
+        if result.submitted {
+            if let Some(f) = &field.submit {
+                f(&mut self.state, &mut tx);
+            }
+        }
+        effects.append(&mut tx.effects);
+        self.dirty |= result.handled || changed;
+        let unclaimed = result.submitted && !changed && !field.multiline && field.submit.is_none();
+        result.handled && !unclaimed
+    }
+
+    pub(super) fn finish_input(&mut self) {
+        let Some(index) = self.focus.and_then(|id| self.tree.index(id)) else {
+            return
+        };
+        if self.tree.nodes[index].el.field.is_some() {
+            let mut effects = Vec::new();
+            self.edit(index, &Event::Focus(false), None, &mut effects);
+            self.apply(effects);
+        }
+    }
+}
+
+impl<S> Node<S> {
+    pub(crate) fn text_origin(&self) -> Point {
+        let inner = self.inner();
+        let mut p = inner.origin();
+        let (Some(field), Some(layout)) = (&self.el.field, &self.retained.text) else {
+            return p
+        };
+        let caret = layout.caret(field.caret);
+        if !field.multiline {
+            p.y += ((inner.h - layout.height()) * 0.5).max(0.0);
+        }
+        p.x -= (caret.right() - inner.w).max(0.0);
+        p.y -= (caret.bottom() - inner.h).max(0.0);
+        p
+    }
+
+    pub(super) fn draw_text(&self, list: &mut DisplayList, layout: &TextLayout, focus: bool) {
+        let origin = self.text_origin();
+        let Some(field) = &self.el.field else {
+            let layout = self
+                .retained
+                .reveal
+                .as_ref()
+                .and_then(|r| r.ink())
+                .unwrap_or(layout);
+            if let Some(draw) = &self.el.render_text {
+                draw(list, layout, origin, self.color);
+            } else {
+                list.text(origin, layout.clone(), self.color);
+            }
+            return
+        };
+        let inner = self.inner();
+        list.push_clip(inner, 0.0);
+        for quote in &field.quotes {
+            for rect in layout.selection(quote.clone()) {
+                list.rect(
+                    Rect::new(inner.x, origin.y + rect.y, 2.0, rect.h),
+                    0.0,
+                    field.style.quote_bar,
+                );
+            }
+        }
+        if focus {
+            let ranges = field.secondary.iter().map(|c| {
+                let (a, b) = c.range();
+                a..b
+            });
+            for range in once(field.selection.clone())
+                .chain(ranges)
+                .filter(|r| !r.is_empty())
+            {
+                for rect in layout.selection(range) {
+                    list.rect(
+                        rect.translated(origin.x, origin.y),
+                        1.0,
+                        Color::srgb(0x4287ef).alpha(0.38),
+                    );
+                }
+            }
+        }
+        if layout.text().is_empty() && !field.placeholder.is_empty() {
+            let placeholder = TextLayout::new(&field.placeholder, self.font, Some(inner.w));
+            list.text(
+                origin,
+                placeholder,
+                field.placeholder_color.unwrap_or(self.color.alpha(0.5)),
+            );
+        } else {
+            list.text(origin, layout.clone(), self.color);
+        }
+        for strike in &field.strikes {
+            for rect in layout.selection(strike.clone()) {
+                list.rect(
+                    Rect::new(origin.x + rect.x, origin.y + rect.center().y, rect.w, 1.0),
+                    0.0,
+                    self.color,
+                );
+            }
+        }
+        if let Some(preedit) = &field.preedit {
+            for rect in layout.selection(preedit.clone()) {
+                list.rect(
+                    Rect::new(
+                        origin.x + rect.x,
+                        origin.y + rect.bottom() - 1.0,
+                        rect.w,
+                        1.0,
+                    ),
+                    0.0,
+                    self.color,
+                );
+            }
+        }
+        if focus && !field.readonly {
+            for at in once(field.caret).chain(field.secondary.iter().map(|c| c.focus)) {
+                let caret = layout.caret(at);
+                list.rect(caret.translated(origin.x, origin.y), 0.0, self.color);
+            }
+        }
+        list.pop_clip();
+    }
+}

@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+
+use crate::{Connection, Error, Event};
+use std::fmt;
+use std::io::{self, ErrorKind, Read, Write};
+
+/// The byte-facing side of a gRPC session, either a Connection or a
+/// typed protocol adapter. Returning None consumes all supplied bytes.
+/// After disconnect, next_event may deliver buffered terminal events.
+pub trait Endpoint {
+    type Event;
+    type Error: std::error::Error;
+
+    fn next_event(&mut self, input: &mut &[u8]) -> Result<Option<Self::Event>, Self::Error>;
+    fn take_output(&mut self) -> Vec<u8>;
+    fn pending_output(&self) -> usize;
+    fn disconnected(&mut self) -> Result<(), Self::Error>;
+    fn is_closed(&self) -> bool;
+    fn is_drained(&self) -> bool;
+}
+
+impl Endpoint for Connection {
+    type Event = Event;
+    type Error = Error;
+
+    fn next_event(&mut self, input: &mut &[u8]) -> Result<Option<Event>, Error> {
+        Connection::next_event(self, input)
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        Connection::take_output(self)
+    }
+
+    fn pending_output(&self) -> usize {
+        Connection::pending_output(self)
+    }
+
+    fn disconnected(&mut self) -> Result<(), Error> {
+        Connection::disconnected(self);
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        Connection::is_closed(self)
+    }
+
+    fn is_drained(&self) -> bool {
+        Connection::is_drained(self)
+    }
+}
+
+#[derive(Debug)]
+pub enum DriveError<E = Error> {
+    Protocol(E),
+    Transport(io::Error),
+}
+
+impl<E: fmt::Display> fmt::Display for DriveError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protocol(error) => write!(f, "{error}"),
+            Self::Transport(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl<E: std::error::Error> std::error::Error for DriveError<E> {}
+
+impl<E> From<io::Error> for DriveError<E> {
+    fn from(error: io::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+/// Result of one turn of the nonblocking driver.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step<E = Event> {
+    /// Handle the RPC event before polling again.
+    Event(E),
+    /// Transport state advanced. Retry producers and poll again.
+    Progress,
+    /// Wait for read readiness, write readiness if wants_write(), or the
+    /// connection's next deadline, whichever comes first. After transport
+    /// close, only paused, fully received responses can still need resuming.
+    Pending,
+    /// EOF and all interrupted calls have been reported.
+    Closed,
+}
+
+/// An optional adapter for a nonblocking duplex stream. It owns partial
+/// reads, writes, and flushes, leaving the stream and readiness loop with
+/// the application. Pass the same transport on every turn.
+pub struct Driver<C = Connection> {
+    pub connection: C,
+    input: Vec<u8>,
+    start: usize,
+    end: usize,
+    output: Vec<u8>,
+    sent: usize,
+    flushing: bool,
+}
+
+impl<C: Endpoint> Driver<C> {
+    pub fn new(connection: C) -> Self {
+        Self {
+            connection,
+            input: vec![0; 16 * 1024],
+            start: 0,
+            end: 0,
+            output: Vec::new(),
+            sent: 0,
+            flushing: false,
+        }
+    }
+
+    pub fn wants_write(&self) -> bool {
+        self.flushing || !self.output.is_empty() || self.connection.pending_output() != 0
+    }
+
+    /// Do at most one write, flush, and read. A transport failure closes
+    /// live RPCs. Further polls deliver their terminal events then Closed.
+    pub fn poll(
+        &mut self,
+        stream: &mut (dyn Read + Write),
+    ) -> Result<Step<C::Event>, DriveError<C::Error>> {
+        let step = self.turn(stream);
+        if matches!(&step, Err(DriveError::Transport(_)))
+            || step.is_err() && !self.connection.is_closed()
+        {
+            let _ = self.lost_transport();
+        }
+        step
+    }
+
+    fn lost_transport(&mut self) -> Result<(), DriveError<C::Error>> {
+        self.output = Vec::new();
+        self.sent = 0;
+        self.flushing = false;
+        self.connection.disconnected().map_err(DriveError::Protocol)
+    }
+
+    fn turn(
+        &mut self,
+        stream: &mut (dyn Read + Write),
+    ) -> Result<Step<C::Event>, DriveError<C::Error>> {
+        let mut progress = self.write(stream)?;
+        let writing = self.wants_write();
+        if let Some(event) = self.deliver()? {
+            return Ok(Step::Event(event));
+        }
+        if self.connection.is_closed() || self.connection.is_drained() {
+            return Ok(if !self.wants_write() && self.connection.is_drained() {
+                Step::Closed
+            } else if progress || !writing && self.wants_write() {
+                Step::Progress
+            } else {
+                Step::Pending
+            });
+        }
+        if !writing && self.wants_write() {
+            progress = true;
+        }
+        // Stop pulling input if a blocked writer has already filled the
+        // queue. Automatic replies are bounded just like application data.
+        if self.connection.pending_output() < 256 * 1024 {
+            match stream.read(&mut self.input) {
+                Ok(0) => {
+                    self.lost_transport()?;
+                    return Ok(Step::Progress);
+                }
+                Ok(n) => {
+                    self.start = 0;
+                    self.end = n;
+                    if let Some(event) = self.deliver()? {
+                        return Ok(Step::Event(event));
+                    }
+                    progress = true;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => progress = true,
+                Err(e) if blocked(&e) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(if progress {
+            Step::Progress
+        } else {
+            Step::Pending
+        })
+    }
+
+    fn deliver(&mut self) -> Result<Option<C::Event>, DriveError<C::Error>> {
+        let mut bytes = &self.input[self.start..self.end];
+        let event = self
+            .connection
+            .next_event(&mut bytes)
+            .map_err(DriveError::Protocol)?;
+        self.start = self.end - bytes.len();
+        Ok(event)
+    }
+
+    fn write(&mut self, stream: &mut dyn Write) -> io::Result<bool> {
+        let mut progress = false;
+        if !self.flushing {
+            if self.output.is_empty() {
+                self.output = self.connection.take_output();
+            }
+            if self.output.is_empty() {
+                return Ok(false);
+            }
+            match stream.write(&self.output[self.sent..]) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => self.sent += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(true),
+                Err(e) if blocked(&e) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            if self.sent < self.output.len() {
+                return Ok(true);
+            }
+            self.output = Vec::new();
+            self.sent = 0;
+            self.flushing = true;
+            progress = true;
+        }
+        match stream.flush() {
+            Ok(()) => {
+                self.flushing = false;
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => Ok(true),
+            Err(e) if blocked(&e) => Ok(progress),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn blocked(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}

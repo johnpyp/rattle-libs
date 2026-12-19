@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+//! Linux nonblocking Unix sockets and polling.
+
+mod abi;
+mod rights;
+
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::time::Instant;
+use crate::error::{Error, Result};
+pub(crate) use rights::{recv_with_fds, send_with_fds};
+
+pub(crate) const POLLIN: i16 = 1;
+pub(crate) const POLLOUT: i16 = 4;
+pub(crate) const POLLERR: i16 = 8;
+pub(crate) const POLLHUP: i16 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PollEntry {
+    pub(crate) fd: RawFd,
+    pub(crate) events: i16,
+    pub(crate) revents: i16,
+}
+
+fn last_error() -> io::Error {
+    // Linux libc stores errno in a thread-local cell.
+    io::Error::from_raw_os_error(unsafe { *abi::__errno_location() })
+}
+
+pub(crate) fn geteuid() -> u32 {
+    unsafe { abi::geteuid() }
+}
+
+pub(crate) fn remaining_poll_ms(deadline: Option<Instant>) -> Result<i32> {
+    let Some(deadline) = deadline else {
+        return Ok(-1)
+    };
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(Error::TimedOut)
+    }
+    let micros = deadline.saturating_duration_since(now).as_micros();
+    Ok(micros.div_ceil(1000).clamp(1, i32::MAX as u128) as i32)
+}
+
+pub(crate) fn poll_fds(entries: &mut [PollEntry], timeout_ms: i32) -> io::Result<usize> {
+    // PollEntry is repr(C) with the Linux pollfd layout. The kernel only
+    // changes revents, and borrows the array for the duration of this call.
+    let count = unsafe { abi::poll(entries.as_mut_ptr(), entries.len(), timeout_ms) };
+    if count < 0 {
+        return Err(last_error())
+    }
+    Ok(count as usize)
+}
+
+pub(crate) fn connect_unix_path(path: &str, deadline: Option<Instant>) -> Result<UnixStream> {
+    let bytes = path.as_bytes();
+    if bytes.contains(&0) {
+        return Err(Error::Protocol("NUL in D-Bus socket path".into()));
+    }
+    connect(bytes, false, deadline)
+}
+
+pub(crate) fn connect_unix_abstract(name: &[u8], deadline: Option<Instant>) -> Result<UnixStream> {
+    connect(name, true, deadline)
+}
+
+fn connect(name: &[u8], abstract_name: bool, deadline: Option<Instant>) -> Result<UnixStream> {
+    let mut addr = abi::Address {
+        family: abi::UNIX as u16,
+        path: [0; 108],
+    };
+    if name.is_empty() || name.len() >= addr.path.len() {
+        return Err(Error::Protocol("Invalid D-Bus Unix socket name length".into()));
+    }
+    // Both Linux address forms add one byte. Ordinary paths end with NUL
+    // while abstract names start with NUL and have no terminator.
+    let start = usize::from(abstract_name);
+    addr.path[start..start + name.len()].copy_from_slice(name);
+    let length = (2 + 1 + name.len()) as u32;
+    let kind = abi::STREAM | abi::NONBLOCK | abi::CLOEXEC;
+    let raw = unsafe { abi::socket(abi::UNIX, kind, 0) };
+    if raw < 0 {
+        return Err(last_error().into())
+    }
+    // A successful socket call returned a new descriptor. Every early return
+    // below closes it, and success transfers ownership to UnixStream.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    loop {
+        remaining_poll_ms(deadline)?;
+        if unsafe { abi::connect(raw, &addr, length) } == 0 {
+            break
+        }
+        let error = last_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue
+        }
+        if error.raw_os_error() != Some(abi::IN_PROGRESS) {
+            return Err(error.into());
+        }
+        let mut ready = [PollEntry {
+            fd: raw,
+            events: POLLOUT,
+            revents: 0,
+        }];
+        loop {
+            let timeout = remaining_poll_ms(deadline)?;
+            match poll_fds(&mut ready, timeout) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+                Ok(0) => return Err(Error::TimedOut),
+                Ok(_) => break,
+            }
+        }
+        let mut status = 0;
+        let mut size = 4u32;
+        // SO_ERROR writes exactly one int to the supplied slot.
+        if unsafe { abi::getsockopt(raw, abi::SOCKET, abi::ERROR, &mut status, &mut size) } < 0 {
+            return Err(last_error().into());
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status).into())
+        }
+        break;
+    }
+    Ok(UnixStream::from(owned))
+}

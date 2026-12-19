@@ -1,0 +1,202 @@
+#![dialect(Rust)]
+
+use super::{Row, Terminal, Theme};
+use super::highlight::{Lexer, Token, LOOKAHEAD};
+use super::row::{allowed_link, clean, unsafe_char};
+use super::wrap::cluster;
+use rattle_width::width;
+
+/// The next physical row and everything needed to resume highlighting it.
+/// column is relative to the logical line, so tabs survive wrapping.
+#[derive(Clone, Copy)]
+pub(super) struct Cursor {
+    pub row: usize,
+    at: usize,
+    column: usize,
+    tab: usize,
+    tab_token: Token,
+    lexer: Lexer,
+}
+
+/// Highlight complete source lines without wrapping, frames or padding.
+/// Tabs advance to four-column stops. LF, CRLF and CR end a line, so
+/// a final line ending does not add an extra empty row.
+pub fn highlight(language: &str, code: &str, theme: &Theme) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut cursor = Cursor::new(language, 0);
+    while cursor.at < code.len() {
+        let mut row = Row::new();
+        cursor.paint(code, &mut row, theme, usize::MAX);
+        rows.push(row);
+    }
+    rows
+}
+
+pub(super) fn render(
+    term: &Terminal,
+    rows: &mut Vec<Row>,
+    info: &str,
+    source: &str,
+    closed_fence: bool,
+    resume: Option<Cursor>,
+) -> Option<Cursor> {
+    let cols = term.columns();
+    if cols == 0 {
+        return None
+    }
+    if closed_fence
+        && let Some(hook) = &term.fence_renderer
+        && let Some(custom) = hook(info, source, cols, &term.theme)
+        && valid(&custom, cols)
+    {
+        rows.extend(custom);
+        return None
+    }
+    let inset = cols >= 4;
+    let mut cursor = if let Some(cursor) = resume {
+        rows.truncate(cursor.row);
+        cursor
+    } else {
+        let label = clean(
+            info.split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(['{', '.', '}']),
+        );
+        if inset {
+            rows.push(frame(term, &label, true));
+        }
+        Cursor::new(&label, rows.len())
+    };
+    let mut checkpoint = cursor;
+    let mut previous = cursor;
+    let content_cols = if inset { cols - 2 } else { cols };
+    loop {
+        // Keep the bounded token lookahead and one preceding row. A final
+        // variation selector may change how the previous glyph fits.
+        if source.len() - cursor.at >= LOOKAHEAD {
+            checkpoint = previous;
+        }
+        previous = cursor;
+        let mut row = Row {
+            wrapped: cursor.column != 0,
+            ..Row::new()
+        };
+        if inset {
+            row.decor("│ ", term.theme.rule);
+        }
+        let used = cursor.paint(source, &mut row, &term.theme, content_cols);
+        if inset {
+            row.pad(content_cols - used, term.theme.code);
+        }
+        rows.push(row);
+        cursor.row += 1;
+        if cursor.at == source.len() && cursor.tab == 0 {
+            break
+        }
+    }
+    if inset {
+        rows.push(frame(term, "", false));
+    }
+    Some(checkpoint)
+}
+
+pub(super) fn valid(rows: &[Row], columns: usize) -> bool {
+    !rows.is_empty() && rows.iter().all(|row| fits(row, columns))
+}
+
+fn fits(row: &Row, columns: usize) -> bool {
+    row.spans.iter().all(|s| {
+        !s.text.chars().any(unsafe_char) && s.link.as_deref().is_none_or(allowed_link)
+    }) && row.width() <= columns
+}
+
+fn frame(term: &Terminal, label: &str, top: bool) -> Row {
+    let mut row = Row {
+        decorative: true,
+        ..Row::new()
+    };
+    let mut remaining = term.columns() - 1;
+    row.decor(if top { "╭" } else { "╰" }, term.theme.rule);
+    if !label.is_empty() && remaining >= 5 {
+        let used = width(label);
+        if used > 0 && used <= remaining - 4 {
+            row.decor("─ ", term.theme.rule);
+            row.decor(label, term.theme.code_label);
+            row.decor(" ", term.theme.rule);
+            remaining -= 3 + used;
+        }
+    }
+    row.decor(&"─".repeat(remaining), term.theme.rule);
+    row
+}
+
+impl Cursor {
+    fn new(language: &str, row: usize) -> Self {
+        Self {
+            row,
+            at: 0,
+            column: 0,
+            tab: 0,
+            tab_token: Token::Plain,
+            lexer: Lexer::new(language),
+        }
+    }
+
+    fn paint(&mut self, source: &str, row: &mut Row, theme: &Theme, columns: usize) -> usize {
+        let mut used = 0;
+        let mut start = self.at;
+        let mut token = Token::Plain;
+        loop {
+            if self.tab != 0 {
+                let n = self.tab.min(columns - used);
+                row.add(&"    "[..n], self.tab_token.style(theme), &None, false);
+                self.tab -= n;
+                self.column += n;
+                used += n;
+            }
+            if self.at == source.len() || used == columns {
+                break
+            }
+            let tail = &source[self.at..];
+            if matches!(tail.as_bytes()[0], b'\r' | b'\n') {
+                break
+            }
+            let (glyph, n) = cluster(tail);
+            if n + used > columns && used > 0 {
+                break
+            }
+            let next = self.lexer.next(tail.as_bytes());
+            let tab = glyph == "\t";
+            let replace = n > columns
+                || (glyph.len() == 1 && (glyph.as_bytes()[0] < 32 || glyph == "\x7f"))
+                || (glyph.len() > 1 && glyph.chars().any(unsafe_char));
+            if token != next || tab || replace {
+                row.add(&source[start..self.at], token.style(theme), &None, false);
+                token = next;
+                start = self.at;
+            }
+            self.at += glyph.len();
+            if tab {
+                self.tab = 4 - self.column % 4;
+                self.tab_token = token;
+                start = self.at;
+                continue
+            }
+            if replace {
+                row.add("�", token.style(theme), &None, false);
+                start = self.at;
+            }
+            let advance = if replace { 1 } else { n };
+            self.column += advance;
+            used += advance;
+        }
+        row.add(&source[start..self.at], token.style(theme), &None, false);
+        if self.tab == 0 && matches!(source.as_bytes().get(self.at), Some(b'\n' | b'\r')) {
+            self.at += if source[self.at..].starts_with("\r\n") { 2 } else { 1 };
+            self.column = 0;
+            self.lexer.newline();
+        }
+        used
+    }
+}

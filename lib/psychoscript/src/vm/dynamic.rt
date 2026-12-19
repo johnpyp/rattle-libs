@@ -1,0 +1,186 @@
+#![dialect(Rust)]
+
+//! Runtime compilation stays in the guest VM. Retain the source and its
+//! grammar alongside cells so closures, suspended frames and source ranges
+//! all use the same stable program indices across checkpoints.
+
+use super::{Vm, engine::Turn, stack::invalid};
+use crate::compiler::{EvalContext, Goal};
+use crate::error::{DiagnosticKind, Fault, Result};
+use crate::object::{Descriptor, Kind};
+use crate::strings;
+use crate::task::{Action, Frame, Script, Task};
+use crate::value::Value;
+
+impl Vm<'_> {
+    fn check_source(&self, bytes: usize) -> Result<()> {
+        if bytes > self.limits().max_source_bytes {
+            return Err(Fault::limit(
+                DiagnosticKind::CompileLimitExceeded,
+                "Source byte budget exceeded.",
+            ));
+        }
+        self.check_space(bytes)
+    }
+
+    fn compile_guest(&mut self, source: &str, goal: Goal) -> Result<usize> {
+        self.check_source(source.len())?;
+        // Charge failed compilations, too. A caught SyntaxError must not
+        // turn a loop of large, invalid inputs into unmetered parser work.
+        self.charge(source.len())?;
+        // Repeated calls of a stored helper can reuse its code, even
+        // across one next_cell boundary. A tagged template site carries
+        // per-compilation identity and must always get a fresh program.
+        if let Some((index, _)) = self.programs.iter().enumerate().rev().take(2).find(
+            |(_, code)| code.goal == goal && code.source() == source
+                && !code.program.functions.iter().any(|f| f.ops.iter().any(
+                    |op| matches!(op, crate::bytecode::Op::Template(..))
+                )),
+        ) {
+            return Ok(index);
+        }
+        let code = self.profile.compile_source(source, goal).map_err(|error| {
+            match error.kind {
+                DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax => {
+                    let reason = error.message.strip_prefix("SyntaxError: ").unwrap_or(&error.message);
+                    Fault::syntax(format!("{reason} (line {}, column {})", error.line, error.column))
+                }
+                _ => Fault::Stop(error),
+            }
+        })?;
+        self.reserve(code.bytes())?;
+        let index = self.programs.len();
+        self.programs.push(code);
+        Ok(index)
+    }
+
+    pub(super) fn evaluate(
+        &mut self,
+        task: &mut Task,
+        args: Vec<Value>,
+        direct: bool,
+    ) -> Result<Turn> {
+        let value = args.into_iter().next().unwrap_or_default();
+        let Value::String(text) = value else {
+            // Unlike Function(), eval never coerces an input to a string.
+            task.action = Action::Return(value);
+            return Ok(Turn::Continue);
+        };
+        let (parent, context, receiver, home, new_target) = if direct {
+            let Some(Frame::Script(caller)) = task.frames.last() else {
+                return Err(invalid());
+            };
+            let body = &self.programs[caller.program].program.functions[caller.function];
+            let context = EvalContext {
+                strict: body.strict,
+                method: caller.home != Value::Undefined,
+                super_call: matches!(
+                    self.record(&caller.receiver).map(|object| &object.kind),
+                    Ok(Kind::ThisCell(_))
+                ),
+            };
+            (
+                caller.scope,
+                context,
+                caller.receiver.clone(),
+                caller.home.clone(),
+                caller.new_target.clone(),
+            )
+        } else {
+            (
+                0,
+                EvalContext::default(),
+                self.global("globalThis")?,
+                Value::Undefined,
+                Value::Undefined,
+            )
+        };
+        let source = source_text(text);
+        let program = self.compile_guest(&source, Goal::Eval(context))?;
+        let code = self.programs[program].program.clone();
+        self.eval_variables(parent, &code.eval_vars)?;
+        let scope = if code.functions[0].strict {
+            self.enter_variables(parent)?
+        } else {
+            self.enter(Some(parent))?
+        };
+        self.add_frame(task, Frame::Script(Script {
+            receiver,
+            home,
+            new_target,
+            ..Script::entry(program, scope)
+        }))?;
+        task.action = Action::Execute;
+        Ok(Turn::Continue)
+    }
+
+    /// Prepare has already performed any resumable argument coercions.
+    /// Parse a single declaration and instantiate its closure directly.
+    /// Nothing in the synthesized source runs until the function is called.
+    pub(crate) fn dynamic_function(&mut self, name: &str, args: Vec<Value>) -> Result<Value> {
+        let prefix = match name {
+            "Function" => "function",
+            "AsyncFunction" => "async function",
+            "GeneratorFunction" => "function*",
+            "AsyncGeneratorFunction" => "async function*",
+            _ => return Err(invalid()),
+        };
+        let mut source = format!("{prefix} anonymous(");
+        let mut parts = args.into_iter();
+        let body = parts.next_back().unwrap_or(Value::String(String::new()));
+        for (i, parameter) in parts.enumerate() {
+            if i > 0 {
+                source.push(',');
+            }
+            self.source_part(&mut source, parameter)?;
+        }
+        source.push_str("\n)");
+        let end = source.len();
+        source.push_str(" {\n");
+        self.source_part(&mut source, body)?;
+        source.push_str("\n}");
+        let program = self.compile_guest(&source, Goal::Function(end))?;
+        let function = self.closure(&Script::entry(program, 0), 1)?;
+        if name == "Function" {
+            let prototype = self.create(self.class_prototype("Object")?)?;
+            self.define(&prototype, "constructor", Descriptor::hidden(function.clone()))?;
+            self.define(&function, "prototype", Descriptor {
+                value: prototype,
+                writable: true,
+                ..Descriptor::default()
+            })?;
+        }
+        Ok(function)
+    }
+
+    fn source_part(&mut self, source: &mut String, value: Value) -> Result<()> {
+        let text = match value {
+            Value::String(s) => s,
+            Value::Symbol(_) => return Err(Fault::type_error("Cannot convert a Symbol to a string.")),
+            value => self.string(&value)?,
+        };
+        let text = source_text(text);
+        self.check_source(source.len().saturating_add(text.len()))?;
+        source.push_str(&text);
+        Ok(())
+    }
+}
+
+// The lexer accepts Unicode text. Spell lone UTF-16 units as JS escapes
+// instead of losing them at the normal host text boundary.
+fn source_text(text: String) -> String {
+    if !strings::has_mark(&text) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for point in strings::points(&text) {
+        if let Some(unit) = strings::lone(point) {
+            out.push_str(&format!("\\u{unit:04x}"));
+        } else if point.starts_with(strings::MARK) {
+            out.push(strings::MARK);
+        } else {
+            out.push_str(point);
+        }
+    }
+    out
+}

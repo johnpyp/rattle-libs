@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+//! Inspect descriptors rather than reading properties. Logging an object
+//! must never evaluate an accessor or invoke a guest formatting hook.
+
+use super::*;
+use crate::builtins::{self, Data, buffer};
+use crate::object::{Descriptor, Kind};
+use rattle_encoding::hex;
+
+impl Vm<'_> {
+    pub(super) fn inspect(&mut self, args: &[Value]) -> Result<String> {
+        let mut text = String::new();
+        for (i, value) in args.iter().enumerate() {
+            if i != 0 {
+                self.append_log(&mut text, " ")?;
+            }
+            self.inspect_value(&mut text, value, &mut Vec::new())?;
+        }
+        Ok(text)
+    }
+
+    pub(super) fn append_log(&mut self, out: &mut String, part: &str) -> Result<()> {
+        self.check_log(out.len().saturating_add(part.len()))?;
+        self.charge(1 + part.len() / 128)?;
+        out.push_str(part);
+        Ok(())
+    }
+
+    fn inspect_value(
+        &mut self,
+        out: &mut String,
+        value: &Value,
+        path: &mut Vec<usize>,
+    ) -> Result<()> {
+        let text = match value {
+            Value::Hole => return Ok(()),
+            Value::String(text) if !path.is_empty() => quote(text)?,
+            Value::BigInt(number) => format!("{number}n"),
+            Value::Symbol(id) =>
+                format!("Symbol({})", self.state.symbols[*id].description.as_deref().unwrap_or("")),
+            Value::Object(id) => {
+                if path.contains(id) {
+                    return self.append_log(out, "[Circular]");
+                }
+                if path.len() >= self.limits().max_value_depth {
+                    return self.append_log(out, "[...]");
+                }
+                path.push(*id);
+                self.inspect_object(out, value, path)?;
+                path.pop();
+                return Ok(());
+            }
+            _ => self.string(value)?,
+        };
+        self.append_log(out, &text)
+    }
+
+    fn inspect_object(
+        &mut self,
+        out: &mut String,
+        value: &Value,
+        path: &mut Vec<usize>,
+    ) -> Result<()> {
+        match &self.record(value)?.kind {
+            Kind::Class(class) => {
+                let name = if class.name.is_empty() {
+                    "(anonymous)"
+                } else {
+                    &class.name
+                };
+                let label = match self.record(&class.base).map(|o| &o.kind) {
+                    Ok(Kind::Class(base)) => format!("[class {name} extends {}]", base.name),
+                    _ => format!("[class {name}]"),
+                };
+                return self.append_log(out, &label);
+            }
+            Kind::Function(_) | Kind::Namespace(_) => return self.append_log(
+                out,
+                "[opaque reference]",
+            ),
+            Kind::Promise(_) => return self.append_log(
+                out,
+                "[Promise (await it to get its value)]",
+            ),
+            Kind::Array(array) => {
+                let length = array.length;
+                self.append_log(out, "[")?;
+                for i in 0..length {
+                    if i > 0 {
+                        self.append_log(out, ",")?;
+                    }
+                    if let Some(desc) = self.descriptor(value, &i.to_string())? {
+                        self.inspect_descriptor(out, desc, path)?;
+                    }
+                }
+                return self.append_log(out, "]");
+            }
+            Kind::Exception(_) => {
+                let text = self.string(value)?;
+                return self.append_log(out, &text);
+            }
+            Kind::Builtin(data) => {
+                if let Some(text) = builtins::web_display(data) {
+                    return self.append_log(out, &text);
+                }
+                if let Some(Value::String(text)) = builtins::native_json(data) {
+                    return self.append_log(out, &text);
+                }
+                if let Some(text) = builtins::native_string(data) {
+                    return self.append_log(out, &text);
+                }
+                if let Some(items) = builtins::set_values(data) {
+                    self.append_log(out, &format!("Set({}) [", items.len()))?;
+                    for (i, item) in items.iter().enumerate() {
+                        if i != 0 {
+                            self.append_log(out, ",")?;
+                        }
+                        self.inspect_value(out, item, path)?;
+                    }
+                    return self.append_log(out, "]");
+                }
+                if let Some(entries) = builtins::collection_entries(data) {
+                    self.append_log(out, &format!("Map({}) [", entries.len()))?;
+                    for (i, (key, item)) in entries.iter().enumerate() {
+                        self.append_log(out, if i == 0 { "[" } else { ",[" })?;
+                        self.inspect_value(out, key, path)?;
+                        self.append_log(out, ",")?;
+                        self.inspect_value(out, item, path)?;
+                        self.append_log(out, "]")?;
+                    }
+                    return self.append_log(out, "]");
+                }
+                if matches!(data, Data::Buffer(_)) && self.indexed_length(value).is_some() {
+                    return self.inspect_bytes(out, value, path);
+                }
+                if matches!(self.class_name(value), "WeakMap" | "WeakSet") {
+                    return self.append_log(
+                        out,
+                        &format!("{} {{ <items unknown> }}", self.class_name(value)),
+                    );
+                }
+            }
+            _ => (),
+        }
+        let proto = self.prototype(value)?;
+        if let Ok(base) = self.record(&proto)
+            && let Some(d) = base.props.get("constructor")
+            && let Ok(constructor) = self.record(&d.value)
+            && let Kind::Class(class) = &constructor.kind
+            && !class.name.is_empty()
+        {
+            let label = format!("{} ", class.name);
+            self.append_log(out, &label)?;
+        }
+        self.append_log(out, "{")?;
+        for (i, key) in self.keys(value)?.iter().enumerate() {
+            if i > 0 {
+                self.append_log(out, ",")?;
+            }
+            let Value::String(name) = self.key_value(key) else {
+                continue;
+            };
+            self.append_log(out, &quote(&name)?)?;
+            self.append_log(out, ":")?;
+            if let Some(desc) = self.descriptor(value, key)? {
+                self.inspect_descriptor(out, desc, path)?;
+            }
+        }
+        self.append_log(out, "}")
+    }
+
+    fn inspect_descriptor(
+        &mut self,
+        out: &mut String,
+        d: Descriptor,
+        path: &mut Vec<usize>,
+    ) -> Result<()> {
+        match (d.get.is_some(), d.set.is_some()) {
+            (true, true) => self.append_log(out, "[Getter/Setter]"),
+            (true, false) => self.append_log(out, "[Getter]"),
+            (false, true) => self.append_log(out, "[Setter]"),
+            _ => self.inspect_value(out, &d.value, path),
+        }
+    }
+
+    fn inspect_bytes(
+        &mut self,
+        out: &mut String,
+        value: &Value,
+        path: &mut Vec<usize>,
+    ) -> Result<()> {
+        let length = self.indexed_length(value).unwrap_or_default();
+        if self.class_name(value) == "Buffer" {
+            let bytes = buffer::view_bytes(self, value)?.unwrap_or_default();
+            let mut text = String::from("<Buffer");
+            for byte in bytes.iter().take(50) {
+                text.push(' ');
+                hex::append(&mut text, std::slice::from_ref(byte));
+            }
+            if length > 50 {
+                text.push_str(&format!(" ... {} more bytes", length - 50));
+            }
+            text.push('>');
+            return self.append_log(out, &text);
+        }
+        self.append_log(out, &format!("{}({length}) [", self.class_name(value)))?;
+        for i in 0..length {
+            if i != 0 {
+                self.append_log(out, ",")?;
+            }
+            if let Some(item) = self.read_element(value, i)? {
+                self.inspect_value(out, &item, path)?;
+            }
+        }
+        self.append_log(out, "]")
+    }
+}
+
+fn quote(text: &str) -> Result<String> {
+    rattle_json::to_string(&text).map_err(|_| Fault::range("Unable to quote console string."))
+}

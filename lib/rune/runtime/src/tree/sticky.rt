@@ -1,0 +1,265 @@
+#![dialect(Rust)]
+
+//! Pinning is a presentation correction. Layout and scroll anchors stay
+//! in flow, and a descendant inherits the same correction through the
+//! physical parent's scroll transform, including across overlay hosts.
+
+use super::{Node, Tree};
+use crate::{DisplayList, Point, Rect, Transform};
+
+fn viewport<S>(nodes: &[Node<S>], mut i: usize, horizontal: bool) -> Option<usize> {
+    loop {
+        let n = &nodes[i];
+        let scrolls = if horizontal {
+            n.el.scroll.x
+        } else {
+            n.el.scroll.y
+        };
+        if scrolls {
+            return Some(i)
+        }
+        i = n.visual_parent()?;
+    }
+}
+
+// Clamp at both the viewport edge and the containing block. Pinning
+// toward the leading edge can only push a node forward and vice versa.
+fn shift(
+    end: bool,
+    inset: f32,
+    at: f32,
+    size: f32,
+    band: (f32, f32),
+    bounds: Option<(f32, f32)>,
+) -> f32 {
+    if end {
+        let target = band.1 - inset - size;
+        (bounds.map_or(target, |b| target.max(b.0)) - at).min(0.0)
+    } else {
+        let target = band.0 + inset;
+        (bounds.map_or(target, |b| target.min(b.1 - size)) - at).max(0.0)
+    }
+}
+
+fn vertical<S>(nodes: &[Node<S>], i: usize, p: usize) -> (f32, Option<Rect>) {
+    let n = &nodes[i];
+    let Some(sticky) = &n.el.sticky else {
+        return (0.0, None)
+    };
+    let Some(pin) = sticky.y else {
+        return (0.0, None)
+    };
+    let Some(v) = viewport(nodes, p, false) else {
+        return (0.0, None)
+    };
+    let view = nodes[v].rect;
+    let mut band = (view.y, view.bottom());
+    let mut bounds = (p != v).then(|| {
+        let inner = nodes[p].inner();
+        (inner.y, inner.bottom())
+    });
+    let mut clip = None;
+    if let Some(section) = sticky.section {
+        band.0 += section.inset;
+        bounds = Some((n.rect.y, view.y + section.end));
+        if let Some(top) = section.clip {
+            let top = top.max(0.0);
+            clip = Some(Rect::new(view.x, view.y + top, view.w, (view.h - top).max(0.0)));
+        }
+    }
+    (
+        shift(
+            pin.end,
+            pin.inset(n.rect.h),
+            n.rect.y,
+            n.rect.h,
+            band,
+            bounds,
+        ),
+        clip,
+    )
+}
+
+fn horizontal<S>(nodes: &[Node<S>], i: usize, p: usize) -> f32 {
+    let n = &nodes[i];
+    let Some(sticky) = &n.el.sticky else {
+        return 0.0
+    };
+    let Some(pin) = sticky.x else { return 0.0 };
+    let Some(v) = viewport(nodes, p, true) else {
+        return 0.0
+    };
+    let view = nodes[v].rect;
+    let rtl = !sticky.physical && nodes[v].el.layout.direction().is_rtl();
+    let bounds = (p != v).then(|| {
+        let inner = nodes[p].inner();
+        (inner.x, inner.right())
+    });
+    shift(
+        pin.end != rtl,
+        pin.inset(n.rect.w),
+        n.rect.x,
+        n.rect.w,
+        (view.x, view.right()),
+        bounds,
+    )
+}
+
+fn next_header<S>(nodes: &[Node<S>], i: usize) -> Option<f32> {
+    let n = &nodes[i];
+    let p = n.visual_parent()?;
+    let parent = &nodes[p];
+    if let Some(section) = n.el.sticky.as_ref()?.section {
+        return section.next.then_some(parent.rect.y + section.end)
+    }
+    let mut j = n.end;
+    while j < parent.end {
+        let next = &nodes[j];
+        if !next.el.portaled() && next.el.pinned_top() && !next.hidden {
+            return Some(parent.rect.y - parent.retained.offset.y + next.local.y)
+        }
+        j = next.end;
+    }
+    None
+}
+
+fn opacity<S>(nodes: &[Node<S>], i: usize, p: usize) -> f32 {
+    let parent = &nodes[p];
+    if !parent.el.pinned_top() {
+        return 1.0
+    }
+    let mut value = 1.0;
+    if let Some(span) = nodes[i].el.sticky.as_ref().and_then(|s| s.reveal) {
+        value = (parent.pose.stuck.y / span).clamp(0.0, 1.0);
+    }
+    if i == p + 1
+        && let Some([lead, span]) = parent.el.sticky.as_ref().and_then(|s| s.fade)
+        && let Some(next) = next_header(nodes, p)
+    {
+        let delta = next - parent.rect.y - lead;
+        value *= if delta <= 0.0 {
+            0.0
+        } else if delta >= span {
+            1.0
+        } else {
+            delta / span
+        };
+    }
+    value
+}
+
+pub(super) fn place<S>(nodes: &mut [Node<S>], i: usize) {
+    let Some(p) = nodes[i].visual_parent() else {
+        return
+    };
+    if nodes[i].el.sticky.is_none() && !(i == p + 1 && nodes[p].el.sticky.is_some()) {
+        return
+    }
+    let dx = horizontal(nodes, i, p);
+    let (dy, clip) = vertical(nodes, i, p);
+    let fade = opacity(nodes, i, p);
+    let parent = nodes[p].pose.world;
+    let n = &mut nodes[i];
+    n.pose.opacity *= fade;
+    n.pose.layer.opacity *= fade;
+    if let Some(sticky) = &mut n.el.sticky {
+        sticky.clip = clip;
+        if let Some(c) = clip {
+            n.clip = n.clip.intersection(parent.bounds(c)).unwrap_or_default();
+        }
+        n.pose.stuck = Point::new(dx, dy + sticky.section.map_or(0.0, |s| s.rebase));
+    }
+    if dx != 0.0 || dy != 0.0 {
+        n.rect = n.rect.translated(dx, dy);
+        n.pose.scroll.x -= dx;
+        n.pose.scroll.y -= dy;
+        n.pose.transform = Transform::translation(-dx, -dy)
+            .then(n.pose.transform)
+            .then(Transform::translation(dx, dy));
+        n.pose.world = n.pose.transform.then(parent);
+    }
+}
+
+impl<S> Node<S> {
+    pub(crate) fn section_clip(&self) -> Option<Rect> {
+        self.el.sticky.as_ref().and_then(|s| s.clip)
+    }
+
+    pub(crate) fn draw_stuck_shadows(&self, list: &mut DisplayList) {
+        let Some(sticky) = &self.el.sticky else {
+            return
+        };
+        let delta = self.pose.stuck;
+        let alpha = (delta.x.abs().max(delta.y.abs()) / 8.0).min(1.0);
+        if alpha == 0.0 {
+            return
+        }
+        let rtl = !sticky.physical && self.el.layout.direction().is_rtl();
+        for s in &sticky.shadows {
+            let dx = if rtl { -s.dx } else { s.dx };
+            list.shadow(
+                self.rect,
+                self.pose.radius,
+                dx,
+                s.dy,
+                s.blur,
+                s.spread,
+                s.color.alpha(s.color.a * alpha),
+            );
+        }
+    }
+}
+
+impl<S> Tree<S> {
+    /// Use the uncovered part of a scroll viewport for keyboard and
+    /// assistive reveals. A floating header in an unrelated scroll area
+    /// or another column cannot alter this target's camera.
+    pub(crate) fn focus_viewport(&self, owner: usize, index: usize) -> Rect {
+        let view = self.nodes[owner].inner();
+        let target = &self.nodes[index];
+        if self.pins.is_empty() {
+            return view
+        }
+        let mut left = view.x;
+        let mut right = view.right();
+        let mut top = view.y;
+        let mut bottom = view.bottom();
+        for &i in &self.pins {
+            let n = &self.nodes[i];
+            let delta = n.pose.stuck;
+            if delta == Point::ZERO || n.pose.opacity <= 0.0 || (i <= index && index < n.end) {
+                continue
+            }
+            let Some(parent) = n.visual_parent() else {
+                continue
+            };
+            let Some(pin) = n.rect.intersection(view) else {
+                continue
+            };
+            let rect = target.rect;
+            if delta.y != 0.0
+                && pin.x < rect.right()
+                && pin.right() > rect.x
+                && viewport(&self.nodes, parent, false) == Some(owner)
+            {
+                if delta.y > 0.0 {
+                    top = top.max(pin.bottom())
+                } else {
+                    bottom = bottom.min(pin.y)
+                }
+            }
+            if delta.x != 0.0
+                && pin.y < rect.bottom()
+                && pin.bottom() > rect.y
+                && viewport(&self.nodes, parent, true) == Some(owner)
+            {
+                if delta.x > 0.0 {
+                    left = left.max(pin.right())
+                } else {
+                    right = right.min(pin.x)
+                }
+            }
+        }
+        Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
+    }
+}

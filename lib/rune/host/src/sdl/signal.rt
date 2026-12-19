@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+//! The only SDL call made off the video thread is SDL_PushEvent.
+//! Commands and UI state stay in their typed queues. The native event
+//! contains just a tag and releases the shared SDL wait.
+
+use super::{Window, abi, last_error};
+use crate::WindowWake;
+use rune_core::Event;
+use std::sync::{Arc, Mutex};
+
+unsafe extern "C" {
+    fn SDL_RegisterEvents(count: i32) -> u32;
+    fn SDL_PushEvent(event: *mut abi::Raw) -> i32;
+}
+
+enum Status {
+    Idle,
+    Sent,
+    Closed,
+}
+
+pub(super) struct Signal {
+    tag: u32,
+    status: Mutex<Status>,
+}
+
+impl Signal {
+    pub fn new() -> Result<Arc<Self>, String> {
+        let tag = unsafe { SDL_RegisterEvents(1) };
+        if tag == u32::MAX {
+            return Err(format!("register window wake: {}", last_error()))
+        }
+        Ok(Arc::new(Self {
+            tag,
+            status: Mutex::new(Status::Idle),
+        }))
+    }
+
+    pub fn waker(self: &Arc<Self>) -> WindowWake {
+        let wake = self.clone();
+        Arc::new(move || wake.notify())
+    }
+
+    fn notify(&self) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*status, Status::Idle) {
+            let mut event = abi::Raw {
+                tag: self.tag,
+                ..abi::Raw::default()
+            };
+            // A full queue already guarantees a prompt return from wait.
+            if unsafe { SDL_PushEvent(&mut event) } > 0 {
+                *status = Status::Sent;
+            }
+        }
+    }
+
+    pub fn received(&self, tag: u32) -> bool {
+        if self.tag != tag {
+            return false
+        }
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Status::Idle;
+        true
+    }
+
+    pub fn close(&self) {
+        // Serialize shutdown against any in-flight SDL_PushEvent. Handles
+        // surviving this video session must never wake a later session.
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Status::Closed;
+    }
+}
+
+const CAPACITY: usize = 256;
+
+struct Queue {
+    events: Mutex<Option<Vec<Event>>>,
+    wake: WindowWake,
+}
+
+/// A thread-safe address for sending platform events to one live window.
+/// False means the window has closed or its inbox is currently full.
+#[derive(Clone)]
+pub struct WindowSender {
+    queue: std::sync::Weak<Queue>,
+}
+
+impl WindowSender {
+    pub fn post(&self, event: Event) -> bool {
+        self.send(std::iter::once(event))
+    }
+
+    /// Enqueue the complete batch in order, or none of it. Individual posts
+    /// and batches share the same 256-event capacity.
+    pub fn post_all(&self, events: Vec<Event>) -> bool {
+        self.send(events.into_iter())
+    }
+
+    fn send(&self, items: impl ExactSizeIterator<Item = Event>) -> bool {
+        let Some(queue) = self.queue.upgrade() else {
+            return false
+        };
+        let wake = {
+            let mut guard = queue.events.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(events) = guard.as_mut() else {
+                return false
+            };
+            if items.len() > CAPACITY - events.len() {
+                return false
+            }
+            let notify = events.is_empty() && items.len() != 0;
+            events.extend(items);
+            notify
+        };
+        if wake {
+            (queue.wake)();
+        }
+        true
+    }
+}
+
+pub(super) struct Inbox {
+    queue: Arc<Queue>,
+}
+
+impl Inbox {
+    pub fn new(wake: WindowWake) -> Self {
+        Self {
+            queue: Arc::new(Queue {
+                events: Mutex::new(Some(Vec::new())),
+                wake,
+            }),
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.queue.events.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().is_some_and(|items| !items.is_empty())
+    }
+
+    pub fn collect(&self) -> Vec<Event> {
+        self.queue
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn sender(&self) -> WindowSender {
+        WindowSender {
+            queue: Arc::downgrade(&self.queue),
+        }
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        // A sender may already have upgraded its weak reference.
+        self.queue
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+impl Window {
+    /// External input still passes through this window's ordinary dispatch.
+    pub fn sender(&self) -> WindowSender {
+        self.inbox.sender()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn batches_do_not_partially_fit_or_wake_a_later_window() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let signal = wakes.clone();
+        let inbox = Inbox::new(Arc::new(move || {
+            signal.fetch_add(1, Ordering::Relaxed);
+        }));
+        let sender = inbox.sender();
+        assert!(sender.post_all(Vec::new()));
+        assert!(sender.post_all(vec![Event::PointerLeave; CAPACITY-1]));
+        assert!(!sender.post_all(vec![Event::Close, Event::Close]));
+        assert!(sender.post(Event::Focus(true)));
+        assert!(!sender.post(Event::Close));
+        assert_eq!(wakes.load(Ordering::Relaxed),1);
+        let events = inbox.collect();
+        assert_eq!(events.len(), CAPACITY);
+        assert!(matches!(events.last(),Some(Event::Focus(true))));
+        assert!(!events.iter().any(|event|matches!(event,Event::Close)));
+        let sender = std::thread::spawn(move || {
+            assert!(sender.post_all(vec![Event::OpenUrl("https://test.invalid".into()),Event::Close]));
+            sender
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(inbox.collect().as_slice(),[Event::OpenUrl(_), Event::Close]));
+        drop(inbox);
+        assert!(!sender.post(Event::Close));
+        assert_eq!(wakes.load(Ordering::Relaxed),2);
+    }
+}

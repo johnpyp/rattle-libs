@@ -1,0 +1,185 @@
+#![dialect(Rust)]
+
+//! Convert arguments in observable order. Program-defined conversion methods
+//! can throw, mutate the receiver or suspend. Keep the original timestamp
+//! and the next conversion in the interpreter's serializable continuation.
+
+use super::{civil, number, parse, Date};
+use crate::builtins::{to_primitive, Continuation, Data};
+use crate::error::{Diagnostic, Fault, Result};
+use crate::object::Kind;
+use crate::snapshot::Check;
+use crate::task::Frame;
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum Operation {
+    Single,
+    Construct,
+    Utc,
+    Parse,
+    Set(Setter),
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Setter {
+    pub this: Value,
+    pub date: Date,
+    pub start: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Coercion {
+    op: Operation,
+    args: Vec<Value>,
+    index: usize,
+}
+
+impl Coercion {
+    pub(crate) fn validate(&self, check: &Check<'_>) -> std::result::Result<(), Diagnostic> {
+        let range = match &self.op {
+            Operation::Single | Operation::Parse => 1..=1,
+            Operation::Construct => 2..=7,
+            Operation::Utc => 1..=7,
+            Operation::Set(setter) => {
+                setter.date.validate(check)?;
+                if !matches!(&check.object(&setter.this)?.kind, Kind::Builtin(Data::Date(_))) {
+                    return Err(Diagnostic::snapshot("Invalid Date setter receiver."));
+                }
+                let width = match setter.start {
+                    None => 1,
+                    Some(index) => super::FIELDS
+                        .get(index)
+                        .ok_or_else(|| Diagnostic::snapshot("Invalid Date setter field."))?
+                        .1,
+                };
+                1..=width
+            }
+        };
+        if !range.contains(&self.args.len())
+            || !matches!(self.args.get(self.index), Some(Value::Object(_)))
+            || !self.args[..self.index]
+                .iter()
+                .all(|value| matches!(value, Value::Number(_)))
+        {
+            return Err(Diagnostic::snapshot("Invalid Date conversion."));
+        }
+        for value in &self.args {
+            check.value(value)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn start(vm: &mut Vm, op: Operation, mut args: Vec<Value>) -> Result<Value> {
+        if args.is_empty() {
+            args.push(Value::Undefined);
+        }
+        Self { op, args, index: 0 }.advance(vm)
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        self.args[self.index] = value;
+        self.advance(vm)
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        while self.index < self.args.len() {
+            let value = &self.args[self.index];
+            if matches!(value, Value::Object(_)) {
+                let hint = match self.op {
+                    Operation::Single => "default",
+                    Operation::Parse => "string",
+                    _ => "number",
+                };
+                return to_primitive(
+                    vm,
+                    value.clone(),
+                    hint,
+                    Frame::Builtin(Continuation::Date(self)),
+                );
+            }
+            if matches!(self.op, Operation::Parse) {
+                let text = vm.string(value)?;
+                vm.charge(text.len())?;
+                return Ok(Value::Number(number(&Date {
+                    time: parse::parse(&text),
+                })));
+            }
+            if matches!(self.op, Operation::Single) {
+                if let Value::String(text) = value {
+                    vm.charge(text.len())?;
+                    let date = Date {
+                        time: parse::parse(text),
+                    };
+                    return vm.builtin("Date", Data::Date(date));
+                }
+            }
+            let n = vm.number(value)?;
+            self.args[self.index] = Value::Number(n);
+            self.index += 1;
+        }
+        self.op.finish(vm, &self.args)
+    }
+}
+
+fn replace(
+    mut fields: civil::Parts,
+    start: usize,
+    values: &[Value],
+    map_year: bool,
+) -> Option<i64> {
+    for (component, value) in fields.get_mut(start..)?.iter_mut().zip(values) {
+        let Value::Number(n) = value else {
+            return None;
+        };
+        if !n.is_finite() || n.abs() >= i64::MAX as f64 {
+            return None;
+        }
+        *component = *n as i64;
+    }
+    if map_year && (0..=99).contains(&fields[0]) {
+        fields[0] += 1900;
+    }
+    civil::timestamp(fields)
+}
+
+impl Operation {
+    fn finish(self, vm: &mut Vm, values: &[Value]) -> Result<Value> {
+        let first = match values.first() {
+            Some(Value::Number(n)) => civil::clipped(*n),
+            _ => None,
+        };
+        match self {
+            Self::Single => vm.builtin("Date", Data::Date(Date { time: first })),
+            Self::Construct | Self::Utc => {
+                let date = Date {
+                    time: replace([0, 0, 1, 0, 0, 0, 0], 0, values, true),
+                };
+                if matches!(self, Self::Utc) {
+                    return Ok(Value::Number(number(&date)));
+                }
+                vm.builtin("Date", Data::Date(date))
+            }
+            Self::Parse => Err(Fault::type_error("Missing Date.parse parameter.")),
+            Self::Set(Setter { this, date, start }) => {
+                let time = match start {
+                    None => first,
+                    Some(0) => replace(civil::parts(date.time.unwrap_or(0)), 0, values, false),
+                    Some(index) => {
+                        let Some(time) = date.time else {
+                            return Ok(Value::Number(f64::NAN));
+                        };
+                        replace(civil::parts(time), index, values, false)
+                    }
+                };
+                let Some(Data::Date(target)) = vm.data_mut(&this) else {
+                    return Err(Fault::type_error("Date setter lost its receiver."));
+                };
+                target.time = time;
+                Ok(Value::Number(number(target)))
+            }
+        }
+    }
+}

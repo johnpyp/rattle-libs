@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+
+//! Canonical prefix codes for literal bytes. The final symbol weight is
+//! implicit, and the remaining weights can themselves use two FSE states.
+
+use super::bits::Bits;
+use super::distribution::Book;
+use crate::entropy::MAX_PREFIX_BITS;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+struct Tree {
+    widths: [u8; 256],
+    codes: [u16; 256],
+    header: Vec<u8>,
+}
+
+fn widths(counts: &[usize; 256]) -> [u8; 256] {
+    let mut scale = 1;
+    loop {
+        // Coarsen the frequencies only if necessary to satisfy the
+        // eleven-bit depth bound. Equal weights yield at most eight bits.
+        let mut pending = BinaryHeap::new();
+        for (index, &n) in counts.iter().enumerate() {
+            if n != 0 {
+                pending.push(Reverse(((n + scale - 1) / scale, index)));
+            }
+        }
+        let mut parents = [0usize; 512];
+        let mut next = 256;
+        while pending.len() > 1 {
+            let Reverse((a, i)) = pending.pop().unwrap();
+            let Reverse((b, j)) = pending.pop().unwrap();
+            parents[i] = next;
+            parents[j] = next;
+            pending.push(Reverse((a + b, next)));
+            next += 1;
+        }
+        let mut depth = [0u16; 512];
+        let mut max = 0;
+        for index in (0..next - 1).rev() {
+            let parent = parents[index];
+            if parent != 0 {
+                depth[index] = depth[parent] + 1;
+                max = max.max(depth[index]);
+            }
+        }
+        if max <= MAX_PREFIX_BITS as u16 {
+            let mut result = [0u8; 256];
+            for i in 0..256 {
+                result[i] = depth[i] as u8;
+            }
+            return result
+        }
+        scale *= 2;
+    }
+}
+
+fn compressed(weights: &[u8]) -> Vec<u8> {
+    let mut counts = [0usize; MAX_PREFIX_BITS + 1];
+    for &w in weights {
+        counts[w as usize] += 1;
+    }
+    // FSE descriptions must contain at least two occupied symbols.
+    if counts.iter().filter(|&&c| c > 0).count() == 1 {
+        let reserved = usize::from(counts[0] != 0);
+        counts[reserved] = 1;
+    }
+    let book = Book::adaptive(&counts, 5);
+    let mut states = [0, 0];
+    let mut bits = Bits::default();
+    for (index, &w) in weights.iter().enumerate().rev() {
+        let state = &mut states[index % 2];
+        if index + 2 >= weights.len() {
+            *state = book.first(w as usize);
+        } else {
+            book.transition(state, w as usize, &mut bits);
+        }
+    }
+    bits.push(states[1], book.log);
+    bits.push(states[0], book.log);
+    let mut result = book.header;
+    result.extend_from_slice(&bits.finish());
+    result
+}
+
+fn header(weights: &[u8]) -> Option<Vec<u8>> {
+    let count = weights.len();
+    let direct = (count + 1) / 2;
+    if count > 8 {
+        let packed = compressed(weights);
+        if packed.len() < 128 && (count > 128 || packed.len() < direct) {
+            let mut result = vec![packed.len()as u8];
+            result.extend_from_slice(&packed);
+            return Some(result)
+        }
+    }
+    if count > 128 {
+        return None
+    }
+    let mut result = vec![(count+127)as u8];
+    for pair in weights.chunks(2) {
+        result.push((pair[0] << 4) | pair.get(1).copied().unwrap_or(0));
+    }
+    Some(result)
+}
+
+impl Tree {
+    fn build(input: &[u8]) -> Option<Self> {
+        let mut counts = [0usize; 256];
+        for &byte in input {
+            counts[byte as usize] += 1;
+        }
+        // A complete, nearly uniform byte alphabet has only eight-bit
+        // codes. Skip constructing an entropy header in that case.
+        if counts.iter().min().copied().unwrap() * 2 >= counts.iter().max().copied().unwrap() {
+            return None
+        }
+        let last = counts.iter().rposition(|&n| n != 0)?;
+        if counts[last] == input.len() {
+            return None
+        }
+        let widths = widths(&counts);
+        let depth = *widths.iter().max()?;
+        let cost: usize = (0..=last).map(|i| counts[i] * widths[i] as usize).sum();
+        if (cost + 7) / 8 + 4 >= input.len() {
+            return None
+        }
+        let weights: Vec<_> = widths[..last]
+            .iter()
+            .map(|&w| if w == 0 { 0 } else { depth + 1 - w })
+            .collect();
+        let header = header(&weights)?;
+        let mut codes = [0u16; 256];
+        let mut rank = 0u16;
+        for len in (1..=depth).rev() {
+            for i in 0..=last {
+                if widths[i] == len {
+                    codes[i] = rank >> (depth - len);
+                    rank += 1 << (depth - len);
+                }
+            }
+        }
+        Some(Self {
+            widths,
+            codes,
+            header,
+        })
+    }
+
+    fn stream(&self, input: &[u8]) -> Vec<u8> {
+        let mut bits = Bits::default();
+        for &byte in input.iter().rev() {
+            let i = byte as usize;
+            bits.push(self.codes[i] as usize, self.widths[i] as usize);
+        }
+        bits.finish()
+    }
+}
+
+/// Produce the complete literals section, including its size selector.
+pub(super) fn encode(input: &[u8]) -> Option<Vec<u8>> {
+    let n = input.len();
+    if n < 32 {
+        return None
+    }
+    let tree = Tree::build(input)?;
+    let (tag, width, header_len) = if n < 1024 {
+        (0, 10, 3)
+    } else if n < 16384 {
+        (2, 14, 4)
+    } else {
+        (3, 18, 5)
+    };
+    let mut result = vec![0; header_len];
+    result.extend_from_slice(&tree.header);
+    if tag == 0 {
+        result.extend_from_slice(&tree.stream(input));
+    } else {
+        let jump = result.len();
+        result.resize(jump + 6, 0);
+        let stride = (n + 3) / 4;
+        for (index, chunk) in input.chunks(stride).enumerate() {
+            let stream = tree.stream(chunk);
+            if index < 3 {
+                let i = jump + index * 2;
+                result[i..i + 2].copy_from_slice(&(stream.len() as u16).to_le_bytes());
+            }
+            result.extend_from_slice(&stream);
+        }
+    }
+    if result.len() >= n {
+        return None
+    }
+    let size = result.len() - header_len;
+    let selector = 2u64 | (tag << 2) | ((n as u64) << 4) | ((size as u64) << (4 + width));
+    result[..header_len].copy_from_slice(&selector.to_le_bytes()[..header_len]);
+    Some(result)
+}

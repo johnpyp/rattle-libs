@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+use super::{CrosstermBackend, Terminal, TerminalOptions, Viewport, Writer};
+use crate::GraphicsProtocol::{self, Iterm2, Kitty, Sixel};
+use rattle_encoding::base64::STANDARD;
+use rattle_media_codec::{Limits, Pixels};
+use rattle_tui::backend::Backend;
+use rattle_tui::layout::{Rect, Size};
+use rattle_tui::style::Color;
+use std::io;
+use std::sync::Arc;
+
+fn backend(protocol: GraphicsProtocol) -> CrosstermBackend<Vec<u8>> {
+    CrosstermBackend::new(Vec::new()).with_graphics(protocol, Size::new(8, 16))
+}
+
+fn noise(n: u32) -> Pixels {
+    let mut pixels = Pixels::new(n, n, &Limits::default()).unwrap();
+    let mut x = 0x83d2_0b15u32;
+    for byte in pixels.rgba_mut() {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (x >> 24) as u8;
+    }
+    pixels
+}
+
+#[test]
+fn kitty_chunk_boundaries_roundtrip_rgba_and_free_only_the_assigned_id() {
+    let mut out = backend(Kitty);
+    let area = Rect::new(1, 2, 8, 4);
+    let pixels = noise(64);
+    assert!(out.draw_image(21, area, &pixels, Color::Reset).unwrap());
+    let wire = std::str::from_utf8(out.writer()).unwrap();
+    let mut chunks = wire.split("\x1b_G");
+    assert!(chunks.next().unwrap().ends_with("\x1b[3;2H"));
+    let mut bytes = Vec::new();
+    let mut final_seen = false;
+    for frame in chunks {
+        assert!(!final_seen);
+        let (keys, payload) = frame.split_once(';').unwrap();
+        let (encoded, tail) = payload.split_once("\x1b\\").unwrap();
+        if bytes.is_empty() {
+            assert_eq!(keys, "a=T,f=100,i=21,c=8,r=4,C=1,q=2,m=1");
+        } else {
+            assert!(matches!(keys, "q=2,m=1" | "q=2,m=0"));
+        }
+        final_seen = keys.ends_with("m=0");
+        if final_seen {
+            assert!(encoded.len() <= 4096);
+            assert_eq!(tail, "\x1b8");
+        } else {
+            assert_eq!(encoded.len(), 4096);
+            assert!(tail.is_empty());
+        }
+        bytes.extend_from_slice(&STANDARD.decode(encoded).unwrap());
+    }
+    assert!(final_seen);
+    assert_eq!(rattle_png::decode(&bytes, &Limits::default()).unwrap(), pixels);
+    out.writer_mut().clear();
+    out.remove_image(21, area).unwrap();
+    assert_eq!(out.writer(), b"\x1b_Ga=d,d=I,i=21,q=2\x1b\\");
+}
+
+#[test]
+fn unsupported_oversized_and_unplaceable_payloads_never_erase_text() {
+    let area = Rect::new(1, 2, 8, 4);
+    let pixels = noise(64);
+    let mut off = CrosstermBackend::new(Vec::new());
+    assert_eq!(off.graphics(), None);
+    assert!(!off.draw_image(1, area, &pixels, Color::Reset).unwrap());
+    assert!(off.writer().is_empty());
+
+    let mut sixel = backend(Sixel);
+    assert!(!sixel.draw_image(1, area, &pixels, Color::Reset).unwrap());
+    assert!(!sixel.draw_image(1, Rect::new(1, 2, 3, 1), &pixels, Color::Reset).unwrap());
+    assert!(sixel.writer().is_empty());
+
+    let large = noise(480);
+    for protocol in [Kitty, Iterm2] {
+        let mut out = backend(protocol);
+        assert!(!out.draw_image(1, area, &large, Color::Reset).unwrap());
+        assert!(out.writer().is_empty());
+    }
+}
+
+#[test]
+fn failed_frame_does_not_leak_pending_pixels() {
+    let area = Rect::new(0, 0, 8, 4);
+    let pixels = Arc::new(noise(64));
+    let mut terminal = Terminal::with_options(
+        backend(Kitty),
+        TerminalOptions {
+            viewport: Viewport::Fixed(area),
+        },
+    )
+    .unwrap();
+    let result = terminal.try_draw(|f| {
+        f.render_widget("text", area);
+        assert!(f.draw_image(area, pixels));
+        Err(io::Error::other("cancel"))
+    });
+    assert!(result.is_err());
+    terminal.draw(|f| f.render_widget("text", area)).unwrap();
+    assert_eq!(terminal.backend().writer(), b"\x1b[1;1Htext\x1b[?25l");
+}
+
+#[test]
+fn upload_handles_short_writes_and_propagates_io_errors() {
+    let area = Rect::new(0, 1, 2, 1);
+    let pixels = noise(16);
+    let mut complete = backend(Iterm2);
+    let mut short = CrosstermBackend::new(Writer {
+        partial: true,
+        ..Writer::default()
+    })
+    .with_graphics(Iterm2, Size::new(8, 16));
+    assert!(complete.draw_image(1, area, &pixels, Color::Reset).unwrap());
+    assert!(short.draw_image(1, area, &pixels, Color::Reset).unwrap());
+    assert_eq!(&short.writer().output, complete.writer());
+    short.writer_mut().fail_write = true;
+    assert_eq!(short.draw_image(1, area, &pixels, Color::Reset).unwrap_err().raw_os_error(), Some(32));
+}
+
+#[test]
+fn a_failed_flush_retires_uploaded_pixels_before_retrying_as_text() {
+    let area = Rect::new(0, 0, 2, 1);
+    let mut terminal = Terminal::with_options(
+        CrosstermBackend::new(Writer {
+            fail_flush: true,
+            ..Writer::default()
+        })
+        .with_graphics(Kitty, Size::new(8, 16)),
+        TerminalOptions {
+            viewport: Viewport::Fixed(area),
+        },
+    )
+    .unwrap();
+    let pixels = Arc::new(noise(16));
+    assert!(terminal.draw(|f| {
+        f.render_widget("ok", area);
+        assert!(f.draw_image(area, pixels));
+    }).is_err());
+    let writer = terminal.backend_mut().writer_mut();
+    writer.fail_flush = false;
+    writer.output.clear();
+    terminal.draw(|f| f.render_widget("ok", area)).unwrap();
+    assert_eq!(terminal.backend().writer().output.as_slice(),
+        b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b[1;1Hok\x1b[?25l");
+}

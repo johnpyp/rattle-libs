@@ -1,0 +1,353 @@
+#![dialect(Rust)]
+
+//! One DEFLATE state machine for in-memory and streaming decoding.
+//! Keep a moving suffix of the output so overlapping matches, short caller
+//! buffers, and dictionary references all use the same copy operation.
+
+mod huffman;
+mod incremental;
+
+pub use incremental::IncrementalDecoder;
+
+use self::huffman::{Bits, Trees};
+use crate::checksum::Checksum;
+use crate::codes::{LENGTH, LENGTH_BITS};
+use crate::{Error, Result, gzip, retain_tail};
+use std::io::{self, BufRead, Read};
+
+const CHUNK: usize = 16384;
+
+pub(crate) fn available(input: &mut impl BufRead) -> Result<&[u8]> {
+    loop {
+        match input.fill_buf() {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Block {
+    Header,
+    Stored(usize),
+    Compressed,
+    Trailer,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Stream,
+    Members,
+    Message,
+}
+
+// Measure output against the byte budget's starting value. The window can
+// be trimmed or reset between a block's first and last symbols.
+struct BlockBudget {
+    remaining: usize,
+    empty: usize,
+    start: usize,
+}
+
+/// A bounded pull decoder. Read through EOF or call `finish` to validate
+/// the trailer. After an error, discard this stream.
+pub struct Decoder<R> {
+    input: R,
+    mode: Mode,
+    checksum: Checksum,
+    bits: Bits,
+    trees: Trees,
+    block: Block,
+    budget: Option<BlockBudget>,
+    last: bool,
+    failed: bool,
+    remaining: usize,
+    window: usize,
+    bytes: Vec<u8>,
+    consumed: usize,
+}
+
+impl<R: BufRead> Decoder<R> {
+    pub(crate) fn new(
+        input: R,
+        max_size: usize,
+        mode: Mode,
+        checksum: Checksum,
+        window: usize,
+        dictionary: &[u8],
+    ) -> Self {
+        let bytes = dictionary[dictionary.len().saturating_sub(window)..].to_vec();
+        Self {
+            input,
+            mode,
+            checksum,
+            bits: Bits::default(),
+            trees: Trees::default(),
+            block: Block::Header,
+            budget: None,
+            last: false,
+            failed: false,
+            remaining: max_size,
+            window,
+            consumed: bytes.len(),
+            bytes,
+        }
+    }
+
+    /// Before reading, bound both total DEFLATE blocks and the subset
+    /// producing no bytes. The counts include all gzip members.
+    /// By default only the output byte limit applies.
+    pub fn with_block_limits(mut self, max_blocks: usize, max_empty_blocks: usize) -> Self {
+        self.budget = Some(BlockBudget {
+            remaining: max_blocks,
+            empty: max_empty_blocks,
+            start: self.remaining,
+        });
+        self
+    }
+
+    fn header(&mut self) -> Result<()> {
+        let header = self.bits.take(&mut self.input, 3)?;
+        self.last = header & 1 != 0;
+        self.block = match header >> 1 {
+            0 => self.stored_header()?,
+            1 => {
+                self.trees.fixed();
+                Block::Compressed
+            }
+            2 => {
+                self.trees.dynamic(&mut self.bits, &mut self.input)?;
+                Block::Compressed
+            }
+            _ => return Err(Error::InvalidBlock),
+        };
+        // A fragmented header can require several attempts. Charge it only
+        // when complete, before producing the first symbol.
+        if let Some(budget) = &mut self.budget {
+            budget.remaining = budget.remaining.checked_sub(1).ok_or(Error::BlockLimitExceeded)?;
+            budget.start = self.remaining;
+        }
+        Ok(())
+    }
+
+    fn stored_header(&mut self) -> Result<Block> {
+        self.bits.align(false)?;
+        // RFC 7692 strips precisely the LEN/NLEN of the last
+        // empty stored block. Recognize that position directly.
+        if self.mode == Mode::Message && available(&mut self.input)?.is_empty() {
+            return Ok(Block::Done);
+        }
+        let mut words = [0u8; 4];
+        self.input.read_exact(&mut words)?;
+        let len = u16::from_le_bytes([words[0], words[1]]);
+        if len != !u16::from_le_bytes([words[2], words[3]]) {
+            return Err(Error::InvalidBlock);
+        }
+        if len as usize > self.remaining {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(Block::Stored(len as usize))
+    }
+
+    fn end_block(&mut self) -> Result<()> {
+        if let Some(budget) = &mut self.budget && budget.start == self.remaining {
+            budget.empty = budget.empty.checked_sub(1).ok_or(Error::BlockLimitExceeded)?;
+        }
+        self.block = Block::Header;
+        if self.last {
+            self.bits.align(self.mode == Mode::Message)?;
+            if self.mode != Mode::Message {
+                self.block = Block::Trailer;
+            }
+        }
+        Ok(())
+    }
+
+    fn trailer(&mut self) -> Result<()> {
+        self.checksum.verify(&mut self.input)?;
+        if self.mode == Mode::Members && !available(&mut self.input)?.is_empty() {
+            gzip::read_header(&mut self.input, None)?;
+            self.checksum = Checksum::gzip();
+            self.bytes.clear();
+            self.consumed = 0;
+            self.block = Block::Header;
+        } else {
+            self.block = Block::Done;
+        }
+        Ok(())
+    }
+
+    fn stored(&mut self, left: usize, wanted: usize) -> Result<()> {
+        if left != 0 {
+            let data = available(&mut self.input)?;
+            let n = left.min(wanted).min(data.len());
+            if n == 0 {
+                return Err(Error::Truncated);
+            }
+            self.bytes.extend_from_bytes(&data[..n]);
+            self.input.consume(n);
+            self.remaining -= n;
+            if n < left {
+                self.block = Block::Stored(left - n);
+                return Ok(());
+            }
+        }
+        self.end_block()
+    }
+
+    fn compressed(&mut self, wanted: usize) -> Result<()> {
+        let end = self.bytes.len() + wanted;
+        while self.bytes.len() < end {
+            match self.trees.literal(&mut self.bits, &mut self.input)? {
+                n @ 0..=255 => {
+                    if self.remaining == 0 {
+                        return Err(Error::LimitExceeded);
+                    }
+                    self.remaining -= 1;
+                    self.bytes.push(n as u8);
+                }
+                256 => return self.end_block(),
+                n @ 257..=285 => {
+                    let length = LENGTH[n - 257] as usize
+                        + self.bits.take(&mut self.input, LENGTH_BITS[n - 257])?;
+                    let distance = self.trees.distance(&mut self.bits, &mut self.input)?;
+                    self.copy_match(length, distance)?;
+                }
+                _ => return Err(Error::InvalidSymbol),
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_match(&mut self, length: usize, distance: usize) -> Result<()> {
+        if distance > self.window || distance > self.bytes.len() {
+            return Err(Error::InvalidDistance);
+        }
+        if length > self.remaining {
+            return Err(Error::LimitExceeded);
+        }
+        self.remaining -= length;
+        // Overlapping references become legal as the copy progresses.
+        // Double the available prefix each time until the match fits.
+        let start = self.bytes.len() - distance;
+        if distance == 1 {
+            let byte = self.bytes[start];
+            self.bytes.extend_with_copies(byte, length);
+        } else {
+            self.bytes.reserve(length);
+            let mut left = length;
+            while left > 0 {
+                let n = left.min(self.bytes.len() - start);
+                std::vec::extend_from_own(&mut self.bytes, start, start + n);
+                left -= n;
+            }
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, wanted: usize) -> Result<()> {
+        match self.block {
+            Block::Header => self.header(),
+            Block::Stored(left) => self.stored(left, wanted),
+            Block::Compressed => self.compressed(wanted),
+            Block::Trailer => self.trailer(),
+            Block::Done => Ok(()),
+        }
+    }
+
+    fn trim_window(&mut self) {
+        if self.bytes.len() >= self.window + CHUNK {
+            retain_tail(&mut self.bytes, self.window);
+            self.consumed = self.bytes.len();
+        }
+    }
+
+    fn refill(&mut self, wanted: usize) -> Result<()> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        if self.consumed < self.bytes.len() {
+            return Ok(());
+        }
+        self.failed = true;
+        self.trim_window();
+        while self.consumed == self.bytes.len() && !matches!(self.block, Block::Done) {
+            self.advance(wanted)?;
+        }
+        self.checksum.update(&self.bytes[self.consumed..]);
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Borrow up to one chunk of output. `None` means all integrity checks
+    /// passed. Any bytes returned earlier are provisional until then.
+    pub fn next_chunk(&mut self) -> Result<Option<&[u8]>> {
+        self.refill(CHUNK)?;
+        let start = self.consumed;
+        self.consumed = self.bytes.len();
+        if start == self.consumed {
+            Ok(None)
+        } else {
+            Ok(Some(&self.bytes[start..]))
+        }
+    }
+
+    /// Verify and discard any remaining output. Return the source positioned
+    /// immediately after the stream, preserving any buffered read-ahead.
+    pub fn finish(mut self) -> Result<R> {
+        while self.next_chunk()?.is_some() {}
+        Ok(self.input)
+    }
+
+    /// Collect the remaining bytes, validating the trailer.
+    pub fn collect(mut self) -> Result<Vec<u8>> {
+        self.collect_remaining()
+    }
+
+    fn collect_remaining(&mut self) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        while let Some(chunk) = self.next_chunk()? {
+            output
+                .try_extend_from_copies(chunk)
+                .map_err(|_| Error::Io(io::ErrorKind::OutOfMemory))?;
+        }
+        Ok(output)
+    }
+}
+
+impl<R: BufRead> Read for Decoder<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.refill(out.len().min(CHUNK))?;
+        let count = out.len().min(self.bytes.len() - self.consumed);
+        out[..count].copy_from_slice(&self.bytes[self.consumed..self.consumed + count]);
+        self.consumed += count;
+        Ok(count)
+    }
+}
+
+impl<R: BufRead> BufRead for Decoder<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.refill(CHUNK)?;
+        Ok(&self.bytes[self.consumed..])
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.consumed += count.min(self.bytes.len() - self.consumed);
+    }
+}
+
+impl Decoder<&[u8]> {
+    /// Like `collect`, also reject any bytes following the stream.
+    pub fn collect_exact(mut self) -> Result<Vec<u8>> {
+        let output = self.collect_remaining()?;
+        if !self.input.is_empty() {
+            return Err(Error::TrailingData);
+        }
+        Ok(output)
+    }
+}

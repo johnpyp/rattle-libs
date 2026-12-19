@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+//! Time zone providers. Each database shares a catalog snapshot across
+//! clones. Parsing a file and refreshing names do not hold a global lock.
+//! Public lookups only address indexed entries, never arbitrary paths.
+
+use super::{Error, TimeZone};
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+use std::{env, fmt, fs};
+
+mod android;
+mod bundle;
+mod directory;
+
+pub(super) use bundle::{decode, embedded, included, location, primary};
+
+pub(super) const TTL: Duration = Duration::from_secs(300);
+
+pub fn db() -> &'static TimeZoneDatabase {
+    static GLOBAL: OnceLock<TimeZoneDatabase> = OnceLock::new();
+    GLOBAL.get_or_init(TimeZoneDatabase::from_env)
+}
+
+#[derive(Clone)]
+pub struct TimeZoneDatabase {
+    inner: Option<Arc<Database>>,
+}
+
+struct Database {
+    source: Source,
+    snapshot: RwLock<Snapshot>,
+}
+
+struct Snapshot {
+    checked: Instant,
+    entries: Arc<Catalog>,
+}
+
+type Catalog = BTreeMap<String, Entry>;
+
+enum Source {
+    Directory(PathBuf),
+    Android(PathBuf),
+    Bundled,
+}
+
+struct Entry {
+    name: String,
+    data: Payload,
+    parsed: OnceLock<TimeZone>,
+}
+
+enum Payload {
+    File(PathBuf),
+    Android(android::Record),
+    Embedded(&'static str),
+}
+
+impl Entry {
+    fn insert(catalog: &mut Catalog, name: &str, data: Payload) {
+        let entry = Entry {
+            name: name.to_owned(),
+            data,
+            parsed: OnceLock::new(),
+        };
+        catalog.insert(name.to_ascii_lowercase(), entry);
+    }
+
+    fn get(&self) -> Result<TimeZone, Error> {
+        if let Some(zone) = self.parsed.get() {
+            return Ok(zone.clone())
+        }
+        let zone = match &self.data {
+            Payload::File(path) => TimeZone::tzif(&self.name, &super::tzif::read(path)?)?,
+            Payload::Android(record) => TimeZone::tzif(&self.name, &record.read()?)?,
+            Payload::Embedded(encoded) => bundle::decode(&self.name, encoded)?,
+        };
+        Ok(self.parsed.get_or_init(|| zone).clone())
+    }
+
+    fn visible(&self) -> bool {
+        if let Payload::File(path) = &self.data {
+            return self.parsed.get().is_some() || directory::is_tzif(path)
+        }
+        true
+    }
+}
+
+impl Source {
+    fn load(&self) -> Result<Catalog, Error> {
+        match self {
+            Self::Directory(path) => directory::load(path),
+            Self::Android(path) => android::load(path),
+            Self::Bundled => Ok(bundle::load()),
+        }
+    }
+}
+
+impl Database {
+    fn catalog(&self, reset: bool) -> Arc<Catalog> {
+        let old = {
+            let snapshot = self.snapshot.read().unwrap();
+            if !reset
+                && (matches!(&self.source, Source::Bundled) || snapshot.checked.elapsed() < TTL)
+            {
+                return snapshot.entries.clone()
+            }
+            snapshot.entries.clone()
+        };
+        // A lookup that raced a reset must not overwrite the new catalog.
+        let next = self.source.load();
+        let mut snapshot = self.snapshot.write().unwrap();
+        if Arc::ptr_eq(&old, &snapshot.entries) {
+            snapshot.checked = Instant::now();
+            match next {
+                Ok(entries) => snapshot.entries = Arc::new(entries),
+                Err(_) if reset => snapshot.entries = Arc::new(Catalog::new()),
+                Err(_) => {}
+            }
+        }
+        snapshot.entries.clone()
+    }
+}
+
+impl TimeZoneDatabase {
+    /// No lookups, including UTC. Useful for testing applications that need
+    /// to function without a named-zone database.
+    pub const fn none() -> Self {
+        Self { inner: None }
+    }
+
+    fn new(source: Source) -> Result<Self, Error> {
+        let entries = Arc::new(source.load()?);
+        let snapshot = RwLock::new(Snapshot {
+            checked: Instant::now(),
+            entries,
+        });
+        Ok(Self {
+            inner: Some(Arc::new(Database { source, snapshot })),
+        })
+    }
+
+    pub fn from_env() -> Self {
+        if let Some(path) = env::var_os("TZDIR") {
+            if let Ok(database) = Self::from_dir(path) {
+                return database
+            }
+        }
+        for path in [
+            "/usr/share/zoneinfo",
+            "/usr/share/lib/zoneinfo",
+            "/etc/zoneinfo",
+        ] {
+            if let Ok(database) = Self::from_dir(path) {
+                return database
+            }
+        }
+        for (key, default, suffix) in [
+            ("ANDROID_ROOT", "/system", "usr/share/zoneinfo/tzdata"),
+            ("ANDROID_DATA", "/data/misc", "zoneinfo/current/tzdata"),
+        ] {
+            let root = env::var_os(key)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(default));
+            if let Ok(database) = Self::from_concatenated_path(root.join(suffix)) {
+                return database
+            }
+        }
+        Self::bundled()
+    }
+
+    pub fn from_dir<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
+        Self::new(Source::Directory(path.as_ref().to_path_buf()))
+    }
+
+    pub fn from_concatenated_path<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
+        Self::new(Source::Android(path.as_ref().to_path_buf()))
+    }
+
+    /// The fixed IANA snapshot shipped with this release, regardless of
+    /// operating system settings.
+    pub fn bundled() -> Self {
+        static BUNDLED: OnceLock<TimeZoneDatabase> = OnceLock::new();
+        BUNDLED
+            .get_or_init(|| Self::new(Source::Bundled).unwrap())
+            .clone()
+    }
+
+    pub fn get(&self, name: &str) -> Result<TimeZone, Error> {
+        let database = self.inner.as_ref().ok_or_else(|| {
+            Error::new(
+                format!("failed to find time zone `{name}` since there is no time zone database configured"),
+            )
+        })?;
+        if name.eq_ignore_ascii_case("UTC") {
+            return Ok(TimeZone::UTC)
+        }
+        if name.eq_ignore_ascii_case("Etc/Unknown") {
+            return Ok(TimeZone::unknown())
+        }
+        let catalog = database.catalog(false);
+        let entry = catalog.get(&name.to_ascii_lowercase()).ok_or_else(|| Error::new(
+            format!("failed to find time zone `{name}` in time zone database"),
+        ))?;
+        entry.get()
+    }
+
+    /// A snapshot of currently available names. It remains valid across
+    /// resets and never retains a lock while the caller iterates.
+    pub fn available<'d>(&'d self) -> TimeZoneNameIter<'d> {
+        let mut names = Vec::new();
+        if let Some(database) = &self.inner {
+            let entries = database.catalog(false);
+            for entry in entries.values() {
+                if entry.visible() {
+                    names.push(TimeZoneName {
+                        name: entry.name.clone(),
+                        lifetime: PhantomData,
+                    });
+                }
+            }
+        }
+        TimeZoneNameIter {
+            it: names.into_iter(),
+        }
+    }
+
+    pub fn reset(&self) {
+        if let Some(database) = &self.inner {
+            database.catalog(true);
+        }
+    }
+
+    pub fn is_definitively_empty(&self) -> bool {
+        self.inner.is_none()
+    }
+}
+
+impl fmt::Debug for TimeZoneDatabase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(db) = &self.inner else {
+            return f.write_str("TimeZoneDatabase(unavailable)")
+        };
+        match &db.source {
+            Source::Directory(path) => write!(f, "TimeZoneDatabase(ZoneInfo({path:?}))"),
+            Source::Android(path) => write!(f, "TimeZoneDatabase(Concatenated({path:?}))"),
+            Source::Bundled => f.write_str("TimeZoneDatabase(Bundled(available))"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TimeZoneNameIter<'d> {
+    it: std::vec::IntoIter<TimeZoneName<'d>>,
+}
+
+impl<'d> Iterator for TimeZoneNameIter<'d> {
+    type Item = TimeZoneName<'d>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.it.next()
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
+pub struct TimeZoneName<'d> {
+    name: String,
+    lifetime: PhantomData<&'d str>,
+}
+
+impl TimeZoneName<'_> {
+    pub fn as_str(&self) -> &str {
+        self.name.as_str()
+    }
+}
+
+impl fmt::Display for TimeZoneName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TimeZoneLocation {
+    country: &'static str,
+    latitude: f64,
+    longitude: f64,
+}
+
+impl TimeZoneLocation {
+    pub const fn country(&self) -> &str {
+        self.country
+    }
+
+    pub const fn latitude(&self) -> f64 {
+        self.latitude
+    }
+
+    pub const fn longitude(&self) -> f64 {
+        self.longitude
+    }
+}

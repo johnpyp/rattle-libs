@@ -1,0 +1,141 @@
+#![dialect(Rust)]
+
+//! The application can install a process default. A lexical override always
+//! wins, including an explicitly disabled recorder. No application code runs
+//! with a registry lock or a thread-local borrow held.
+
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use crate::{Context, Named, Scope, context};
+
+// Writers are rare. Readers refresh their weak cache once per change. A
+// dormant thread can never keep a pipeline alive just by having logged to it.
+static DEFAULTS: Mutex<Vec<(u64, Scope)>> = Mutex::new(Vec::new());
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Local {
+    active: Option<Scope>,
+    revision: u64,
+    cached: Option<Weak<Named>>,
+}
+
+std::thread_local! {
+    static LOCAL: RefCell<Local> = RefCell::new(Local::default());
+}
+
+impl Local {
+    fn current(&mut self) -> Scope {
+        if let Some(scope) = &self.active {
+            return scope.clone();
+        }
+        if self.revision == REVISION.load(Ordering::Acquire) {
+            match &self.cached {
+                None => return Scope::default(),
+                Some(weak) => if let Some(scope) = weak.upgrade() {
+                    return Scope(Some(scope));
+                },
+            }
+        }
+        let entries = DEFAULTS.lock().unwrap_or_else(|error| error.into_inner());
+        self.revision = REVISION.load(Ordering::Relaxed);
+        let scope = entries
+            .last()
+            .map(|(_, scope)| scope.clone())
+            .unwrap_or_default();
+        self.cached = scope.0.as_ref().map(Arc::downgrade);
+        scope
+    }
+}
+
+/// Dropping this guard removes only its own installation. Guards may move
+/// between threads and can be dropped in any order.
+#[must_use]
+pub struct DefaultGuard(u64);
+
+impl Drop for DefaultGuard {
+    fn drop(&mut self) {
+        let mut entries = DEFAULTS.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = entries.iter().position(|(id, _)| *id == self.0) {
+            let removed = entries.remove(index);
+            REVISION.fetch_add(1, Ordering::Release);
+            drop(entries);
+            drop(removed);
+        }
+    }
+}
+
+struct Restore(Option<Scope>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        LOCAL.with(|slot| {
+            let old = std::mem::replace(&mut slot.borrow_mut().active, self.0.take());
+            drop(old);
+        });
+    }
+}
+
+impl Scope {
+    /// Install this scope for threads without a lexical override. The newest
+    /// live guard wins. Trace parents are never shared by installation.
+    pub fn install(&self) -> DefaultGuard {
+        let mut entries = DEFAULTS.lock().unwrap_or_else(|error| error.into_inner());
+        let id = REVISION.load(Ordering::Relaxed);
+        entries.push((id, self.clone()));
+        REVISION.fetch_add(1, Ordering::Release);
+        DefaultGuard(id)
+    }
+
+    /// The effective recording scope, or a disabled handle before setup.
+    pub fn current() -> Self {
+        LOCAL
+            .try_with(|slot| slot.borrow_mut().current())
+            .unwrap_or_default()
+    }
+
+    /// Override the recorder on this thread while preserving the current trace.
+    pub fn in_scope<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _restore = Restore(LOCAL.with(|slot| slot.borrow_mut().active.replace(self.clone())));
+        run()
+    }
+}
+
+/// Owned recording scope and trace parent. Reuse across worker boundaries.
+/// Entering an empty snapshot explicitly masks the worker's previous state.
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    scope: Scope,
+    context: Option<Context>,
+}
+
+/// Freeze both the recorder and parent now, before queuing work.
+pub fn capture() -> Snapshot {
+    Snapshot::new(Scope::current(), Context::current())
+}
+
+impl Snapshot {
+    pub fn new(scope: Scope, context: Option<Context>) -> Self {
+        Self { scope, context }
+    }
+
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub fn context(&self) -> Option<&Context> {
+        self.context.as_ref()
+    }
+
+    /// Bind both values for this call, then restore the worker's earlier state.
+    pub fn in_scope<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.scope
+            .in_scope(|| context::with_current(self.context.as_ref(), run))
+    }
+
+    /// Return a job ready for a thread or queue. No runtime is required.
+    pub fn wrap<T>(self, run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        move || self.in_scope(run)
+    }
+}

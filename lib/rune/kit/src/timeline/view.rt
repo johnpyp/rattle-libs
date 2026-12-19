@@ -1,0 +1,278 @@
+#![dialect(Rust)]
+
+//! One canvas per retained layer. Only headers and major ticks create separate elements.
+
+mod builder;
+mod events;
+mod header;
+
+use super::paint::{TimelineTheme, visible_track_bands};
+use super::{
+    Frame, TimelineState, TimelinePhase, TimelineTrack, TimelineDragPreview,
+    TimelineDragTransaction, TimelineDragKind, TrackId, format_timecode,
+};
+use crate::{Access, Kit};
+use header::default_track_header;
+use rune_paint::Transform;
+use rune_runtime::{Cursor, DisplayList, El, Event, LiveRev, Tx, canvas_with, col, el, row, text};
+use std::rc::Rc;
+
+pub fn track_header_el_key(key: &str, id: &TrackId) -> String {
+    format!("{key}:header:{}",id.as_str())
+}
+
+pub struct Timeline<S> {
+    lens: Access<S, TimelineState>,
+    key: String,
+    label: Option<String>,
+    header_width: f32,
+    ruler_height: f32,
+    read_only: bool,
+    show_timecode: bool,
+    track_header: Option<Box<dyn Fn(&TimelineTrack, usize, &Kit) -> El<S>>>,
+    validator: Option<Rc<dyn Fn(&TimelineDragPreview) -> Result<(), String>>>,
+    on_transaction: Option<Rc<dyn Fn(&mut S, TimelineDragTransaction, &mut Tx)>>,
+    on_playhead: Option<Rc<dyn Fn(&mut S, Frame, &mut Tx)>>,
+}
+
+impl<S: 'static> Timeline<S> {
+    /// Lay out a fixed header column and a clipped timeline in logical points.
+    pub fn build(self, state: &TimelineState, viewport: [f32; 2], k: &Kit) -> El<S> {
+        let [w, h] = viewport.map(|v| if v.is_finite() { v.max(1.0) } else { 1.0 });
+        let left = self.header_width.min(w * 0.5);
+        let top = self.ruler_height.min(h * 0.5);
+        let width = w - left;
+        let height = h - top;
+        state.prepare_build(k, [width, height], top);
+        let view = Rc::new(self);
+        let header = view.headers(state, k, left, top, height);
+        let ruler = ruler(view.clone(), state, k, width, top);
+        let lanes = lanes(view.clone(), state, width, height);
+        let description = if view.read_only {
+            "Read only. Scroll to pan. Ctrl or Command plus scroll zooms at the pointer."
+        } else {
+            "Drag clips or their edges to edit. Alt bypasses snapping. Shift ripples trims. Ctrl or Command plus scroll zooms at the pointer."
+        };
+        row()
+            .key(&view.key)
+            .role("group")
+            .label(view.label.as_deref().unwrap_or("Timeline"))
+            .description(
+                format!("{} tracks, {} clips. {description}",state.tracks().len(),state.clips().len()),
+            )
+            .size(w, h)
+            .fill(k.c.bg_base)
+            .clip(true)
+            .focusable(true)
+            .on_event(move |s, tx, e| match e {
+                Event::KeyDown(key) => view.shortcut(s, key, tx),
+                Event::Scroll { dx, dy, mods, .. } => (view.lens)(s).handle_wheel(
+                    (tx.local().x - left).max(0.0),
+                    *dx,
+                    *dy,
+                    *mods,
+                ),
+                Event::PointerMove { .. } | Event::PointerLeave => {
+                    let tl = (view.lens)(s);
+                    let point = tx.local();
+                    if tx.drag_button().is_none()
+                        && !view.read_only
+                        && point.x >= left
+                        && point.y >= top
+                        && point.x < w
+                        && point.y < h
+                        && !matches!(e,Event::PointerLeave)
+                    {
+                        tl.update_hover(point.x - left, point.y - top)
+                    } else {
+                        tl.clear_hover()
+                    }
+                }
+                _ => false,
+            })
+            .child(header)
+            .child(col().size(width, h).clip(true).child(ruler).child(lanes))
+    }
+
+    fn headers(&self, state: &TimelineState, k: &Kit, left: f32, top: f32, height: f32) -> El<S> {
+        let mut corner = row()
+            .key(format!("{}:corner",self.key))
+            .size(left, top)
+            .pad_x(8.0)
+            .gap(6.0)
+            .center_y()
+            .clip(true);
+        if self.show_timecode {
+            corner = corner
+                .child(
+                    text(format_timecode(state.playhead(), state.fps()))
+                        .key(format!("{}:playhead-readout",self.key))
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .font(k.ty.mono)
+                        .max_lines(1)
+                        .color(k.c.text_base)
+                        .live_text(state.playhead_text()),
+                )
+                .child(
+                    text(state.active_delta_readout().unwrap_or_default())
+                        .key(format!("{}:delta-readout",self.key))
+                        .font(k.ty.mono)
+                        .max_lines(1)
+                        .color(k.c.text_accent)
+                        .live_text_reflow(state.readout_text()),
+                );
+        }
+        let mut rows = el()
+            .key(format!("{}:headers",self.key))
+            .size(left, height)
+            .clip(true);
+        let theme = TimelineTheme::from_kit(k);
+        for band in visible_track_bands(state.tracks(), state.scroll_y(), height) {
+            let track = &state.tracks()[band.track_index];
+            let content = match &self.track_header {
+                Some(custom) => custom(track, band.track_index, k),
+                None => default_track_header(track, theme, k),
+            };
+            rows = rows.child(
+                el().key(track_header_el_key(&self.key, &track.id))
+                    .role("rowheader")
+                    .label(&track.name)
+                    .absolute(0.0, band.y)
+                    .size(left, band.height)
+                    .clip(true)
+                    .child(content)
+                    .child(
+                        el().absolute(0.0, band.height - 1.0)
+                            .size(left, 1.0)
+                            .fill(k.c.border_muted),
+                    ),
+            );
+        }
+        col()
+            .key(format!("{}:header-col",self.key))
+            .fill(k.c.page)
+            .size(left, top + height)
+            .clip(true)
+            .child(corner)
+            .child(rows)
+            .child(
+                el().absolute(left - 1.0, 0.0)
+                    .size(1.0, top + height)
+                    .fill(k.c.border_base),
+            )
+    }
+
+    fn layer(
+        &self,
+        name: &str,
+        revision: &LiveRev,
+        get: fn(&TimelineState) -> Rc<DisplayList>,
+    ) -> El<S> {
+        let lens = self.lens.clone();
+        canvas_with(move |s, list, rect| {
+            let source = get(lens(s));
+            list.push_transform(Transform::translation(rect.x, rect.y));
+            list.commands.extend_from_slice(&source.commands);
+            list.pop_transform();
+        })
+        .key(format!("{}:{name}-canvas",self.key))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .repaint_on(revision)
+        .aria_hidden(true)
+        .pointer_passthrough(true)
+    }
+}
+
+fn ruler<S: 'static>(
+    view: Rc<Timeline<S>>,
+    state: &TimelineState,
+    k: &Kit,
+    width: f32,
+    top: f32,
+) -> El<S> {
+    let drag = view.clone();
+    let value = view.clone();
+    let end = state.content_end_frame().max(state.playhead());
+    let mut ruler = el()
+        .key(format!("{}:ruler",view.key))
+        .role("slider")
+        .label("Timeline ruler")
+        .focusable(true)
+        .value(format_timecode(state.playhead(), state.fps()))
+        .value_range(0.0, end as f32, 1.0, state.playhead() as f32)
+        .on_value(move |s, tx, v| {
+            let tl = (value.lens)(s);
+            let before = tl.playhead();
+            tl.set_playhead((v.round() as Frame).min(end));
+            value.playhead(s, before, tx);
+        })
+        .size(width, top)
+        .clip(true)
+        .cursor(Cursor::Pointer)
+        .on_drag(move |s, d, tx| drag.scrub(s, d, tx))
+        .child(view.layer(
+            "ruler",
+            &state.ruler_shape.revision,
+            TimelineState::ruler_shape,
+        ));
+    for tick in state.visible_ruler_ticks() {
+        if tick.major && tick.x >= -8.0 && tick.x < width - 12.0 {
+            ruler = ruler.child(
+                text(format!("{}f",tick.frame))
+                    .key(format!("{}:tick:{}",view.key,tick.frame))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .absolute(tick.x.round() + 4.0, 2.0)
+                    .pointer_passthrough(true)
+                    .aria_hidden(true),
+            );
+        }
+    }
+    ruler
+}
+
+fn lanes<S: 'static>(
+    view: Rc<Timeline<S>>,
+    state: &TimelineState,
+    width: f32,
+    height: f32,
+) -> El<S> {
+    let cursor = match state.phase() {
+        TimelinePhase::Panning { moved: true, .. } => Cursor::Grabbing,
+        TimelinePhase::DraggingClip {
+            kind: TimelineDragKind::Move { .. },
+            ..
+        } => Cursor::Grabbing,
+        TimelinePhase::DraggingClip { .. } => Cursor::ResizeHorizontal,
+        _ if state.hovered_clip().is_some() => Cursor::Grab,
+        _ => Cursor::Default,
+    };
+    let leave = view.clone();
+    el().key(format!("{}:lanes",view.key))
+        .role("group")
+        .label("Timeline lanes")
+        .size(width, height)
+        .clip(true)
+        .cursor(cursor)
+        .child(view.layer(
+            "lanes",
+            &state.lanes_shape.revision,
+            TimelineState::lanes_shape,
+        ))
+        .child(view.layer(
+            "overlay",
+            &state.overlay_shape.revision,
+            TimelineState::overlay_shape,
+        ))
+        .on_hover_change(move |s, over, tx| {
+            if !over && (leave.lens)(s).clear_hover() {
+                tx.repaint();
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_drag(move |s, d, tx| view.drag(s, d, tx))
+}

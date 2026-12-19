@@ -1,0 +1,429 @@
+#![dialect(Rust)]
+
+//! Each runtime creates a closed graph of intrinsics and explicitly granted
+//! host capabilities. The global lexical scope is separate from user cells.
+
+use super::{Vm, keys::string_key};
+use crate::builtins;
+use crate::bytecode::Op;
+use crate::error::{Fault, Result};
+use crate::object::{Array, Callable, Descriptor, Kind};
+use crate::runtime::Host;
+use crate::strings::external_text;
+use crate::value::Value;
+
+pub(crate) const ERRORS: &[&str] = &[
+    "Error",
+    "TypeError",
+    "ReferenceError",
+    "RangeError",
+    "SyntaxError",
+    "URIError",
+    "EvalError",
+    "AggregateError",
+];
+
+impl Vm<'_> {
+    pub(crate) fn install(&mut self) -> Result<()> {
+        self.installing = true;
+        self.enter(None)?;
+        self.capture(0);
+        let object = self.allocate("Object", Value::Null, Kind::Ordinary)?;
+        let function = self.allocate(
+            "Function",
+            object.clone(),
+            Kind::Function(Callable::Native("Function.prototype".into())),
+        )?;
+        self.state.prototypes.insert("Object".into(), object);
+        self.state.prototypes.insert("Function".into(), function);
+
+        let prototype = self.class_prototype("Function")?;
+        self.set_function_properties(&prototype, "", 0)?;
+        self.declare(0, "undefined", Value::Undefined, false)?;
+        self.declare(0, "NaN", Value::Number(f64::NAN), false)?;
+        self.declare(0, "Infinity", Value::Number(f64::INFINITY), false)?;
+        for (name, arity) in [("toString", 0), ("call", 1), ("apply", 2), ("bind", 1)] {
+            self.method("Function", name, arity)?;
+        }
+        for key in ["caller", "arguments"] {
+            let restricted = Callable::Native("Function.prototype.restricted".into());
+            let get = self.callable(&format!("get {key}"), 0, restricted.clone())?;
+            let set = self.callable(&format!("set {key}"), 1, restricted)?;
+            self.define(
+                &prototype,
+                key,
+                Descriptor {
+                    get: Some(get),
+                    set: Some(set),
+                    configurable: true,
+                    ..Descriptor::default()
+                },
+            )?;
+        }
+        self.register("Function", 1)?;
+        self.function("eval", 1)?;
+
+        self.register("Symbol", 0)?;
+        self.method("Symbol", "toString", 0)?;
+        self.method("Symbol", "valueOf", 0)?;
+        self.getter("Symbol", "description")?;
+        self.method("Symbol", "@@toPrimitive", 1)?;
+        let tag = self.registration_key("@@toStringTag")?;
+        self.define(
+            &self.class_prototype("Symbol")?,
+            &tag,
+            Descriptor {
+                value: Value::String("Symbol".into()),
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )?;
+        let symbol = self.global("Symbol")?;
+        for name in ["asyncIterator", "iterator", "toPrimitive", "toStringTag"] {
+            let value = self.well_known(name)?;
+            self.define(
+                &symbol,
+                name,
+                Descriptor {
+                    value,
+                    ..Descriptor::default()
+                },
+            )?;
+        }
+
+        for &name in ERRORS {
+            self.register(name, if name == "AggregateError" { 2 } else { 1 })?;
+        }
+        self.static_method("Error", "isError", 1)?;
+        self.method("Error", "toString", 0)?;
+        self.register("Promise", 1)?;
+        for name in [
+            "all",
+            "allSettled",
+            "race",
+            "any",
+            "resolve",
+            "reject",
+            "withResolvers",
+            "try",
+        ] {
+            self.static_method("Promise", name, if name == "withResolvers" { 0 } else { 1 })?;
+        }
+        for (name, arity) in [("then", 2), ("catch", 1), ("finally", 1)] {
+            self.method("Promise", name, arity)?;
+        }
+        builtins::install(self)?;
+        self.install_generators()?;
+        self.static_method("Array", "fromAsync", 1)?;
+        if self.profile.console {
+            self.install_console()?;
+        }
+        if self.profile.modules {
+            self.function("require", 1)?;
+        }
+        if self.profile.web_crypto {
+            self.namespace("crypto")?;
+            self.static_method("crypto", "randomUUID", 0)?;
+            self.static_method("crypto", "getRandomValues", 1)?;
+        }
+        if self.profile.timers {
+            self.function("setTimeout", 2)?;
+            self.function("clearTimeout", 1)?;
+        }
+        let global = self.create(self.class_prototype("Object")?)?;
+        self.declare(0, "globalThis", global.clone(), false)?;
+        self.state.heap.fixed = self.state.heap.objects.len();
+
+        for (path, host) in &self.profile.globals {
+            let value = match host {
+                Host::Data(data) => self.from_json(data)?,
+                Host::Namespace => {
+                    if path.contains('.') {
+                        return Err(Fault::type_error("A namespace requires a single root name."));
+                    }
+                    self.namespace_node(path)?
+                }
+                Host::Sync(_) | Host::Async(_)
+                    if matches!(
+                    self.profile.globals.get(path.split('.').next().unwrap_or_default()), Some(Host::Namespace)
+                ) => self.namespace_node(path)?,
+                Host::Sync(arity) | Host::Async(arity) => {
+                    let function = self.callable(
+                        &external_text(path.clone()),
+                        *arity,
+                        Callable::Host(path.clone()),
+                    )?;
+                    self.record_mut(&function)?.locked = true;
+                    function
+                }
+            };
+            self.bind_path(path, value)?;
+        }
+        for object in &mut self.state.heap.objects[self.state.heap.fixed..] {
+            if matches!(object.kind, Kind::Namespace(_)) {
+                object.locked = true;
+            }
+        }
+        // Intrinsics and grants are fixed, non-enumerable aliases. Guest
+        // globals live on this object, never in the immutable grant table.
+        self.state.scopes[0].variables = true;
+        let names: Vec<_> = self.state.scopes[0].names.keys().cloned().collect();
+        for name in names {
+            let value = self.global(&name)?;
+            self.define(&global, &string_key(&external_text(name)), Descriptor {
+                value,
+                ..Descriptor::default()
+            })?;
+        }
+        self.installing = false;
+        Ok(())
+    }
+
+    fn bind_path(&mut self, path: &str, value: Value) -> Result<()> {
+        let mut names = path.split('.');
+        let root = names.next().unwrap_or_default();
+        if root.is_empty() || path.split('.').any(|s| s.is_empty() || s == "__proto__") {
+            return Err(Fault::type_error("Invalid host binding name."));
+        }
+        let Some(mut name) = names.next() else {
+            return self.declare(0, root, value, false);
+        };
+        let mut parent = if self.state.scopes[0].names.contains_key(root) {
+            let value = self.global(root)?;
+            if matches!(value, Value::Object(id) if id < self.state.heap.fixed) {
+                return Err(Fault::type_error(
+                    format!("Host binding conflicts with intrinsic '{root}'."),
+                ));
+            }
+            value
+        } else {
+            let namespace = self.create(Value::Null)?;
+            self.declare(0, root, namespace.clone(), false)?;
+            namespace
+        };
+        for next in names {
+            let key = string_key(&external_text(name.to_owned()));
+            parent = if self.has_own(&parent, &key)? {
+                self.get(&parent, &key)?
+            } else {
+                let namespace = if let Some(prefix) = self.namespace_path(&parent) {
+                    self.namespace_node(&format!("{prefix}.{name}"))?
+                } else {
+                    self.create(Value::Null)?
+                };
+                self.define(&parent, &key, fixed(namespace.clone()))?;
+                namespace
+            };
+            name = next;
+        }
+        self.define(
+            &parent,
+            &string_key(&external_text(name.to_owned())),
+            fixed(value),
+        )
+    }
+
+    pub fn register(&mut self, class: &str, arity: usize) -> Result<()> {
+        let constructor = self.native(class, arity)?;
+        let proto = if let Some(value) = self.state.prototypes.get(class) {
+            value.clone()
+        } else {
+            let base = if class != "Error" && ERRORS.contains(&class) {
+                "Error"
+            } else {
+                "Object"
+            };
+            let parent = self.class_prototype(base)?;
+            let kind = if class == "Array" {
+                Kind::Array(Array {
+                    items: Vec::new(),
+                    length: 0,
+                    writable_length: true,
+                })
+            } else {
+                Kind::Ordinary
+            };
+            let tag = if class == "BigInt" { "Object" } else { class };
+            let prototype = self.allocate(tag, parent, kind)?;
+            self.state
+                .prototypes
+                .insert(class.to_owned(), prototype.clone());
+            prototype
+        };
+        if ERRORS.contains(&class) {
+            self.define(
+                &proto,
+                "name",
+                Descriptor::hidden(Value::String(class.into())),
+            )?;
+            self.define(
+                &proto,
+                "message",
+                Descriptor::hidden(Value::String(String::new())),
+            )?;
+        }
+        self.define(
+            &constructor,
+            "prototype",
+            Descriptor {
+                value: proto.clone(),
+                ..Descriptor::default()
+            },
+        )?;
+        self.define(
+            &proto,
+            "constructor",
+            Descriptor::hidden(constructor.clone()),
+        )?;
+        self.declare(0, class, constructor, false)
+    }
+
+    pub fn namespace(&mut self, name: &str) -> Result<()> {
+        let obj = self.allocate(name, self.class_prototype("Object")?, Kind::Ordinary)?;
+        self.declare(0, name, obj, false)
+    }
+
+    pub fn function(&mut self, name: &str, arity: usize) -> Result<()> {
+        let function = self.native(name, arity)?;
+        self.declare(0, name, function, false)
+    }
+
+    pub fn method(&mut self, class: &str, name: &str, arity: usize) -> Result<()> {
+        let prototype = self.class_prototype(class)?;
+        let key = self.registration_key(name)?;
+        let value = self.native(&format!("{class}.prototype.{name}"), arity)?;
+        self.define(&prototype, &key, Descriptor::hidden(value))
+    }
+
+    pub fn static_method(&mut self, class: &str, name: &str, arity: usize) -> Result<()> {
+        let constructor = self.global(class)?;
+        let key = self.registration_key(name)?;
+        let value = self.native(&format!("{class}.{name}"), arity)?;
+        self.define(&constructor, &key, Descriptor::hidden(value))
+    }
+
+    pub fn alias(&mut self, class: &str, name: &str, target: &str) -> Result<()> {
+        let prototype = self.class_prototype(class)?;
+        let key = self.registration_key(name)?;
+        let target = self.registration_key(target)?;
+        let method = self.get(&prototype, &target)?;
+        self.define(&prototype, &key, Descriptor::hidden(method))
+    }
+
+    pub fn getter(&mut self, class: &str, name: &str) -> Result<()> {
+        let prototype = self.class_prototype(class)?;
+        let key = self.registration_key(name)?;
+        let get = self.callable(
+            &format!("get {name}"),
+            0,
+            Callable::Native(format!("{class}.prototype.{name}")),
+        )?;
+        self.define(
+            &prototype,
+            &key,
+            Descriptor {
+                get: Some(get),
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )
+    }
+
+    pub fn native(&mut self, name: &str, arity: usize) -> Result<Value> {
+        let class = if name == "Array.fromAsync" {
+            "AsyncFunction"
+        } else {
+            "Function"
+        };
+        self.function_object(class, name, arity, Callable::Native(name.to_owned()))
+    }
+
+    pub(crate) fn callable(
+        &mut self,
+        name: &str,
+        arity: usize,
+        callable: Callable,
+    ) -> Result<Value> {
+        self.function_object("Function", name, arity, callable)
+    }
+
+    pub(super) fn function_object(
+        &mut self,
+        class: &str,
+        name: &str,
+        arity: usize,
+        callable: Callable,
+    ) -> Result<Value> {
+        let parent = self.class_prototype(class)?;
+        let function = self.allocate(class, parent, Kind::Function(callable))?;
+        let last = name.rsplit('.').next().unwrap_or(name);
+        if let Some(symbol) = last.strip_prefix("@@") {
+            self.set_function_properties(&function, &format!("[Symbol.{symbol}]"), arity)?;
+        } else {
+            self.set_function_properties(&function, last, arity)?;
+        }
+        Ok(function)
+    }
+
+    fn set_function_properties(
+        &mut self,
+        function: &Value,
+        name: &str,
+        arity: usize,
+    ) -> Result<()> {
+        self.define(
+            function,
+            "length",
+            Descriptor {
+                value: Value::Number(arity as f64),
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )?;
+        self.define(
+            function,
+            "name",
+            Descriptor {
+                value: Value::String(name.to_owned()),
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )
+    }
+
+    pub(crate) fn function_source(&self, value: &Value) -> Result<String> {
+        let record = self.record(value)?;
+        if let Kind::Function(Callable::Script(closure)) = &record.kind {
+            let code = &self.programs[closure.program];
+            let f = &code.program.functions[closure.function];
+            if let Some(text) = code.source().get(f.start..f.end) {
+                return Ok(external_text(text.to_owned()));
+            }
+        }
+        if let Kind::Class(class) = &record.kind {
+            let code = &self.programs[class.program];
+            let function = &code.program.functions[class.function];
+            if let Some(Op::Class(_, _, _, start, end)) = function.ops.get(class.pc)
+                && let Some(text) = code.source().get(*start..*end)
+            {
+                return Ok(external_text(text.to_owned()));
+            }
+        }
+        if !self.is_callable(value) {
+            return Err(Fault::type_error("Expected a function."));
+        }
+        let name = match record.props.get("name").map(|d| &d.value) {
+            Some(Value::String(name)) => name.as_str(),
+            _ => "",
+        };
+        Ok(format!("function {name}() {{ [native code] }}"))
+    }
+}
+
+fn fixed(value: Value) -> Descriptor {
+    Descriptor {
+        value,
+        enumerable: true,
+        ..Descriptor::default()
+    }
+}

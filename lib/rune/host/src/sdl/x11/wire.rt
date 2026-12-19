@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+
+//! Owned X11 requests. XCB replies and events have a 32-byte fixed prefix
+//! in native byte order. Variable-size property data is checked separately.
+
+mod abi;
+
+use std::ffi::CStr;
+use std::ptr;
+use abi::*;
+
+pub const ATOM: u32 = 4;
+pub const WINDOW: u32 = 33;
+pub const MAX_BYTES: usize = 65535 * 4 - 24;
+
+struct Reply(Response);
+
+impl Reply {
+    fn new(raw: Response) -> Option<Self> {
+        if raw.is_null() { None } else { Some(Self(raw)) }
+    }
+
+    fn words(&self) -> &[u32; 8] {
+        unsafe { &*self.0 }
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        unsafe { free(self.0.cast()) }
+    }
+}
+
+pub struct Wire {
+    raw: *mut Native,
+    pub root: u32,
+    pub window: u32,
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        // XCB flush writes bytes but does not wait for their delivery. The
+        // checked destroy orders our final Leave before closing this socket
+        // and releases the selection before a subsequent drag can start.
+        if self.window != 0 && self.live() {
+            self.check(unsafe { xcb_destroy_window_checked(self.raw, self.window) });
+        }
+        unsafe { xcb_disconnect(self.raw) }
+    }
+}
+
+pub struct Pointer {
+    pub child: u32,
+    pub x: i16,
+    pub y: i16,
+    pub held: bool,
+}
+
+impl Wire {
+    pub fn open(name: &CStr, owner: u32) -> Option<Self> {
+        let raw = unsafe { xcb_connect(name.as_ptr(), ptr::null_mut()) };
+        if raw.is_null() {
+            return None
+        }
+        let mut wire = Self {
+            raw,
+            root: 0,
+            window: 0,
+        };
+        if !wire.live() {
+            return None
+        }
+        unsafe {
+            let query = xcb_get_geometry(raw, owner);
+            let geometry = Reply::new(xcb_get_geometry_reply(raw, query, ptr::null_mut()))?;
+            wire.root = geometry.words()[2];
+            wire.window = xcb_generate_id(raw);
+            let create = xcb_create_window_checked(
+                raw,
+                0,
+                wire.window,
+                owner,
+                0,
+                0,
+                1,
+                1,
+                0,
+                1,
+                0,
+                0,
+                ptr::null(),
+            );
+            if !wire.check(create) {
+                return None
+            }
+        }
+        Some(wire)
+    }
+
+    fn check(&self, request: Cookie) -> bool {
+        unsafe {
+            let error = xcb_request_check(self.raw, request);
+            if error.is_null() {
+                self.live()
+            } else {
+                free(error);
+                false
+            }
+        }
+    }
+
+    pub fn live(&self) -> bool {
+        unsafe { xcb_connection_has_error(self.raw) == 0 }
+    }
+
+    pub fn atom(&self, name: &str) -> Option<u32> {
+        let len = u16::try_from(name.len()).ok()?;
+        unsafe {
+            let serial = xcb_intern_atom(self.raw, 0, len, name.as_ptr());
+            let value = Reply::new(xcb_intern_atom_reply(self.raw, serial, ptr::null_mut()))?;
+            let atom = value.words()[2];
+            (atom != 0).then_some(atom)
+        }
+    }
+
+    /// A receiver may use its own private child window for a preview.
+    pub fn parent(&self, window: u32) -> Option<u32> {
+        unsafe {
+            let serial = xcb_query_tree(self.raw, window);
+            let reply = Reply::new(xcb_query_tree_reply(self.raw, serial, ptr::null_mut()))?;
+            Some(reply.words()[3])
+        }
+    }
+
+    pub fn pointer(&self, under: u32) -> Option<Pointer> {
+        unsafe {
+            let serial = xcb_query_pointer(self.raw, under);
+            let reply = Reply::new(xcb_query_pointer_reply(self.raw, serial, ptr::null_mut()))?;
+            let fields = reply.words();
+            if fields[0].to_ne_bytes()[1] == 0 {
+                return None
+            }
+            let xy = fields[4].to_ne_bytes();
+            let mask = fields[6].to_ne_bytes();
+            Some(Pointer {
+                child: fields[3],
+                x: i16::from_ne_bytes([xy[0], xy[1]]),
+                y: i16::from_ne_bytes([xy[2], xy[3]]),
+                held: u16::from_ne_bytes([mask[0], mask[1]]) & (1 << 8) != 0,
+            })
+        }
+    }
+
+    pub fn receive(&self) -> Option<[u32; 8]> {
+        let event = Reply::new(unsafe { xcb_poll_for_event(self.raw) })?;
+        Some(*event.words())
+    }
+
+    pub fn send(&self, to: u32, event: [u32; 8]) {
+        unsafe {
+            xcb_send_event(self.raw, 0, to, 0, event.as_ptr().cast());
+            xcb_flush(self.raw);
+        }
+    }
+
+    pub fn owner(&self, selection: u32) -> Option<u32> {
+        unsafe {
+            let serial = xcb_get_selection_owner(self.raw, selection);
+            let reply = Reply::new(xcb_get_selection_owner_reply(
+                self.raw,
+                serial,
+                ptr::null_mut(),
+            ))?;
+            Some(reply.words()[2])
+        }
+    }
+
+    pub fn claim(&self, selection: u32) -> bool {
+        // A different source may still be serving a previous drop.
+        if self.owner(selection) != Some(0) {
+            return false
+        }
+        unsafe { xcb_set_selection_owner(self.raw, self.window, selection, 0) };
+        self.owner(selection) == Some(self.window)
+    }
+
+    pub fn convert(&self, selection: u32, typ: u32, time: u32) {
+        unsafe {
+            xcb_convert_selection(self.raw, self.window, selection, typ, typ, time);
+            xcb_flush(self.raw);
+        }
+    }
+
+    pub fn property(
+        &self,
+        window: u32,
+        prop: u32,
+        typ: u32,
+        format: u8,
+        max: u32,
+    ) -> Option<Vec<u8>> {
+        unsafe {
+            let request = xcb_get_property(self.raw, 0, window, prop, typ, 0, max.div_ceil(4));
+            let reply = Reply::new(xcb_get_property_reply(self.raw, request, ptr::null_mut()))?;
+            let words = reply.words();
+            if words[0].to_ne_bytes()[1] != format || words[2] != typ || words[3] != 0 {
+                return None
+            }
+            let len = u32::try_from(xcb_get_property_value_length(reply.0)).ok()?;
+            let data = xcb_get_property_value(reply.0);
+            if data.is_null() || len == 0 || len > max || len > words[1].saturating_mul(4) {
+                return None
+            }
+            Some(std::slice::from_raw_parts(data, len as usize).to_vec())
+        }
+    }
+
+    pub fn single(&self, window: u32, prop: u32, typ: u32) -> Option<u32> {
+        let bytes = self.property(window, prop, typ, 32, 4)?;
+        Some(u32::from_ne_bytes(bytes.as_slice().try_into().ok()?))
+    }
+
+    pub fn observe_property(&self, window: u32) -> bool {
+        let property_change = 1u32 << 22;
+        let request = unsafe {
+            xcb_change_window_attributes_checked(self.raw, window, 1 << 11, &property_change)
+        };
+        self.check(request)
+    }
+
+    pub fn change(&self, window: u32, prop: u32, typ: u32, format: u8, bytes: &[u8]) -> bool {
+        let units = match format {
+            8 => bytes.len(),
+            32 if bytes.len() % 4 == 0 => bytes.len() / 4,
+            _ => return false,
+        };
+        if bytes.len() > MAX_BYTES {
+            return false
+        }
+        let request = unsafe {
+            xcb_change_property_checked(
+                self.raw,
+                0,
+                window,
+                prop,
+                typ,
+                format,
+                units as u32,
+                bytes.as_ptr().cast(),
+            )
+        };
+        self.check(request)
+    }
+}

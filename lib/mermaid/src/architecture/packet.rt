@@ -1,0 +1,379 @@
+#![dialect(Rust)]
+
+//! Store fields as half-open ranges. A row borrows intersecting fields
+//! so a long payload never expands into one allocation per bit.
+
+use super::*;
+
+pub struct Field {
+    pub start: u128,
+    pub end: u128,
+    pub name: String,
+}
+
+pub struct Packet {
+    pub title: String,
+    pub fields: Vec<Field>,
+    pub bits: usize,
+    pub numbered: bool,
+    pub descending: bool,
+}
+
+fn bit(s: &mut Cursor<'_>) -> Result<u128, Error> {
+    let digits = s.until(|c| !c.is_ascii_digit());
+    if digits.starts_with('0') && digits.len() > 1 {
+        return Err(s.error("unexpected leading zero"));
+    }
+    digits
+        .parse()
+        .map_err(|_| s.error("expected an unsigned bit number"))
+}
+
+fn read(doc: &Source) -> Result<Packet, Error> {
+    let bits = doc
+        .config("packet.bitsPerRow")
+        .unwrap_or("32")
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=65_536).contains(n))
+        .unwrap_or(32);
+    let mut packet = Packet {
+        title: String::new(),
+        fields: Vec::new(),
+        bits,
+        numbered: doc.config("packet.showBits") != Some("false"),
+        descending: doc.config("packet.bitOrder") == Some("descending"),
+    };
+    let mut start = 0u128;
+    for line in lines(doc)? {
+        let mut s = Cursor::new(&line);
+        if s.keyword("title") {
+            packet.title = label(s.rest);
+            continue;
+        }
+        let end = if s.take("+") {
+            let count = bit(&mut s)?;
+            if count == 0 {
+                return Err(s.error("field width must be positive"));
+            }
+            start.checked_add(count)
+        } else {
+            let first = bit(&mut s)?;
+            let last = if s.take("-") { bit(&mut s)? } else { first };
+            if last < first {
+                return Err(s.error("field ends before its first bit"));
+            }
+            if start != first {
+                return Err(s.error(
+                    format!("expected field to start at bit {start}, found {first}"),
+                ));
+            }
+            last.checked_add(1)
+        };
+        let end = end.ok_or_else(|| s.error("bit offset overflow"))?;
+        s.need(":")?;
+        let name = s.quoted()?;
+        s.finish()?;
+        packet.fields.push(Field { start, end, name });
+        start = end;
+    }
+    Ok(packet)
+}
+
+struct Segment<'a> {
+    field: &'a Field,
+    index: usize,
+    bits: usize,
+    left: String,
+    right: String,
+    span: usize,
+}
+
+impl Packet {
+    fn compact(&self, columns: usize) -> Canvas {
+        let mut canvas = Canvas::new();
+        for (i, field) in self.fields.iter().enumerate() {
+            let mut prefix = String::new();
+            if self.numbered {
+                let start = field.start;
+                let end = field.end - 1;
+                prefix = if start == end {
+                    format!("{start}  ")
+                } else if self.descending {
+                    format!("{end}–{start}  ")
+                } else {
+                    format!("{start}–{end}  ")
+                };
+            }
+            let n = width(&prefix);
+            if n + 4 > columns {
+                for row in wrap(&format!("{prefix}{}", field.name), columns) {
+                    canvas.line(&row, Ink::series(i));
+                }
+            } else {
+                let y = canvas.height();
+                canvas.put(0, y, &prefix, Ink::Muted);
+                for (j, row) in wrap(&field.name, columns - n).iter().enumerate() {
+                    canvas.put(n, y + j, row, Ink::series(i));
+                }
+            }
+        }
+        canvas
+    }
+
+    fn diagram(&self, doc: &Source, columns: usize) -> Canvas {
+        let mut out = Canvas::new();
+        let total = self.fields.last().map_or(0, |field| field.end);
+        if total > (self.bits * 10_000) as u128 {
+            return self.compact(columns);
+        }
+        let total = total as usize;
+        let size = if self.descending {
+            self.bits
+        } else {
+            self.bits.min(total)
+        };
+        if total == 0 {
+            return out;
+        }
+        let bit_width = doc
+            .config("packet.bitWidth")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(8, 128);
+        let available = columns
+            .saturating_sub(1)
+            .min((size * bit_width / 8).max(24));
+        let rows = total.div_ceil(self.bits);
+        if available < 8 || rows * (available + 1) > 150_000 {
+            return self.compact(columns);
+        }
+        let theme = |key: &str| doc
+            .config(&format!("themeVariables.packet.{key}"))
+            .and_then(Ink::parse);
+        let border = theme("blockStrokeColor").unwrap_or(Ink::Border);
+        let start_ink = theme("startByteColor").unwrap_or(Ink::Muted);
+        let end_ink = theme("endByteColor").unwrap_or(Ink::Muted);
+        let fill = theme("blockFillColor");
+        let text = theme("blockLabelColor");
+        let mut first = 0;
+        let mut budget = 1024 * 1024;
+        for base in (0..total).step_by(self.bits) {
+            let limit = (base + self.bits).min(total);
+            let mut segments = Vec::new();
+            let mut required = 0;
+            while first < self.fields.len() {
+                let field = &self.fields[first];
+                if field.start as usize >= limit {
+                    break;
+                }
+                let lo = (field.start as usize).max(base);
+                let hi = (field.end as usize).min(limit) - 1;
+                let (left, right) = if self.descending { (hi, lo) } else { (lo, hi) };
+                let left = if self.numbered {
+                    left.to_string()
+                } else {
+                    String::new()
+                };
+                let right = if self.numbered && hi > lo {
+                    right.to_string()
+                } else {
+                    String::new()
+                };
+                let digits = left.len() + right.len() + usize::from(!right.is_empty());
+                if field.name.len() > budget {
+                    return self.compact(columns);
+                }
+                budget -= field.name.len();
+                // Make room for short flags (SYN, FIN, ...) even in a dense word.
+                let content = width(&field.name).clamp(2, 5);
+                let span = 1 + digits.max(content);
+                required += span;
+                segments.push(Segment {
+                    field,
+                    index: first,
+                    bits: hi + 1 - lo,
+                    left,
+                    right,
+                    span,
+                });
+                if field.end as usize > limit {
+                    break;
+                }
+                first += 1;
+            }
+            if self.descending {
+                segments.reverse();
+            }
+            if required > available {
+                return self.compact(columns);
+            }
+            let full = (available * (limit - base) / size).max(required);
+            // Keep the bit scale exact until a short field's text needs
+            // more room. Borrow that room from its wider neighbours.
+            let mut remaining = full;
+            let mut bits = limit - base;
+            let mut order: Vec<usize> = (0..segments.len()).collect();
+            order.sort_by(|a, b| {
+                let (a, b) = (&segments[*a], &segments[*b]);
+                (a.bits * b.span).cmp(&(b.bits * a.span))
+            });
+            for index in order {
+                let cell = &mut segments[index];
+                cell.span = cell.span.max(remaining * cell.bits / bits);
+                remaining -= cell.span;
+                bits -= cell.bits;
+            }
+            let mut labels = Vec::new();
+            let mut height = 1;
+            for cell in &segments {
+                let rows = wrap(&cell.field.name, cell.span - 1);
+                if rows.len() > 5 {
+                    return self.compact(columns);
+                }
+                height = height.max(rows.len());
+                labels.push(rows);
+            }
+            let y = if self.numbered {
+                out.height() + 1
+            } else {
+                out.height().saturating_sub(1)
+            };
+            let mut x = if self.descending { available - full } else { 0 };
+            for (cell, rows) in segments.iter().zip(labels.iter()) {
+                let right = x + cell.span;
+                if self.numbered {
+                    if cell.right.is_empty() {
+                        out.center(x + 1, y - 1, cell.span - 1, &cell.left, start_ink);
+                    } else {
+                        out.put(
+                            x + 1,
+                            y - 1,
+                            &cell.left,
+                            if self.descending { end_ink } else { start_ink },
+                        );
+                        out.put(
+                            right - cell.right.len(),
+                            y - 1,
+                            &cell.right,
+                            if self.descending { start_ink } else { end_ink },
+                        );
+                    }
+                }
+                out.rect(x, y, cell.span + 1, height + 2, border);
+                for (j, row) in rows.iter().enumerate() {
+                    out.center(
+                        x + 1,
+                        y + 1 + (height - rows.len()) / 2 + j,
+                        cell.span - 1,
+                        row,
+                        text.unwrap_or(Ink::series(cell.index)),
+                    );
+                }
+                if let Some(bg) = fill {
+                    out.fill(x + 1, y + 1, cell.span - 1, height, bg);
+                }
+                x = right;
+            }
+        }
+        out
+    }
+}
+
+pub(super) fn parse(doc: &Source, options: &Options) -> Result<Packet, Error> {
+    let packet = read(doc)?;
+    let labels = packet
+        .fields
+        .iter()
+        .map(|field| field.name.len())
+        .sum::<usize>();
+    limits::check(
+        doc.line,
+        "packet label bytes",
+        options.limits.max_label_bytes,
+        labels,
+    )?;
+    Ok(packet)
+}
+
+pub(super) fn draw(packet: &Packet, doc: &Source, options: &Options) -> Result<Canvas, Error> {
+    let mut canvas = packet.diagram(doc, options.columns());
+    if canvas.check(options).is_err() {
+        canvas = packet.compact(options.columns());
+    }
+    if !packet.title.is_empty() {
+        let color = doc
+            .config("themeVariables.packet.titleColor")
+            .and_then(Ink::parse)
+            .unwrap_or(Ink::Title);
+        for line in wrap(&packet.title, options.columns()) {
+            canvas.center(0, canvas.height(), canvas.width(), &line, color);
+        }
+    }
+    Ok(canvas)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Options, render, render_ansi, width};
+
+    #[test]
+    fn bit_ranges_and_single_flags() {
+        let result = Options::new()
+            .width(17)
+            .render("packet-beta\n0-2: 'Tag'\n+5: \"Count\"")
+            .unwrap();
+        assert_eq!(result, " 0   2 3       7\n┌─────┬─────────┐\n│ Tag │  Count  │\n└─────┴─────────┘");
+        let tcp = render(
+            "packet\n+106: 'Header'\n106: 'URG'\n107: 'ACK'\n+1: 'PSH'\n+1: 'RST'\n+1: 'SYN'\n+1: 'FIN'\n+16: 'Window'",
+        ).unwrap();
+        assert!(tcp.contains("│URG│ACK│PSH│RST│SYN│FIN│"));
+        assert_eq!(tcp.matches("Header").count(), 4);
+    }
+
+    #[test]
+    fn descending_partial_words_align_right() {
+        let result = Options::new()
+            .width(25)
+            .render(
+                "---\nconfig:\n  packet:\n    bitsPerRow: 8\n    bitOrder: descending\n---\npacket\n+4: \"Low\"\n+6: \"Tail\"",
+            )
+            .unwrap();
+        assert_eq!(result, " 7         4 3         0\n┌───────────┬───────────┐\n│   Tail    │    Low    │\n└───────────┴───────────┘\n                   9   8\n                  ┌─────┐\n                  │Tail │\n                  └─────┘");
+    }
+
+    #[test]
+    fn hidden_offsets_multiline_and_palette() {
+        let source =
+            "%%{init: {packet: {bitsPerRow: 8, showBits: false}, themeVariables: {packet: {blockStrokeColor: '#e12'}}}}%%\npacket\n+16: \"Tea %%\n雨\" %% comment\ntitle Payload";
+        let text = render(source).unwrap();
+        assert_eq!(text.matches("Tea %%").count(), 2);
+        assert!(!text.contains('0'));
+        assert!(text.ends_with("Payload"));
+        assert!(render_ansi(source).unwrap().contains("38;2;238;17;34"));
+    }
+
+    #[test]
+    fn bad_offsets_or_syntax_report_the_field() {
+        for bad in [
+            "0: 'old'",
+            "2: 'gap'",
+            "2-0: 'backwards'",
+            "+0: 'none'",
+            "1: unquoted",
+            "1: 'a' 2: 'b'",
+            "01: 'bad'",
+            "1: 'unclosed",
+            "+340282366920938463463374607431768211455: 'overflow'",
+        ] {
+            let source = format!("packet\n0: 'ok'\n%% comment\n{bad}");
+            assert_eq!(render(&source).unwrap_err().line, 4);
+        }
+        let source = "packet\n0-319999: 'Payload'";
+        let rendered = Options::new().width(8).render(source).unwrap();
+        assert!(rendered.lines().all(|row| width(row) <= 8));
+        assert_eq!(rendered.matches("Payload").count(), 1);
+        let huge = render("packet\n+99999999999999999999: 'Big'\n+1: 'Flag'").unwrap();
+        assert!(huge.contains("99999999999999999999  Flag"));
+    }
+}

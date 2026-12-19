@@ -1,0 +1,436 @@
+#![dialect(Rust)]
+
+use std::cell::RefCell;
+use std::time::Instant;
+use rattle_json::{Json, json, n, obj, s};
+use crate::{Attribute, Context, Fields, Scope, Signal, now, valid_name};
+use crate::worker::Record;
+
+const SPAN_BYTES: usize = 128 * 1024;
+const EVENTS: usize = 128;
+const LINKS: usize = 128;
+const BODY_BYTES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Internal,
+    Server,
+    Client,
+    Producer,
+    Consumer,
+}
+
+impl Kind {
+    fn code(self) -> u64 {
+        match self {
+            Self::Internal => 1,
+            Self::Server => 2,
+            Self::Client => 3,
+            Self::Producer => 4,
+            Self::Consumer => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+impl Level {
+    fn wire(self) -> (u64, &'static str) {
+        match self {
+            Self::Trace => (1, "TRACE"),
+            Self::Debug => (5, "DEBUG"),
+            Self::Info => (9, "INFO"),
+            Self::Warn => (13, "WARN"),
+            Self::Error => (17, "ERROR"),
+            Self::Fatal => (21, "FATAL"),
+        }
+    }
+}
+
+struct Event {
+    at: u64,
+    name: String,
+    fields: Fields,
+}
+
+struct Link {
+    target: Context,
+    fields: Fields,
+}
+
+enum Status {
+    Unset,
+    Error(String),
+    Ok,
+}
+
+struct Open {
+    name: String,
+    parent: Option<Context>,
+    kind: Kind,
+    start: u64,
+    clock: Instant,
+    status: Status,
+    fields: Fields,
+    events: Vec<Event>,
+    links: Vec<Link>,
+    dropped_events: u32,
+    dropped_links: u32,
+    bytes: usize,
+}
+
+pub(crate) struct Finished {
+    open: Box<Open>,
+    context: Context,
+    end: u64,
+}
+
+pub(crate) struct Log {
+    at: u64,
+    level: Level,
+    message: String,
+    context: Option<Context>,
+    fields: Fields,
+}
+
+/// A span ends exactly once when consumed by finish or dropped. In-process
+/// events and links are kept locally until the completed span is enqueued.
+pub struct Span {
+    scope: Scope,
+    context: Option<Context>,
+    // A recording span transfers this allocation to the worker on finish.
+    // An inactive span only carries the parent and recorder.
+    open: Option<RefCell<Box<Open>>>,
+}
+
+impl Scope {
+    pub fn span(&self, name: &str) -> Span {
+        self.start(name, Kind::Internal, Context::current().as_ref())
+    }
+
+    /// Compute the name only after a sampling decision to record this span.
+    pub fn span_with<N: AsRef<str>>(&self, name: impl FnOnce() -> N) -> Span {
+        self.begin(Kind::Internal, Context::current().as_ref(), name)
+    }
+
+    pub fn in_span<T>(&self, name: &str, body: impl FnOnce(&Span) -> T) -> T {
+        let span = self.span(name);
+        span.in_scope(|| body(&span))
+    }
+
+    /// Use None for an explicit root, including inside another active span.
+    pub fn start(&self, name: &str, kind: Kind, parent: Option<&Context>) -> Span {
+        self.begin(kind, parent, || name)
+    }
+
+    fn begin<N: AsRef<str>>(
+        &self,
+        kind: Kind,
+        parent: Option<&Context>,
+        name: impl FnOnce() -> N,
+    ) -> Span {
+        let Some(scope) = self.active(Signal::Traces) else {
+            return Span::forward(self, parent);
+        };
+        let context = scope.client.child(parent);
+        if !context.sampled() {
+            return Span {
+                scope: self.clone(),
+                context: Some(context),
+                open: None,
+            };
+        }
+        let value = name();
+        let name = value.as_ref();
+        if !valid_name(name) {
+            scope.client.invalid();
+            return Span::forward(self, parent);
+        }
+        let open = Some(RefCell::new(Box::new(Open {
+            name: name.to_owned(),
+            parent: parent.cloned(),
+            kind,
+            start: now(),
+            clock: Instant::now(),
+            status: Status::Unset,
+            fields: Fields::new(),
+            events: Vec::new(),
+            links: Vec::new(),
+            dropped_events: 0,
+            dropped_links: 0,
+            bytes: 0,
+        })));
+        Span {
+            scope: self.clone(),
+            context: Some(context),
+            open,
+        }
+    }
+
+    pub fn enabled_at(&self, level: Level) -> bool {
+        self.active(Signal::Logs)
+            .is_some_and(|scope| level >= scope.client.level)
+    }
+
+    pub fn log(&self, level: Level, message: &str, fields: Fields) {
+        if self.enabled_at(level) {
+            self.log_with(Context::current().as_ref(), level, message, fields);
+        }
+    }
+
+    pub fn log_with(&self, context: Option<&Context>, level: Level, message: &str, fields: Fields) {
+        let Some(scope) = self.active(Signal::Logs) else {
+            return
+        };
+        if level < scope.client.level {
+            return;
+        }
+        if message.len() > BODY_BYTES {
+            scope.client.invalid();
+            return;
+        }
+        let bytes = 1024 + fields.weight() + message.len();
+        let log = Log {
+            at: now(),
+            level,
+            message: message.to_owned(),
+            context: context.cloned(),
+            fields,
+        };
+        scope.client.submit(&scope.name, Record::Log(log), bytes);
+    }
+}
+
+impl Span {
+    fn forward(scope: &Scope, parent: Option<&Context>) -> Self {
+        Self {
+            scope: scope.clone(),
+            context: parent.cloned(),
+            open: None,
+        }
+    }
+
+    pub fn recording(&self) -> bool {
+        self.open.is_some() && self.scope.records(Signal::Traces)
+    }
+
+    pub fn enabled_at(&self, level: Level) -> bool {
+        self.scope.enabled_at(level)
+    }
+
+    /// Unsampled spans carry a child context. With tracing disabled the
+    /// original parent passes through unchanged, without allocating IDs.
+    pub fn context(&self) -> Option<Context> {
+        self.context.clone()
+    }
+
+    pub fn in_scope<T>(&self, body: impl FnOnce() -> T) -> T {
+        self.scope.in_scope(|| crate::context::with_current(self.context.as_ref(), body))
+    }
+
+    pub fn field(&self, key: &str, value: impl Attribute) -> &Self {
+        if let Some(open) = &self.open {
+            // Attribute implementations may themselves instrument work.
+            let value = value.attribute();
+            open.borrow_mut().fields.insert(key, value);
+        }
+        self
+    }
+
+    pub fn fields(&self, fields: Fields) -> &Self {
+        if let Some(open) = &self.open {
+            open.borrow_mut().fields.extend(fields);
+        }
+        self
+    }
+
+    pub fn event(&self, name: &str, fields: Fields) -> &Self {
+        if let Some(open) = &self.open {
+            let mut span = open.borrow_mut();
+            let bytes = fields.weight() + name.len() + 64;
+            if valid_name(name) && span.events.len() < EVENTS && span.bytes + bytes <= SPAN_BYTES {
+                span.bytes += bytes;
+                span.events.push(Event {
+                    at: now(),
+                    name: name.to_owned(),
+                    fields,
+                });
+            } else {
+                span.dropped_events = span.dropped_events.saturating_add(1);
+            }
+        }
+        self
+    }
+
+    pub fn link(&self, target: &Context, fields: Fields) -> &Self {
+        if let Some(open) = &self.open {
+            let mut span = open.borrow_mut();
+            let bytes = fields.weight() + target.tracestate().len() + 128;
+            if span.links.len() < LINKS && span.bytes + bytes <= SPAN_BYTES {
+                span.bytes += bytes;
+                span.links.push(Link {
+                    target: target.clone(),
+                    fields,
+                });
+            } else {
+                span.dropped_links = span.dropped_links.saturating_add(1);
+            }
+        }
+        self
+    }
+
+    pub fn log(&self, level: Level, message: &str, fields: Fields) -> &Self {
+        self.scope
+            .log_with(self.context.as_ref(), level, message, fields);
+        self
+    }
+
+    pub fn error(&self, description: &str) -> &Self {
+        if let Some(open) = &self.open {
+            let mut span = open.borrow_mut();
+            if !matches!(span.status, Status::Ok) {
+                let end = description.floor_char_boundary(BODY_BYTES);
+                span.status = Status::Error(description[..end].to_owned());
+            }
+        }
+        self
+    }
+
+    /// OpenTelemetry treats explicit OK as final, overriding earlier errors.
+    pub fn ok(&self) -> &Self {
+        if let Some(open) = &self.open {
+            open.borrow_mut().status = Status::Ok;
+        }
+        self
+    }
+
+    pub fn finish(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        if let Some(open) = self.open.take()
+            && let Some(context) = self.context.take()
+            && let Some(scope) = self.scope.active(Signal::Traces)
+        {
+            let open = open.into_inner();
+            let duration = open.clock.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            let end = open.start.saturating_add(duration);
+            let bytes = open.bytes
+                + open.fields.weight()
+                + 2048
+                + match &open.status {
+                    Status::Error(message) => message.len(),
+                    _ => 0
+                };
+            let finished = Finished { open, context, end };
+            scope
+                .client
+                .submit(&scope.name, Record::Span(finished), bytes);
+        }
+    }
+}
+
+fn correlate(target: &mut Json, context: &Context) {
+    target.put("traceId", Json::String(context.trace_id()));
+    target.put("spanId", Json::String(context.span_id()));
+    target.put("flags", n(context.flags() as u64));
+}
+
+impl Log {
+    pub fn wire(self) -> Json {
+        let (number, label) = self.level.wire();
+        let mut record = json!({
+            "timeUnixNano": self.at.to_string(),
+            "observedTimeUnixNano": self.at.to_string(),
+            "severityNumber": number,
+            "severityText": label,
+            "body": {"stringValue": self.message},
+        });
+        self.fields.attach(&mut record);
+        if let Some(context) = self.context {
+            correlate(&mut record, &context);
+        }
+        record
+    }
+}
+
+fn state(target: &mut Json, context: &Context) {
+    if !context.tracestate().is_empty() {
+        target.put("traceState", s(context.tracestate()));
+    }
+}
+
+fn flags(context: &Context, remote: bool) -> Json {
+    n(context.flags() as u64 | if remote { 0x300 } else { 0x100 })
+}
+
+impl Finished {
+    pub fn wire(self) -> Json {
+        let span = *self.open;
+        let mut value = json!({
+            "name": span.name,
+            "kind": span.kind.code(),
+            "startTimeUnixNano": span.start.to_string(),
+            "endTimeUnixNano": self.end.to_string(),
+        });
+        correlate(&mut value, &self.context);
+        state(&mut value, &self.context);
+        if let Some(parent) = &span.parent {
+            value.put("parentSpanId", Json::String(parent.span_id()));
+            value.put("flags", flags(&self.context, parent.remote()));
+        }
+        span.fields.attach(&mut value);
+        let status = match span.status {
+            Status::Unset => obj(vec![("code", n(0))]),
+            Status::Ok => obj(vec![("code", n(1))]),
+            Status::Error(message) => obj(vec![("code", n(2)), ("message", Json::String(message))]),
+        };
+        value.put("status", status);
+        if !span.events.is_empty() {
+            let events = span
+                .events
+                .into_iter()
+                .map(|event| {
+                    let mut item =
+                        json!({"timeUnixNano": event.at.to_string(), "name": event.name});
+                    event.fields.attach(&mut item);
+                    item
+                })
+                .collect();
+            value.put("events", Json::Array(events));
+        }
+        if !span.links.is_empty() {
+            let links = span
+                .links
+                .into_iter()
+                .map(|link| {
+                    let mut item = obj(vec![]);
+                    correlate(&mut item, &link.target);
+                    state(&mut item, &link.target);
+                    item.put("flags", flags(&link.target, link.target.remote()));
+                    link.fields.attach(&mut item);
+                    item
+                })
+                .collect();
+            value.put("links", Json::Array(links));
+        }
+        if span.dropped_events > 0 {
+            value.put("droppedEventsCount", n(span.dropped_events as u64));
+        }
+        if span.dropped_links > 0 {
+            value.put("droppedLinksCount", n(span.dropped_links as u64));
+        }
+        value
+    }
+}

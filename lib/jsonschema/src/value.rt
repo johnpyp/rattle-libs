@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+//! Equality, bounds, and assertions that do not evaluate child schemas.
+
+use super::decimal::Decimal;
+use super::limits::Budget;
+use super::{Check, Error, Validator};
+use rattle_json::Json;
+use std::cmp::Ordering;
+
+fn decimal(value: &Json, budget: &mut Budget) -> Check<Decimal> {
+    let n = value
+        .as_number()
+        .ok_or(Error::Schema("expected a number"))?;
+    budget.read(n.as_str())?;
+    Decimal::parse(n)
+}
+
+// Encode a structural key for const, enum, and uniqueItems. Strings are
+// length-delimited, object keys are already sorted, and only JSON numbers
+// are canonicalized. In particular, false, 0 and "0" are distinct.
+pub(super) fn canonical(value: &Json, budget: &mut Budget) -> Check<Vec<u8>> {
+    let mut key = Vec::new();
+    append(value, &mut key, budget)?;
+    Ok(key)
+}
+
+fn string(text: &str, key: &mut Vec<u8>, budget: &mut Budget) -> Check<()> {
+    budget.read(text)?;
+    key.push(b's');
+    key.extend_from_slice(&text.len().to_be_bytes());
+    key.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn append(value: &Json, key: &mut Vec<u8>, budget: &mut Budget) -> Check<()> {
+    budget.work(1)?;
+    match value {
+        Json::Null => key.push(b'n'),
+        Json::Bool(b) => key.push(if *b { b't' } else { b'f' }),
+        Json::Number(_) => {
+            let number = decimal(value, budget)?;
+            key.push(b'd');
+            key.push(number.sign as u8);
+            key.extend_from_slice(&number.exponent.to_be_bytes());
+            key.extend_from_slice(number.digits.as_bytes());
+            key.push(b';');
+        }
+        Json::String(s) => string(s, key, budget)?,
+        Json::Object(fields) => {
+            key.push(b'{');
+            for (name, child) in fields {
+                string(name, key, budget)?;
+                append(child, key, budget)?;
+            }
+            key.push(b'}');
+        }
+        Json::Array(items) => {
+            key.push(b'[');
+            for child in items {
+                append(child, key, budget)?;
+            }
+            key.push(b']');
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn bounds(
+    schema: &Json,
+    lo: &'static str,
+    hi: &'static str,
+    size: usize,
+    budget: &mut Budget,
+) -> Check<()> {
+    let min = if let Some(n) = schema.field(lo) {
+        decimal(n, budget)?.count()
+    } else if lo == "minContains" {
+        1
+    } else {
+        0
+    };
+    if size < min {
+        let keyword = if lo == "minContains" && schema.field(lo).is_none() {
+            "contains"
+        } else {
+            lo
+        };
+        return Err(Error::Mismatch(keyword));
+    }
+    if let Some(n) = schema.field(hi)
+        && size > decimal(n, budget)?.count()
+    {
+        return Err(Error::Mismatch(hi));
+    }
+    Ok(())
+}
+
+fn kind(t: &str, value: &Json, budget: &mut Budget) -> Check<bool> {
+    Ok(match t {
+        "null" => matches!(value, Json::Null),
+        "boolean" => value.as_bool().is_some(),
+        "number" => value.as_number().is_some(),
+        "integer" => value.as_number().is_some() && decimal(value, budget)?.is_integer(),
+        "string" => value.as_str().is_some(),
+        "object" => value.as_object().is_some(),
+        "array" => value.as_array().is_some(),
+        _ => false,
+    })
+}
+
+fn number_assertions(schema: &Json, value: &Json, budget: &mut Budget) -> Check<()> {
+    let mut parsed = None;
+    for keyword in [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ] {
+        if let Some(n) = schema.field(keyword) {
+            if parsed.is_none() {
+                parsed = Some(decimal(value, budget)?);
+            }
+            let number = parsed.as_ref().unwrap();
+            let bound = decimal(n, budget)?;
+            let valid = match keyword {
+                "minimum" => number.compare(&bound) != Ordering::Less,
+                "maximum" => number.compare(&bound) != Ordering::Greater,
+                "exclusiveMinimum" => number.compare(&bound) == Ordering::Greater,
+                "exclusiveMaximum" => number.compare(&bound) == Ordering::Less,
+                _ => number.multiple_of(&bound, &mut budget.division)?,
+            };
+            if !valid {
+                return Err(Error::Mismatch(keyword));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Validator<'_> {
+    pub(super) fn assertions(&self, schema: &Json, value: &Json, budget: &mut Budget) -> Check<()> {
+        if let Some(types) = schema.field("type") {
+            let mut valid = false;
+            for t in types.as_array().unwrap_or(std::slice::from_ref(types)) {
+                if kind(t.as_str().unwrap_or(""), value, budget)? {
+                    valid = true;
+                    break;
+                }
+            }
+            if !valid {
+                return Err(Error::Mismatch("type"));
+            }
+        }
+        if let Some(fixed) = schema.field("const")
+            && canonical(value, budget)? != canonical(fixed, budget)?
+        {
+            return Err(Error::Mismatch("const"));
+        }
+        if let Some(choices) = schema.get("enum").as_array() {
+            let key = canonical(value, budget)?;
+            let mut found = false;
+            for choice in choices {
+                if key == canonical(choice, budget)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(Error::Mismatch("enum"));
+            }
+        }
+        if let Some(text) = value.as_str() {
+            if schema.field("minLength").is_some() || schema.field("maxLength").is_some() {
+                budget.read(text)?;
+                bounds(
+                    schema,
+                    "minLength",
+                    "maxLength",
+                    text.chars().count(),
+                    budget,
+                )?;
+            }
+            if let Some(pattern) = schema.get("pattern").as_str()
+                && !self.matches_pattern(pattern, text, budget)?
+            {
+                return Err(Error::Mismatch("pattern"));
+            }
+        }
+        if value.as_number().is_some() {
+            number_assertions(schema, value, budget)?;
+        }
+        Ok(())
+    }
+}

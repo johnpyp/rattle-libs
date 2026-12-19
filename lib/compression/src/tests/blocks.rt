@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+use super::hex;
+use crate::{Error, Format, IncrementalDecoder, Result, deflate, gzip, zlib};
+
+#[test]
+fn malformed_blocks_and_huffman_trees() {
+    for (wire, error) in [
+        ("07", Error::InvalidBlock), // reserved BTYPE
+        ("010100ffff", Error::InvalidBlock), // bad NLEN
+        ("1b0300", Error::InvalidSymbol), // reserved literal 286
+        ("1b0700", Error::InvalidSymbol), // reserved literal 287
+        ("033e00", Error::InvalidSymbol), // reserved distance 30
+        ("037e00", Error::InvalidSymbol), // reserved distance 31
+        ("030200", Error::InvalidDistance), // no previous output
+        ("fd0000", Error::InvalidTree), // HLIT > 286
+        ("05009200", Error::InvalidTree), // oversubscribed code lengths
+        ("05002400", Error::InvalidTree), // incomplete code lengths
+        ("05001200", Error::InvalidTree), // repeat before first width
+        ("050082e0ff1f", Error::InvalidTree), // repeat beyond HDIST
+        ("05c0010500000000a06df5ff1401", Error::InvalidTree), // no end marker
+        ("05c0010500000000a06bf5ff5404", Error::InvalidTree), // too many literal codes
+        ("05c2010500000000a06dfd3f5525", Error::InvalidTree), // too many distance codes
+    ] {
+        assert_eq!(deflate::decompress(&hex(wire), 64), Err(error), "{wire}");
+    }
+}
+
+#[test]
+fn degenerate_trees_and_full_distance_range() -> Result<()> {
+    // Hand-packed dynamic trees with only EOB, or an A and EOB, and
+    // an omitted or one-bit distance alphabet.
+    assert_eq!(deflate::decompress(&hex("05c0010500000000a0ffaf03"), 0)?, b"");
+    for wire in [
+        "05c0010500000000a06dfd3f1501",
+        "05c0010500000000a06dfd3f5502",
+        // RFC 1951 §3.2.7 permits 32 widths. The last two are unused.
+        "05df010500000000a06dfd3f550000000001",
+    ] {
+        assert_eq!(deflate::decompress(&hex(wire), 1)?, b"A");
+    }
+    let mut dict = vec![0u8; 32768];
+    dict[..3].copy_from_slice(b"abc");
+    let wire = hex("03deff0f00");
+    let decoded = deflate::decoder_with_dictionary(wire.as_slice(), 3, &dict).collect()?;
+    assert_eq!(decoded, b"abc");
+    assert_eq!(
+        deflate::decoder_with_dictionary(wire.as_slice(), 3, &dict[1..]).collect(),
+        Err(Error::InvalidDistance),
+    );
+    Ok(())
+}
+
+#[test]
+fn arbitrary_block_sizes_and_empty_blocks() -> Result<()> {
+    // A single fixed block of zero literals, several times the window size.
+    let mut data = vec![0x60u8; 131072];
+    data[0] = 0x63;
+    data.extend_from_slice(&[0, 0]);
+    assert_eq!(deflate::decompress(&data, 131072)?, vec![0u8; 131072]);
+    assert_eq!(deflate::decompress(&data, 131071), Err(Error::LimitExceeded));
+    let mut empty = [0u8, 0, 0, 0xff, 0xff].repeat(20000);
+    empty.extend_from_slice(&[3, 0]);
+    assert_eq!(deflate::decompress(&empty, 0)?, b"");
+    Ok(())
+}
+
+#[test]
+fn optional_block_limits_count_empty_blocks_and_all_members() -> Result<()> {
+    // Empty stored, one-byte stored, then empty fixed. The two empty blocks
+    // are nonconsecutive and count both individually and toward the total.
+    let stream = hex("000000ffff000100feff410300");
+    let read = |total, empty| {
+        deflate::decoder(stream.as_slice(), 1).with_block_limits(total, empty).collect()
+    };
+    assert_eq!(read(3, 2)?, b"A");
+    assert_eq!(read(2, 2), Err(Error::BlockLimitExceeded));
+    assert_eq!(read(3, 1), Err(Error::BlockLimitExceeded));
+    assert_eq!(read(0, 3), Err(Error::BlockLimitExceeded));
+
+    let member = hex("1f8b080000000000000303000000000000000000");
+    let joined = member.repeat(2);
+    let gzip_read = |total, empty| -> Result<Vec<u8>> {
+        gzip::decoder(joined.as_slice(), 0)?.with_block_limits(total, empty).collect()
+    };
+    assert_eq!(gzip_read(2, 2)?, b"");
+    assert_eq!(gzip_read(2, 1), Err(Error::BlockLimitExceeded));
+    assert_eq!(gzip_read(1, 2), Err(Error::BlockLimitExceeded));
+    Ok(())
+}
+
+#[test]
+fn incremental_blocks_are_counted_once_across_fragment_and_window_boundaries() -> Result<()> {
+    // Dynamic header with EOB only, presented one byte at a time.
+    let mut decoder = IncrementalDecoder::new(Format::Deflate, 0).with_block_limits(1, 1);
+    let wire = hex("05c0010500000000a0ffaf03");
+    for mut fragment in wire.chunks(1) {
+        assert!(decoder.next_chunk(&mut fragment)?.is_none());
+    }
+    decoder.finish()?;
+    let mut limited = IncrementalDecoder::new(Format::Deflate, 0).with_block_limits(1, 0);
+    assert_eq!(limited.next_chunk(&mut wire.as_slice()), Err(Error::BlockLimitExceeded));
+    assert_eq!(limited.finish(), Err(Error::Failed));
+
+    let mut data = vec![0x60u8; 131072];
+    data[0] = 0x63;
+    data.extend_from_slice(&[0, 0]);
+    let mut stream = deflate::decoder(data.as_slice(), 131072).with_block_limits(1, 0);
+    let mut output = 0;
+    while let Some(chunk) = stream.next_chunk()? { output += chunk.len(); }
+    assert_eq!(output, 131072);
+    Ok(())
+}
+
+#[test]
+fn truncation_and_trailing_bytes() -> Result<()> {
+    let input = b"entropy".repeat(512);
+    let mut raw = deflate::compress(&input)?;
+    let mut wrapped = zlib::compress(&input)?;
+    let mut member = gzip::compress(&input)?;
+    for end in 0..raw.len() {
+        assert_eq!(deflate::decompress(&raw[..end], input.len()), Err(Error::Truncated));
+    }
+    for end in 0..wrapped.len() {
+        assert_eq!(zlib::decompress(&wrapped[..end], input.len()), Err(Error::Truncated));
+    }
+    for end in 0..member.len() {
+        assert_eq!(gzip::decompress(&member[..end], input.len()), Err(Error::Truncated));
+    }
+    raw.push(0);
+    wrapped.push(0);
+    member.push(0);
+    assert_eq!(deflate::decompress(&raw, input.len()), Err(Error::TrailingData));
+    assert_eq!(zlib::decompress(&wrapped, input.len()), Err(Error::TrailingData));
+    assert_eq!(gzip::decompress_single(&member, input.len()), Err(Error::TrailingData));
+    assert!(gzip::decompress(&member, input.len()).is_err());
+    Ok(())
+}
+
+#[test]
+fn negotiated_window_enforced_within_a_message() -> Result<()> {
+    // 257 stored bytes, then a match at distance 257.
+    let mut body = hex("000101fefe");
+    body.extend_from_slice(b"abc");
+    body.resize(262, 0);
+    body.extend_from_slice(&hex("0306000000"));
+    let mut small = deflate::MessageDecoder::new(8)?;
+    assert_eq!(small.decompress(&body, 260), Err(Error::InvalidDistance));
+    let mut larger = deflate::MessageDecoder::new(9)?;
+    let value = larger.decompress(&body, 260)?;
+    assert_eq!(&value[257..], b"abc");
+    for bits in [0, 7, 16, 255] {
+        assert!(matches!(deflate::MessageDecoder::new(bits), Err(Error::InvalidWindow)));
+        assert!(matches!(deflate::MessageEncoder::new(bits), Err(Error::InvalidWindow)));
+    }
+    Ok(())
+}
+
+#[test]
+fn fifteen_bit_codes_and_repeats_across_alphabets() -> Result<()> {
+    // Literal n has width n+1. Symbol 256 shares the maximum width of 15.
+    let long = hex("05e0819224499224c922b1a87964f5ecbdffffdc07dabdeff7f7efbffffddffffbfffe7fff7f");
+    let expected: Vec<u8> = (0u8..15).collect();
+    assert_eq!(deflate::decompress(&long, 15)?, expected);
+    // Four literals and four distances all have width two. One code 16
+    // spans the join between them, as permitted by RFC 1951 §3.2.7.
+    let repeat = hex("0583050100000040fe8fd618");
+    assert_eq!(deflate::decompress(&repeat, 1)?, [253]);
+    Ok(())
+}

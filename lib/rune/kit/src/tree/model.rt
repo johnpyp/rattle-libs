@@ -1,0 +1,287 @@
+#![dialect(Rust)]
+
+//! Flat storage keeps deeply nested trees safe to walk and destroy. Stable
+//! indices address payloads and selections. Only changes to visible order
+//! invalidate the cached projection used by virtual_rows.
+
+mod editor;
+mod navigation;
+mod projection;
+mod reorder;
+mod selection;
+
+pub use navigation::TreeKey;
+pub use projection::TreeRow;
+pub use reorder::*;
+use projection::Visible;
+use rune_runtime::{TextEdit, Point};
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+struct Node {
+    id: String,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    depth: u32,
+    branch: bool,
+    expanded: bool,
+    disabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Visibility {
+    Hidden,
+    Ancestor,
+    Match,
+}
+
+struct Filter {
+    shown: Vec<Visibility>,
+    closed: HashSet<usize>,
+}
+
+pub(super) struct Transfer {
+    pub id: String,
+    pub version: u64,
+    pub target: Option<TreeDropTarget>,
+    pub dragging: bool,
+    pub cursor: Point,
+    pub time: f64,
+}
+
+pub struct TreeModel<T> {
+    pub(super) key: String,
+    pub(super) rtl: bool,
+    pub(super) hovered: bool,
+    multi: bool,
+    nodes: Vec<Node>,
+    roots: Vec<usize>,
+    data: Vec<T>,
+    index: HashMap<String, usize>,
+    selected: HashSet<usize>,
+    cursor: Option<usize>,
+    anchor: Option<usize>,
+    visible: OnceCell<Visible>,
+    filter: Option<Filter>,
+    editing: Option<usize>,
+    pub(super) draft: TextEdit,
+    pub(super) transfer: Option<Transfer>,
+    prefix: String,
+    typed_at: f64,
+}
+
+impl<T> Default for TreeModel<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> TreeModel<T> {
+    pub fn new() -> Self {
+        Self {
+            key: "tree".into(),
+            rtl: false,
+            hovered: false,
+            multi: false,
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            data: Vec::new(),
+            index: HashMap::new(),
+            selected: HashSet::new(),
+            cursor: None,
+            anchor: None,
+            visible: OnceCell::new(),
+            filter: None,
+            editing: None,
+            transfer: None,
+            draft: TextEdit::new(),
+            prefix: String::new(),
+            typed_at: 0.,
+        }
+    }
+
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = key.into();
+        self
+    }
+
+    pub fn multi_select(mut self, yes: bool) -> Self {
+        if !yes && self.multi {
+            self.selected.retain(|i| Some(*i) == self.cursor);
+        }
+        self.multi = yes;
+        self
+    }
+
+    pub fn set_right_to_left(&mut self, yes: bool) {
+        self.rtl = yes;
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.index.contains_key(id)
+    }
+
+    pub fn get(&self, id: &str) -> Option<&T> {
+        self.data.get(*self.index.get(id)?)
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut T> {
+        self.data.get_mut(*self.index.get(id)?)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self {
+            key: std::mem::take(&mut self.key),
+            multi: self.multi,
+            rtl: self.rtl,
+            ..Self::new()
+        };
+    }
+
+    pub fn insert(&mut self, parent: Option<&str>, id: impl Into<String>, data: T) -> bool {
+        self.add(parent, id.into(), data, false)
+    }
+
+    /// An empty folder can be expanded before its children have been loaded.
+    pub fn insert_branch(&mut self, parent: Option<&str>, id: impl Into<String>, data: T) -> bool {
+        self.add(parent, id.into(), data, true)
+    }
+
+    fn add(&mut self, parent: Option<&str>, id: String, data: T, branch: bool) -> bool {
+        let parent = match parent {
+            Some(id) => {
+                let Some(&i) = self.index.get(id) else {
+                    return false
+                };
+                Some(i)
+            }
+            None => None,
+        };
+        if self.contains(&id) {
+            return false
+        }
+        let i = self.nodes.len();
+        let depth = if let Some(p) = parent {
+            self.nodes[p].children.push(i);
+            self.nodes[p].depth + 1
+        } else {
+            self.roots.push(i);
+            0
+        };
+        self.index.insert(id.clone(), i);
+        self.nodes.push(Node {
+            id,
+            parent,
+            children: Vec::new(),
+            depth,
+            branch,
+            expanded: false,
+            disabled: false,
+        });
+        self.data.push(data);
+        if let Some(filter) = &mut self.filter {
+            filter.shown.push(Visibility::Hidden);
+        }
+        self.invalidate();
+        true
+    }
+
+    pub fn parent(&self, id: &str) -> Option<&str> {
+        Some(&self.nodes[self.nodes[*self.index.get(id)?].parent?].id)
+    }
+
+    pub fn children(&self, id: Option<&str>) -> impl Iterator<Item = &str> {
+        let indices = match id {
+            None => self.roots.as_slice(),
+            Some(id) => self
+                .index
+                .get(id)
+                .map_or(&[][..], |&i| self.nodes[i].children.as_slice()),
+        };
+        indices.iter().map(|&i| self.nodes[i].id.as_str())
+    }
+
+    pub fn is_descendant(&self, ancestor: &str, candidate: &str) -> bool {
+        let (Some(&a), Some(&b)) = (self.index.get(ancestor), self.index.get(candidate)) else {
+            return false
+        };
+        self.under(b, a)
+    }
+
+    fn under(&self, mut i: usize, ancestor: usize) -> bool {
+        while let Some(parent) = self.nodes[i].parent {
+            if parent == ancestor {
+                return true
+            }
+            i = parent;
+        }
+        false
+    }
+
+    fn walk(&self, mut stack: Vec<usize>) -> impl Iterator<Item = usize> + '_ {
+        std::iter::from_fn(move || {
+            let i = stack.pop()?;
+            stack.extend(self.nodes[i].children.iter().rev().copied());
+            Some(i)
+        })
+    }
+
+    pub fn subtree(&self, id: &str) -> impl Iterator<Item = &T> {
+        self.walk(self.index.get(id).copied().into_iter().collect())
+            .map(|i| &self.data[i])
+    }
+
+    pub fn depth(&self, id: &str) -> Option<u32> {
+        Some(self.nodes[*self.index.get(id)?].depth)
+    }
+
+    pub fn has_children(&self, id: &str) -> bool {
+        self.index
+            .get(id)
+            .is_some_and(|&i| !self.nodes[i].children.is_empty())
+    }
+
+    pub fn is_branch(&self, id: &str) -> bool {
+        self.index.get(id).is_some_and(|&i| self.branch(i))
+    }
+
+    fn branch(&self, i: usize) -> bool {
+        self.nodes[i].branch || !self.nodes[i].children.is_empty()
+    }
+
+    pub fn set_branch(&mut self, id: &str, branch: bool) {
+        if let Some(&i) = self.index.get(id) {
+            self.nodes[i].branch = branch;
+        }
+    }
+
+    fn sort_indices(&mut self, mut compare: impl FnMut(&[T], usize, usize) -> Ordering) {
+        let data = &self.data;
+        let mut order = |a: &usize, b: &usize| compare(data, *a, *b);
+        self.roots.sort_by(&mut order);
+        for node in &mut self.nodes {
+            if node.children.len() > 1 {
+                node.children.sort_by(&mut order);
+            }
+        }
+        self.invalidate();
+    }
+
+    pub fn sort_by(&mut self, mut compare: impl FnMut(&T, &T) -> Ordering) {
+        self.sort_indices(|data, a, b| compare(&data[a], &data[b]));
+    }
+
+    pub fn sort_by_cached_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K) {
+        let keys: Vec<K> = self.data.iter().map(key).collect();
+        self.sort_indices(|_, a, b| keys[a].cmp(&keys[b]));
+    }
+}

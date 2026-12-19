@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// No other process is given the file. Keep the one writer inside the fixture.
+fn fixture(data: &[u8], read_only: bool) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    let root = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = format!("{root}/rattle-map-{stamp}");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    fs::remove_file(&path)?;
+    file.write_all(data)?;
+    if read_only {
+        // Reopen the exact unlinked inode with a read-only descriptor.
+        File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    } else {
+        Ok(file)
+    }
+}
+
+fn invalid<T>(call: io::Result<T>) {
+    assert_eq!(call.err().unwrap().kind(),io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn empty_ranges_are_slices_and_page_operations_are_noops() -> io::Result<()> {
+    let mut map = MmapMut::map_anon(0)?;
+    assert!(map.is_empty());
+    assert!(map.as_mut_slice().is_empty());
+    map.flush()?;
+    map.advise(Advice::Sequential)?;
+    assert_eq!(map.make_read_only()?.len(),0);
+    let mut file = fixture(b"", true)?;
+    let mut empty = unsafe { Mmap::map(&mut file) }?;
+    assert!(empty.as_slice().is_empty());
+    assert_eq!(empty.as_ptr() as usize % std::mem::align_of::<usize>(), 0);
+    unsafe { empty.remap(0, RemapOptions::new()) }?;
+    invalid(unsafe { empty.remap(1, RemapOptions::new().may_move(true)) });
+    let file = fixture(b"abc", false)?;
+    for start in 0..=3 {
+        let mut empty = unsafe { MmapOptions::new().offset(start).len(0).map_mut(&file) }?;
+        assert_eq!(empty.len(),0);
+        assert!(empty.as_mut().is_empty());
+        empty.flush_range(0, 0)?;
+        invalid(empty.flush_range(1, 0));
+    }
+    assert!(unsafe { MmapOptions::new().offset(3).map(&file) }?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rejects_outside_file_and_overflow_without_resizing() -> io::Result<()> {
+    let file = fixture(b"abc", false)?;
+    let options = MmapOptions::new();
+    unsafe {
+        invalid(options.offset(4).len(0).map(&file));
+        invalid(options.offset(u64::MAX).map_copy(&file));
+        invalid(options.offset(2).len(2).map_mut(&file));
+        invalid(options.offset(1).len(usize::MAX).map(&file));
+        invalid(options.map(&File::open(".")?));
+    }
+    invalid(options.map_anon());
+    invalid(options.offset(1).len(1).map_anon());
+    invalid(MmapMut::map_anon(usize::MAX));
+    assert_eq!(file.metadata()?.len(),3);
+    Ok(())
+}
+
+#[test]
+fn read_only_shared_by_workers_after_descriptor_closes() -> io::Result<()> {
+    let file = fixture(b"shards\n17\n", true)?;
+    let map = Arc::new(unsafe { Mmap::map(&file) }?);
+    drop(file);
+    for advice in [
+        Advice::Normal,
+        Advice::Random,
+        Advice::Sequential,
+        Advice::WillNeed,
+    ] {
+        map.advise(advice)?;
+    }
+    let copy = map.clone();
+    let reader = thread::spawn(move || copy.as_slice().iter().filter(|&&b| b == b'\n').count());
+    assert_eq!(&map.as_slice()[..6],b"shards");
+    assert_eq!(reader.join().unwrap(),2);
+    Ok(())
+}
+
+#[test]
+fn unaligned_windows_match_slices_and_leave_cursor_unchanged() -> io::Result<()> {
+    let bytes: Vec<u8> = (0..40011).map(|i| ((i * 211) % 251) as u8).collect();
+    let mut file = fixture(&bytes, true)?;
+    file.seek(SeekFrom::Start(137))?;
+    for start in [0, 1, 7, 4095, 4096, 4097, 8188, 16384, 32770, 40010, 40011] {
+        let options = MmapOptions::new().offset(start as u64);
+        let tail = unsafe { options.map(&file) }?;
+        assert_eq!(tail.len(),bytes.len()-start);
+        assert_eq!(tail.as_ref(),&bytes[start..]);
+        for len in [0, 1, 3, 4095, 4096, 4097, 12288, tail.len()] {
+            let candidate = unsafe { options.len(len).map(&file) };
+            if len > tail.len() {
+                invalid(candidate);
+                continue
+            }
+            let view = candidate?;
+            assert_eq!(&view[..],&bytes[start..start+len]);
+        }
+    }
+    assert_eq!(file.stream_position()?,137);
+    Ok(())
+}
+
+#[test]
+fn copy_on_write_preserves_source_even_after_freezing() -> io::Result<()> {
+    let mut file = fixture(b"before...", true)?;
+    let mut map = unsafe { MmapOptions::new().offset(3).len(4).map_copy(&file) }?;
+    map.copy_from_slice(b"abcd");
+    map.flush()?;
+    let frozen = map.make_read_only()?;
+    assert_eq!(frozen.as_slice(),b"abcd");
+    drop(frozen);
+    let mut original = String::new();
+    file.read_to_string(&mut original)?;
+    assert_eq!(original,"before...");
+    assert_eq!(unsafe { MmapMut::map_mut(&file) }.err().unwrap().kind(),io::ErrorKind::PermissionDenied);
+    Ok(())
+}
+
+#[test]
+fn shared_flush_aligns_ranges_across_pages() -> io::Result<()> {
+    let data = vec![b'-'; 22013];
+    let mut file = fixture(&data, false)?;
+    let options = MmapOptions::new().offset(4091).len(12600);
+    let mut map = unsafe { options.map_mut(&file) }?;
+    map[..8].copy_from_slice(b"crossing");
+    map.as_mut_slice()[12599] = b'!';
+    map.flush_range(0, 8)?;
+    map.flush_range(12599, 1)?;
+    map.flush_range(12600, 0)?;
+    invalid(map.flush_range(12600, 1));
+    invalid(map.flush_range(12601, 0));
+    invalid(map.flush_range(usize::MAX, 1));
+    invalid(map.flush_range(1, usize::MAX));
+    map.flush()?;
+    drop(map);
+
+    let mut actual = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_end(&mut actual)?;
+    let mut expected = data;
+    expected[4091..4099].copy_from_slice(b"crossing");
+    expected[4091 + 12599] = b'!';
+    assert_eq!(actual,expected);
+    Ok(())
+}
+
+#[test]
+fn anonymous_memory_can_be_moved_and_frozen() -> io::Result<()> {
+    let mut scratch = MmapOptions::new().len(8273).map_anon()?;
+    assert!(scratch.iter().all(|&byte|byte==0));
+    let result = thread::spawn(move || {
+        scratch[0] = 1;
+        scratch[8272] = 2;
+        scratch.make_read_only()
+    })
+    .join()
+    .unwrap()?;
+    assert_eq!((result[0],result[8272]),(1,2));
+    Ok(())
+}
+
+mod access;
+mod guarded;
+mod pages;
+mod resize;

@@ -1,0 +1,248 @@
+#![dialect(Rust)]
+
+//! First-page classic TIFF, both byte orders. Decode packed grayscale and
+//! palette images, RGB and RGBA. Strips are expanded independently.
+
+mod directory;
+mod encode;
+mod strips;
+#[cfg(test)]
+mod tests;
+
+pub use rattle_media_codec::{Error, Format, Info, Limits, Orientation, Pixels, Result};
+pub use rattle_compression::Level;
+use directory::{Directory, Field, Order};
+pub use encode::{Options, encode, encode_with_tags};
+
+const INVALID: Error = Error::Invalid("TIFF sample layout");
+
+fn dimensions(dir: &Directory<'_>, limits: &Limits) -> Result<Info> {
+    Info::new(
+        Format::Tiff,
+        dir.integer(256, 0)?,
+        dir.integer(257, 0)?,
+        limits,
+    )
+}
+
+pub fn probe(data: &[u8], limits: &Limits) -> Result<Info> {
+    limits.check_input(data.len())?;
+    dimensions(&Directory::read(data)?, limits)
+}
+
+/// First-page metadata, independent of the pixel strips. The profile
+/// borrows from the file and is never applied by this codec.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tags<'a> {
+    pub orientation: Orientation,
+    pub icc: Option<&'a [u8]>,
+}
+
+pub fn tags<'a>(data: &'a [u8], limits: &Limits) -> Result<Tags<'a>> {
+    limits.check_input(data.len())?;
+    let dir = Directory::read(data)?;
+    let orientation = u16::try_from(dir.integer(274, 1)?)
+        .ok()
+        .and_then(Orientation::from_exif)
+        .unwrap_or_default();
+    let icc = dir.field(34675)?.map(|field| field.data);
+    if let Some(bytes) = icc {
+        limits.check_metadata(bytes.len())?;
+    }
+    Ok(Tags { orientation, icc })
+}
+
+#[inline]
+fn scale(value: usize, white: usize) -> u8 {
+    ((value * 255 + white / 2) / white).min(255) as u8
+}
+
+struct Samples<'a> {
+    kind: u32,
+    bits: usize,
+    channels: usize,
+    alpha: bool,
+    associated: bool,
+    map: Option<Field<'a>>,
+    order: Order,
+}
+
+impl<'a> Samples<'a> {
+    fn read(dir: &Directory<'a>) -> Result<Self> {
+        if dir.integer(284, 1)? != 1 || dir.integer(266, 1)? != 1 {
+            return Err(Error::Unsupported("TIFF plane or fill order"));
+        }
+        let kind = dir.integer(262, u32::MAX)?;
+        let base = match kind {
+            0 | 1 | 3 => 1,
+            2 => 3,
+            _ => return Err(Error::Unsupported("TIFF color space")),
+        };
+        let channels = dir.integer(277, 1)? as usize;
+        if channels != base && channels != base + 1 {
+            return Err(INVALID)
+        }
+        let extra = dir.integer(338, 0)?;
+        if extra > 2 || extra != 0 && channels == base {
+            return Err(INVALID)
+        }
+        if let Some(format) = dir.field(339)? {
+            if format.count != channels {
+                return Err(INVALID)
+            }
+            for c in 0..channels {
+                if format.value(c)? != 1 {
+                    return Err(Error::Unsupported("TIFF signed or floating-point samples"))
+                }
+            }
+        }
+        let mut bits = 1;
+        if let Some(depth) = dir.field(258)? {
+            if depth.count != channels {
+                return Err(INVALID)
+            }
+            bits = depth.value(0)? as usize;
+            for c in 1..channels {
+                if depth.value(c)? as usize != bits {
+                    return Err(INVALID)
+                }
+            }
+        }
+        if !matches!(bits,1|2|4|8|16) || channels > 1 && bits < 8 {
+            return Err(Error::Unsupported("TIFF bit depth"))
+        }
+        let map = if kind == 3 {
+            let field = dir.required(320)?;
+            if field.count != 3usize << bits || field.data.len() != field.count * 2 {
+                return Err(INVALID)
+            }
+            Some(field)
+        } else {
+            None
+        };
+        Ok(Self {
+            kind,
+            bits,
+            channels,
+            alpha: extra != 0,
+            associated: extra == 1,
+            map,
+            order: dir.order,
+        })
+    }
+
+    fn raw(&self, row: &[u8], n: usize) -> usize {
+        match self.bits {
+            8 => row[n] as usize,
+            16 => self.order.short(&row[2 * n..]) as usize,
+            bits => (row[n * bits / 8] as usize >> (8 - bits - (n * bits) % 8))
+                & ((1usize << bits) - 1),
+        }
+    }
+
+    fn unpack(&self, row: &[u8], target: &mut [u8]) -> Result<()> {
+        if self.kind == 2 && self.bits == 8 && self.alpha && !self.associated {
+            target.copy_from_slice(row);
+            return Ok(());
+        }
+        let max = (1usize << self.bits) - 1;
+        for (x, pixel) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let first = x * self.channels;
+            // Recover straight color at the source precision. Quantizing
+            // both terms to 8 bits first can erase a faint 16-bit sample.
+            let alpha = if self.alpha {
+                self.raw(row, first + self.channels - 1)
+            } else {
+                max
+            };
+            let a = scale(alpha, max);
+            let white = if self.associated { alpha } else { max };
+            if white == 0 {
+                *pixel = [0; 4];
+                continue
+            }
+            let sample = |c| self.raw(row, first + c);
+            let rgb = if let Some(map) = self.map {
+                // Palette entries always have 16 bits, even for short indices.
+                let index = sample(0);
+                let map_white = white * (65535 / max);
+                let channel = |c: usize| -> Result<u8> {
+                    Ok(scale(
+                        map.value(index + c * (1usize << self.bits))? as usize,
+                        map_white,
+                    ))
+                };
+                [channel(0)?, channel(1)?, channel(2)?]
+            } else if self.kind == 2 {
+                [
+                    scale(sample(0), white),
+                    scale(sample(1), white),
+                    scale(sample(2), white),
+                ]
+            } else {
+                let gray = if self.kind == 0 {
+                    max - sample(0)
+                } else {
+                    sample(0)
+                };
+                [scale(gray, white); 3]
+            };
+            *pixel = [rgb[0], rgb[1], rgb[2], a];
+        }
+        Ok(())
+    }
+}
+
+pub fn decode(data: &[u8], limits: &Limits) -> Result<Pixels> {
+    limits.check_input(data.len())?;
+    let dir = Directory::read(data)?;
+    let image = dimensions(&dir, limits)?;
+    let samples = Samples::read(&dir)?;
+    let rows = dir.integer(278, image.height)? as usize;
+    if rows == 0 {
+        return Err(INVALID)
+    }
+    let count = (image.height as usize).div_ceil(rows);
+    let offsets = dir.required(273)?;
+    let sizes = dir.required(279)?;
+    if offsets.count != count || sizes.count != count {
+        return Err(INVALID)
+    }
+    let compression = dir.integer(259, 1)?;
+    if !matches!(compression,1|5|8|32946|32773) {
+        return Err(Error::Unsupported("TIFF compression"))
+    }
+    let predictor = dir.integer(317, 1)?;
+    if !(predictor == 1 || predictor == 2 && samples.bits >= 8) {
+        return Err(Error::Unsupported("TIFF predictor"));
+    }
+    let stride = (image.width as usize * samples.channels * samples.bits).div_ceil(8);
+    let mut total = 0usize;
+    let mut pixels = Pixels::new(image.width, image.height, limits)?;
+    for i in 0..count {
+        let start = offsets.value(i)? as usize;
+        let length = sizes.value(i)? as usize;
+        total = total.saturating_add(length);
+        limits.check_input(total)?;
+        let bytes = data
+            .get(start..)
+            .and_then(|b| b.get(..length))
+            .ok_or(Error::Truncated)?;
+        let first = i * rows;
+        let n = rows.min(image.height as usize - first);
+        let size = n
+            .checked_mul(stride)
+            .ok_or(Error::Limit("TIFF strip size"))?;
+        let mut strip = strips::decode(bytes, compression, size, limits)?;
+        if predictor == 2 {
+            limits.check_scratch(size)?;
+            for row in strip.to_mut().chunks_exact_mut(stride) {
+                strips::undo(row, samples.channels, samples.bits, samples.order);
+            }
+        }
+        for (dy, row) in strip.chunks_exact(stride).enumerate() {
+            samples.unpack(row, pixels.row_mut((first + dy) as u32).unwrap())?;
+        }
+    }
+    Ok(pixels)
+}

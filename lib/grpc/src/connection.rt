@@ -1,0 +1,287 @@
+#![dialect(Rust)]
+
+use crate::{
+    CallId, Code, Config, Encoding, Error, Event, Http2Code, Http2Error, Request, Result, Role,
+    Status,
+};
+use crate::framing::Decoder;
+use rattle_http2::{self as h2, Headers};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Instant;
+
+mod lifecycle;
+mod receive;
+mod send;
+
+pub use lifecycle::{Keepalive, PingPolicy};
+use lifecycle::Lifecycle;
+
+/// A multiplexed gRPC session on one ordered duplex transport.
+///
+/// Flush take_output after construction and after each turn. Feed incoming
+/// bytes to next_event, also calling it with empty input when a timer wakes
+/// or an output drain may have unblocked writes.
+pub struct Connection {
+    h2: h2::Connection,
+    config: Config,
+    calls: BTreeMap<CallId, Call>,
+    deadlines: BTreeSet<(Instant, CallId)>,
+    writers: VecDeque<CallId>,
+    pending_stops: VecDeque<CallId>,
+    readers: BTreeSet<CallId>,
+    events: VecDeque<Event>,
+    closed: bool,
+    lifecycle: Lifecycle,
+}
+
+struct Call {
+    deadline: Option<Instant>,
+    content_type: String,
+    accepted: Vec<Encoding>,
+    inbound: Inbound,
+    outbound: Outbound,
+}
+
+#[derive(Default)]
+struct Inbound {
+    decoder: Decoder,
+    paused: bool,
+    bytes: Vec<u8>,
+    offset: usize,
+    /// Non-gRPC body from an intermediary. Discard until trailers or EOF.
+    fallback: Option<u16>,
+    end: Option<RemoteEnd>,
+}
+
+enum RemoteEnd {
+    HalfClose,
+    Status(Status),
+}
+
+struct Outbound {
+    sent_headers: bool,
+    encoding: Encoding,
+    bytes: Vec<u8>,
+    offset: usize,
+    end: LocalEnd,
+}
+
+enum LocalEnd {
+    Open,
+    HalfClose,
+    Closed,
+    Trailers(Headers),
+}
+
+impl Call {
+    fn new(role: Role, config: Config, request: &Request, deadline: Option<Instant>) -> Self {
+        let client = role == Role::Client;
+        let mut inbound = Inbound::default();
+        let (encoding, accepted) = if client {
+            (
+                request.encoding,
+                config.accepted(&request.accepted_encodings),
+            )
+        } else {
+            inbound.decoder.encoding = request.encoding;
+            let preferred = config.response_encoding;
+            let encoding = if request.accepted_encodings.contains(&preferred) {
+                preferred
+            } else {
+                Encoding::Identity
+            };
+            (encoding, request.accepted_encodings.clone())
+        };
+        Self {
+            deadline,
+            content_type: request.content_type.clone(),
+            accepted,
+            inbound,
+            outbound: Outbound {
+                sent_headers: client,
+                encoding,
+                bytes: Vec::new(),
+                offset: 0,
+                end: LocalEnd::Open,
+            },
+        }
+    }
+}
+
+impl Connection {
+    pub fn client() -> Self {
+        Self::client_with(Config::default()).unwrap()
+    }
+
+    pub fn server() -> Self {
+        Self::server_with(Config::default()).unwrap()
+    }
+
+    pub fn client_with(config: Config) -> Result<Self> {
+        Self::new(Role::Client, config)
+    }
+
+    pub fn server_with(config: Config) -> Result<Self> {
+        Self::new(Role::Server, config)
+    }
+
+    pub fn new(role: Role, config: Config) -> Result<Self> {
+        if config.max_message_size > u32::MAX as usize
+            || config.max_message_size > usize::MAX - 5
+            || config.http2.initial_window_size == 0
+            || config.http2.enable_push
+            || config.keepalive.is_some_and(|k| k.interval.is_zero()
+                || k.timeout.is_zero()
+                || Instant::now().checked_add(k.timeout).is_none())
+        {
+            return Err(Error::InvalidConfig);
+        }
+        Ok(Self {
+            h2: h2::Connection::new(role, config.http2)?,
+            config,
+            calls: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
+            writers: VecDeque::new(),
+            pending_stops: VecDeque::new(),
+            readers: BTreeSet::new(),
+            events: VecDeque::new(),
+            closed: false,
+            lifecycle: Lifecycle::new(),
+        })
+    }
+
+    pub fn role(&self) -> Role {
+        self.h2.role()
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    pub fn is_open(&self, id: CallId) -> bool {
+        self.calls.contains_key(&id)
+    }
+
+    pub fn active_calls(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.closed || self.h2.is_draining()
+    }
+
+    pub fn pending_output(&self) -> usize {
+        self.h2.pending_output()
+    }
+
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.h2.take_output()
+    }
+
+    pub fn deadline(&self, id: CallId) -> Option<Instant> {
+        self.calls.get(&id)?.deadline
+    }
+
+    pub fn ping(&mut self, opaque: [u8; 8]) -> Result<()> {
+        self.h2.ping(opaque)?;
+        Ok(())
+    }
+
+    /// Stop accepting new calls and allow existing ones to drain.
+    pub fn goaway(&mut self) -> Result<()> {
+        self.h2.goaway(Http2Code::NO_ERROR)?;
+        Ok(())
+    }
+
+    /// Report EOF or failed I/O. Drain one Finished event per interrupted
+    /// call with next_event. No call is automatically replayed.
+    pub fn disconnected(&mut self) {
+        self.h2.take_output();
+        self.terminate("gRPC transport disconnected");
+    }
+
+    fn terminate(&mut self, reason: &'static str) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let _ = self.h2.finish();
+        let code = if self.role() == Role::Client {
+            Code::Unavailable
+        } else {
+            Code::Cancelled
+        };
+        // A paused client may have already received every response byte
+        // and its final status. EOF cannot turn that outcome into a failure.
+        let interrupted: Vec<_> = self
+            .calls
+            .iter()
+            .filter_map(|(&id, call)| {
+                (!matches!(call.inbound.end, Some(RemoteEnd::Status(_)))).then_some(id)
+            })
+            .collect();
+        for id in interrupted {
+            self.complete(id, Status::new(code, reason));
+        }
+        self.writers.clear();
+        self.pending_stops.clear();
+    }
+
+    pub fn open(&mut self, request: &Request) -> Result<CallId> {
+        self.open_at(request, Instant::now())
+    }
+
+    /// Open using an explicit monotonic clock reading for event-loop drivers.
+    pub fn open_at(&mut self, request: &Request, now: Instant) -> Result<CallId> {
+        self.require(Role::Client)?;
+        if self.calls.len() >= self.config.http2.max_concurrent_streams as usize {
+            return Err(Error::Http2(Http2Error::TooManyStreams));
+        }
+        let headers = request.headers(self.config)?;
+        let deadline = request
+            .timeout
+            .map(|t| now.checked_add(t).ok_or(Error::InvalidTimeout))
+            .transpose()?;
+        let id = self.h2.open(&headers, false)?;
+        self.register(id, request, deadline);
+        Ok(id)
+    }
+
+    fn require(&self, role: Role) -> Result<()> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if self.role() != role {
+            return Err(Error::WrongRole);
+        }
+        Ok(())
+    }
+
+    fn register(&mut self, id: CallId, request: &Request, deadline: Option<Instant>) {
+        if let Some(time) = deadline {
+            self.deadlines.insert((time, id));
+        }
+        self.calls
+            .insert(id, Call::new(self.role(), self.config, request, deadline));
+    }
+
+    fn remove(&mut self, id: CallId) {
+        if let Some(call) = self.calls.remove(&id) {
+            if let Some(time) = call.deadline {
+                self.deadlines.remove(&(time, id));
+            }
+            self.readers.remove(&id);
+        }
+    }
+
+    fn complete(&mut self, id: CallId, status: Status) {
+        if self.is_open(id) {
+            self.remove(id);
+            self.events.push_back(Event::Finished { id, status });
+        }
+    }
+}

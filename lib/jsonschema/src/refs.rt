@@ -1,0 +1,305 @@
+#![dialect(Rust)]
+
+//! Collect all embedded resources before resolving any links. URIs are only
+//! identifiers in this document. There is no I/O path for a missing resource.
+
+use super::limits::Budget;
+use super::{Check, Error};
+use rattle_json::Json;
+use std::collections::{BTreeMap, BTreeSet};
+
+const BAD_REF: Error = Error::Schema("invalid or unresolved local reference");
+const BAD_ID: Error = Error::Schema("invalid or duplicate resource identifier");
+const BAD_ANCHOR: Error = Error::Schema("invalid or duplicate anchor");
+
+struct Resource<'a> {
+    root: &'a Json,
+    base: String,
+    anchors: BTreeMap<&'a str, &'a Json>,
+}
+
+struct Link<'a> {
+    target: &'a Json,
+    dynamic: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Index<'a> {
+    resources: Vec<Resource<'a>>,
+    bases: BTreeMap<String, usize>,
+    nodes: BTreeMap<usize, usize>,
+    pending: Vec<(&'a Json, usize, bool)>,
+    links: BTreeMap<usize, Link<'a>>,
+}
+
+// Node identity is stable because the validator borrows the immutable schema.
+// Keys are only compared, never dereferenced or used for pointer arithmetic.
+pub(super) fn key(value: &Json) -> usize {
+    value as *const Json as usize
+}
+
+impl<'a> Index<'a> {
+    pub fn register(&mut self, node: &'a Json, parent: usize, retrieval: Option<&str>) -> Check<usize> {
+        if self.nodes.len() >= 16_384 {
+            return Err(Error::Limit);
+        }
+        let mut resource = parent;
+        if self.resources.is_empty() || retrieval.is_some() || node.field("$id").is_some() {
+            if self.resources.len() >= 1024 {
+                return Err(Error::Limit);
+            }
+            let location = if let Some(uri) = retrieval {
+                if scheme(uri).is_none() || uri.contains('#') {
+                    return Err(BAD_ID);
+                }
+                resolve("", uri)?
+            } else {
+                String::new()
+            };
+            let mut base = location.clone();
+            if let Some(id) = node.field("$id") {
+                let uri = id.as_str().ok_or(BAD_ID)?;
+                let uri = uri.strip_suffix('#').unwrap_or(uri);
+                if uri.contains('#') {
+                    return Err(BAD_ID);
+                }
+                let parent_base = if retrieval.is_some() {
+                    location.as_str()
+                } else {
+                    self.resources.get(parent).map_or("", |r| r.base.as_str())
+                };
+                base = resolve(parent_base, uri)?;
+            }
+            resource = self.resources.len();
+            if (!location.is_empty()
+                && location != base
+                && self.bases.insert(location, resource).is_some())
+                || self.bases.insert(base.clone(), resource).is_some()
+            {
+                return Err(BAD_ID);
+            }
+            self.resources.push(Resource {
+                root: node,
+                base,
+                anchors: BTreeMap::new(),
+            });
+        }
+        if self.nodes.insert(key(node), resource).is_some() {
+            return Err(BAD_ID);
+        }
+        for keyword in ["$anchor", "$dynamicAnchor"] {
+            if let Some(anchor) = node.field(keyword) {
+                let name = anchor.as_str().ok_or(BAD_ANCHOR)?;
+                if name.len() > 4096 {
+                    return Err(Error::Limit);
+                }
+                if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+                    || self.resources[resource]
+                        .anchors
+                        .insert(name, node)
+                        .is_some()
+                {
+                    return Err(BAD_ANCHOR);
+                }
+            }
+        }
+        for keyword in ["$ref", "$dynamicRef"] {
+            if let Some(link) = node.field(keyword) {
+                self.pending
+                    .push((link, resource, keyword == "$dynamicRef"));
+            }
+        }
+        Ok(resource)
+    }
+
+    pub fn connect(&mut self) -> Check<()> {
+        for (link, scope, dynamic) in self.pending.drain(..) {
+            let uri = link.as_str().ok_or(BAD_REF)?;
+            if uri.len() > 4096 {
+                return Err(Error::Limit);
+            }
+            let (head, tail) = uri.split_once('#').unwrap_or((uri, ""));
+            let base = resolve(&self.resources[scope].base, head)?;
+            let resource = &self.resources[*self.bases.get(&base).ok_or(BAD_REF)?];
+            let name = fragment(tail)?;
+            let target = if name.is_empty() || name.starts_with('/') {
+                resource.root.pointer(&name).ok_or(BAD_REF)?
+            } else {
+                *resource.anchors.get(name.as_str()).ok_or(BAD_REF)?
+            };
+            // Properties maps, enum members and annotations are not schemas.
+            if !self.nodes.contains_key(&key(target)) {
+                return Err(BAD_REF);
+            }
+            let dynamic = if dynamic && target.get("$dynamicAnchor").as_str() == Some(name.as_str()) {
+                Some(name)
+            } else {
+                None
+            };
+            self.links.insert(key(link), Link { target, dynamic });
+        }
+        self.check_chains()
+    }
+
+    // Reject direct, static reference loops at discovery, including those in
+    // unused definitions. A recursive property or array crosses an instance
+    // boundary, so it terminates a direct chain. More complex dynamic loops
+    // are detected during evaluation at the actual instance location.
+    fn check_chains(&self) -> Check<()> {
+        let mut complete = BTreeSet::new();
+        for start in self.links.values() {
+            let mut current = start.target;
+            let mut chain = BTreeSet::new();
+            while let Some(link) = current.field("$ref") {
+                if complete.contains(&key(current)) {
+                    break;
+                }
+                if !chain.insert(key(current)) {
+                    return Err(Error::Schema("circular static reference"));
+                }
+                current = self.links[&key(link)].target;
+            }
+            complete.extend(chain);
+        }
+        Ok(())
+    }
+
+    pub fn scope(&self, node: &Json) -> usize {
+        self.nodes[&key(node)]
+    }
+
+    pub fn target(&self, link: &Json, scopes: &[usize], budget: &mut Budget) -> Check<&'a Json> {
+        let link = &self.links[&key(link)];
+        if let Some(name) = &link.dynamic {
+            for scope in scopes {
+                budget.work(1)?;
+                budget.read(name)?;
+                if let Some(target) = self.resources[*scope].anchors.get(name.as_str())
+                    && target.field("$dynamicAnchor").is_some()
+                {
+                    return Ok(target);
+                }
+            }
+        }
+        Ok(link.target)
+    }
+}
+
+fn fragment(text: &str) -> Check<String> {
+    let mut raw = Vec::with_capacity(text.len());
+    let mut chars = text.bytes();
+    while let Some(byte) = chars.next() {
+        if byte == b'%' {
+            let high = (chars.next().ok_or(BAD_REF)? as char)
+                .to_digit(16)
+                .ok_or(BAD_REF)?;
+            let low = (chars.next().ok_or(BAD_REF)? as char)
+                .to_digit(16)
+                .ok_or(BAD_REF)?;
+            raw.push((high * 16 + low) as u8);
+        } else if byte == b'#' || byte == b' ' || byte.is_ascii_control() {
+            return Err(BAD_REF);
+        } else {
+            raw.push(byte);
+        }
+    }
+    String::from_utf8(raw).map_err(|_| BAD_REF)
+}
+
+// RFC 3986 hierarchical paths, network paths, queries, and opaque scheme
+// names (including URNs). Keep percent escapes outside the fragment intact.
+fn scheme(uri: &str) -> Option<&str> {
+    let (name, _) = uri.split_once(':')?;
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
+    {
+        return None;
+    }
+    Some(&uri[..=name.len()])
+}
+
+fn parts(uri: &str) -> (&str, &str) {
+    let suffix = &uri[scheme(uri).unwrap_or("").len()..];
+    let path = if let Some(authority) = suffix.strip_prefix("//") {
+        authority.find('/').map_or("", |i| &authority[i..])
+    } else {
+        suffix
+    };
+    (&uri[..uri.len() - path.len()], path)
+}
+
+fn resolve(base: &str, reference: &str) -> Check<String> {
+    if reference.len() > 4096 {
+        return Err(Error::Limit);
+    }
+    if reference.is_empty() {
+        return Ok(base.to_owned());
+    }
+    let mut bytes = reference.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte.is_ascii_control() || byte == b' ' {
+            return Err(BAD_REF);
+        }
+        if byte == b'%'
+            && !(bytes.next().is_some_and(|c| c.is_ascii_hexdigit())
+                && bytes.next().is_some_and(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(BAD_REF);
+        }
+    }
+    let base = base.split_once('?').map_or(base, |(b, _)| b);
+    if reference.starts_with('?') {
+        return bounded(format!("{base}{reference}"));
+    }
+    let (uri, query) = reference.split_at(reference.find('?').unwrap_or(reference.len()));
+    let (origin, base_path) = parts(base);
+    let (prefix, path) = if scheme(uri).is_some() {
+        let (prefix, path) = parts(uri);
+        (prefix.to_owned(), path.to_owned())
+    } else if uri.starts_with("//") {
+        let (authority, path) = parts(uri);
+        (
+            format!("{}{authority}", scheme(base).unwrap_or("")),
+            path.to_owned(),
+        )
+    } else if uri.starts_with('/') {
+        (origin.to_owned(), uri.to_owned())
+    } else {
+        let directory = base_path.rsplit_once('/').map_or_else(
+            || if origin.contains("//") { "/" } else { "" },
+            |(directory, _)| &base_path[..=directory.len()],
+        );
+        (origin.to_owned(), format!("{directory}{uri}"))
+    };
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    if path.ends_with("/.") || path.ends_with("/..") {
+        segments.push("");
+    }
+    let mut result = segments.join("/");
+    if path.starts_with('/') && !result.starts_with('/') {
+        result.insert(0, '/');
+    }
+    bounded(format!("{prefix}{result}{query}"))
+}
+
+fn bounded(uri: String) -> Check<String> {
+    if uri.len() > 4096 {
+        Err(Error::Limit)
+    } else {
+        Ok(uri)
+    }
+}

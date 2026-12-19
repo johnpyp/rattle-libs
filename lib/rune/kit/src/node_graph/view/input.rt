@@ -1,0 +1,309 @@
+#![dialect(Rust)]
+
+use super::{Handlers, node_el_key, port_el_key};
+use crate::node_graph::{
+    COARSE_NUDGE_MULTIPLIER, ConnectionError, GraphEdgeId, GraphNodeId, NodeGraphChange as Change,
+    NodeGraphEvent as Input, NodeGraphKeyAction as Action, NodeGraphPhase as Mode, NodeGraphState,
+    PortEndpoint, decode_node_graph_key_with,
+};
+use crate::zoom_pan::{ZOOM_STEP, ZoomPanKeyAction as Zoom, wheel_zoom_factor};
+use rune_runtime::{Drag, Event, KeyEvent, MouseButton, Phase, Tx};
+
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    Background,
+    Node(&'a GraphNodeId),
+    Port(&'a PortEndpoint),
+}
+
+impl<S> Handlers<S> {
+    fn emit(&self, s: &mut S, tx: &mut Tx, events: Vec<Change>) {
+        for event in events {
+            (self.changed)(s, tx, event);
+        }
+    }
+
+    pub(super) fn root(&self, s: &mut S, tx: &mut Tx, event: &Event) -> bool {
+        let g = (self.access)(s);
+        match event {
+            Event::PointerMove { .. } if matches!(g.phase,Mode::Idle) => g.update_hover_at_screen(
+                g.pointer,
+            ),
+            Event::PointerLeave => g.clear_hover(),
+            Event::Scroll { dx, dy, mods, .. } => {
+                if g.wheel_mode().zooms(*mods) {
+                    let scale = g.scale() * wheel_zoom_factor(*dy);
+                    g.camera.zoom_at(scale, g.pointer);
+                    true
+                } else {
+                    g.camera.pan_by([-*dx, -*dy])
+                }
+            }
+            Event::KeyDown(key) => self.key(s, tx, None, key),
+            _ => false,
+        }
+    }
+
+    pub(super) fn key(
+        &self,
+        s: &mut S,
+        tx: &mut Tx,
+        current: Option<&GraphNodeId>,
+        key: &KeyEvent,
+    ) -> bool {
+        let Some(action) = decode_node_graph_key_with(key, self.arrows) else {
+            return false
+        };
+        let g = (self.access)(s);
+        let selected = current.or_else(|| g.selected_nodes.iter().next()).cloned();
+        match action {
+            Action::Zoom(zoom) => match zoom {
+                Zoom::ZoomIn => g.camera.zoom_by(ZOOM_STEP),
+                Zoom::ZoomOut => g.camera.zoom_by(1.0 / ZOOM_STEP),
+                Zoom::Fit => g.fit_graph(),
+            },
+            Action::SelectAll => {
+                if g.select_all() {
+                    let change = g.selection_change();
+                    (self.changed)(s, tx, change);
+                }
+            }
+            Action::ActivateNode => {
+                let Some(id) = selected else { return false };
+                if !key.repeat {
+                    (self.activated)(s, tx, &id);
+                }
+            }
+            Action::FocusNode { .. } | Action::CycleNode { .. } => {
+                let next = match action {
+                    Action::FocusNode { dx, dy } if selected.is_some() =>
+                        g.nearest_node_in_direction(selected.as_ref().unwrap(), dx, dy),
+                    Action::CycleNode { forward } => g.adjacent_node_id(selected.as_ref(), forward),
+                    _ => g.adjacent_node_id(None, true),
+                };
+                if let Some(id) = next {
+                    g.reveal_node(&id);
+                    tx.focus(node_el_key(&self.key, &id));
+                    if g.select_node(&id, false) {
+                        let change = g.selection_change();
+                        (self.changed)(s, tx, change);
+                    }
+                }
+            }
+            Action::Nudge { dx, dy, coarse } if !self.read_only => {
+                let step = if coarse {
+                    self.nudge * COARSE_NUDGE_MULTIPLIER
+                } else {
+                    self.nudge
+                };
+                let mut events = Vec::new();
+                if let Some(id) = current
+                    && !g.is_node_selected(id)
+                    && g.select_node(id, false)
+                {
+                    events.push(g.selection_change());
+                }
+                if let Some(change) = g.nudge_selection([
+                    f32::from(dx) * step,
+                    f32::from(dy) * step,
+                ]) {
+                    events.push(change);
+                    if let Some(id) = current {
+                        g.reveal_node(id);
+                    }
+                }
+                self.emit(s, tx, events);
+            }
+            Action::Escape => {
+                if !matches!(g.phase,Mode::Idle) {
+                    let events = g.cancel_interaction();
+                    self.emit(s, tx, events);
+                } else if g.clear_selection() {
+                    let change = g.selection_change();
+                    (self.changed)(s, tx, change);
+                } else {
+                    return false
+                }
+            }
+            Action::DeleteSelection if !self.read_only => {
+                if key.repeat {
+                    return true
+                }
+                if let Some(id) = current
+                    && !g.is_node_selected(id)
+                {
+                    g.select_node(id, false);
+                }
+                let mut events = g.cancel_interaction();
+                events.extend(g.delete_selection());
+                tx.focus(self.key.clone());
+                self.emit(s, tx, events);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn activate_port(&self, s: &mut S, tx: &mut Tx, endpoint: &PortEndpoint) {
+        if self.read_only {
+            return
+        }
+        let g = (self.access)(s);
+        if let Mode::KeyboardConnecting { from } = &g.phase {
+            let from = from.clone();
+            g.cancel_interaction();
+            match self.connect(g, from, endpoint.clone()) {
+                Ok(change) => (self.changed)(s, tx, change),
+                Err(error) => (self.rejected)(s, tx, error),
+            }
+        } else {
+            g.step_interaction(
+                Input::StartKeyboardConnect {
+                    from: endpoint.clone(),
+                },
+                &*self.validate,
+            );
+        }
+    }
+
+    fn connect(
+        &self,
+        g: &mut NodeGraphState,
+        from: PortEndpoint,
+        to: PortEndpoint,
+    ) -> Result<Change, ConnectionError> {
+        let req = g.validate_connection(&from, &to)?;
+        if !(self.validate)(&req) {
+            return Err(ConnectionError::Rejected)
+        }
+        Ok(Change::Connect {
+            edge: g.connect(req.from, req.to)?,
+        })
+    }
+
+    pub(super) fn edge(&self, s: &mut S, tx: &mut Tx, id: &GraphEdgeId, additive: bool) {
+        let g = (self.access)(s);
+        if g.select_edge(id, additive) {
+            let event = g.selection_change();
+            (self.changed)(s, tx, event);
+        }
+    }
+
+    pub(super) fn drag(&self, s: &mut S, d: &mut Drag, tx: &mut Tx, target: Target<'_>) {
+        if tx.drag_button() != Some(MouseButton::Left) {
+            return
+        }
+        let g = (self.access)(s);
+        let mut events = Vec::new();
+        let world = g.screen_to_world(g.pointer);
+        if d.cancelled() || d.escaped() {
+            events = g.cancel_interaction();
+        } else if d.phase == Phase::Down {
+            let mods = d.press_mods();
+            let additive = mods.shift || mods.ctrl || mods.cmd;
+            g.cancel_interaction();
+            let start = match target {
+                Target::Background => {
+                    tx.focus(self.key.clone());
+                    Some(Input::BgDown {
+                        view: g.camera.view(),
+                        world,
+                        marquee: mods.shift,
+                        additive,
+                    })
+                }
+                Target::Node(id) => {
+                    tx.focus(node_el_key(&self.key, id));
+                    if (additive || !g.is_node_selected(id)) && g.select_node(id, additive) {
+                        events.push(g.selection_change());
+                    }
+                    let origins = g.drag_origins_for(id);
+                    (!self.read_only
+                        && !origins.is_empty()
+                        && g.node(id).is_some_and(|n| n.draggable)
+                        && (!additive || g.is_node_selected(id))).then(|| Input::NodeDown {
+                        anchor: id.clone(),
+                        origins,
+                    })
+                }
+                Target::Port(ep) => {
+                    tx.focus(port_el_key(&self.key, &ep.node, &ep.port));
+                    (!self.read_only).then(|| Input::PortDragDown {
+                        from: ep.clone(),
+                        world,
+                    })
+                }
+            };
+            if let Some(start) = start {
+                events.extend(g.step_interaction(start, &*self.validate));
+            }
+        } else {
+            let travel = [d.dx, d.dy];
+            let update = match &g.phase {
+                Mode::Panning { .. } | Mode::Marquee { .. } => Input::BgMove { travel, world },
+                Mode::DraggingNodes { origins, .. } => {
+                    let scale = g.scale();
+                    let delta = g.compute_drag_delta(origins, [d.dx / scale, d.dy / scale]);
+                    Input::NodeMove {
+                        travel_px: travel,
+                        world_delta: delta,
+                    }
+                }
+                Mode::Connecting { from, .. } => {
+                    let nearest = g.nearest_port_target(from, world, &*self.validate);
+                    let valid = nearest.as_ref().is_some_and(|(_, valid)| *valid);
+                    Input::PortDragMove {
+                        world,
+                        target: nearest.map(|(p, _)| p),
+                        valid,
+                    }
+                }
+                _ => return,
+            };
+            events.extend(g.step_interaction(update, &*self.validate));
+            if let Mode::DraggingNodes {
+                origins,
+                moved: true,
+                ..
+            } = &g.phase
+            {
+                let ids = origins.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+                let candidate = g.hit_test_group(world, &ids).filter(|group| ids
+                    .iter()
+                    .any(|id| (self.reparent)(id, Some(group))));
+                g.step_interaction(Input::SetDropTarget(candidate), &*self.validate);
+            }
+            if d.phase == Phase::Up {
+                match &g.phase {
+                    Mode::Panning { .. } | Mode::Marquee { .. } => events.extend(g.step_interaction(
+                        Input::BgUp { clicks: d.clicks },
+                        &*self.validate,
+                    )),
+                    Mode::DraggingNodes { .. } => events.extend(g.finish_node_drag_at(
+                        Some(world),
+                        &*self.reparent,
+                    )),
+                    Mode::Connecting {
+                        from,
+                        target: Some(to),
+                        valid: false,
+                        ..
+                    } => {
+                        let error = g
+                            .validate_connection(from, to)
+                            .err()
+                            .unwrap_or(ConnectionError::Rejected);
+                        g.cancel_interaction();
+                        (self.rejected)(s, tx, error);
+                    }
+                    Mode::Connecting { .. } => events.extend(g.step_interaction(
+                        Input::PortDragUp,
+                        &*self.validate,
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        self.emit(s, tx, events);
+    }
+}

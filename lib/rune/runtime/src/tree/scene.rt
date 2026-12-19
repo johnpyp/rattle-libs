@@ -1,0 +1,330 @@
+#![dialect(Rust)]
+
+//! Bridge the retained layout to the animation scene. A removed subtree can
+//! finish drawing, but drops its closures and leaves hit testing immediately.
+
+use super::{Id, Node, Tree};
+use crate::bindings::{Bindings, Mask};
+use rune_state::live::Property;
+use crate::{
+    Anim, LayoutAnim, Color, DisplayList, Layer, Point, Rect, Size, Transform, Transition,
+};
+use rune_core::color::{extended_srgb_decode, extended_srgb_encode};
+use rune_motion::{Color as Encoded, Corners, Mount, NodeId, NodeSpec, Rect as Frame, Vec2, prop};
+
+pub(crate) struct Exit {
+    owners: Vec<Id>,
+    pub id: Id,
+    pub key: String,
+    pub list: DisplayList,
+    pub origin: Point,
+    pub clip: Rect,
+    pub layer: Layer,
+    pub parent: Transform,
+    pub parent_opacity: f32,
+    pub scroll: Point,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pose {
+    pub layer: Layer,
+    pub fill: Option<Color>,
+    pub radius: f32,
+    pub transform: Transform,
+    pub world: Transform,
+    pub scroll: Point,
+    pub stuck: Point,
+    pub opacity: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Target {
+    frame: Frame,
+    radius: f32,
+    fill: Color,
+    opacity: f32,
+    blur: f32,
+    scale: f32,
+    rotation: f32,
+    offset: Vec2,
+    bindings: Mask,
+}
+
+impl Target {
+    fn new<S>(n: &Node<S>, pressed: bool) -> Self {
+        let motion = n.el.motion.as_deref();
+        let r = n.local;
+        let scale = motion.and_then(|m| m.scale).unwrap_or(1.0);
+        let offset = motion.map_or(Point::ZERO, |m| m.offset);
+        Self {
+            frame: Frame::new(r.x, r.y, r.w, r.h),
+            bindings: n
+                .el
+                .bindings
+                .as_deref()
+                .map(Bindings::mask)
+                .unwrap_or_default(),
+            fill: n.el.style.fill.unwrap_or(Color::TRANSPARENT),
+            radius: n.el.style.radius,
+            opacity: n.el.style.layer.opacity,
+            blur: n.el.style.layer.blur,
+            scale: if pressed {
+                motion.and_then(|m| m.press_scale).unwrap_or(scale)
+            } else {
+                scale
+            },
+            rotation: motion.map_or(0.0, |m| m.rotation),
+            offset: Vec2::new(offset.x, offset.y),
+        }
+    }
+}
+
+pub(crate) fn encode(color: Color) -> Encoded {
+    Encoded::rgba(
+        extended_srgb_encode(color.r),
+        extended_srgb_encode(color.g),
+        extended_srgb_encode(color.b),
+        color.a,
+    )
+}
+
+fn decode(color: Encoded) -> Color {
+    Color {
+        r: extended_srgb_decode(color.r),
+        g: extended_srgb_decode(color.g),
+        b: extended_srgb_decode(color.b),
+        a: color.a,
+    }
+}
+
+impl<S> Tree<S> {
+    pub(super) fn remove_missing(&mut self, old: &[Node<S>]) {
+        let mut covered = 0;
+        // Descendants occupy one contiguous range in paint order too, including
+        // when z-index reorders siblings. Keep that order during a removal.
+        for (position, &i) in self.paint_order.iter().enumerate() {
+            let n = &old[i];
+            if self.index(n.id).is_some() {
+                continue
+            }
+            let id = NodeId(n.id);
+            if !self.scene.contains(id) {
+                continue
+            }
+            let motion = n.el.motion.as_deref();
+            if let Some(name) = motion.and_then(|m| m.matched.as_ref()) {
+                self.pending.push((n.id, name.clone()));
+            } else if position >= covered && motion.is_some_and(|m| m.transition.is_some()) {
+                covered = position + n.paint_span;
+                let list = Self::snapshot_branch(old, &self.paint_order[position..covered]);
+                let parent = n.visual_parent().map(|j| old[j].pose);
+                let mut owners = Vec::new();
+                let mut ancestor = n.parent;
+                while let Some(j) = ancestor {
+                    owners.push(old[j].id);
+                    ancestor = old[j].parent;
+                }
+                self.exits.push(Exit {
+                    owners,
+                    id: n.id,
+                    key: n.el.name.clone(),
+                    list,
+                    origin: n.rect.origin(),
+                    clip: n.clip,
+                    layer: n.pose.layer,
+                    scroll: n.pose.scroll,
+                    parent: parent.map_or(Transform::IDENTITY, |p| p.world),
+                    parent_opacity: parent.map_or(1.0, |p| p.opacity),
+                });
+                self.scene.remove(id);
+            } else {
+                self.scene.unmount(id);
+            }
+        }
+    }
+
+    pub fn sync(&mut self, initial: bool, pressed: Option<Id>) {
+        for &i in &self.paint_order {
+            let n = &self.nodes[i];
+            let id = NodeId(n.id);
+            let down = pressed
+                .and_then(|v| self.indices.get(&v))
+                .is_some_and(|&j| i <= j && j < n.end);
+            let next = Target::new(n, down);
+            let visual_parent = n.visual_parent().map(|j| self.nodes[j].id);
+            if n.retained.scene_parent != visual_parent && self.scene.contains(id) {
+                self.scene.unmount(id);
+            }
+            let old = n.retained.target.filter(|_| self.scene.contains(id));
+            let motion = n.el.motion.as_deref();
+            let anim = motion.and_then(|m| m.visual).unwrap_or(Anim::INSTANT);
+            let transition = motion.and_then(|m| m.transition);
+            if let Some(last) = old {
+                self.scene
+                    .set_transition(id, transition.unwrap_or_else(Transition::none));
+                let owned = |p, changed| !next.bindings.contains(p)
+                    && (last.bindings.contains(p) || changed);
+                let layout = if n.snap_layout {
+                    LayoutAnim::INSTANT
+                } else {
+                    n.motion
+                };
+                if last.frame != next.frame {
+                    self.scene.set_frame(id, next.frame, layout);
+                }
+                if owned(Property::Fill, last.fill != next.fill) {
+                    self.scene.animate(id, prop::FILL, encode(next.fill), anim);
+                }
+                if last.radius != next.radius {
+                    self.scene
+                        .animate(id, prop::RADIUS, Corners::all(next.radius), anim);
+                }
+                if owned(Property::Opacity, last.opacity != next.opacity) {
+                    self.scene.animate(id, prop::OPACITY, next.opacity, anim);
+                }
+                if owned(Property::Blur, last.blur != next.blur) {
+                    self.scene.animate(id, prop::BLUR, next.blur, anim);
+                }
+                if owned(Property::Scale, last.scale != next.scale) {
+                    self.scene.animate(id, prop::SCALE, next.scale, anim);
+                }
+                if owned(Property::Rotation, last.rotation != next.rotation) {
+                    self.scene.animate(id, prop::ROTATION, next.rotation, anim);
+                }
+                if owned(Property::Offset, last.offset != next.offset) {
+                    self.scene.animate(id, prop::OFFSET, next.offset, anim);
+                }
+            } else {
+                let mut spec = NodeSpec::new(next.frame)
+                    .opacity(next.opacity)
+                    .radius(next.radius)
+                    .fill(encode(next.fill))
+                    .transition(transition.unwrap_or_else(Transition::none));
+                spec.parent = visual_parent.map(NodeId);
+                let mount = if initial || transition.is_none() {
+                    Mount::Initial
+                } else {
+                    Mount::Animated
+                };
+                self.scene.insert(id, spec, mount);
+                if next.blur != 0.0 {
+                    self.scene.set(id, prop::BLUR, next.blur);
+                }
+                if next.scale != 1.0 {
+                    self.scene.set(id, prop::SCALE, next.scale);
+                }
+                if next.rotation != 0.0 {
+                    self.scene.set(id, prop::ROTATION, next.rotation);
+                }
+                if next.offset != Vec2::ZERO {
+                    self.scene.set(id, prop::OFFSET, next.offset);
+                }
+                if let Some(name) = motion.and_then(|m| m.matched.as_deref()) {
+                    if let Some(j) = self.pending.iter().position(|(_, key)| key == name) {
+                        let (from, _) = self.pending.swap_remove(j);
+                        self.scene.match_geometry(NodeId(from), id, n.motion);
+                    }
+                }
+            }
+            if n.rate != 1.0 || self.scene.store().node_time_scale(id) != 1.0 {
+                self.scene.set_time_scale(id, n.rate);
+            }
+            self.nodes[i].retained.scene_parent = visual_parent;
+            self.nodes[i].retained.target = Some(next);
+            self.nodes[i].snap_layout = false;
+        }
+        // Detached roots lose their own scale. Follow the nearest surviving
+        // author so a paused subtree can resume an exit after a rebuild.
+        for exit in &self.exits {
+            let id = NodeId(exit.id);
+            if self.scene.contains(id) {
+                let scale = exit
+                    .owners
+                    .iter()
+                    .find_map(|&id| self.index(id))
+                    .map_or(1.0, |j| self.nodes[j].rate);
+                self.scene.set_time_scale(id, scale);
+            }
+        }
+        for (id, _) in self.pending.drain(..) {
+            self.scene.unmount(NodeId(id));
+        }
+    }
+
+    pub fn advance(&mut self, time: f64, size: Size) -> bool {
+        let animating = self.scene.frame_at(time).animating;
+        self.exits.retain(|e| self.scene.contains(NodeId(e.id)));
+        self.place(size);
+        animating || self.growing
+    }
+
+    pub fn place(&mut self, viewport: Size) {
+        self.paint_revision = self.paint_revision.wrapping_add(1);
+        let screen = Rect::new(0.0, 0.0, viewport.w, viewport.h);
+        for &i in &self.paint_order {
+            let (origin, clip, scroll, parent, opacity) = match self.nodes[i].visual_parent() {
+                None => (Point::ZERO, screen, Point::ZERO, Transform::IDENTITY, 1.0),
+                Some(parent) => {
+                    let p = &self.nodes[parent];
+                    let clip = if p.clips() {
+                        p.clip.intersection(p.bounds()).unwrap_or_default()
+                    } else {
+                        p.clip
+                    };
+                    let mut offset = if let Some(rows) = &p.retained.rows {
+                        rows.cross(p.retained.offset)
+                    } else {
+                        p.retained.offset
+                    };
+                    // Scroll APIs expose distance from inline start. An RTL
+                    // camera moves a right-aligned child toward the right.
+                    if p.el.layout.direction().is_rtl() {
+                        offset.x = -offset.x;
+                    }
+                    let scroll = Point::new(p.pose.scroll.x + offset.x, p.pose.scroll.y + offset.y);
+                    (
+                        Point::new(p.rect.x - offset.x, p.rect.y - offset.y),
+                        clip,
+                        scroll,
+                        p.pose.world,
+                        p.pose.opacity,
+                    )
+                }
+            };
+            let n = &mut self.nodes[i];
+            n.clip = clip;
+            let style = &n.el.style;
+            let mut pose = Pose {
+                fill: style.fill,
+                radius: style.radius,
+                layer: style.layer,
+                scroll,
+                ..Pose::default()
+            };
+            if let Some(p) = self.scene.presented(NodeId(n.id)) {
+                n.rect = Rect::new(p.rect.x - scroll.x, p.rect.y - scroll.y, p.rect.w, p.rect.h);
+                pose.layer.opacity = p.opacity;
+                pose.layer.blur = p.blur;
+                pose.radius = p.radius.0[0].max(0.0);
+                if p.fill.a > 0.0 || style.fill.is_some() {
+                    pose.fill = Some(if style.fill.is_some_and(|c| encode(c) == p.fill) {
+                        style.fill.unwrap()
+                    } else {
+                        decode(p.fill)
+                    });
+                }
+                let [a, b, c, d, tx, ty] = p.affine();
+                pose.transform = Transform::translation(scroll.x, scroll.y)
+                    .then(Transform::new(a, b, c, d, tx, ty))
+                    .then(Transform::translation(-scroll.x, -scroll.y));
+            } else {
+                n.rect = n.local.translated(origin.x, origin.y);
+            }
+            pose.opacity = opacity * pose.layer.opacity;
+            pose.world = pose.transform.then(parent);
+            n.pose = pose;
+            super::sticky::place(&mut self.nodes, i);
+        }
+        self.capture_anchors();
+    }
+}

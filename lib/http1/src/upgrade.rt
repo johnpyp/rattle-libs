@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! Opt-in HTTP/1.1 switching for protocols with bodyless opening requests.
+//! The normal codec deliberately rejects both Upgrade offers and 101.
+//! Validate protocol-specific fields and authenticate before accepting.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::time::Duration;
+use crate::{Error, Headers, Limits, RequestHead, Response, Result, codec, encode, head};
+use crate::head::Length;
+use crate::socket::Socket;
+
+/// An absolute WebSocket opening request can arrive through a forward
+/// proxy (RFC 6455 §4.2.1). Route on its resource name, but never silently
+/// substitute a different authority for the request's Host field.
+pub(crate) fn origin_target(target: &str, headers: &Headers) -> Result<String> {
+    let (scheme, rest) = target.split_once("://").ok_or(Error::Target)?;
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        ":80"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else {
+        return Err(Error::Target);
+    };
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(end);
+    let host = headers.get("host").ok_or(Error::Host)?;
+    head::authority(authority)?;
+    if !authority
+        .strip_suffix(default_port)
+        .unwrap_or(authority)
+        .eq_ignore_ascii_case(host.strip_suffix(default_port).unwrap_or(host))
+    {
+        return Err(Error::Host);
+    }
+    Ok(if suffix.starts_with('/') {
+        suffix.to_owned()
+    } else {
+        format!("/{suffix}")
+    })
+}
+
+pub(crate) fn protocols(headers: &Headers) -> Vec<String> {
+    let mut protocols = Vec::new();
+    for field in headers.get_all("upgrade") {
+        for item in field.split(',') {
+            protocols.push(item.trim().to_owned());
+        }
+    }
+    protocols
+}
+
+/// The reader may already contain the first bytes of the new protocol.
+pub fn read_request(input: &mut impl BufRead, limits: &Limits) -> Result<RequestHead> {
+    let mut head = RequestHead::default();
+    if !head.read(input, limits, true)?.upgrading {
+        return Err(Error::Connection);
+    }
+    Ok(head)
+}
+
+/// Check the HTTP syntax and framing of an already parsed offer. Wire byte
+/// budgets are enforced separately by read_request and write_request.
+pub fn validate_request(request: &RequestHead, limits: &Limits) -> Result<()> {
+    head::validate_fields(&request.headers, limits, false)?;
+    if !head::request_plan(&request.method, &request.target, &request.headers, true)?.upgrading {
+        return Err(Error::Connection);
+    }
+    Ok(())
+}
+
+/// Validate all fields and lengths before sending any request bytes.
+pub fn write_request(
+    output: &mut impl Write,
+    request: &RequestHead,
+    limits: &Limits,
+) -> Result<()> {
+    validate_request(request, limits)?;
+    let start = format!("{} {} HTTP/1.1\r\n", request.method, request.target);
+    let bytes = encode::section(
+        start,
+        &request.headers,
+        limits.max_header_bytes,
+        Error::HeaderLimit,
+    )?;
+    output.write_all(&bytes)?;
+    output.flush()?;
+    Ok(())
+}
+
+fn validate_switch(headers: &Headers) -> Result<()> {
+    let plan = head::framing(headers, true)?;
+    if !plan.upgrading {
+        return Err(Error::Connection);
+    }
+    if plan.length != Length::UntilClose {
+        return Err(Error::UnexpectedBody);
+    }
+    Ok(())
+}
+
+/// Check the fields of an already parsed 101 response.
+pub fn validate_response(headers: &Headers, limits: &Limits) -> Result<()> {
+    head::validate_fields(headers, limits, false)?;
+    validate_switch(headers)
+}
+
+/// Read through bounded informational replies to 101 or a final status.
+/// Verify the selected protocol and its response before using the stream.
+/// On non-101 status only the head is returned. Discard the connection.
+pub fn read_response(input: &mut impl BufRead, limits: &Limits) -> Result<Response> {
+    for count in 0..=limits.max_informational {
+        let (reply, http11) = codec::response_fields(input, limits)?;
+        if !http11 {
+            return Err(Error::Version);
+        }
+        match reply.status {
+            101 => {
+                validate_switch(&reply.headers)?;
+                return Ok(reply);
+            }
+            100..=199 => {
+                head::response("GET", reply.status, &reply.headers)?;
+                if count == limits.max_informational {
+                    break;
+                }
+            }
+            200..=599 => return Ok(reply),
+            _ => return Err(Error::StartLine),
+        }
+    }
+    Err(Error::InformationalLimit)
+}
+
+/// Optionally read an ordinary rejection body after read_response. All
+/// response framing and body budgets apply. Never call on a switched stream.
+pub fn read_rejection_body(
+    input: &mut impl BufRead,
+    request_method: &str,
+    reply: &Response,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    if reply.status < 200 {
+        return Err(Error::InvalidState);
+    }
+    let plan = head::response(request_method, reply.status, &reply.headers)?;
+    let mut body = Vec::new();
+    codec::response_body(input, &mut body, reply.status, plan, limits)?;
+    Ok(body)
+}
+
+pub(crate) fn response_bytes(headers: &Headers, limits: &Limits) -> Result<Vec<u8>> {
+    validate_response(headers, limits)?;
+    encode::section(
+        "HTTP/1.1 101 Switching Protocols\r\n".to_owned(),
+        headers,
+        limits.max_header_bytes,
+        Error::HeaderLimit,
+    )
+}
+
+pub fn write_response(output: &mut impl Write, headers: &Headers, limits: &Limits) -> Result<()> {
+    output.write_all(&response_bytes(headers, limits)?)?;
+    output.flush()?;
+    Ok(())
+}
+
+/// A server stream borrowed for the handler's lifetime. Reads include any
+/// read-ahead from the HTTP parser. Deadlines apply per read and write.
+pub struct Upgraded<'a> {
+    input: &'a mut BufReader<Socket>,
+}
+
+impl<'a> Upgraded<'a> {
+    pub(crate) fn new(input: &'a mut BufReader<Socket>) -> Self {
+        Self { input }
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.input.get_ref().stopping()
+    }
+
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        self.input.get_mut().set_read_timeout(timeout);
+    }
+
+    pub fn set_write_timeout(&mut self, timeout: Duration) {
+        self.input.get_mut().set_write_timeout(timeout);
+    }
+}
+
+impl Read for Upgraded<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.input.get_mut().start_read();
+        self.input.read(bytes)
+    }
+}
+
+impl Write for Upgraded<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let stream = self.input.get_mut();
+        stream.start_write();
+        stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.input.get_mut().flush()
+    }
+}
+
+#[cfg(test)]
+mod tests;

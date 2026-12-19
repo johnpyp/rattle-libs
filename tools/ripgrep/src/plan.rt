@@ -1,0 +1,233 @@
+#![dialect(Rust)]
+
+//! Decide terminal and search defaults after all CLI options, input paths
+//! and pattern sources are known.
+
+use crate::filter;
+use crate::input::Inputs;
+use crate::options::*;
+use rattle_printer::{Mode as Output, Options as Print, Printer};
+use rattle_search::{Binary, Options as Search};
+use std::io::{self, IsTerminal};
+use std::{env, thread};
+
+pub struct Plan {
+    pub mode: Mode,
+    pub printer: Printer,
+    pub search: Search,
+    pub implicit_binary: Binary,
+    pub mapped: bool,
+    pub separator: Option<Vec<u8>>,
+    pub threads: usize,
+    pub line_buffer: bool,
+    pub first: bool,
+}
+
+fn output(args: &Args) -> Output {
+    match args.mode {
+        Mode::Search(SearchMode::FilesWithMatches) => Output::FilesWithMatches,
+        Mode::Search(SearchMode::FilesWithoutMatch) => Output::FilesWithoutMatch,
+        Mode::Search(SearchMode::CountMatches) if args.invert_match => Output::Count,
+        Mode::Search(SearchMode::CountMatches) => Output::CountMatches,
+        Mode::Search(SearchMode::Count) if args.only_matching => Output::CountMatches,
+        Mode::Search(SearchMode::Count) => Output::Count,
+        Mode::Search(SearchMode::JSON) => Output::Json,
+        _ => Output::Standard,
+    }
+}
+
+fn threads(args: &Args, input: &Inputs) -> Result<usize, String> {
+    let count = match args.threads {
+        Some(value) => value,
+        None => match env::var_os("RIPGREP_THREADS") {
+            None => 0,
+            Some(value) => value.to_string_lossy().parse::<usize>().map_err(
+                |e| format!("invalid RIPGREP_THREADS value: {value:?}: {e}"),
+            )?,
+        }
+    };
+    if input.single
+        || args.sort.is_some()
+        || input.roots.iter().any(|path| crate::input::stdin(path))
+    {
+        return Ok(1)
+    }
+    if count == 0 {
+        return Ok(
+            thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(12),
+        )
+    }
+    Ok(count.min(256))
+}
+
+fn print_options(args: &Args, input: &Inputs, terminal: bool) -> Print {
+    let mode = output(args);
+    let column = args.column.unwrap_or(args.vimgrep);
+    let line_number = args.line_number.unwrap_or_else(|| !args.quiet
+        && match mode {
+            Output::Json => true,
+            Output::Standard => (terminal && !input.only_stdin()) || column || args.vimgrep,
+            _ => false,
+        });
+    let color = match args.color {
+        ColorChoice::Always | ColorChoice::Ansi => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => terminal
+            && env::var_os("NO_COLOR").is_none()
+            && env::var("TERM").is_ok_and(|s| s != "dumb"),
+    };
+    let hostname = if !args.hyperlink_format.is_empty() || args.hostname_bin.is_some() {
+        args.hostname_bin
+            .as_ref()
+            .and_then(|p| filter::hostname(p))
+            .unwrap_or_else(rattle_printer::hostname)
+    } else {
+        String::new()
+    };
+    Print {
+        mode,
+        with_filename: args.with_filename.unwrap_or(args.vimgrep || !input.single),
+        heading: args.heading.unwrap_or(terminal) && !args.vimgrep,
+        line_number,
+        column,
+        byte_offset: args.byte_offset,
+        only_matching: args.only_matching,
+        vimgrep: args.vimgrep,
+        trim: args.trim,
+        include_zero: args.include_zero,
+        max_columns: args.max_columns,
+        max_columns_preview: args.max_columns_preview,
+        path_separator: args.path_separator,
+        path_terminator: args.null.then_some(0),
+        context_separator: args.context_separator.clone(),
+        field_match_separator: args.field_match_separator.clone(),
+        field_context_separator: args.field_context_separator.clone(),
+        replacement: args.replace.clone(),
+        color,
+        colors: args.colors.clone(),
+        hostname,
+        hyperlink_format: args.hyperlink_format.clone(),
+        escape_path: terminal,
+        stats: matches!(args.mode,Mode::Search(_)) && (args.stats || mode == Output::Json),
+        quiet: args.quiet,
+    }
+}
+
+/// In serial mode the separator is a record. With parallel output the
+/// publishing buffer joins whole-file results with a single LF.
+fn file_separator(
+    args: &Args,
+    options: &Print,
+    search: &Search,
+    threads: usize,
+) -> Option<Vec<u8>> {
+    if args.mode != Mode::Search(SearchMode::Standard) {
+        return None
+    }
+    let mut bytes = if options.heading {
+        Vec::new()
+    } else if search.before > 0 || search.after > 0 {
+        options.context_separator.clone()?
+    } else {
+        return None
+    };
+    if threads == 1 {
+        bytes.extend_from_slice(search.line_terminator().as_bytes())
+    } else {
+        bytes.push(b'\n')
+    }
+    Some(bytes)
+}
+
+impl Plan {
+    pub fn new(args: &Args, input: &Inputs) -> Result<Self, String> {
+        let threads = threads(args, input)?;
+        let terminal = io::stdout().is_terminal();
+        let options = print_options(args, input, terminal);
+        let first = args.quiet && !options.stats;
+        let (before, after) = args.context.get();
+        let mapped = match args.mmap {
+            MmapMode::Auto => input.roots.len() <= 10 && input.roots.iter().all(|p| p.is_file()),
+            MmapMode::AlwaysTryMmap => true,
+            MmapMode::Never => false,
+        };
+        let as_text = args.null_data || args.binary == BinaryMode::AsText;
+        let binary = if as_text {
+            Binary::None
+        } else {
+            Binary::Convert(0)
+        };
+        let implicit_binary = if !as_text && args.binary == BinaryMode::Auto {
+            Binary::Quit(0)
+        } else {
+            binary
+        };
+        let terminator = if args.null_data { 0 } else { b'\n' };
+        let multiline = args.multiline;
+        let search = Search {
+            before,
+            after,
+            binary,
+            terminator,
+            multiline,
+            crlf: args.crlf,
+            invert: args.invert_match,
+            passthru: args.context.passthru,
+            stop_on_nonmatch: args.stop_on_nonmatch,
+            max_count: args.max_count,
+            max_bytes: args.max_bytes,
+            ..Search::default()
+        };
+        let separator = file_separator(args, &options, &search, threads);
+        let line_buffer = match args.buffer {
+            BufferMode::Auto => terminal,
+            BufferMode::Line => true,
+            BufferMode::Block => false,
+        };
+        Ok(Self {
+            mode: args.mode,
+            search,
+            implicit_binary,
+            mapped,
+            separator,
+            line_buffer,
+            first,
+            printer: Printer::new(options)?,
+            threads,
+        })
+    }
+
+    pub fn matched(&self, counts: &rattle_search::Stats, search: &Search) -> bool {
+        let options = self.printer.options();
+        let summary = options.quiet || !matches!(options.mode,Output::Standard|Output::Json);
+        let suppressed = summary
+            && matches!(search.binary,Binary::Quit(_))
+            && counts.binary_offset.is_some();
+        let found = !suppressed && counts.matched_records > 0;
+        if options.mode == Output::FilesWithoutMatch {
+            !found
+        } else {
+            found
+        }
+    }
+}
+
+#[test]
+fn terminal_defaults_do_not_affect_pipes() {
+    let mut args = Args::new();
+    let paths = Inputs {
+        roots: vec!["-".into()],
+        patterns: Vec::new(),
+        single: true,
+        implicit: false,
+    };
+    assert!(!print_options(&args,&paths,true).line_number);
+    args.column = Some(true);
+    assert!(print_options(&args,&paths,false).line_number);
+    args.vimgrep = true;
+    args.heading = Some(true);
+    let print = print_options(&args, &paths, true);
+    assert!(!print.heading && print.with_filename);
+}

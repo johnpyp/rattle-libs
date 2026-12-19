@@ -1,0 +1,439 @@
+#![dialect(Rust)]
+
+//! Promise reactions use one FIFO queue. Settling a promise marks it
+//! resolved before adopting another promise, so a second resolver cannot
+//! replace the first decision while the adopted promise is still pending.
+
+use super::{Vm, properties::Access, stack::invalid};
+use crate::builtins::{arg, describe};
+use crate::error::{DiagnosticKind, Fault, Result};
+use crate::object::{Callable, Kind, Resolver};
+use crate::promise::{
+    Finally, GroupKind, Job, Listener, Outcome, Promise, Then, Thenable, ThenGetter,
+};
+use crate::task::{Action, Finish, Frame, Invoke, Task};
+use crate::value::Value;
+use std::mem::size_of;
+
+impl Vm<'_> {
+    pub(super) fn new_promise(&mut self) -> Result<usize> {
+        let proto = self.class_prototype("Promise")?;
+        let value = self.allocate("Promise", proto, Kind::Promise(Promise::default()))?;
+        let Value::Object(id) = value else {
+            return Err(invalid());
+        };
+        Ok(id)
+    }
+
+    fn promise_mut(&mut self, id: usize) -> Result<&mut Promise> {
+        let Some(object) = self.state.heap.objects.get_mut(id) else {
+            return Err(invalid());
+        };
+        let Kind::Promise(promise) = &mut object.kind else {
+            return Err(invalid());
+        };
+        Ok(promise)
+    }
+
+    pub(super) fn as_promise(&mut self, input: Value) -> Result<usize> {
+        if let Value::Object(id) = input
+            && self.is_promise(&input)
+        {
+            return Ok(id);
+        }
+        let id = self.new_promise()?;
+        self.settle(id, Outcome::Fulfilled(input))?;
+        Ok(id)
+    }
+
+    pub(super) fn listen(&mut self, id: usize, listener: Listener) -> Result<()> {
+        if let Some(outcome) = self.promise_mut(id)?.outcome.clone() {
+            return self.schedule(Job { listener, outcome });
+        }
+        self.reserve(listener.bytes())?;
+        self.promise_mut(id)?.listeners.push(listener);
+        Ok(())
+    }
+
+    pub(super) fn settle(&mut self, id: usize, result: Outcome) -> Result<()> {
+        let promise = self.promise_mut(id)?;
+        if promise.locked {
+            return Ok(());
+        }
+        promise.locked = true;
+        if let Outcome::Fulfilled(Value::Object(other)) = &result {
+            if *other == id {
+                let error = self.error_value(
+                    "TypeError",
+                    "Chaining cycle detected for promise.".into(),
+                )?;
+                return self.publish(id, Outcome::Rejected(error));
+            }
+            let value = Value::Object(*other);
+            if self.is_promise(&value) {
+                return self.listen(*other, Listener::Forward(id));
+            }
+            if self.namespace_path(&value).is_none() {
+                match self.access(&value, &value, "then")? {
+                    Access::Data(method) if self.is_callable(&method) => return self.assimilate(
+                        id, value, method, false,
+                    ),
+                    Access::Getter(invocation) => return self.assimilate(
+                        id,
+                        value,
+                        invocation.callee,
+                        true,
+                    ),
+                    _ => (),
+                }
+            }
+        }
+        self.publish(id, result)
+    }
+
+    fn assimilate(
+        &mut self,
+        promise: usize,
+        receiver: Value,
+        method: Value,
+        getter: bool,
+    ) -> Result<()> {
+        let state = Thenable {
+            promise,
+            method,
+            getter,
+        };
+        self.schedule(Job {
+            listener: Listener::Assimilate(state),
+            outcome: Outcome::Fulfilled(receiver),
+        })
+    }
+
+    pub(super) fn then_getter(
+        &mut self,
+        promise: usize,
+        receiver: Value,
+        result: std::result::Result<Value, Value>,
+    ) -> Result<Value> {
+        match result {
+            Ok(method) if self.is_callable(&method) => self.assimilate(
+                promise, receiver, method, false,
+            )?,
+            Ok(_) => self.publish(promise, Outcome::Fulfilled(receiver))?,
+            Err(reason) => self.publish(promise, Outcome::Rejected(reason))?,
+        }
+        Ok(Value::Undefined)
+    }
+
+    fn resolvers(&mut self, promise: usize) -> Result<(Value, Value)> {
+        let resolve = self.callable(
+            "",
+            1,
+            Callable::Resolver(Resolver {
+                promise,
+                reject: false,
+            }),
+        )?;
+        let reject = self.callable(
+            "",
+            1,
+            Callable::Resolver(Resolver {
+                promise,
+                reject: true,
+            }),
+        )?;
+        Ok((resolve, reject))
+    }
+
+    fn adopt(&mut self, state: Thenable, receiver: Value) -> Result<()> {
+        let mut task = Task::new(Action::Execute, Finish::Ignore);
+        let args = if state.getter {
+            self.add_frame(
+                &mut task,
+                Frame::ThenGetter(ThenGetter {
+                    promise: state.promise,
+                    receiver: receiver.clone(),
+                }),
+            )?;
+            Vec::new()
+        } else {
+            let bridge = self.new_promise()?;
+            self.listen(bridge, Listener::Forward(state.promise))?;
+            let (resolve, reject) = self.resolvers(bridge)?;
+            self.add_frame(&mut task, Frame::Executor(bridge))?;
+            vec![resolve, reject]
+        };
+        task.action = Action::Call(Invoke::new(state.method, receiver, args));
+        self.activate(task)
+    }
+
+    fn publish(&mut self, id: usize, outcome: Outcome) -> Result<()> {
+        self.reserve(outcome.bytes())?;
+        let promise = self.promise_mut(id)?;
+        if promise.outcome.is_some() {
+            return Err(invalid());
+        }
+        promise.locked = true;
+        let listeners = std::mem::take(&mut promise.listeners);
+        promise.outcome = Some(outcome.clone());
+        self.state.heap_bytes = self
+            .state
+            .heap_bytes
+            .saturating_sub(listeners.iter().map(Listener::bytes).sum::<usize>());
+        for listener in listeners {
+            self.schedule(Job {
+                listener,
+                outcome: outcome.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn schedule(&mut self, job: Job) -> Result<()> {
+        if self.state.jobs.len() >= self.limits().max_tasks {
+            return Err(Fault::limit(
+                DiagnosticKind::TaskLimitExceeded,
+                "Job queue budget exceeded.",
+            ));
+        }
+        self.reserve(job.bytes())?;
+        self.state.jobs.push(job);
+        Ok(())
+    }
+
+    pub(super) fn job(&mut self, job: Job) -> Result<()> {
+        self.state.heap_bytes = self.state.heap_bytes.saturating_sub(job.bytes());
+        let Job { listener, outcome } = job;
+        match listener {
+            // Promise resolution has already read any thenable getter.
+            Listener::Top => self.export_result(outcome.into_result().map_err(Fault::Throw)?),
+            Listener::Forward(promise) => self.publish(promise, outcome),
+            Listener::Wake(id) => {
+                let task = self
+                    .state
+                    .tasks
+                    .get_mut(id)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(invalid)?;
+                if !matches!(task.action, Action::Parked) {
+                    return Err(invalid());
+                }
+                task.action = Action::from(outcome);
+                self.state.active.push(id);
+                Ok(())
+            }
+            Listener::Resume(resume) => {
+                let task = resume.task()?;
+                self.activate(task)
+            }
+            Listener::Timer(timer) => {
+                if let Outcome::Rejected(reason) = outcome {
+                    return Err(Fault::Throw(reason));
+                }
+                let action = Action::Call(Invoke::new(
+                    timer.callback,
+                    Value::Undefined,
+                    timer.args,
+                ));
+                self.activate(Task::new(action, Finish::Ignore))
+            }
+            Listener::Gather(input) => self.gather(input, outcome),
+            Listener::Finally(next) => {
+                let result = match outcome {
+                    Outcome::Fulfilled(_) => next.outcome,
+                    _ => outcome
+                };
+                self.settle(next.promise, result)
+            }
+            Listener::Assimilate(state) => {
+                let Outcome::Fulfilled(receiver) = outcome else {
+                    return Err(invalid());
+                };
+                self.adopt(state, receiver)
+            }
+            Listener::Then(then) => {
+                let callback = match outcome {
+                    Outcome::Fulfilled(_) => then.fulfilled,
+                    Outcome::Rejected(_) => then.rejected,
+                };
+                if !self.is_callable(&callback) {
+                    return self.settle(then.promise, outcome);
+                }
+                let (args, finish) = if then.finally {
+                    (
+                        Vec::new(),
+                        Finish::Finally(Finally {
+                            promise: then.promise,
+                            outcome,
+                        }),
+                    )
+                } else {
+                    let value = match outcome {
+                        Outcome::Fulfilled(value) | Outcome::Rejected(value) => value,
+                    };
+                    (vec![value], Finish::Resolve(then.promise))
+                };
+                let action = Action::Call(Invoke::new(callback, Value::Undefined, args));
+                self.activate(Task::new(action, finish))
+            }
+        }
+    }
+
+    pub(super) fn finish_finally(&mut self, next: Finally, outcome: Outcome) -> Result<()> {
+        let Outcome::Fulfilled(value) = outcome else {
+            return self.settle(next.promise, outcome);
+        };
+        let awaited = self.as_promise(value)?;
+        if awaited == next.promise {
+            return self.settle(next.promise, Outcome::Fulfilled(Value::Object(awaited)));
+        }
+        let bridge = self.new_promise()?;
+        self.listen(
+            awaited,
+            Listener::Finally(Finally {
+                promise: bridge,
+                outcome: next.outcome,
+            }),
+        )?;
+        self.settle(next.promise, Outcome::Fulfilled(Value::Object(bridge)))
+    }
+
+    pub(super) fn promise_method(
+        &mut self,
+        name: &str,
+        receiver: Value,
+        args: Vec<Value>,
+        construct: bool,
+    ) -> Result<Value> {
+        let first = arg(&args, 0);
+        let second = arg(&args, 1);
+        match name {
+            "Promise" | "Promise.withResolvers" => {
+                if name == "Promise" {
+                    if !construct {
+                        return Err(Fault::type_error("Promise constructor requires 'new'."));
+                    }
+                    if self
+                        .native_name(first)
+                        .is_some_and(|name| matches!(name, "Promise.resolve" | "Symbol"))
+                        || self
+                            .namespace_path(first)
+                            .is_some_and(|name| name.contains('.'))
+                    {
+                        return Err(Fault::type_error(
+                            "new Promise(...) cannot use this callable as an executor; wrap it in an arrow function, e.g. (resolve, reject) => fn(resolve, reject).",
+                        ));
+                    }
+                    if !self.is_callable(first) {
+                        return Err(Fault::type_error(
+                            "new Promise(...) expects an executor function (e.g. new Promise((resolve, reject) => { ... })).",
+                        ));
+                    }
+                }
+                let promise = self.new_promise()?;
+                let (resolve, reject) = self.resolvers(promise)?;
+                if name == "Promise.withResolvers" {
+                    self.object(vec![
+                        ("promise".into(), Value::Object(promise)),
+                        ("resolve".into(), resolve),
+                        ("reject".into(), reject),
+                    ])
+                } else {
+                    let action = Action::Call(Invoke::new(
+                        first.clone(),
+                        Value::Undefined,
+                        vec![resolve, reject],
+                    ));
+                    self.defer(action, vec![Frame::Executor(promise)])
+                }
+            }
+            "Promise.try" => {
+                let promise = self.new_promise()?;
+                if !self.is_callable(first) || self.namespace_path(first).is_some() {
+                    let message =
+                        format!("Promise.try expects a function, received {}.", describe(self, first));
+                    let error = self.error_value("TypeError", message)?;
+                    self.settle(promise, Outcome::Rejected(error))?;
+                    return Ok(Value::Object(promise));
+                }
+                let action = Action::Call(Invoke::new(
+                    first.clone(),
+                    Value::Undefined,
+                    args[1..].to_vec(),
+                ));
+                self.defer(action, vec![Frame::Try(promise)])
+            }
+            "Promise.resolve" => self.as_promise(first.clone()).map(Value::Object),
+            "Promise.reject" => {
+                let promise = self.new_promise()?;
+                self.settle(promise, Outcome::Rejected(first.clone()))?;
+                Ok(Value::Object(promise))
+            }
+            "Promise.all" => self.collect_group(GroupKind::All, first),
+            "Promise.allSettled" => self.collect_group(GroupKind::AllSettled, first),
+            "Promise.any" => self.collect_group(GroupKind::Any, first),
+            "Promise.race" => self.collect_group(GroupKind::Race, first),
+            "Promise.prototype.then" | "Promise.prototype.catch" | "Promise.prototype.finally" => {
+                if !self.is_promise(&receiver) {
+                    return Err(crate::builtins::incompatible(self, name, &receiver));
+                }
+                self.validate_callback(name, first)?;
+                if name.ends_with(".then") {
+                    self.validate_callback(name, second)?;
+                }
+                let Value::Object(id) = receiver else {
+                    return Err(invalid());
+                };
+                let promise = self.new_promise()?;
+                let then = Then {
+                    fulfilled: if name.ends_with(".catch") {
+                        Value::Undefined
+                    } else {
+                        first.clone()
+                    },
+                    rejected: if name.ends_with(".then") {
+                        second.clone()
+                    } else {
+                        first.clone()
+                    },
+                    finally: name.ends_with(".finally"),
+                    promise,
+                };
+                self.listen(id, Listener::Then(then))?;
+                Ok(Value::Object(promise))
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+
+impl Outcome {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Fulfilled(value) | Self::Rejected(value) => value.bytes(),
+        }
+    }
+}
+
+impl Listener {
+    fn storage(&self) -> usize {
+        match self {
+            Listener::Timer(timer) => timer.storage(),
+            Listener::Resume(request) => request.storage(),
+            Listener::Then(then) => then.fulfilled.bytes() + then.rejected.bytes(),
+            Listener::Finally(next) => next.outcome.bytes(),
+            Listener::Assimilate(state) => state.method.bytes(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.storage()
+    }
+}
+
+impl Job {
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.outcome.bytes() + self.listener.storage()
+    }
+}

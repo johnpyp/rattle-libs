@@ -1,0 +1,575 @@
+#![dialect(Rust)]
+
+use super::{Capture, Id, Runtime};
+use crate::rows::Request;
+use crate::{
+    Chord, Effect, Event, KeyCode, KeyEvent, KeyPlatform, Mods, MouseButton, Phase, Point, Tx,
+};
+
+impl<S> Runtime<S> {
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> bool {
+        self.event(Event::PointerDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            mods: Mods::NONE,
+        })
+    }
+
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> bool {
+        self.event(Event::PointerUp {
+            x,
+            y,
+            button: MouseButton::Left,
+            mods: Mods::NONE,
+        })
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        self.event(Event::PointerMove {
+            x,
+            y,
+            mods: Mods::NONE,
+        })
+    }
+
+    pub fn key_down(&mut self, key: KeyEvent) -> bool {
+        self.event(Event::KeyDown(key))
+    }
+
+    pub fn key_up(&mut self, key: KeyEvent) -> bool {
+        self.event(Event::KeyUp(key))
+    }
+
+    /// Routes an event to the element under the pointer, its capture owner or
+    /// the current keyboard focus. Returns whether a handler or default claimed it.
+    pub fn event(&mut self, event: Event) -> bool {
+        if let Event::Resize {
+            width,
+            height,
+            scale,
+        } = &event
+        {
+            self.resize(*width, *height, *scale);
+            return true
+        }
+        if self.take_ime_key(&event) {
+            return true
+        }
+        if self.dirty || self.remount {
+            self.rebuild();
+        }
+        let trap = self.trap();
+        let pending_alt = if matches!(event, Event::PointerMove { .. }) {
+            None
+        } else {
+            self.alt_tap.take()
+        };
+        let mut target = self
+            .focus
+            .and_then(|id| self.tree.index(id))
+            .or(trap)
+            .or(Some(0));
+        match &event {
+            Event::PointerDown { x, y, mods, .. }
+            | Event::PointerUp { x, y, mods, .. }
+            | Event::PointerMove { x, y, mods }
+            | Event::Scroll { x, y, mods, .. } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return false
+                }
+                self.pointer = Point::new(*x, *y);
+                self.inside = true;
+                self.mods = *mods;
+                self.update_hover();
+                target = self.hover.and_then(|id| self.tree.index(id));
+                if let Some(capture) = &mut self.capture {
+                    if matches!(event,Event::PointerMove{..}|Event::PointerUp{..}) {
+                        let dx = x - capture.origin.x;
+                        let dy = y - capture.origin.y;
+                        capture.dragged |= !capture.declined
+                            && dx * dx + dy * dy > capture.click_slop_sq;
+                        if capture.dragged {
+                            capture.hold = None;
+                        }
+                        target = self.tree.index(capture.target);
+                    }
+                }
+            }
+            Event::DragFiles { x, y, .. }
+            | Event::DropFiles { x, y, .. }
+            | Event::DropText { x, y, .. } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return false
+                }
+                self.pointer = Point::new(*x, *y);
+                self.inside = true;
+                self.update_hover();
+                target = self.hover.and_then(|id| self.tree.index(id));
+            }
+            Event::KeyDown(key) | Event::KeyUp(key) => self.mods = key.mods,
+            Event::PointerLeave | Event::DragLeave => {
+                self.inside = false;
+                target = self.hover.and_then(|id| self.tree.index(id));
+                self.update_hover();
+            }
+            Event::Focus(active) => {
+                let changed = self.active != *active;
+                self.active = *active;
+                if !*active {
+                    self.cancel_capture(false);
+                    self.last_click = None;
+                    self.ime_keys = Default::default();
+                    self.inside = false;
+                    self.update_hover();
+                    self.mods = Mods::NONE;
+                }
+                if changed {
+                    self.window_focus_changed();
+                }
+                self.interaction_changed();
+            }
+            _ => {}
+        }
+        match &event {
+            Event::PointerMove { .. } if self.capture.is_none() => {
+                let scoped = target.filter(|&i| trap.is_none_or(|root| i >= root
+                    && i < self.tree.nodes[root].end));
+                self.move_row_hover(scoped);
+            }
+            Event::PointerLeave | Event::Focus(false) => self.move_row_hover(None),
+            _ => {}
+        }
+        let released = match &event {
+            Event::PointerUp { button, .. } if self.capture.is_some_and(|c| c.button == *button) =>
+                {
+                    let previous = self.capture;
+                    if let Some(c) = previous {
+                        self.release_pointer(c);
+                    }
+                    previous
+                }
+            _ => None,
+        };
+        if let Some(root) = trap {
+            if !target.is_some_and(|j| j >= root && j < self.tree.nodes[root].end) {
+                if matches!(event,Event::PointerDown{button:MouseButton::Left,..}) {
+                    return self.dismiss(root, true)
+                }
+                return false
+            }
+        }
+        if matches!(event, Event::PointerDown { .. } | Event::Scroll { .. })
+            && self.outside(trap.unwrap_or(0), target, &event)
+        {
+            self.notify_focus();
+            return true
+        }
+        let Some(i) = target else {
+            if matches!(event,Event::PointerDown{..}) {
+                self.blur();
+            }
+            return false
+        };
+        let mut path = self.tree.path(i);
+        if let Some(trap) = trap {
+            path.retain(|&j| j >= trap);
+        }
+        if self.tree.nodes[i].disabled && !matches!(event,Event::Scroll{..}) {
+            return false
+        }
+        if let Some(capture) = released.filter(|c| c.chrome) {
+            self.drag_event(capture, Phase::Up, false, false);
+            return true
+        }
+        let node = &self.tree.nodes[i];
+        if matches!(event,Event::PointerMove{..}) {
+            if let Some(capture) = self.capture.filter(|c| c.chrome) {
+                return self.drag_event(capture, Phase::Move, false, false)
+            }
+            self.painting |= path.iter().any(|&j| self.tree.nodes[j].el.chrome.is_some());
+        }
+        if matches!(event,Event::PointerDown{button:MouseButton::Left,..})
+            && node.chrome_hit(self.pointer)
+        {
+            return self.capture_pointer(&[i], MouseButton::Left)
+        }
+        let mut effects = Vec::new();
+        let mut handled = false;
+        for &j in path.iter().rev() {
+            if self.dispatch(j, &event, true, released, &mut effects) {
+                handled = true;
+                break
+            }
+        }
+        let mut gesture = false;
+        if let Some(capture) = released {
+            gesture = self.drag_event(capture, Phase::Up, handled, false);
+        }
+        if !handled {
+            if let Event::KeyDown(key) = &event {
+                if key.key == "Escape" && self.capture.is_some() {
+                    let dragging = self.cancel_capture(true);
+                    if dragging {
+                        self.apply(effects);
+                        return true
+                    }
+                }
+            }
+            if let Event::PointerMove { .. } = &event {
+                if let Some(capture) = self.capture {
+                    gesture = self.drag_event(capture, Phase::Move, false, false);
+                }
+            }
+            if let Event::PointerDown { button, .. } = event {
+                self.keyboard = false;
+                if button == MouseButton::Left {
+                    let focus = path
+                        .iter()
+                        .copied()
+                        .find(|&j| self.tree.nodes[j].accepts_focus());
+                    let preserve = match focus {
+                        Some(j) => self.tree.nodes[j].el.semantics.keeps_focus,
+                        None => path
+                            .iter()
+                            .any(|&j| self.tree.nodes[j].el.semantics.keeps_focus),
+                    };
+                    if !preserve {
+                        self.set_focus(focus, false);
+                    }
+                }
+                gesture = self.capture_pointer(&path, button);
+            }
+            for &j in &path {
+                if self.dispatch(j, &event, false, released, &mut effects)
+                    || self.edit(j, &event, released, &mut effects)
+                {
+                    handled = true;
+                    break
+                }
+            }
+        }
+        if !handled
+            && let Event::KeyDown(key) | Event::KeyUp(key) = &event
+            && key.key == "Alt"
+            && !key.repeat
+            && (key.mods == Mods::NONE || key.mods == Mods::ALT)
+        {
+            handled = self.alt_activation(
+                trap.unwrap_or(0),
+                pending_alt,
+                key,
+                matches!(event, Event::KeyDown(_)),
+                &mut effects,
+            );
+        }
+        if !handled && matches!(event, Event::KeyDown(_) | Event::Shortcut(_)) {
+            let root = trap.unwrap_or(0);
+            for k in 0..self.tree.window_handlers.len() {
+                let j = self.tree.window_handlers[k];
+                if j >= root
+                    && j < self.tree.nodes[root].end
+                    && self.tree.nodes[j]
+                        .el
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|o| o.window_shortcuts)
+                    && !path.contains(&j)
+                    && self.shortcut(j, &event, &mut effects)
+                {
+                    handled = true;
+                    break
+                }
+            }
+        }
+        if !handled {
+            handled = match event {
+                Event::PointerUp { button, .. } if released.is_some_and(|c| !c.dragged) => {
+                    let valid = path.iter().copied().find(|&j| self.pressable(j, button));
+                    let mut pressed = valid.is_some_and(|j| self.contains(j, self.hover)
+                        && self.press(j, button));
+                    if button == MouseButton::Left && released.is_some_and(|c| c.clicks % 2 == 0) {
+                        if let Some(j) = path.iter().copied().find(|&j| self.tree.nodes[j]
+                            .el
+                            .handlers
+                            .gestures
+                            .as_ref()
+                            .is_some_and(|g| g.double.is_some()))
+                        {
+                            pressed |= self.contains(j, self.hover) && self.double_press(j);
+                        }
+                    }
+                    pressed
+                }
+                Event::Scroll { dx, dy, .. } => self.wheel(&path, dx, dy),
+                Event::KeyDown(key) => self.default_key(&key, &path),
+                Event::Close => {
+                    self.effects.push(Effect::Close);
+                    true
+                }
+                _ => false,
+            }
+        }
+        self.apply(effects);
+        self.notify_focus();
+        handled || gesture
+    }
+
+    fn outside(&mut self, root: usize, hit: Option<usize>, event: &Event) -> bool {
+        for &i in &self.tree.window_handlers {
+            if i < root || i >= self.tree.nodes[root].end {
+                continue
+            }
+            let node = &self.tree.nodes[i];
+            let Some(overlay) = &node.el.overlay else {
+                continue
+            };
+            let Some(observe) = &overlay.observe else {
+                continue
+            };
+            if let Some(hit) = hit {
+                let contains = |j: usize| j <= hit && hit < self.tree.nodes[j].end;
+                if contains(i)
+                    || overlay
+                        .exclude
+                        .iter()
+                        .any(|name| self.tree.named(name).is_some_and(contains))
+                {
+                    return false
+                }
+            }
+            let mut tx = Tx::new(node, self.pointer, self.mods, self.cx.time);
+            let consumed = observe(&mut self.state, &mut tx, event);
+            self.apply_tx(tx);
+            return consumed
+        }
+        false
+    }
+
+    fn alt_activation(
+        &mut self,
+        root: usize,
+        pending: Option<(Id, Option<KeyCode>)>,
+        key: &KeyEvent,
+        down: bool,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        for &index in &self.tree.window_handlers {
+            if index < root || index >= self.tree.nodes[root].end {
+                continue
+            }
+            let node = &self.tree.nodes[index];
+            let Some(fire) = node.el.overlay.as_ref().and_then(|o| o.alt_tap.as_ref()) else {
+                continue
+            };
+            let target = (node.id, key.code);
+            if down {
+                self.alt_tap = Some(target);
+                return false
+            }
+            if pending != Some(target) {
+                return false
+            }
+            let mut tx = Tx::new(node, self.pointer, self.mods, self.cx.time);
+            tx.origin = self.focused().filter(|s| !s.is_empty()).map(str::to_owned);
+            fire(&mut self.state, &mut tx);
+            effects.extend(tx.finish(&mut self.dirty, &mut self.painting));
+            return true
+        }
+        false
+    }
+
+    fn shortcut(&mut self, index: usize, event: &Event, effects: &mut Vec<Effect>) -> bool {
+        let n = &self.tree.nodes[index];
+        let handlers = &n.el.handlers;
+        if handlers.shortcuts.is_empty() {
+            return false
+        }
+        let named = if let Event::Shortcut(name) = event {
+            Chord::parse(name).ok()
+        } else {
+            None
+        };
+        for (bind, fire) in &handlers.shortcuts {
+            let matches = match event {
+                Event::KeyDown(key) => !key.repeat && bind.matches(key),
+                Event::Shortcut(_) => named.is_some_and(|name| bind
+                    .chords()
+                    .iter()
+                    .any(|c| c.same_keys(&name, KeyPlatform::current()))),
+                _ => false,
+            };
+            if matches {
+                let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+                tx.origin = self.focused().filter(|s| !s.is_empty()).map(str::to_owned);
+                fire(&mut self.state, &mut tx);
+                effects.extend(tx.finish(&mut self.dirty, &mut self.painting));
+                return true
+            }
+        }
+        false
+    }
+
+    fn dispatch(
+        &mut self,
+        index: usize,
+        event: &Event,
+        preview: bool,
+        released: Option<Capture>,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        let n = &self.tree.nodes[index];
+        if n.disabled {
+            return false
+        }
+        let handlers = &n.el.handlers;
+        if !preview {
+            if let (Event::KeyDown(key), Some(f)) = (event, &handlers.key) {
+                self.dirty = true;
+                if f(&mut self.state, key) {
+                    return true
+                }
+            }
+        }
+        if !preview && !handlers.shortcuts.is_empty() && self.shortcut(index, event, effects) {
+            return true
+        }
+        let n = &self.tree.nodes[index];
+        let handlers = &n.el.handlers;
+        let handler = if preview {
+            &handlers.preview
+        } else {
+            &handlers.event
+        };
+        let Some(f) = handler else { return false };
+        let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+        if matches!(event,Event::PointerDown{..}|Event::PointerMove{..}|Event::PointerUp{..}) {
+            tx.drag = released
+                .or(self.capture)
+                .filter(|c| c.target == n.id
+                    && match event {
+                        Event::PointerUp { button, .. } | Event::PointerDown { button, .. } =>
+                            *button == c.button,
+                        _ => true,
+                    })
+                .map(|c| c.button);
+        }
+        let result = f(&mut self.state, &mut tx, event);
+        effects.extend(tx.finish(&mut self.dirty, &mut self.painting));
+        result
+    }
+
+    fn pressable(&self, index: usize, button: MouseButton) -> bool {
+        self.tree.nodes[index].el.handlers.button(button).is_some()
+    }
+
+    pub(super) fn press(&mut self, index: usize, button: MouseButton) -> bool {
+        let n = &self.tree.nodes[index];
+        if n.disabled {
+            return false
+        }
+        let Some(f) = n.el.handlers.button(button) else {
+            return false
+        };
+        let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+        f(&mut self.state, &mut tx);
+        self.apply_tx(tx);
+        true
+    }
+
+    pub(super) fn apply_tx(&mut self, tx: Tx) {
+        let effects = tx.finish(&mut self.dirty, &mut self.painting);
+        self.apply(effects);
+    }
+
+    pub(super) fn apply(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Focus(key) => {
+                    self.pending_focus = None;
+                    if !self.focus(&key) && (self.dirty || self.remount) {
+                        self.pending_focus = Some(key);
+                    }
+                }
+                Effect::Blur => {
+                    self.pending_focus = None;
+                    self.blur();
+                }
+                Effect::Invalidate => self.invalidate(),
+                Effect::ScrollRow { key, index, reveal } => {
+                    self.tree
+                        .scroll_requests
+                        .insert(key, Request { index, reveal });
+                    self.remount = true;
+                }
+                Effect::ScrollTo { key, offset } => {
+                    self.scroll_to(&key, offset.x, offset.y);
+                }
+                other => self.effects.push(other),
+            }
+        }
+    }
+
+    fn dismiss(&mut self, index: usize, outside: bool) -> bool {
+        let node = &self.tree.nodes[index];
+        let Some(overlay) = node.el.overlay.as_ref() else {
+            return false
+        };
+        if outside && !overlay.outside {
+            return false
+        }
+        let Some(close) = &overlay.escape else {
+            return false
+        };
+        let mut tx = Tx::new(node, self.pointer, self.mods, self.cx.time);
+        close(&mut self.state, &mut tx);
+        self.apply_tx(tx);
+        true
+    }
+
+    pub(super) fn escape(&mut self) -> bool {
+        let root = self.trap().unwrap_or(0);
+        let end = self.tree.nodes[root].end;
+        let top = self
+            .tree
+            .paint_order
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let n = &self.tree.nodes[i];
+                i >= root
+                    && i < end
+                    && !n.disabled
+                    && !n.el.layout.is_hidden()
+                    && n.el.overlay.as_ref().is_some_and(|o| o.escape.is_some())
+            })
+            .max_by_key(|&i| self.tree.escape_band(i).unwrap_or_default().rank());
+        top.is_some_and(|i| self.dismiss(i, false))
+    }
+
+    pub(super) fn wheel(&mut self, path: &[usize], dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false
+        }
+        for &j in path {
+            let n = &mut self.tree.nodes[j];
+            if n.retained.rows.is_some() {
+                if n.scroll_rows(dx as f64, dy as f64, true) {
+                    self.remount = true;
+                    self.dirty |= self.cx.reads_scroll.get();
+                    return true
+                }
+                continue
+            }
+            let p = n.retained.offset;
+            if n.scroll_to(Point::new(p.x + dx, p.y + dy)) {
+                self.tree.place(self.cx.size);
+                self.update_hover();
+                self.dirty |= self.cx.reads_scroll.get();
+                self.painting = true;
+                return true
+            }
+        }
+        false
+    }
+}

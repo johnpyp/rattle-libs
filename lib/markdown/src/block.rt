@@ -1,0 +1,492 @@
+#![dialect(Rust)]
+
+//! A single line-driven block parser for batch and streaming use.
+//! Frames represent quotes or the current item in a list. A leaf can
+//! continue, turn into a setext heading/table, or end before a new line.
+
+mod line;
+mod preview;
+pub(crate) use preview::{FencePreview, Rollback};
+mod refs;
+mod table;
+
+use crate::{Block, Document, Event, Options, Tag, TagEnd, inline, links, raw};
+use line::{Fence, Line, Marker, heading, rule, setext, trim_end, trim_start};
+use refs::Pending;
+pub(crate) use refs::References;
+use std::mem;
+use std::ops::Range;
+
+#[derive(Clone, Copy)]
+enum Frame {
+    Quote,
+    Item { marker: Marker, list: usize, first: usize, empty: bool },
+}
+
+#[derive(Clone, Copy, Default)]
+enum Leaf {
+    #[default]
+    None,
+    Paragraph,
+    Fence(Fence),
+    Indented(usize),
+    Html(raw::End),
+    Table {
+        columns: usize,
+        padding: usize,
+    },
+    Math(&'static str),
+}
+
+#[derive(Default)]
+pub(crate) struct Open {
+    start: usize,
+    end: usize,
+    last_line: usize,
+    frames: Vec<Frame>,
+    leaf: Leaf,
+    events: Vec<Event>,
+    pending: Pending,
+    text: String,
+    blank: bool,
+    changed: Option<usize>,
+}
+
+fn interrupt(mut line: Line<'_>, list: bool, options: Options) -> bool {
+    let Some(s) = line.content() else { return false };
+    if s.is_empty() {
+        return true;
+    }
+    match s.as_bytes()[0] {
+        b'>' => true,
+        b'#' => heading(s).is_some(),
+        b'`' | b'~' => Fence::start(line).is_some(),
+        b'<' => raw::block(s, true).is_some(),
+        b'-' | b'*' | b'_' if rule(s, &mut usize::MAX) => true,
+        b'-' | b'*' | b'+' | b'0'..=b'9' => {
+            let Some(marker) = line.item() else { return false };
+            list || (marker.number.unwrap_or(1) == 1 && !line.blank())
+        }
+        b'$' | b'\\' => {
+            options.math && inline::display_markers(s).is_some_and(|(open, _)| trim_end(s) == open)
+        }
+        _ => false,
+    }
+}
+
+impl Open {
+    fn prefix<'a>(&self, source: &'a str) -> (usize, Line<'a>, bool) {
+        let mut line = Line::new(source);
+        let mut indented_item = false;
+        for (i, frame) in self.frames.iter().enumerate() {
+            let mut next = line;
+            match *frame {
+                Frame::Quote => {
+                    if !next.quote() {
+                        return (i, line, false);
+                    }
+                }
+                Frame::Item { marker, empty, .. } => {
+                    if self.blank && empty && !line.blank() {
+                        return (i, line, false);
+                    }
+                    if next.spaces(marker.indent) != marker.indent {
+                        if !next.blank() {
+                            return (i, line, false);
+                        }
+                    } else if empty {
+                        indented_item = true;
+                    }
+                }
+            }
+            line = next;
+        }
+        (self.frames.len(), line, indented_item)
+    }
+
+    fn inlines(&mut self, refs: &mut References, options: Options, text: &str) {
+        refs.inline(&mut self.pending, &mut self.events, text, options);
+    }
+
+    fn paragraph(&mut self, refs: &mut References, options: Options, level: Option<u8>) -> bool {
+        let mut source = mem::take(&mut self.text);
+        let mut s = source.as_str();
+        while let Some((key, link, next)) = links::definition(s) {
+            refs.add(key, link);
+            s = &s[next..];
+        }
+        self.leaf = Leaf::None;
+        if s.is_empty() {
+            return false;
+        }
+        self.loose_if_blank(false);
+        let mut task = None;
+        if options.tasks
+            && level.is_none()
+            && s.starts_with('[')
+            && matches!(self.frames.last(), Some(Frame::Item { first, .. }) if *first == self.events.len())
+        {
+            let b = s.as_bytes();
+            if matches!(b.get(1), Some(b'x' | b'X' | b' ' | b'\t'))
+                && b.get(2) == Some(&b']')
+                && matches!(b.get(3), Some(b' ' | b'\t' | b'\n') | None)
+            {
+                task = Some(b[1] == b'x' || b[1] == b'X');
+                s = trim_start(&s[3..]);
+            }
+        }
+        let tag = level.map_or(Tag::Paragraph, Tag::Heading);
+        let end = tag.end();
+        self.events.push(Event::Start(tag));
+        if let Some(done) = task {
+            self.events.push(Event::TaskListMarker(done))
+        }
+        let whole = s.len() == source.len();
+        let s = trim_end(s);
+        if whole && s.len() >= 128 && inline::plain(s) {
+            refs.inline_bytes += s.len();
+            source.truncate(s.len());
+            if source.contains('\n') {
+                for (i, part) in source.split_inclusive('\n').enumerate() {
+                    let part = if i == 0 { part } else { trim_start(part) };
+                    if let Some(body) = part.strip_suffix('\n') {
+                        self.events.push(Event::Text(trim_end(body).to_owned()));
+                        self.events.push(if body.ends_with("  ") {
+                            Event::HardBreak
+                        } else {
+                            Event::SoftBreak
+                        });
+                    } else {
+                        self.events.push(Event::Text(part.to_owned()));
+                    }
+                }
+            } else {
+                self.events.push(Event::Text(source));
+            }
+        } else {
+            self.inlines(refs, options, s);
+        }
+        self.events.push(Event::End(end));
+        true
+    }
+
+    fn finish_leaf(&mut self, refs: &mut References, options: Options) {
+        match self.leaf {
+            Leaf::None => {}
+            Leaf::Paragraph => {
+                self.paragraph(refs, options, None);
+            }
+            Leaf::Fence(_) => self.events.push(Event::End(TagEnd::CodeBlock)),
+            Leaf::Indented(len) => {
+                if let Some(Event::Text(text)) = self.events.last_mut() {
+                    text.truncate(len)
+                }
+                self.events.push(Event::End(TagEnd::CodeBlock));
+            }
+            Leaf::Html(_) => self.events.push(Event::End(TagEnd::HtmlBlock)),
+            Leaf::Table { .. } => self.events.push(Event::End(TagEnd::Table)),
+            Leaf::Math(close) => {
+                let source = mem::take(&mut self.text);
+                let body = trim_end(&source);
+                if refs.preview && (body == close || !body.ends_with(close)) {
+                    self.events.push(Event::MathPreview { source, display: true });
+                } else {
+                    self.events.push(Event::DisplayMath(source));
+                }
+            }
+        }
+        self.leaf = Leaf::None;
+    }
+
+    fn close_to(&mut self, depth: usize) {
+        while self.frames.len() > depth {
+            match self.frames.pop().unwrap() {
+                Frame::Quote => {
+                    self.events.push(Event::End(TagEnd::BlockQuote));
+                    self.blank = false;
+                }
+                Frame::Item { .. } => {
+                    self.events.push(Event::End(TagEnd::Item));
+                    self.events.push(Event::End(TagEnd::List));
+                }
+            }
+        }
+    }
+
+    fn settle(&mut self, doc: &mut Document, refs: &mut References) {
+        if self.frames.is_empty() && matches!(self.leaf, Leaf::None) && !self.events.is_empty() {
+            refs.commit(doc.blocks.len(), mem::take(&mut self.pending));
+            doc.blocks.push(Block { range: self.start..self.end, events: mem::take(&mut self.events) });
+            self.blank = false;
+        }
+    }
+
+    pub fn finish(&mut self, doc: &mut Document, refs: &mut References) {
+        self.finish_leaf(refs, doc.options);
+        self.close_to(0);
+        self.settle(doc, refs);
+    }
+
+    fn code(&mut self, line: Line<'_>) -> usize {
+        if let Some(Event::Text(text)) = self.events.last_mut() {
+            line.append(text);
+            text.push('\n');
+            return text.len();
+        }
+        unreachable!()
+    }
+
+    fn raw(&mut self, line: Line<'_>, end: raw::End) {
+        if let Some(Event::Html(text)) = self.events.last_mut() {
+            line.append(text);
+            text.push('\n');
+        }
+        if end.matches(line.rest) {
+            self.events.push(Event::End(TagEnd::HtmlBlock));
+            self.leaf = Leaf::None;
+        } else {
+            self.leaf = Leaf::Html(end);
+        }
+    }
+
+    fn continuation(&mut self, mut line: Line<'_>, refs: &mut References, doc: &mut Document) -> bool {
+        let options = doc.options;
+        match self.leaf {
+            Leaf::Fence(fence) => {
+                if fence.closes(line) {
+                    let at = self.events.len() - 2;
+                    if let Event::Start(Tag::CodeBlock { closed, .. }) = &mut self.events[at] {
+                        *closed = true;
+                    }
+                    self.events.push(Event::End(TagEnd::CodeBlock));
+                    self.leaf = Leaf::None;
+                } else {
+                    line.spaces(fence.indent);
+                    self.code(line);
+                }
+                true
+            }
+            Leaf::Indented(_) => {
+                let n = line.spaces(4);
+                if line.blank() {
+                    self.code(line);
+                    self.blank = true;
+                } else if n == 4 {
+                    let last = self.code(line);
+                    self.leaf = Leaf::Indented(last);
+                    self.blank = false;
+                } else {
+                    return false;
+                }
+                true
+            }
+            Leaf::Html(end) => {
+                if matches!(end, raw::End::Blank) && line.blank() {
+                    return false;
+                }
+                self.raw(line, end);
+                true
+            }
+            Leaf::Table { columns, padding } => {
+                if line.blank() || interrupt(line, true, options) {
+                    return false;
+                }
+                let cells = table::cells(line.rest);
+                let padding = padding + columns.saturating_sub(cells.len());
+                if padding > table::PADDING_LIMIT {
+                    return false;
+                }
+                self.row(refs, options, &cells, columns, false);
+                self.leaf = Leaf::Table { columns, padding };
+                true
+            }
+            Leaf::Math(end) => {
+                self.text.push('\n');
+                line.append(&mut self.text);
+                if trim_end(line.rest).ends_with(end) {
+                    self.finish_leaf(refs, options)
+                }
+                true
+            }
+            Leaf::Paragraph => {
+                let Some(s) = line.content() else { return false };
+                if let Some(level) = setext(s) {
+                    if !self.paragraph(refs, options, Some(level)) {
+                        // Only link definitions preceded the underline.
+                        self.leaf = Leaf::Paragraph;
+                        self.text.push_str(s);
+                    }
+                    return true;
+                }
+                if options.tables && self.header(s, doc, refs) {
+                    return true;
+                }
+                false
+            }
+            Leaf::None => false,
+        }
+    }
+
+    pub fn retain(&mut self, events: usize) -> usize {
+        self.changed.take().map_or(events, |first| first.min(events))
+    }
+
+    fn loose_if_blank(&mut self, next_item: bool) {
+        if self.blank {
+            if let Some(Frame::Item { list, first, .. }) = self.frames.last()
+                && (next_item || self.events.len() > *first)
+            {
+                if let Event::Start(Tag::List { tight, .. }) = &mut self.events[*list] {
+                    if *tight {
+                        self.changed = Some(self.changed.unwrap_or(*list).min(*list));
+                        *tight = false;
+                    }
+                }
+            }
+            self.blank = false;
+        }
+    }
+
+    fn start_leaf(&mut self, mut line: Line<'_>, refs: &mut References, options: Options) {
+        let Some(s) = line.content() else {
+            line.spaces(4);
+            self.events.push(Event::Start(Tag::CodeBlock {
+                info: String::new(),
+                fenced: false,
+                closed: true,
+            }));
+            self.events.push(Event::Text(String::new()));
+            self.leaf = Leaf::Indented(self.code(line));
+            return;
+        };
+        if let Some((level, text)) = heading(s) {
+            self.events.push(Event::Start(Tag::Heading(level)));
+            self.inlines(refs, options, text);
+            self.events.push(Event::End(TagEnd::Heading));
+        } else if let Some(fence) = Fence::start(line) {
+            let info = links::unescape(trim_end(trim_start(&s[fence.count..])));
+            self.events.push(Event::Start(Tag::CodeBlock { info, fenced: true, closed: false }));
+            self.events.push(Event::Text(String::new()));
+            self.leaf = Leaf::Fence(fence);
+        } else if let Some(end) = raw::block(s, false) {
+            self.events.push(Event::Start(Tag::HtmlBlock));
+            self.events.push(Event::Html(String::new()));
+            self.raw(line, end);
+        } else {
+            if options.math {
+                if let Some((open, close)) = inline::display_markers(s) {
+                    let value = trim_end(s);
+                    if value == open || open.starts_with("\\begin{") {
+                        self.text.push_str(value);
+                        self.leaf = Leaf::Math(close);
+                        if value[open.len()..].ends_with(close) {
+                            self.finish_leaf(refs, options)
+                        }
+                        return;
+                    }
+                }
+            }
+            self.leaf = Leaf::Paragraph;
+            self.text.push_str(s);
+        }
+    }
+
+    fn begin(&mut self, mut line: Line<'_>, refs: &mut References, options: Options) {
+        let mut failed = usize::MAX;
+        loop {
+            if line.blank() {
+                return;
+            }
+            if line.content().is_some_and(|s| rule(s, &mut failed)) {
+                self.events.push(Event::Rule);
+                return;
+            }
+            if line.quote() {
+                self.frames.push(Frame::Quote);
+                self.events.push(Event::Start(Tag::BlockQuote));
+            } else if let Some(marker) = line.item() {
+                let list = self.events.len();
+                self.events.push(Event::Start(Tag::List { start: marker.number, tight: true }));
+                self.events.push(Event::Start(Tag::Item));
+                self.frames.push(Frame::Item { marker, list, first: self.events.len(), empty: line.blank() });
+            } else {
+                self.start_leaf(line, refs, options);
+                return;
+            }
+        }
+    }
+
+    /// Consume a whole logical line. A missing prefix may be a lazy
+    /// paragraph continuation, so defer closing containers until known.
+    pub fn line(&mut self, source: &str, range: Range<usize>, doc: &mut Document, refs: &mut References) {
+        let options = doc.options;
+        let source =
+            if range.start == 0 { source.strip_prefix('\u{feff}').unwrap_or(source) } else { source };
+        let (depth, line, indented) = self.prefix(source);
+        if indented
+            && !self.blank
+            && let Some(Frame::Item { empty, .. }) = self.frames.last_mut()
+        {
+            *empty = false;
+        }
+        let same = depth == self.frames.len();
+        if same && self.continuation(line, refs, doc) {
+            if matches!(self.leaf, Leaf::Paragraph) && self.frames.is_empty() {
+                // A definition-only setext candidate became fresh prose.
+                self.start = range.start;
+            }
+            self.end = range.end;
+            self.settle(doc, refs);
+            return;
+        }
+        if matches!(self.leaf, Leaf::Paragraph) && !line.blank() && !interrupt(line, !same, options) {
+            self.text.push('\n');
+            // A lazy continuation has not consumed its container prefix.
+            // Its indentation matters inside code spans and HTML tags.
+            if same {
+                self.text.push_str(trim_start(line.rest))
+            } else {
+                line.append(&mut self.text)
+            }
+            self.last_line = range.start;
+            self.end = range.end;
+            return;
+        }
+        self.finish_leaf(refs, options);
+
+        if let Some(Frame::Item { marker: previous, list, .. }) = self.frames.get(depth).copied() {
+            let mut next = line;
+            if let Some(marker) = next.item() {
+                let thematic = line.content().is_some_and(|s| rule(s, &mut usize::MAX));
+                if marker.byte == previous.byte && !thematic {
+                    self.close_to(depth + 1);
+                    self.loose_if_blank(true);
+                    self.events.push(Event::End(TagEnd::Item));
+                    self.events.push(Event::Start(Tag::Item));
+                    self.frames[depth] =
+                        Frame::Item { marker, list, first: self.events.len(), empty: next.blank() };
+                    self.end = range.end;
+                    self.begin(next, refs, options);
+                    return;
+                }
+            }
+        }
+
+        self.close_to(depth);
+        self.settle(doc, refs);
+        if line.blank() {
+            self.blank = matches!(self.frames.last(), Some(Frame::Item { .. }));
+            return;
+        }
+        // Definitions alone do not create a second visible child.
+        if !line.content().is_some_and(|s| s.starts_with('[')) {
+            self.loose_if_blank(false);
+        }
+        if self.frames.is_empty() {
+            self.start = range.start
+        }
+        self.end = range.end;
+        self.begin(line, refs, options);
+        self.settle(doc, refs);
+    }
+}

@@ -1,0 +1,547 @@
+#![dialect(Rust)]
+
+use crate::{Arg, Argument, Command};
+use crate::help::Style;
+use crate::spec::Kind;
+use std::fmt;
+
+/// Help and version requests succeed without constructing a partial record.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Parsed<T> {
+    Run(T),
+    Print(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    Definition,
+    UnknownCommand,
+    UnknownOption,
+    UnexpectedArgument,
+    Duplicate,
+    Conflict,
+    MissingValue,
+    InvalidValue,
+    Required,
+}
+
+#[derive(Debug)]
+pub struct Error {
+    pub kind: ErrorKind,
+    message: String,
+    path: String,
+    usage: String,
+}
+
+impl Error {
+    pub(crate) fn definition(message: &str) -> Self {
+        Self {
+            kind: ErrorKind::Definition,
+            message: message.to_owned(),
+            path: String::new(),
+            usage: String::new(),
+        }
+    }
+
+    pub(crate) fn terminal(&self) -> String {
+        Style::terminal(true).error(&self.message, &self.path, &self.usage)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&Style::plain().error(&self.message, &self.path, &self.usage))
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// One frame per selected command. The cursor temporarily advances when
+/// decoding a subcommand so fields can be declared on either side of it.
+pub struct Matches {
+    scopes: Vec<Scope>,
+    current: usize,
+}
+
+struct Scope {
+    tag: String,
+    path: String,
+    usage: String,
+    args: Vec<Arg>,
+    values: Vec<Vec<String>>,
+    args_override_self: bool,
+}
+
+impl Matches {
+    pub fn branch(&mut self) -> String {
+        if self.current + 1 == self.scopes.len() {
+            return String::new();
+        }
+        self.current += 1;
+        self.scopes[self.current].tag.clone()
+    }
+
+    pub fn subcommand<T: crate::Subcommand>(&mut self) -> Result<T, Error> {
+        let saved = self.current;
+        let result = T::select(self, self.current + 1 < self.scopes.len());
+        self.current = saved;
+        result
+    }
+
+    pub fn mismatch(&self) -> Error {
+        Error::definition("Check that the parser and command declare the same fields and variants.")
+    }
+
+    pub fn get<T: Argument>(&self, id: &str) -> Result<T, Error> {
+        self.decode(id, T::decode)
+    }
+
+    #[doc(hidden)]
+    pub fn decode<T>(
+        &self,
+        id: &str,
+        decode: impl FnOnce(&[String]) -> Result<T, &'static str>,
+    ) -> Result<T, Error> {
+        let scope = &self.scopes[self.current];
+        let index = scope
+            .args
+            .iter()
+            .position(|arg| arg.id == id && arg.origin.is_none())
+            .ok_or_else(|| self.mismatch())?;
+        decode(&scope.values[index]).map_err(|advice| {
+            let name = scope.args[index].label();
+            Error {
+                kind: ErrorKind::InvalidValue,
+                message: format!("Invalid value for {name}. {advice}"),
+                path: scope.path.clone(),
+                usage: scope.usage.clone(),
+            }
+        })
+    }
+}
+
+// Compute suggestions only for short names. Never quote command-line input.
+fn distance(name: &str, candidate: &str) -> usize {
+    if name.len() > 64 || candidate.len() > 64 {
+        return usize::MAX;
+    }
+    let mut row: Vec<usize> = (0..=candidate.len()).collect();
+    for (i, a) in name.bytes().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in candidate.bytes().enumerate() {
+            let next = row[j + 1];
+            let cost = if a == b { 0 } else { 1 };
+            row[j + 1] = (diagonal + cost).min(1 + row[j].min(next));
+            diagonal = next;
+        }
+    }
+    row[candidate.len()]
+}
+
+fn unknown(label: &str, value: &str, candidates: Vec<&str>, prefix: &str) -> String {
+    let mut message = format!("Unknown {label}.");
+    if let Some(name) = candidates.iter().min_by_key(|c| distance(value, c)) {
+        let threshold = if name.len() < 4 { 1 } else { 2 };
+        if distance(value, name) <= threshold {
+            message.push_str(&format!(" Did you mean '{prefix}{name}'?"));
+        }
+    }
+    message
+}
+
+fn option(word: &str) -> bool {
+    word.starts_with('-') && word != "-" && !word.as_bytes()[1].is_ascii_digit()
+}
+
+impl Command {
+    fn error(&self, path: &str, kind: ErrorKind, message: String) -> Error {
+        Error {
+            kind,
+            message,
+            path: path.to_owned(),
+            usage: self.usage(path),
+        }
+    }
+
+    fn help_for(&self, path: &str, words: &[&str], style: Style) -> Result<Option<String>, Error> {
+        let mut command = self;
+        let mut name = path.to_owned();
+        for word in words {
+            let Some((_, child)) = command
+                .children
+                .iter()
+                .find(|(_, child)| child.name == *word)
+            else {
+                return Err(command.unknown_command(&name, word));
+            };
+            command = child;
+            name.push_str(&format!(" {word}"));
+        }
+        Ok(Some(command.render(&name, style)))
+    }
+
+    fn unknown_command(&self, path: &str, word: &str) -> Error {
+        let names = self
+            .children
+            .iter()
+            .map(|(_, child)| child.name.as_str())
+            .collect();
+        self.error(
+            path,
+            ErrorKind::UnknownCommand,
+            unknown("command", word, names, ""),
+        )
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        words: &[&str],
+        path: String,
+        style: Style,
+    ) -> Result<Parsed<Matches>, Error> {
+        let mut scopes = Vec::new();
+        match self.scan(words, &path, style, &mut scopes, "")? {
+            Some(text) => Ok(Parsed::Print(text)),
+            None => Ok(Parsed::Run(Matches { scopes, current: 0 })),
+        }
+    }
+
+    fn scan(
+        &self,
+        words: &[&str],
+        path: &str,
+        style: Style,
+        scopes: &mut Vec<Scope>,
+        tag: &str,
+    ) -> Result<Option<String>, Error> {
+        let level = scopes.len();
+        scopes.push(Scope {
+            tag: tag.to_owned(),
+            path: path.to_owned(),
+            usage: self.usage(path),
+            args: self.args.clone(),
+            values: self.args.iter().map(|_| Vec::new()).collect(),
+            args_override_self: self.args_override_self,
+        });
+        let mut positional = 0;
+        let mut literal = false;
+        let mut at = 0;
+        while at < words.len() {
+            let word = words[at];
+            at += 1;
+            if !literal && word == "--" {
+                if !self.children.is_empty() {
+                    return Err(self.error(
+                        path,
+                        ErrorKind::UnknownCommand,
+                        "Choose a command before the argument separator.".into(),
+                    ));
+                }
+                literal = true;
+            } else if !literal && option(word) {
+                if word == "--help" {
+                    return self.help_for(path, &[], style);
+                }
+                if let Some(version) = &self.version {
+                    if word == "--version" || word == "-V" {
+                        return Ok(Some(format!("{path} {version}\n")));
+                    }
+                }
+                if let Some(long) = word.strip_prefix("--") {
+                    let (name, value) = match long.split_once('=') {
+                        Some((name, value)) => (name, Some(value)),
+                        None => (long, None),
+                    };
+                    let Some(i) = self
+                        .args
+                        .iter()
+                        .position(|arg| arg.long.as_deref() == Some(name))
+                    else {
+                        let names = self
+                            .args
+                            .iter()
+                            .filter_map(|arg| arg.long.as_deref())
+                            .collect();
+                        return Err(self.error(
+                            path,
+                            ErrorKind::UnknownOption,
+                            unknown("option", name, names, "--"),
+                        ));
+                    };
+                    let arg = &self.args[i];
+                    let (value, consumed) = self.option_value(
+                        path,
+                        arg,
+                        value,
+                        words.get(at).copied(),
+                    )?;
+                    self.record(path, scopes, i, value)?;
+                    at += consumed;
+                } else {
+                    for (offset, short) in word[1..].char_indices() {
+                        if short == 'h' {
+                            return self.help_for(path, &[], style);
+                        }
+                        let Some(i) = self.args.iter().position(|arg| arg.short == Some(short))
+                        else {
+                            return Err(self.error(
+                                path,
+                                ErrorKind::UnknownOption,
+                                "Unknown short option.".into(),
+                            ));
+                        };
+                        let arg = &self.args[i];
+                        if arg.switch() {
+                            self.record(path, scopes, i, None)?;
+                            continue;
+                        }
+                        let tail = &word[2 + offset..];
+                        let inline = if tail.is_empty() {
+                            None
+                        } else {
+                            Some(tail.strip_prefix('=').unwrap_or(tail))
+                        };
+                        let (value, consumed) = self.option_value(
+                            path,
+                            arg,
+                            inline,
+                            words.get(at).copied(),
+                        )?;
+                        self.record(path, scopes, i, value)?;
+                        at += consumed;
+                        break;
+                    }
+                }
+            } else if !self.children.is_empty() {
+                if word == "help" {
+                    return self.help_for(path, &words[at..], style);
+                }
+                let Some((tag, child)) = self.children.iter().find(|(_, child)| child.name == word)
+                else {
+                    return Err(self.unknown_command(path, word));
+                };
+                if let Some(text) = child.scan(
+                    &words[at..],
+                    &format!("{path} {word}"),
+                    style,
+                    scopes,
+                    tag,
+                )? {
+                    return Ok(Some(text));
+                }
+                break;
+            } else {
+                while positional < self.args.len() && !self.args[positional].positional() {
+                    positional += 1;
+                }
+                let Some(arg) = self.args.get(positional) else {
+                    return Err(self.error(
+                        path,
+                        ErrorKind::UnexpectedArgument,
+                        "Unexpected argument. Check the usage below.".into(),
+                    ));
+                };
+                self.record(path, scopes, positional, Some(word))?;
+                if arg.kind != Kind::Many {
+                    positional += 1;
+                }
+            }
+        }
+        if !self.children.is_empty() && !self.optional_command && scopes.len() == level + 1 {
+            if words.is_empty() {
+                return self.help_for(path, &[], style);
+            }
+            return Err(self.error(path, ErrorKind::Required, "Choose a subcommand.".into()));
+        }
+        // Descendants can supply a global on its own command's behalf.
+        // Environment is an explicit input, but a default does not activate
+        // a requirement or a conflict.
+        let scopes = &mut scopes[..=level];
+        for (i, arg) in self.args.iter().enumerate() {
+            if arg.origin.is_some() || !scopes[level].values[i].is_empty() {
+                continue
+            }
+            let Some(key) = &arg.env else { continue };
+            let Some(value) = std::env::var_os(key) else {
+                continue
+            };
+            let invalid = || self.error(
+                path,
+                ErrorKind::InvalidValue,
+                format!("Check the environment variable {key} for {}.",arg.label()),
+            );
+            let value = value.to_str().ok_or_else(invalid)?;
+            if arg.switch() {
+                match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => self.record(path, scopes, i, None)?,
+                    "0" | "false" | "no" | "off" => {},
+                    _ => return Err(invalid()),
+                }
+            } else {
+                self.record(path, scopes, i, Some(value))?;
+            }
+        }
+        let present = |id: &str| self
+            .args
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.origin.is_none() && a.id == id)
+            .map(|(index, a)| (a, !scopes[level].values[index].is_empty()));
+        for (i, arg) in self.args.iter().enumerate() {
+            if arg.origin.is_some() || scopes[level].values[i].is_empty() {
+                continue
+            }
+            for name in &arg.needs {
+                if let Some((other, false)) = present(name) {
+                    return Err(self.error(
+                        path,
+                        ErrorKind::Required,
+                        format!("{} requires {}.",arg.label(),other.label()),
+                    ));
+                }
+            }
+            for name in &arg.conflicts {
+                if let Some((other, true)) = present(name) {
+                    return Err(self.error(
+                        path,
+                        ErrorKind::Conflict,
+                        format!("Choose either {} or {}.",arg.label(),other.label()),
+                    ));
+                }
+            }
+        }
+        for (i, arg) in self.args.iter().enumerate() {
+            if arg.origin.is_none() && scopes[level].values[i].is_empty() {
+                if arg.count {
+                    scopes[level].values[i].push("0".into());
+                } else if let Some(default) = &arg.default {
+                    self.record(path, scopes, i, Some(default))?;
+                } else if arg.required() {
+                    return Err(self.error(
+                        path,
+                        ErrorKind::Required,
+                        format!("Provide the required argument {}.", arg.label()),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn option_value<'a>(
+        &self,
+        path: &str,
+        arg: &Arg,
+        inline: Option<&'a str>,
+        next: Option<&'a str>,
+    ) -> Result<(Option<&'a str>, usize), Error> {
+        if arg.switch() {
+            if inline.is_some() {
+                return Err(self.error(
+                    path,
+                    ErrorKind::UnexpectedArgument,
+                    format!("Use {} without a value.", arg.label()),
+                ));
+            }
+            return Ok((None, 0));
+        }
+        if let Some(value) = inline {
+            return Ok((Some(value), 0));
+        }
+        if let Some(value) = next
+            && !option(value)
+        {
+            // An optional operand must not shadow a command. Attach the
+            // value with '=' to use a command name as an operand.
+            if arg.default_missing.is_some()
+                && !self.children.is_empty()
+                && (value == "help" || self.children.iter().any(|(_, child)| child.name == value))
+            {
+                return Ok((None, 0));
+            }
+            return Ok((Some(value), 1));
+        }
+        if arg.default_missing.is_some() {
+            return Ok((None, 0));
+        }
+        Err(self.missing(path, arg))
+    }
+
+    fn missing(&self, path: &str, arg: &Arg) -> Error {
+        let message = if arg.positional() {
+            format!("Supply a nonempty value for {}.", arg.label())
+        } else if arg.default_missing.is_some() {
+            format!("Use {} alone or supply a nonempty <{}>.", arg.label(), arg.value_name)
+        } else {
+            format!("Supply <{}> for {}.", arg.value_name, arg.label())
+        };
+        self.error(path, ErrorKind::MissingValue, message)
+    }
+
+    fn record(
+        &self,
+        path: &str,
+        scopes: &mut [Scope],
+        index: usize,
+        word: Option<&str>,
+    ) -> Result<(), Error> {
+        let arg = &self.args[index];
+        let (up, slot) = arg.origin.unwrap_or((0, index));
+        let owner = scopes.len() - 1 - up;
+        let scope = &mut scopes[owner];
+        let values = &mut scope.values[slot];
+        if arg.count {
+            let next = 1 + values.last().map_or(0, |n| n.parse::<usize>().unwrap());
+            values.clear();
+            values.push(next.to_string());
+            return Ok(())
+        }
+        if !values.is_empty() && arg.kind != Kind::Many {
+            if !scope.args_override_self {
+                return Err(self.error(
+                    path,
+                    ErrorKind::Duplicate,
+                    format!("Use {} only once.", arg.label()),
+                ));
+            }
+            values.clear();
+        }
+        // A bare option counts as an occurrence even if its declared
+        // value is empty. Explicit empty words still fail in push_value.
+        let value = word.or(arg.default_missing.as_deref()).unwrap_or("");
+        if word.is_none() && value.is_empty() {
+            values.push(String::new());
+            return Ok(())
+        }
+        if let Some(delimiter) = arg.delimiter {
+            for part in value.split(delimiter) {
+                self.push_value(path, arg, part, values)?;
+            }
+            return Ok(())
+        }
+        self.push_value(path, arg, value, values)
+    }
+
+    fn push_value(
+        &self,
+        path: &str,
+        arg: &Arg,
+        value: &str,
+        values: &mut Vec<String>,
+    ) -> Result<(), Error> {
+        if value.is_empty() {
+            return Err(self.missing(path, arg));
+        }
+        let Some(value) = arg.canonical(value) else {
+            let message =
+                format!("Invalid value for {}. Choose one of {}.", arg.label(), arg.choices.join(", "));
+            return Err(self.error(path, ErrorKind::InvalidValue, message));
+        };
+        values.push(value.to_owned());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

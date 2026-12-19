@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+use crate::{Error, Format, Info, Limits, Metadata, Orientation, Pixels, Quantize, Result, Retain};
+use crate::{bmp, gif, jpeg, png, sniff, thumbhash, tiff, webp};
+use crate::pipeline::Pipeline;
+use std::io::{self, Read, Write};
+
+/// Header dimensions in stored order, before EXIF orientation.
+/// The header probe enforces limits but does not decompress the raster.
+pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Info> {
+    limits.check_input(bytes.len())?;
+    match sniff(bytes).ok_or(Error::UnknownFormat)? {
+        Format::Png => png::probe(bytes, limits),
+        Format::Jpeg => jpeg::probe(bytes, limits),
+        Format::Bmp => bmp::probe(bytes, limits),
+        Format::Gif => gif::probe(bytes, limits),
+        Format::Webp => webp::probe(bytes, limits),
+        Format::Tiff => tiff::probe(bytes, limits),
+        _ => Err(Error::Unsupported("input format")),
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Image {
+    pub pixels: Pixels,
+    pub metadata: Metadata,
+}
+
+impl Image {
+    pub fn new(pixels: Pixels) -> Self {
+        Self {
+            pixels,
+            metadata: Metadata::default(),
+        }
+    }
+
+    pub fn from_rgba(width: u32, height: u32, bytes: Vec<u8>) -> Result<Self> {
+        Ok(Self::new(Pixels::from_rgba(width, height, bytes, &Limits::default())?))
+    }
+
+    pub fn width(&self) -> u32 {
+        self.pixels.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.pixels.height()
+    }
+
+    /// Decode and apply the orientation exactly once.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Pipeline::new(bytes).render()
+    }
+
+    pub fn decode_with(bytes: &[u8], limits: &Limits) -> Result<Self> {
+        Pipeline::new(bytes).limits(*limits).render()
+    }
+
+    pub fn pipeline<'a>(self) -> Pipeline<'a> {
+        Pipeline::from_image(self)
+    }
+
+    pub fn encode(&self, format: Format) -> Result<Vec<u8>> {
+        self.encode_with(&Output::new(format)?, Retain::Color, &Limits::default())
+    }
+
+    pub fn encode_with(&self, output: &Output, keep: Retain, limits: &Limits) -> Result<Vec<u8>> {
+        output.encode_with(&self.pixels, &self.metadata, keep, limits)
+    }
+
+    /// Small, blurred preview with neither the source metadata nor full detail.
+    pub fn placeholder(&self, limits: &Limits) -> Result<Self> {
+        let hash = thumbhash::encode(&self.pixels, limits)?;
+        Ok(Self::new(thumbhash::decode(&hash, limits)?))
+    }
+
+    /// Try the requested JPEG quality first, then search lower qualities
+    /// against max_output_bytes. The limit includes retained metadata.
+    pub fn fit_jpeg(
+        &self,
+        options: &jpeg::Options,
+        keep: Retain,
+        limits: &Limits,
+    ) -> Result<(Vec<u8>, u8)> {
+        let mut trial = *options;
+        let mut result = None;
+        let mut low = 1u8;
+        let mut high = trial.quality;
+        loop {
+            match self.encode_with(&Output::Jpeg(trial), keep, limits) {
+                Ok(bytes) => {
+                    result = Some((bytes, trial.quality));
+                    low = trial.quality + 1;
+                }
+                Err(Error::Limit("output bytes")) => high = trial.quality - 1,
+                Err(error) => return Err(error),
+            }
+            if low > high {
+                break
+            }
+            trial.quality = low + (high - low) / 2;
+        }
+        result.ok_or(Error::Limit("output bytes"))
+    }
+
+    /// Read at most one byte past the limit, including for unseekable sources.
+    pub fn read(reader: impl Read, limits: &Limits) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        reader
+            .take((limits.max_input_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        Self::decode_with(&bytes, limits).map_err(invalid)
+    }
+
+    /// Finish validation and encoding before the first write.
+    pub fn write(
+        &self,
+        mut writer: impl Write,
+        output: &Output,
+        keep: Retain,
+        limits: &Limits,
+    ) -> io::Result<usize> {
+        let bytes = self.encode_with(output, keep, limits).map_err(invalid)?;
+        writer.write_all(&bytes)?;
+        Ok(bytes.len())
+    }
+}
+
+fn invalid(error: Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// Configuration is specific to the selected encoder.
+#[derive(Clone,Debug)]
+pub enum Output {
+    Png(png::Options),
+    Jpeg(jpeg::Options),
+    IndexedPng(png::Options,Quantize),
+    Bmp(bmp::Options),
+    Gif(gif::Options),
+    Tiff(tiff::Options),
+    Webp(webp::Options),
+}
+
+impl Output {
+    pub fn new(format: Format) -> Result<Self> {
+        Ok(match format {
+            Format::Png => Self::Png(png::Options::default()),
+            Format::Jpeg => Self::Jpeg(jpeg::Options::default()),
+            Format::Bmp => Self::Bmp(bmp::Options::default()),
+            Format::Gif => Self::Gif(gif::Options::default()),
+            Format::Tiff => Self::Tiff(tiff::Options::default()),
+            Format::Webp => Self::Webp(webp::Options::default()),
+            _ => return Err(Error::Unsupported("output format")),
+        })
+    }
+
+    pub fn format(&self) -> Format {
+        match self {
+            Self::Png(_) | Self::IndexedPng(_, _) => Format::Png,
+            Self::Bmp(_) => Format::Bmp,
+            Self::Jpeg(_) => Format::Jpeg,
+            Self::Gif(_) => Format::Gif,
+            Self::Tiff(_) => Format::Tiff,
+            Self::Webp(_) => Format::Webp,
+        }
+    }
+
+    /// Encode a raw pixel buffer without copying or consuming it.
+    pub fn encode(&self, frame: &Pixels, limits: &Limits) -> Result<Vec<u8>> {
+        self.encode_with(frame, &Metadata::default(), Retain::None, limits)
+    }
+
+    fn encode_with(
+        &self,
+        frame: &Pixels,
+        metadata: &Metadata,
+        keep: Retain,
+        limits: &Limits,
+    ) -> Result<Vec<u8>> {
+        let bytes = match self {
+            Self::Png(options) => png::encode(frame, options, limits),
+            Self::Jpeg(options) => jpeg::encode(frame, options, limits),
+            Self::IndexedPng(options, palette) => {
+                let image = palette.apply(frame, limits)?;
+                png::encode_indexed(
+                    image.width,
+                    image.height,
+                    &image.indices,
+                    &image.palette,
+                    options,
+                    limits,
+                )
+            }
+            Self::Bmp(options) => return bmp::encode(frame, options, limits),
+            Self::Gif(options) => {
+                return gif::encode_with_profile(frame, options, metadata.profile(keep), limits);
+            }
+            Self::Tiff(options) => {
+                let tags = tiff::Tags {
+                    icc: metadata.profile(keep),
+                    orientation: if keep == Retain::All {
+                        metadata.orientation()
+                    } else {
+                        Orientation::Normal
+                    },
+                };
+                return tiff::encode_with_tags(frame, options, tags, limits);
+            }
+            Self::Webp(options) => webp::encode(frame, options, limits),
+        }?;
+        metadata.write(self.format(), frame, bytes, keep, limits)
+    }
+}

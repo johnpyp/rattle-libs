@@ -1,0 +1,399 @@
+#![dialect(Rust)]
+
+//! Lower a validated pattern into numbered groups with alternatives.
+//! Slots are numbered when a group opens, including nested and forward
+//! references. Each repeated term records which capture slots it owns.
+
+use super::{
+    Atom, Fault, Flags, Group, MAX_NESTING, Program, Reference, Result, Term, Test, Vm, strings,
+    test::Op,
+};
+use super::super::grammar::Groups;
+use rattle_regex::UnicodeClass;
+
+pub(super) fn compile(vm: &mut Vm, pattern: &str, flags: Flags, groups: Groups) -> Result<Program> {
+    let size = strings::unit_len(pattern);
+    vm.check_space(size.saturating_mul(std::mem::size_of::<Term>() + 8))?;
+    let input = if flags.unicode {
+        char::decode_utf16(strings::units(pattern))
+            .map(|point| match point {
+                Ok(ch) => ch as u32,
+                Err(unit) => unit.unpaired_surrogate() as u32,
+            })
+            .collect()
+    } else {
+        strings::units(pattern).map(u32::from).collect()
+    };
+    let mut parser = Parser {
+        vm,
+        groups,
+        input,
+        index: 0,
+        program: Program {
+            groups: vec![],
+            names: vec![],
+        },
+        property_count: 0,
+    };
+    parser.group(flags, None, 0)?;
+    if parser.peek().is_some() {
+        return Err(syntax())
+    }
+    Ok(parser.program)
+}
+
+fn syntax() -> Fault {
+    Fault::syntax("Unsupported regular expression construct.")
+}
+
+struct Parser<'a, 'v> {
+    vm: &'a mut Vm<'v>,
+    input: Vec<u32>,
+    index: usize,
+    program: Program,
+    groups: Groups,
+    property_count: usize,
+}
+
+impl Parser<'_, '_> {
+    fn peek(&self) -> Option<u32> {
+        self.input.get(self.index).copied()
+    }
+
+    fn ascii(&self) -> Option<char> {
+        self.peek().filter(|&n| n < 128).and_then(char::from_u32)
+    }
+
+    fn next(&mut self) -> Result<u32> {
+        let n = self.peek().ok_or_else(syntax)?;
+        self.index += 1;
+        Ok(n)
+    }
+
+    fn eat(&mut self, ch: char) -> bool {
+        if self.peek() != Some(ch as u32) {
+            return false
+        }
+        self.index += 1;
+        true
+    }
+
+    fn expect(&mut self, ch: char) -> Result<()> {
+        if self.eat(ch) { Ok(()) } else { Err(syntax()) }
+    }
+
+    fn digits(&mut self) -> Option<usize> {
+        let start = self.index;
+        let mut value = 0usize;
+        while let Some(d) = self.ascii().and_then(|c| c.to_digit(10)) {
+            value = value.saturating_mul(10).saturating_add(d as usize);
+            self.index += 1;
+        }
+        (self.index > start).then_some(value)
+    }
+
+    fn hex(&mut self, size: usize) -> Option<u32> {
+        let mut n = 0u32;
+        for offset in 0..size {
+            let value = *self.input.get(self.index + offset)?;
+            let digit = char::from_u32(value)?.to_digit(16)?;
+            n = (n << 4) | digit;
+        }
+        self.index += size;
+        Some(n)
+    }
+
+    fn scalar(&mut self, unicode: bool) -> Result<u32> {
+        if unicode && self.eat('{') {
+            let mut n = 0u32;
+            while !self.eat('}') {
+                let digit = char::from_u32(self.next()?)
+                    .and_then(|c| c.to_digit(16))
+                    .ok_or_else(syntax)?;
+                n = n.checked_mul(16).ok_or_else(syntax)? + digit;
+            }
+            return Ok(n);
+        }
+        let high = self.hex(4).unwrap_or(117);
+        if unicode && (0xd800..=0xdbff).contains(&high) {
+            let start = self.index;
+            if self.eat('\\')
+                && self.eat('u')
+                && let Some(low) = self.hex(4)
+                && (0xdc00..=0xdfff).contains(&low)
+            {
+                return Ok(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00));
+            }
+            self.index = start;
+        }
+        Ok(high)
+    }
+
+    fn name(&mut self, end: char) -> Result<String> {
+        let mut name = String::new();
+        while !self.eat(end) {
+            let c = if self.eat('\\') {
+                self.expect('u')?;
+                self.scalar(true)?
+            } else {
+                self.next()?
+            };
+            name.push(char::from_u32(c).ok_or_else(syntax)?);
+        }
+        Ok(name)
+    }
+
+    fn group(&mut self, flags: Flags, capture: Option<usize>, depth: usize) -> Result<usize> {
+        if depth > MAX_NESTING || depth > self.vm.limits().max_compile_depth {
+            return Err(Fault::range("Regular expression nesting limit exceeded."));
+        }
+        let id = self.program.groups.len();
+        self.program.groups.push(Group {
+            capture,
+            alternatives: vec![],
+        });
+        let mut branch = Vec::new();
+        while self.peek().is_some() && self.ascii() != Some(')') {
+            self.vm.charge(1)?;
+            if self.eat('|') {
+                self.program.groups[id]
+                    .alternatives
+                    .push(std::mem::take(&mut branch));
+                continue;
+            }
+            let first = self.program.names.len();
+            let atom = self.atom(flags, depth)?;
+            let captures = first..self.program.names.len();
+            let (min, max, lazy) = self.repeat();
+            branch.push(Term {
+                atom,
+                flags,
+                captures,
+                min,
+                max,
+                lazy,
+            });
+        }
+        if depth > 0 {
+            self.expect(')')?
+        }
+        self.program.groups[id].alternatives.push(branch);
+        Ok(id)
+    }
+
+    fn repeat(&mut self) -> (usize, usize, bool) {
+        let (min, max) = if self.eat('*') {
+            (0, usize::MAX)
+        } else if self.eat('+') {
+            (1, usize::MAX)
+        } else if self.eat('?') {
+            (0, 1)
+        } else if self.eat('{') {
+            let start = self.index - 1;
+            let min = self.digits();
+            let max = if self.eat(',') {
+                self.digits().unwrap_or(usize::MAX)
+            } else {
+                min.unwrap_or_default()
+            };
+            if let Some(min) = min
+                && self.eat('}')
+            {
+                (min, max)
+            } else {
+                self.index = start;
+                return (1, 1, false)
+            }
+        } else {
+            return (1, 1, false)
+        };
+        (min, max, self.eat('?'))
+    }
+
+    fn atom(&mut self, flags: Flags, depth: usize) -> Result<Atom> {
+        if self.eat('(') {
+            return self.nested(flags, depth + 1)
+        }
+        if self.eat('[') {
+            return self.class(flags, 0).map(Atom::Match)
+        }
+        if self.eat('.') {
+            return Ok(Atom::Match(Test::Dot))
+        }
+        if self.eat('^') {
+            return Ok(Atom::Start)
+        }
+        if self.eat('$') {
+            return Ok(Atom::End)
+        }
+        if self.eat('\\') {
+            if self.eat('b') {
+                return Ok(Atom::Boundary(true))
+            }
+            if self.eat('B') {
+                return Ok(Atom::Boundary(false))
+            }
+            if (flags.unicode || self.groups.named)
+                && self.ascii() == Some('k')
+                && self.input.get(self.index + 1) == Some(&(b'<' as u32))
+            {
+                self.index += 2;
+                return Ok(Atom::Reference(Reference::Named(self.name('>')?)))
+            }
+            if matches!(self.ascii(),Some('1'..='9')) {
+                let start = self.index;
+                let n = self.digits().ok_or_else(syntax)?;
+                if flags.unicode || n <= self.groups.count {
+                    return Ok(Atom::Reference(Reference::Index(n - 1)));
+                }
+                self.index = start;
+            }
+            return self.escape(flags, false).map(Atom::Match);
+        }
+        Ok(Atom::Match(Test::Literal(self.next()?)))
+    }
+
+    fn nested(&mut self, mut flags: Flags, depth: usize) -> Result<Atom> {
+        let mut capture = true;
+        let mut name = None;
+        if self.eat('?') {
+            let back = self.eat('<');
+            if matches!(self.ascii(),Some('='|'!')) {
+                let positive = self.next()? == b'=' as u32;
+                let group = self.group(flags, None, depth)?;
+                return Ok(Atom::Assertion {
+                    group,
+                    back,
+                    positive,
+                });
+            }
+            if back {
+                name = Some(self.name('>')?);
+            } else {
+                capture = false;
+                let mut enable = true;
+                while !self.eat(':') {
+                    match self.next()? {
+                        45 => enable = false,
+                        105 => flags.insensitive = enable,
+                        109 => flags.multiline = enable,
+                        115 => flags.dot_all = enable,
+                        _ => return Err(syntax()),
+                    }
+                }
+            }
+        }
+        let slot = capture.then(|| {
+            self.program.names.push(name);
+            self.program.names.len() - 1
+        });
+        self.group(flags, slot, depth).map(Atom::Group)
+    }
+
+    fn escape(&mut self, flags: Flags, in_class: bool) -> Result<Test> {
+        let n = self.next()?;
+        let Some(c) = char::from_u32(n) else {
+            return Ok(Test::Literal(n))
+        };
+        let value = match c {
+            's' | 'S' | 'w' | 'W' | 'd' | 'D' => return Ok(Test::Class(c)),
+            'p' | 'P' if flags.unicode => {
+                self.expect('{')?;
+                let name = self.name('}')?;
+                self.property_count += 1;
+                if self.property_count > 128 {
+                    return Err(Fault::range("Too many Unicode property operands."))
+                }
+                let property = UnicodeClass::new(&name).ok_or_else(syntax)?;
+                return Ok(Test::Property(property, c == 'p'));
+            }
+            'u' => self.scalar(flags.unicode)?,
+            'x' => self.hex(2).unwrap_or(120),
+            '0'..='7' if !flags.unicode => {
+                let mut value = n - 48;
+                let limit = if value <= 3 { 2 } else { 1 };
+                for _ in 0..limit {
+                    let Some(digit) = self.ascii().and_then(|ch| ch.to_digit(8)) else {
+                        break
+                    };
+                    self.index += 1;
+                    value = value * 8 + digit;
+                }
+                value
+            }
+            '0' => 0,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            'f' => 12,
+            'v' => 11,
+            'b' => 8,
+            'c' if self.ascii().is_some_and(|d| d.is_ascii_alphabetic()) => self.next()? % 32,
+            'q' if in_class && flags.sets => {
+                self.expect('{')?;
+                let part = self.name('}')?;
+                let mut chars = part.chars();
+                let val = chars.next().ok_or_else(syntax)?;
+                if chars.next().is_some() {
+                    return Err(syntax())
+                }
+                val as u32
+            }
+            _ => n,
+        };
+        Ok(Test::Literal(value))
+    }
+
+    fn member(&mut self, flags: Flags, depth: usize) -> Result<Test> {
+        if self.eat('\\') {
+            return self.escape(flags, true)
+        }
+        if flags.sets && self.eat('[') {
+            return self.class(flags, depth + 1)
+        }
+        Ok(Test::Literal(self.next()?))
+    }
+
+    fn class(&mut self, flags: Flags, depth: usize) -> Result<Test> {
+        if depth > MAX_NESTING {
+            return Err(Fault::range("Character class nesting limit exceeded."))
+        }
+        let inverted = self.eat('^');
+        let mut members = vec![];
+        while !self.eat(']') {
+            self.vm.charge(1)?;
+            let op = if flags.sets
+                && self.ascii() == Some('&')
+                && self.input.get(self.index + 1) == Some(&38)
+            {
+                self.index += 2;
+                Op::Intersection
+            } else if flags.sets
+                && self.ascii() == Some('-')
+                && self.input.get(self.index + 1) == Some(&45)
+            {
+                self.index += 2;
+                Op::Difference
+            } else {
+                Op::Union
+            };
+            let mut member = self.member(flags, depth)?;
+            if self.ascii() == Some('-') && !matches!(self.input.get(self.index+1),Some(93|45)) {
+                self.index += 1;
+                let end = self.member(flags, depth)?;
+                match (&member, &end) {
+                    (Test::Literal(first), Test::Literal(last)) => member = Test::Range(
+                        *first, *last,
+                    ),
+                    _ => {
+                        members.push((op, member));
+                        members.push((Op::Union, Test::Literal(45)));
+                        member = end;
+                    }
+                }
+            }
+            members.push((op, member));
+        }
+        Ok(Test::Set { inverted, members })
+    }
+}

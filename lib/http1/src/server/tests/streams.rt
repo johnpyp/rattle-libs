@@ -1,0 +1,265 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const OPEN: &[u8] = b"GET /events HTTP/1.1\r\nHost: h\r\n\r\n";
+
+fn start(address: SocketAddr) -> Client {
+    let mut client = connect(address, OPEN);
+    let (response, _) = codec::response_head(&mut client, "GET", &Limits::default()).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.headers.get("transfer-encoding"), Some("chunked"));
+    client
+}
+
+fn chunk(client: &mut Client) -> Vec<u8> {
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    let n = usize::from_str_radix(line.trim(), 16).unwrap();
+    let mut bytes = vec![0u8; n];
+    client.read_exact(&mut bytes).unwrap();
+    let mut end = [0u8; 2];
+    client.read_exact(&mut end).unwrap();
+    assert_eq!(&end, b"\r\n");
+    bytes
+}
+
+struct Dropped(Arc<AtomicUsize>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn notify_during_the_source_poll_is_not_lost_and_shutdown_flushes_last() {
+    let (tx, rx) = mpsc::channel();
+    run(
+        server(8),
+        admit,
+        move |_, ex, _| {
+            let wake = ex.waker();
+            let mut stage = 0;
+            let tx = tx.clone();
+            ex.stream(200, Headers::new(), move |stopping| {
+                if stopping {
+                    return Ok(StreamStep::Last(b"stop".to_vec()));
+                }
+                stage += 1;
+                Ok(match stage {
+                    1 => {
+                        wake.wake();
+                        StreamStep::Wait(Duration::from_secs(60))
+                    }
+                    2 => StreamStep::Data(b"awake".to_vec()),
+                    3 => {
+                        let _ = tx.send(());
+                        StreamStep::Wait(Duration::from_secs(60))
+                    }
+                    _ => return Err(Error::InvalidState),
+                })
+            })
+        },
+        |addr, stop| {
+            let mut client = start(addr);
+            assert_eq!(chunk(&mut client), b"awake");
+            rx.recv_timeout(WAIT).unwrap();
+            stop.store(true, Ordering::Release);
+            assert_eq!(chunk(&mut client), b"stop");
+            assert!(chunk(&mut client).is_empty());
+        },
+    );
+}
+
+fn threads() -> usize {
+    std::fs::read_dir("/proc/self/task").unwrap().count()
+}
+
+#[test]
+fn idle_subscribers_share_two_workers_and_disconnect_without_a_heartbeat() {
+    // Increase the count explicitly on hosts with a high open-file limit.
+    let count = std::env::var("RATTLE_HTTP_STREAMS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(256)
+        .clamp(128, 4096);
+    let initial = threads();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let observed = polls.clone();
+    let dropped = closed.clone();
+    let (tx, rx) = mpsc::channel();
+    let (busy_tx, busy_rx) = mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    let released = release.clone();
+    run(
+        server(count + 16),
+        admit,
+        move |limit, ex, head| {
+            if head.target == "/block" {
+                let _ = busy_tx.send(());
+                until(|| released.load(Ordering::Acquire) || ex.stopping());
+                return ex.send(Response::new(204));
+            }
+            if head.target != "/events" {
+                return echo(limit, ex, head);
+            }
+            let pending = Arc::new(AtomicBool::new(false));
+            tx.send((ex.waker(), pending.clone())).unwrap();
+            let calls = observed.clone();
+            let guard = Dropped(dropped.clone());
+            let mut first = true;
+            let mut headers = Headers::new();
+            headers.set("content-type", "text/event-stream");
+            headers.set("connection", "close");
+            ex.stream(200, headers, move |stop| {
+                let _lifetime = &guard;
+                calls.fetch_add(1, Ordering::AcqRel);
+                if stop {
+                    return Ok(StreamStep::End);
+                }
+                if first {
+                    first = false;
+                    return Ok(StreamStep::Data(b"data: open\n\n".to_vec()));
+                }
+                if pending.swap(false, Ordering::AcqRel) {
+                    return Ok(StreamStep::Data(b"data: ready\n\n".to_vec()));
+                }
+                Ok(StreamStep::Wait(Duration::from_secs(60)))
+            })
+        },
+        |addr, _| {
+            let mut held = Vec::new();
+            for _ in 0..count {
+                let mut client = start(addr);
+                assert_eq!(chunk(&mut client), b"data: open\n\n");
+                let (wake, pending) = rx.recv_timeout(WAIT).unwrap();
+                held.push((client, wake, pending));
+            }
+            until(|| polls.load(Ordering::Acquire) >= count * 2);
+            let parked = threads();
+            assert!(parked <= initial + 3, "expected the reactor and two workers, got {parked} total threads");
+            thread::sleep(Duration::from_millis(120));
+            assert_eq!(polls.load(Ordering::Acquire), count * 2);
+            ping(addr);
+            // A blocking ordinary handler can't prevent a notification or force
+            // another stream to wait behind the same application call.
+            let mut blocked = connect(addr, b"GET /block HTTP/1.1\r\nHost: h\r\n\r\n");
+            busy_rx.recv_timeout(WAIT).unwrap();
+            for index in [0, count / 2, count - 1] {
+                let (client, wake, pending) = &mut held[index];
+                pending.store(true, Ordering::Release);
+                wake.wake();
+                assert_eq!(chunk(client), b"data: ready\n\n");
+            }
+            // Exercise the reactor's bounded wake batch while the sole
+            // ordinary request worker is still blocked.
+            for (_, wake, pending) in &held {
+                pending.store(true, Ordering::Release);
+                wake.wake();
+            }
+            for (client, _, _) in &mut held {
+                assert_eq!(chunk(client), b"data: ready\n\n");
+            }
+            release.store(true, Ordering::Release);
+            assert_eq!(codec::read_response(&mut blocked, "GET", &Limits::default()).unwrap().status, 204);
+            drop(held);
+            until(|| closed.load(Ordering::Acquire) == count);
+            ping(addr);
+            let added = parked.saturating_sub(initial);
+            eprintln!("{count} streams, {added} server threads, all sources released");
+        },
+    );
+}
+
+#[test]
+fn a_failed_source_truncates_the_message_and_retires_the_pipeline() {
+    run(
+        server(8),
+        admit,
+        |_, ex, _| {
+            let mut first = true;
+            ex.stream(200, Headers::new(), move |_| {
+                if !first {
+                    return Err(Error::InvalidState);
+                }
+                first = false;
+                Ok(StreamStep::Data(b"partial".to_vec()))
+            })
+        },
+        |addr, _| {
+            let mut client = connect(
+                addr,
+                b"GET /events HTTP/1.1\r\nHost: h\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n",
+            );
+            let (reply, _) = codec::response_head(&mut client, "GET", &Limits::default()).unwrap();
+            assert_eq!(reply.status, 200);
+            assert_eq!(chunk(&mut client), b"partial");
+            assert!(client.fill_buf().unwrap().is_empty());
+        },
+    );
+}
+
+#[test]
+fn a_slow_reader_is_evicted_on_the_write_deadline() {
+    let closed = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = closed.clone();
+    let polled = calls.clone();
+    run(
+        server(8),
+        admit,
+        move |limit, ex, head| {
+            if head.target != "/events" {
+                return echo(limit, ex, head);
+            }
+            let guard = Dropped(observed.clone());
+            let calls = polled.clone();
+            ex.stream(200, Headers::new(), move |_| {
+                let _lifetime = &guard;
+                calls.fetch_add(1, Ordering::AcqRel);
+                Ok(StreamStep::Data(vec![0x61; 8 * 1024 * 1024]))
+            })
+        },
+        |addr, _| {
+            let _stalled = start(addr);
+            until(|| calls.load(Ordering::Acquire) > 0);
+            ping(addr);
+            until(|| closed.load(Ordering::Acquire) == 1);
+            assert!(calls.load(Ordering::Acquire) <= 4);
+            ping(addr);
+        },
+    );
+}
+
+#[test]
+fn head_suppresses_stream_callbacks_and_a_timer_rearms_the_source() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counter = polls.clone();
+    run(
+        server(8),
+        admit,
+        move |_, ex, _| {
+            let calls = counter.clone();
+            ex.stream(200, Headers::new(), move |_| {
+                Ok(match calls.fetch_add(1, Ordering::AcqRel) {
+                    0 => StreamStep::Wait(Duration::from_millis(20)),
+                    1 => StreamStep::Last(b"heartbeat".to_vec()),
+                    _ => return Err(Error::InvalidState),
+                })
+            })
+        },
+        |addr, _| {
+            let mut client = connect(
+                addr,
+                b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n",
+            );
+            let head = codec::read_response(&mut client, "HEAD", &Limits::default()).unwrap();
+            assert!(head.body.is_empty());
+            let body = codec::read_response(&mut client, "GET", &Limits::default()).unwrap();
+            assert_eq!(body.body, b"heartbeat");
+            assert_eq!(polls.load(Ordering::Acquire), 2);
+        },
+    );
+}

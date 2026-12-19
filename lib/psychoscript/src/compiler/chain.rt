@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+//! Compile one contiguous chain from the base outwards. Every optional
+//! link skips the remaining keys and arguments, up to the nearest group.
+//! A method keeps its receiver until Call consumes it.
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResultKind {
+    Value,
+    Receiver,
+    Delete,
+}
+
+impl Compiler<'_> {
+    pub(super) fn key(&mut self, key: &Key) -> Compile<()> {
+        match key {
+            Key::Name(name) => {
+                self.emit(Op::String(name.clone()))?;
+            }
+            Key::Computed(value) => {
+                self.expression(*value)?;
+                self.emit(Op::Unary(Unary::ToKey))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_property(&mut self, key: &Key) -> Compile<()> {
+        match key {
+            Key::Name(name) => {
+                self.emit(Op::GetProp(name.clone()))?;
+            }
+            Key::Computed(value) => {
+                self.expression(*value)?;
+                self.emit(Op::GetElem)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn arguments(&mut self, args: &[Expr]) -> Compile<bool> {
+        let spread = args.iter().any(
+            |id| matches!(self.tree.expr(*id).kind, Expression::Spread(_)),
+        );
+        if spread {
+            self.emit(Op::NewArray)?;
+        }
+        for &arg in args {
+            if spread {
+                self.array_item(arg)?
+            } else {
+                self.expression(arg)?
+            }
+        }
+        Ok(spread)
+    }
+
+    pub(super) fn delete(&mut self, value: Expr) -> Compile<()> {
+        let target = self.tree.ungroup(value);
+        match &self.tree.expr(target).kind {
+            Expression::Name(_) => {
+                if self.frame.function.strict {
+                    return Err(self.error(self.at, "Deleting local variable in strict mode"))
+                }
+                self.emit(Op::DeleteName)?;
+            }
+            Expression::Member { .. } => self.chain(target, ResultKind::Delete)?,
+            _ => {
+                self.expression(target)?;
+                self.emit(Op::Pop)?;
+                self.emit(Op::Bool(true))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn callee(&mut self, value: Expr) -> Compile<()> {
+        let target = self.tree.ungroup(value);
+        if matches!(self.tree.expr(target).kind, Expression::Member { .. }) {
+            self.enter()?;
+            self.chain(target, ResultKind::Receiver)?;
+            self.depth -= 1;
+        } else {
+            self.emit(Op::Undef)?;
+            self.expression(value)?;
+        }
+        Ok(())
+    }
+
+    /// Only identifiers, static members and literal string keys have a
+    /// stable source name. Never reconstruct a dynamic key at runtime.
+    pub(super) fn record_call(&mut self, callee: Expr) {
+        let mut parts = Vec::new();
+        let mut target = callee;
+        loop {
+            match &self.tree.expr(self.tree.ungroup(target)).kind {
+                Expression::Name(name) => {
+                    parts.push(name.as_str());
+                    break;
+                }
+                Expression::Member { object, key, .. } => {
+                    let name = match key {
+                        Key::Name(name) => name,
+                        Key::Computed(index) => {
+                            let Expression::String(name) = &self.tree.expr(*index).kind else {
+                                return;
+                            };
+                            name
+                        }
+                    };
+                    parts.push(name.as_str());
+                    target = *object;
+                }
+                _ => return,
+            }
+        }
+        parts.reverse();
+        let pc = self.here();
+        self.frame.function.calls.insert(pc, parts.join("."));
+    }
+
+    /// On a nullish branch discard the retained base or receiver-callee
+    /// pair, and leave the same stack shape as a completed chain.
+    fn optional(&mut self, kind: ResultKind, count: usize) -> Compile<usize> {
+        self.emit(Op::Dup)?;
+        let present = self.emit(Op::JumpIfNotNullish(0))?;
+        self.emit(Op::PopN(count))?;
+        if kind == ResultKind::Receiver {
+            self.emit(Op::Undef)?;
+        }
+        self.emit(if kind == ResultKind::Delete {
+            Op::Bool(true)
+        } else {
+            Op::Undef
+        })?;
+        let exit = self.emit(Op::Jump(0))?;
+        self.patch(present);
+        Ok(exit)
+    }
+
+    pub(super) fn chain(&mut self, target: Expr, kind: ResultKind) -> Compile<()> {
+        let tree = self.tree;
+        let mut links = Vec::new();
+        let mut base = target;
+        while let Expression::Member { object, .. }
+        | Expression::Call { callee: object, .. } = &tree.expr(base).kind
+        {
+            links.push(base);
+            base = *object;
+        }
+        let mut exits = Vec::new();
+        let mut parent = matches!(tree.expr(base).kind, Expression::Super);
+        let mut receiver = false;
+        if !parent {
+            if links.last().is_some_and(|id| matches!(tree.expr(*id).kind, Expression::Call { .. }))
+            {
+                self.callee(base)?;
+                receiver = true;
+            } else {
+                self.expression(base)?;
+            }
+        }
+        while let Some(id) = links.pop() {
+            let node = tree.expr(id);
+            self.at = node.start;
+            match &node.kind {
+                Expression::Member { key, optional, .. } => {
+                    if *optional {
+                        exits.push(self.optional(kind, 1)?)
+                    }
+                    receiver = links.last().map_or(kind == ResultKind::Receiver, |next| {
+                        matches!(tree.expr(*next).kind, Expression::Call { .. })
+                    });
+                    if parent {
+                        if receiver {
+                            self.emit(Op::This)?;
+                        }
+                        if links.is_empty() && kind == ResultKind::Delete {
+                            match key {
+                                Key::Computed(expr) => self.expression(*expr)?,
+                                Key::Name(_) => {
+                                    self.emit(Op::Undef)?;
+                                }
+                            }
+                            self.emit(Op::DeleteSuper)?;
+                        } else {
+                            self.key(key)?;
+                            self.emit(Op::GetSuper)?;
+                        }
+                    } else if links.is_empty() && kind == ResultKind::Delete {
+                        match key {
+                            Key::Name(name) => {
+                                self.emit(Op::DeleteProp(name.clone()))?;
+                            }
+                            Key::Computed(value) => {
+                                self.expression(*value)?;
+                                self.emit(Op::DeleteElem)?;
+                            }
+                        }
+                    } else {
+                        if receiver {
+                            self.emit(Op::Dup)?;
+                        }
+                        self.get_property(key)?;
+                    }
+                }
+                Expression::Call {
+                    callee,
+                    args,
+                    optional,
+                } => {
+                    if !parent && !receiver {
+                        self.emit(Op::Undef)?;
+                        self.emit(Op::Swap)?;
+                    }
+                    if *optional {
+                        exits.push(self.optional(kind, 2)?)
+                    }
+                    let spread = self.arguments(args)?;
+                    self.record_call(*callee);
+                    let direct = !*optional && matches!(
+                        &tree.expr(tree.ungroup(*callee)).kind,
+                        Expression::Name(name) if name == "eval"
+                    );
+                    self.emit(match (parent, direct, spread) {
+                        (true, _, true) => Op::SuperSpread,
+                        (true, _, false) => Op::SuperCall(args.len()),
+                        (false, true, true) => Op::EvalSpread,
+                        (false, true, false) => Op::Eval(args.len()),
+                        (false, false, true) => Op::CallSpread,
+                        (false, false, false) => Op::Call(args.len()),
+                    })?;
+                    receiver = false;
+                }
+                _ => unreachable!(),
+            }
+            parent = false;
+        }
+        for exit in exits {
+            self.patch(exit)
+        }
+        Ok(())
+    }
+}

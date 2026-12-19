@@ -1,0 +1,220 @@
+#![dialect(Rust)]
+
+use crate::checksum::{self, Checksum};
+use crate::decode::available;
+use crate::{Encoder, Error, Level, Result, WINDOW};
+use std::io::{BufRead, Write};
+
+/// Gzip header fields for one member. Names and comments use the raw Latin-1
+/// bytes from the file. Treat them as untrusted metadata, never as paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub text: bool,
+    pub header_crc: bool,
+    pub mtime: u32,
+    pub extra_flags: u8,
+    pub os: u8,
+    pub extra: Option<Vec<u8>>,
+    pub name: Option<Vec<u8>>,
+    pub comment: Option<Vec<u8>>,
+}
+
+impl Default for Header {
+    fn default() -> Self {
+        Self {
+            text: false,
+            header_crc: false,
+            mtime: 0,
+            extra_flags: 0,
+            os: 255,
+            extra: None,
+            name: None,
+            comment: None,
+        }
+    }
+}
+
+impl Header {
+    /// Validate all metadata before writing the first byte.
+    pub fn encoder<W: Write>(&self, mut out: W, level: Level) -> Result<Encoder<W>> {
+        let mut bytes = vec![0x1fu8, 0x8b, 8, self.text as u8 | (self.header_crc as u8) << 1];
+        bytes.extend_from_bytes(&self.mtime.to_le_bytes());
+        bytes.extend_from_bytes(&[self.extra_flags, self.os]);
+        if let Some(extra) = &self.extra {
+            if extra.len() > u16::MAX as usize {
+                return Err(Error::InvalidHeader);
+            }
+            bytes[3] |= 4;
+            bytes.extend_from_bytes(&(extra.len() as u16).to_le_bytes());
+            bytes.extend_from_bytes(extra);
+        }
+        for (mask, field) in [(8, &self.name), (16, &self.comment)] {
+            if let Some(field) = field {
+                if field.contains(&0) {
+                    return Err(Error::InvalidHeader);
+                }
+                bytes[3] |= mask;
+                bytes.extend_from_bytes(field);
+                bytes.push(0);
+            }
+        }
+        if self.header_crc {
+            let check = checksum::crc32(0, &bytes) as u16;
+            bytes.extend_from_bytes(&check.to_le_bytes());
+        }
+        out.write_all(&bytes)?;
+        Ok(Encoder::new(out, level, Checksum::gzip(), WINDOW, &[]))
+    }
+}
+
+// A gzip filename or comment can span an arbitrary number of reads.
+// Keep only the fixed fields and a running CRC when skipping metadata.
+#[derive(Clone, Copy, Default)]
+enum Step {
+    #[default]
+    Header,
+    ExtraLength,
+    Extra(usize),
+    Name,
+    Comment,
+    Check,
+    Done,
+}
+
+#[derive(Default)]
+pub(crate) struct HeaderReader {
+    header: Header,
+    step: Step,
+    flags: u8,
+    buf: [u8; 10],
+    used: usize,
+    crc: u32,
+    budget: Option<usize>,
+}
+
+impl HeaderReader {
+    fn next(&mut self) {
+        self.step = if self.flags & 4 != 0 {
+            self.flags &= !4;
+            Step::ExtraLength
+        } else if self.flags & 8 != 0 {
+            self.flags &= !8;
+            Step::Name
+        } else if self.flags & 16 != 0 {
+            self.flags &= !16;
+            Step::Comment
+        } else if self.header.header_crc {
+            Step::Check
+        } else {
+            Step::Done
+        };
+    }
+
+    fn fixed(&mut self, data: &[u8], size: usize) -> Result<usize> {
+        let n = data.len().min(size - self.used);
+        self.buf[self.used..self.used + n].copy_from_slice(&data[..n]);
+        self.used += n;
+        if self.used == size {
+            self.used = 0;
+            let b = &self.buf;
+            match self.step {
+                Step::Header => {
+                    if b[..3] != [0x1f, 0x8b, 8] || b[3] & 0xe0 != 0 {
+                        return Err(Error::InvalidHeader);
+                    }
+                    self.flags = b[3];
+                    self.header.text = b[3] & 1 != 0;
+                    self.header.header_crc = b[3] & 2 != 0;
+                    self.header.mtime = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                    self.header.extra_flags = b[8];
+                    self.header.os = b[9];
+                    self.next();
+                }
+                Step::ExtraLength => {
+                    let length = u16::from_le_bytes([b[0], b[1]]) as usize;
+                    self.header.extra = self.budget.map(|_| Vec::new());
+                    if length > 0 {
+                        self.step = Step::Extra(length);
+                    } else {
+                        self.next();
+                    }
+                }
+                Step::Check => {
+                    if self.crc as u16 != u16::from_le_bytes([b[0], b[1]]) {
+                        return Err(Error::ChecksumMismatch);
+                    }
+                    self.step = Step::Done;
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(n)
+    }
+
+    fn field(&mut self, data: &[u8]) -> Result<usize> {
+        let (length, complete) = match self.step {
+            Step::Extra(left) => (left.min(data.len()), left <= data.len()),
+            _ => match data.iter().position(|&b| b == 0) {
+                Some(end) => (end, true),
+                None => (data.len(), false),
+            },
+        };
+        if let Some(left) = &mut self.budget {
+            *left = left
+                .checked_sub(length)
+                .ok_or(Error::MetadataLimitExceeded)?;
+            let field = match self.step {
+                Step::Extra(_) => &mut self.header.extra,
+                Step::Name => &mut self.header.name,
+                Step::Comment => &mut self.header.comment,
+                _ => unreachable!(),
+            };
+            field
+                .get_or_insert_with(Vec::new)
+                .extend_from_bytes(&data[..length]);
+        }
+        if complete {
+            let terminator = !matches!(self.step, Step::Extra(_));
+            self.next();
+            Ok(length + terminator as usize)
+        } else {
+            if let Step::Extra(left) = &mut self.step {
+                *left -= length;
+            }
+            Ok(length)
+        }
+    }
+
+    /// True at the body boundary. False requests another input fragment.
+    pub(crate) fn read(&mut self, input: &mut impl BufRead) -> Result<bool> {
+        while !matches!(self.step, Step::Done) {
+            let data = available(input)?;
+            if data.is_empty() {
+                return Ok(false);
+            }
+            let step = self.step;
+            let n = match step {
+                Step::Header => self.fixed(data, 10)?,
+                Step::ExtraLength | Step::Check => self.fixed(data, 2)?,
+                _ => self.field(data)?,
+            };
+            if !matches!(step, Step::Check) {
+                self.crc = checksum::crc32(self.crc, &data[..n]);
+            }
+            input.consume(n);
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) fn read_header(input: &mut impl BufRead, budget: Option<usize>) -> Result<Header> {
+    let mut reader = HeaderReader {
+        budget,
+        ..HeaderReader::default()
+    };
+    if reader.read(input)? {
+        Ok(reader.header)
+    } else {
+        Err(Error::Truncated)
+    }
+}

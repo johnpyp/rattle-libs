@@ -1,0 +1,358 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::collections::BTreeMap;
+
+struct Token {
+    value: String,
+    quoted: bool,
+}
+
+fn tokens(lines: &[Line], i: &mut usize) -> Result<Vec<Token>, Error> {
+    let line = lines[*i].number;
+    let mut words = Vec::new();
+    let mut s = lines[*i].text.trim();
+    while !s.is_empty() {
+        let quoted = s.starts_with(['\'', '"']);
+        let value = if quoted {
+            let quote = s.chars().next().unwrap();
+            s = &s[1..];
+            let mut text = String::new();
+            let mut escaped = false;
+            'quoted: loop {
+                for (at, c) in s.char_indices() {
+                    if escaped {
+                        text.push(c);
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == quote {
+                        s = &s[at + 1..];
+                        break 'quoted;
+                    } else {
+                        text.push(c);
+                    }
+                }
+                *i += 1;
+                let Some(next) = lines.get(*i) else {
+                    return Err(Error::new(line, "unclosed Git string"));
+                };
+                text.push('\n');
+                s = &next.text;
+            }
+            text
+        } else {
+            let end = s
+                .find(|c: char| c.is_whitespace() || c == ':' || c == '\'' || c == '"')
+                .unwrap_or(s.len());
+            let n = end + s[end..].starts_with(':') as usize;
+            let text = s[..n].to_string();
+            s = &s[n..];
+            text
+        };
+        words.push(Token { value, quoted });
+        s = s.trim_start();
+    }
+    Ok(words)
+}
+
+fn branch_name(word: &Token, line: usize) -> Result<String, Error> {
+    let s = &word.value;
+    let reserved = matches!(s.as_str(),
+        "commit" | "merge" | "branch" | "checkout" | "switch" | "cherry-pick" |
+        "LR" | "TB" | "BT" | "NORMAL" | "REVERSE" | "HIGHLIGHT"
+    ) || s.starts_with("title");
+    let plain = !reserved
+        && !s.starts_with(['-', '.', '/'])
+        && !s.ends_with(['.', '/'])
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/'));
+    if s.is_empty() || (!word.quoted && !plain) {
+        return Err(Error::new(
+            line,
+            "invalid Git branch name. Quote names with punctuation or keywords",
+        ));
+    }
+    Ok(s.clone())
+}
+
+#[derive(Default)]
+struct Args {
+    id: Option<String>,
+    parent: Option<String>,
+    message: String,
+    tags: Vec<String>,
+    symbol: Option<char>,
+}
+
+fn options(cmd: &str, words: &[Token], line: usize) -> Result<Args, Error> {
+    let mut args = Args::default();
+    let mut iter = words.iter();
+    while let Some(key) = iter.next() {
+        if key.quoted && cmd == "commit" {
+            args.message = label(&key.value);
+            continue;
+        }
+        let word = iter
+            .next()
+            .ok_or_else(|| Error::new(line, "missing Git option value"))?;
+        let s = &word.value;
+        if key.quoted || (!word.quoted && key.value != "type:") {
+            return Err(Error::new(line, "expected a quoted Git option value"));
+        }
+        match key.value.as_str() {
+            // An empty id requests an automatic label. An empty parent
+            // selects no parent, so a merge still requires a real one.
+            "id:" => args.id = (!s.is_empty()).then(|| s.clone()),
+            "parent:" if cmd == "cherry-pick" => args.parent = (!s.is_empty()).then(|| s.clone()),
+            "tag:" => args.tags.push(label(s)),
+            "msg:" if cmd == "commit" => args.message = label(s),
+            "type:" if cmd != "cherry-pick" && !word.quoted => {
+                args.symbol = Some(match s.as_str() {
+                    "NORMAL" => '●',
+                    "REVERSE" => '✕',
+                    "HIGHLIGHT" => '■',
+                    _ => return Err(Error::new(line, "expected NORMAL, REVERSE or HIGHLIGHT")),
+                });
+            }
+            _ => return Err(Error::new(line, "unknown option for this Git command")),
+        }
+    }
+    Ok(args)
+}
+
+struct Repo {
+    history: History,
+    current: usize,
+    names: BTreeMap<String, usize>,
+    ids: BTreeMap<String, usize>,
+    serial: usize,
+}
+
+impl Repo {
+    fn find(&self, word: &Token, line: usize) -> Result<usize, Error> {
+        let name = branch_name(word, line)?;
+        self.names
+            .get(&name)
+            .copied()
+            .ok_or_else(|| Error::new(line, "unknown Git branch"))
+    }
+
+    fn create(&mut self, name: String, order: f64, line: usize) -> Result<(), Error> {
+        if self.names.contains_key(&name) {
+            return Err(Error::new(line, "Git branch already exists"));
+        }
+        let head = self.history.branches.get(self.current).and_then(|b| b.head);
+        self.current = self.history.branches.len();
+        self.names.insert(name.clone(), self.current);
+        self.history.branches.push(Branch {
+            name: label(&name),
+            order,
+            head,
+        });
+        Ok(())
+    }
+
+    fn pick(&self, args: &mut Args, line: usize) -> Result<usize, Error> {
+        let Some(id) = args.id.take() else {
+            return Err(Error::new(line, "cherry-pick requires a commit id"));
+        };
+        let source = self
+            .ids
+            .get(&id)
+            .ok_or_else(|| Error::new(line, "unknown cherry-pick commit"))?;
+        let commit = &self.history.commits[*source];
+        if commit.branch == self.current || self.history.branches[self.current].head.is_none() {
+            return Err(Error::new(line, "cherry-pick requires another branch with a commit"));
+        }
+        if commit.merge.is_some() {
+            let parent = args.parent.as_ref().and_then(|p| self.ids.get(p)).copied();
+            if parent.is_none() || (parent != commit.merge && parent != commit.parent) {
+                return Err(Error::new(line, "cherry-picking a merge requires a valid parent id"));
+            }
+        } else if args.parent.is_some() {
+            return Err(Error::new(line, "only a merge commit takes a cherry-pick parent"));
+        }
+        if args.tags.is_empty() {
+            let mut tag = format!("cherry-pick:{}", label(&id));
+            if let Some(parent) = &args.parent {
+                tag.push_str(&format!("|parent:{}", label(parent)));
+            }
+            args.tags.push(tag);
+        }
+        Ok(*source)
+    }
+
+    fn commit(
+        &mut self,
+        mut args: Args,
+        merge: Option<usize>,
+        pick: bool,
+        line: usize,
+    ) -> Result<(), Error> {
+        let parent = self.history.branches[self.current].head;
+        if merge.is_some() && (parent.is_none() || parent == merge) {
+            return Err(Error::new(line, "merge requires two different branch tips"));
+        }
+        let picked = if pick {
+            Some(self.pick(&mut args, line)?)
+        } else {
+            None
+        };
+        let id = if let Some(id) = args.id {
+            if merge.is_some() && self.ids.contains_key(&id) {
+                return Err(Error::new(line, "duplicate merge id"));
+            }
+            id
+        } else {
+            loop {
+                self.serial += 1;
+                let auto = format!("C{}", self.serial);
+                if !self.ids.contains_key(&auto) {
+                    break auto;
+                }
+            }
+        };
+        let index = self.history.commits.len();
+        // Ordinary labels may repeat (e.g. the same station on two metro lines).
+        // The index is only for subsequent references, never for routing.
+        self.ids.insert(id.clone(), index);
+        let mut rank = index;
+        if self.history.parallel {
+            rank = 0;
+            for p in [parent, merge.or(picked)].into_iter().flatten() {
+                rank = rank.max(self.history.commits[p].rank + 1);
+            }
+        }
+        let default = if pick {
+            '◇'
+        } else if merge.is_some() {
+            '◆'
+        } else {
+            '●'
+        };
+        self.history.commits.push(Commit {
+            id: label(&id),
+            message: args.message,
+            tags: args.tags,
+            symbol: args.symbol.unwrap_or(default),
+            branch: self.current,
+            parent,
+            merge,
+            picked,
+            rank,
+        });
+        self.history.branches[self.current].head = Some(index);
+        Ok(())
+    }
+
+    fn command(&mut self, words: &[Token], line: usize) -> Result<(), Error> {
+        let Some(first) = words.first() else {
+            return Ok(());
+        };
+        if first.quoted {
+            return Err(Error::new(line, "expected a Git command"));
+        }
+        let cmd = first.value.as_str();
+        let arg = words
+            .get(1)
+            .ok_or_else(|| Error::new(line, "missing Git branch name"));
+        match cmd {
+            "branch" => {
+                let name = branch_name(arg?, line)?;
+                let order = if words.len() == 2 {
+                    0.0
+                } else if words.len() == 4
+                    && words[2].value == "order:"
+                    && !words[2].quoted
+                    && !words[3].quoted
+                    && words[3].value.bytes().all(|c| c.is_ascii_digit())
+                {
+                    words[3]
+                        .value
+                        .parse::<f64>()
+                        .map_err(|_| Error::new(line, "expected a numeric branch order"))?
+                } else {
+                    return Err(Error::new(line, "expected a branch name and optional order"));
+                };
+                self.create(name, order, line)
+            }
+            "checkout" | "switch" if words.len() == 2 => {
+                self.current = self.find(arg?, line)?;
+                Ok(())
+            }
+            "commit" | "cherry-pick" => {
+                self.commit(
+                    options(cmd, &words[1..], line)?,
+                    None,
+                    cmd == "cherry-pick",
+                    line,
+                )
+            }
+            "merge" => {
+                let branch = self.find(arg?, line)?;
+                if branch == self.current {
+                    return Err(Error::new(line, "cannot merge the current branch into itself"));
+                }
+                let head = self.history.branches[branch]
+                    .head
+                    .ok_or_else(|| Error::new(line, "cannot merge an empty branch"))?;
+                self.commit(options(cmd, &words[2..], line)?, Some(head), false, line)
+            }
+            _ => Err(Error::new(line, "unrecognized Git command")),
+        }
+    }
+}
+
+pub(super) fn parse(doc: &Source) -> Result<History, Error> {
+    let mut first = doc.header.as_str();
+    let mut direction = "LR";
+    for d in ["LR", "TB", "BT"] {
+        if let Some(tail) = first.strip_prefix(d) {
+            direction = d;
+            first = tail.trim_start().trim_start_matches(':').trim_start();
+            break;
+        }
+    }
+    let mut repo = Repo {
+        history: History {
+            branches: Vec::new(),
+            commits: Vec::new(),
+            title: String::new(),
+            direction: direction.to_string(),
+            parallel: doc.config("gitGraph.parallelCommits") == Some("true"),
+        },
+        current: 0,
+        serial: 0,
+        names: BTreeMap::new(),
+        ids: BTreeMap::new(),
+    };
+    let main = doc.config("gitGraph.mainBranchName").unwrap_or("main");
+    let order = doc
+        .config("gitGraph.mainBranchOrder")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    repo.create(main.to_string(), order, doc.line)?;
+    let rows = lines(doc, first);
+    let mut i = 0;
+    let mut yaml = false;
+    while i < rows.len() {
+        let line = &rows[i];
+        let s = line.text.trim();
+        if s == "---" {
+            yaml = !yaml;
+        } else if !yaml {
+            if let Some(title) = after(s, "title") {
+                repo.history.title = label(title);
+            } else {
+                let words = tokens(&rows, &mut i)?;
+                repo.command(&words, line.number)?;
+            }
+        }
+        i += 1;
+    }
+    if yaml {
+        return Err(Error::new(doc.line, "unclosed Git metadata block"));
+    }
+    Ok(repo.history)
+}

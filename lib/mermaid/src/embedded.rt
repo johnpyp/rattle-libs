@@ -1,0 +1,236 @@
+#![dialect(Rust)]
+
+//! Embedded blocks are opaque to the host grammar. Resolve the host first:
+//! an explicit folded view never parses or executes the block's contents.
+
+use crate::*;
+
+struct Block {
+    id: String,
+    title: String,
+    source: String,
+    line: usize,
+}
+
+fn header(raw: &str) -> Option<&str> {
+    let inner = raw.trim().strip_prefix("mermaid")?;
+    if !inner.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(inner.strip_suffix('{')?.trim())
+}
+
+fn declaration(raw: &str, line: usize) -> Result<(String, String), Error> {
+    let (id, title) = if let Some((id, suffix)) = raw.split_once('[') {
+        let title = suffix
+            .strip_suffix(']')
+            .ok_or_else(|| Error::new(line, "expected ']' after diagram title"))?;
+        (id.trim(), label(title))
+    } else {
+        (raw, raw.to_string())
+    };
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return Err(Error::new(
+            line,
+            "expected a single embedded diagram identifier",
+        ));
+    }
+    Ok((id.to_string(), title))
+}
+
+fn dedent(rows: &[Line], line: usize) -> String {
+    let common = rows
+        .iter()
+        .filter(|row| !row.text.is_empty())
+        .map(|row| {
+            row.text
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count()
+        })
+        .min()
+        .unwrap_or(0);
+    let mut source = String::new();
+    let mut at = line + 1;
+    for row in rows {
+        while at < row.number {
+            source.push('\n');
+            at += 1
+        }
+        if !row.text.is_empty() {
+            source.push_str(&row.text[common..]);
+        }
+    }
+    source
+}
+
+fn split(doc: &Source) -> Result<(Source, Vec<Block>), Error> {
+    let mut host = doc.clone();
+    host.lines.clear();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < doc.lines.len() {
+        let row = &doc.lines[i];
+        let Some(raw) = header(&row.text) else {
+            host.lines.push(row.clone());
+            i += 1;
+            continue;
+        };
+        let (id, title) = declaration(raw, row.number)?;
+        let mut count = 1;
+        let start = i + 1;
+        i = start;
+        while i < doc.lines.len() {
+            let text = doc.lines[i].text.trim();
+            if text.starts_with('}') {
+                count -= 1;
+                if count == 0 {
+                    break;
+                }
+            }
+            if text.ends_with('{') {
+                count += 1
+            }
+            i += 1;
+        }
+        if count != 0 {
+            return Err(Error::new(
+                row.number,
+                "unclosed embedded diagram, expected '}'",
+            ));
+        }
+        host.lines.push(Line {
+            number: row.number,
+            text: id.clone(),
+        });
+        let source = dedent(&doc.lines[start..i], row.number);
+        blocks.push(Block {
+            id,
+            title,
+            source,
+            line: row.number,
+        });
+        i += 1;
+    }
+    Ok((host, blocks))
+}
+
+fn host_graph(doc: &Source) -> Result<Graph, Error> {
+    if doc.kind == "statediagram" {
+        models::parse(doc)
+    } else {
+        flowchart::parse(doc)
+    }
+}
+
+pub(crate) struct Child {
+    pub node: usize,
+    pub document: Document,
+    line: usize,
+}
+
+// Graph-only inspection deliberately leaves embedded blocks opaque.
+pub(crate) fn parse(
+    doc: &Source,
+    options: &Options,
+    depth: Option<usize>,
+) -> Result<(Graph, Vec<Child>), Error> {
+    if !doc.lines.iter().any(|row| header(&row.text).is_some()) {
+        return Ok((host_graph(doc)?, Vec::new()));
+    }
+    let (host, blocks) = split(doc)?;
+    let mut graph = host_graph(&host)?;
+    graph.validate(options)?;
+    let mut children = Vec::new();
+    for block in blocks {
+        let index = graph.ensure(&block.id);
+        let node = &mut graph.nodes[index];
+        if node.embedded_kind.is_some() {
+            return Err(Error::new(
+                block.line,
+                "duplicate embedded diagram identifier",
+            ));
+        }
+        let name = block.source.split_whitespace().next().unwrap_or("diagram");
+        node.embedded_kind = Some(name.to_string());
+        node.text = block.title;
+        if node.collapsed {
+            node.text.push_str("\n[folded]");
+        } else if let Some(depth) = depth {
+            limits::check(
+                block.line,
+                "embedded depth",
+                options.limits.max_embedded_depth,
+                depth + 1,
+            )?;
+            let document = Document::read(&block.source, options, depth + 1).map_err(|mut e| {
+                e.line += block.line;
+                e
+            })?;
+            children.push(Child {
+                node: index,
+                document,
+                line: block.line,
+            });
+        }
+    }
+    Ok((graph, children))
+}
+
+pub(crate) fn draw(graph: &Graph, children: &[Child], options: &Options) -> Result<Canvas, Error> {
+    let mut canvases = std::collections::BTreeMap::new();
+    let mut nested = *options;
+    nested.width = options.width.map(|w| w.saturating_sub(4).max(1));
+    let mut cells = 0;
+    for child in children {
+        let canvas = child.document.layout(&nested).map_err(|mut e| {
+            e.line += child.line;
+            e
+        })?;
+        cells += canvas.width() * canvas.height();
+        limits::check(
+            child.line,
+            "embedded canvas area",
+            options.limits.max_cells,
+            cells,
+        )?;
+        canvases.insert(child.node, canvas);
+    }
+    graph.layout(options, &canvases)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_contents_and_reference_edges_survive_resizing() {
+        let source = "flowchart LR\nStart --> task --> End\nmermaid task[\"Worker\"] {\n  flowchart TB\n  run --> done\n}";
+        let graph = parse_graph(source).unwrap();
+        assert_eq!(graph.nodes.len(), 3);
+        assert_eq!(graph.nodes[1].embedded_kind.as_deref(), Some("flowchart"));
+        for width in [10, 32, 80] {
+            let out = render_with_width(source, Some(width)).unwrap();
+            assert!(out.contains("run") && out.contains("done") && out.contains("Worker"));
+            assert!(out.lines().all(|s| crate::width(s) <= width));
+        }
+    }
+
+    #[test]
+    fn closed_blocks_are_opaque_and_depth_errors_point_to_parent() {
+        let src =
+            "stateDiagram-v2\nmermaid id[\"Later\"] {\n  unknown type\n}\nid@{ view: collapsed }";
+        let out = render(src).unwrap();
+        assert!(out.contains("Later") && out.contains("folded"));
+        let limits = Limits {
+            max_embedded_depth: 0,
+            ..Limits::default()
+        };
+        let err = Options::new()
+            .limits(limits)
+            .render("flowchart TB\nmermaid child {\ninfo\n}")
+            .unwrap_err();
+        assert_eq!(err.line, 2);
+        assert!(matches!(err.kind, ErrorKind::Limit(_)));
+    }
+}

@@ -1,0 +1,534 @@
+#![dialect(Rust)]
+
+//! Copy arguments and the final expression into host JSON. This walk may pause in
+//! a getter, toJSON method or promise at any depth. Finished siblings
+//! stay in the checkpoint, so no earlier property is ever read twice.
+
+use super::{
+    Vm, boundary::Budget, convert::number_string, engine::Turn, memory, properties::Access,
+    stack::invalid,
+};
+use crate::builtins::{self, Data, buffer, set_values};
+use crate::host::{Binary, Call, Functions, Promises};
+use crate::runtime::Host;
+use crate::error::{Diagnostic, Fault, Result};
+use crate::object::Kind;
+use crate::snapshot::Check;
+use crate::strings::host_text;
+use crate::task::{Action, Finish, Frame, Invoke, Task};
+use crate::value::Value;
+use rattle_json::Json;
+use rattle_serde::Serde;
+use std::collections::BTreeMap;
+use std::mem::size_of;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Export {
+    parents: Vec<Parent>,
+    stage: Stage,
+    budget: Budget,
+    /// Charge partial containers incrementally. Recounting every completed
+    /// sibling at every getter would make a long object quadratic.
+    retained: usize,
+    request: Option<Call>,
+    promise: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serde)]
+enum Stage {
+    Read,
+    Method(Value),
+    Custom,
+}
+
+#[derive(Clone, Debug, Serde)]
+struct Parent {
+    source: Value,
+    members: Members,
+    index: usize,
+    output: Json,
+}
+
+#[derive(Clone, Debug, Serde)]
+enum Members {
+    Array(usize),
+    Values(Vec<Value>),
+    Object(Vec<String>),
+}
+
+impl Parent {
+    fn metadata(&self) -> usize {
+        size_of::<Self>() - size_of::<Json>()
+            + match &self.members {
+                Members::Array(_) => 0,
+                Members::Values(items) => memory::values(items),
+                Members::Object(keys) => keys.len() * size_of::<String>()
+                    + keys.iter().map(String::len).sum::<usize>(),
+            }
+    }
+
+    fn bytes(&self) -> usize {
+        self.metadata() + memory::json(&self.output)
+    }
+
+    fn len(&self) -> usize {
+        match &self.members {
+            Members::Array(n) => *n,
+            Members::Values(items) => items.len(),
+            Members::Object(names) => names.len(),
+        }
+    }
+
+    fn key(&self) -> String {
+        match &self.members {
+            Members::Object(names) => names[self.index].clone(),
+            _ => self.index.to_string(),
+        }
+    }
+
+    fn item(&self, vm: &Vm) -> Result<Access> {
+        if let Members::Values(items) = &self.members {
+            return Ok(Access::Data(items[self.index].clone()));
+        }
+        vm.access(&self.source, &self.source, &self.key())
+    }
+
+    fn accept(&mut self, vm: &Vm, budget: &mut Budget, item: Option<Json>) -> Result<usize> {
+        let mut extra = 0;
+        match &mut self.output {
+            Json::Array(values) => {
+                if item.is_none() {
+                    budget.take(4)?;
+                    extra = size_of::<Json>();
+                }
+                values.push(item.unwrap_or(Json::Null));
+            }
+            Json::Object(fields) => {
+                if let Some(value) = item {
+                    let Members::Object(names) = &self.members else {
+                        return Err(invalid());
+                    };
+                    let Value::String(name) = vm.key_value(&names[self.index]) else {
+                        return Err(invalid());
+                    };
+                    let name = host_text(name);
+                    budget.take(if fields.is_empty() { 1 } else { 2 })?;
+                    budget.string(&name)?;
+                    extra = memory::key(&name);
+                    if fields.insert(name, value).is_some() {
+                        return Err(Fault::invalid(
+                            "Object keys collide after conversion to host Unicode.",
+                        ));
+                    }
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        self.index += 1;
+        Ok(extra)
+    }
+}
+
+impl Vm<'_> {
+    pub(super) fn export_arguments(
+        &mut self,
+        parent: &mut Task,
+        call: Call,
+        args: Vec<Value>,
+    ) -> Result<Turn> {
+        let first = args.first().ok_or_else(invalid)?.clone();
+        let mut budget = Budget::new(self.limits().max_result_bytes);
+        budget.sequence(args.len())?;
+        let promise = match self.profile.globals.get(&call.name) {
+            Some(Host::Sync(_)) => None,
+            Some(Host::Async(_)) => Some(self.new_promise()?),
+            _ => return Err(invalid()),
+        };
+        let root = Parent {
+            source: Value::Undefined,
+            members: Members::Values(args),
+            output: Json::Array(Vec::new()),
+            index: 0,
+        };
+        let export = Export {
+            retained: root.bytes() + call.storage(),
+            parents: vec![root],
+            stage: Stage::Read,
+            budget,
+            request: Some(call),
+            promise,
+        };
+        if let Some(id) = promise {
+            let mut child = Task::new(Action::Return(first), Finish::Resolve(id));
+            self.add_frame(&mut child, Frame::Export(export))?;
+            parent.action = Action::Return(Value::Object(id));
+            Ok(Turn::Start(child))
+        } else {
+            self.add_frame(parent, Frame::Export(export))?;
+            parent.action = Action::Return(first);
+            Ok(Turn::Continue)
+        }
+    }
+
+    pub(super) fn export_result(&mut self, value: Value) -> Result<()> {
+        let export = Export::result(self);
+        let mut task = Task::new(Action::Return(value), Finish::Top);
+        self.add_frame(&mut task, Frame::Export(export))?;
+        self.activate(task)
+    }
+
+    /// Direct projections for native tests that only return plain data.
+    #[cfg(test)]
+    pub fn to_json(&mut self, value: &Value) -> Result<Json> {
+        let mut task = Task::new(Action::Parked, Finish::Top);
+        match Export::result(self).resume(self, 0, &mut task, value.clone())? {
+            Turn::Done(json) => Ok(json),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+impl Export {
+    fn result(vm: &Vm) -> Self {
+        Self {
+            parents: Vec::new(),
+            stage: Stage::Read,
+            retained: 0,
+            request: None,
+            promise: None,
+            budget: Budget::new(vm.limits().max_result_bytes),
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.retained
+            + match &self.stage {
+                Stage::Method(value) => value.bytes(),
+                _ => 0,
+            }
+    }
+
+    fn close(&mut self) -> Result<Json> {
+        let parent = self.parents.pop().ok_or_else(invalid)?;
+        self.retained = self
+            .retained
+            .checked_sub(parent.metadata())
+            .ok_or_else(invalid)?;
+        Ok(parent.output)
+    }
+
+    fn scalar(&mut self, value: Value) -> Result<Json> {
+        match value {
+            Value::Bool(b) => {
+                self.budget.take(if b { 4 } else { 5 })?;
+                Ok(Json::Bool(b))
+            }
+            Value::String(text) => {
+                let text = host_text(text);
+                self.budget.string(&text)?;
+                Ok(Json::String(text))
+            }
+            Value::Number(n) if n.is_finite() => {
+                let text = number_string(n);
+                self.budget.take(text.len())?;
+                rattle_json::parse(&text).map_err(|_| Fault::type_error("Cannot copy number."))
+            }
+            Value::Null | Value::Number(_) => {
+                self.budget.take(4)?;
+                Ok(Json::Null)
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) fn resume(
+        mut self,
+        vm: &mut Vm,
+        id: usize,
+        task: &mut Task,
+        mut value: Value,
+    ) -> Result<Turn> {
+        'walk: loop {
+            vm.charge(1)?;
+            if self.parents.len()
+                > vm.limits().max_value_depth + usize::from(self.request.is_some())
+            {
+                return Err(Fault::invalid("Program result is too deeply nested."));
+            }
+            if let Stage::Method(receiver) = self.stage.clone() {
+                if vm.is_callable(&value) {
+                    self.stage = Stage::Custom;
+                    let key = self.parents.last().map_or_else(String::new, Parent::key);
+                    let key = vm.key_value(&key);
+                    let action = Action::Call(Invoke::new(value, receiver, vec![key]));
+                    return self.suspend(vm, task, action);
+                }
+                value = receiver;
+                self.stage = Stage::Custom;
+            }
+            if vm.is_promise(&value) {
+                if self.request.is_some() && vm.profile.translate.promises == Promises::Error {
+                    return Err(self.argument_error("an un-awaited Promise"));
+                }
+                return self.suspend(vm, task, Action::Await(value));
+            }
+            if self.request.is_none()
+                && matches!(self.stage, Stage::Read)
+                && matches!(value, Value::Object(_) | Value::BigInt(_))
+            {
+                match vm.access(&value, &value, "toJSON")? {
+                    Access::Getter(call) => {
+                        self.stage = Stage::Method(value);
+                        return self.suspend(vm, task, Action::Call(call));
+                    }
+                    Access::Data(method) if vm.is_callable(&method) => {
+                        self.stage = Stage::Method(value);
+                        value = method;
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
+            self.stage = Stage::Read;
+            if self.request.is_some() {
+                value = self.translate(vm, value)?;
+            }
+            if matches!(vm.data(&value), Some(Data::List(_))) {
+                value = crate::builtins::web_json(vm, &value, true)?;
+            }
+            let mut result = if value == Value::Undefined
+                || value == Value::Hole
+                || vm.is_callable(&value)
+            {
+                None
+            } else if matches!(value, Value::Symbol(_)) {
+                self.budget.take(2)?;
+                self.retained += size_of::<Json>();
+                Some(Json::Object(BTreeMap::new()))
+            } else if matches!(value, Value::BigInt(_)) {
+                return Err(Fault::invalid(
+                    "Cannot serialize a BigInt result. Convert it to a string first.",
+                ));
+            } else if matches!(value, Value::Object(_)) {
+                self.open(vm, value)?;
+                let parent = self.parents.last().ok_or_else(invalid)?;
+                if parent.len() > 0 {
+                    value = match parent.item(vm)? {
+                        Access::Data(v) => v,
+                        Access::Getter(call) => return self.suspend(vm, task, Action::Call(call)),
+                    };
+                    continue;
+                }
+                Some(self.close()?)
+            } else {
+                let scalar = self.scalar(value)?;
+                self.retained += memory::json(&scalar);
+                Some(scalar)
+            };
+            loop {
+                vm.check_space(self.retained)?;
+                let Some(parent) = self.parents.last_mut() else {
+                    if result.is_none() {
+                        self.budget.take(4)?;
+                    }
+                    if let Some(mut call) = self.request {
+                        let Some(Json::Array(args)) = result else {
+                            return Err(invalid());
+                        };
+                        call.args = args;
+                        return vm.submit(id, task, call, self.promise);
+                    }
+                    return Ok(Turn::Done(result.unwrap_or(Json::Null)));
+                };
+                self.retained += parent.accept(vm, &mut self.budget, result)?;
+                vm.check_space(self.retained)?;
+                if parent.index < parent.len() {
+                    value = match parent.item(vm)? {
+                        Access::Data(v) => v,
+                        Access::Getter(call) => return self.suspend(vm, task, Action::Call(call)),
+                    };
+                    continue 'walk;
+                }
+                result = Some(self.close()?);
+            }
+        }
+    }
+
+    fn argument_error(&self, detail: &str) -> Fault {
+        let Some(call) = &self.request else {
+            return invalid();
+        };
+        let index = self.parents.first().map_or(1, |p| p.index + 1);
+        Fault::invalid(
+            format!("Argument {index} to {} contains {detail}, which cannot be passed to the host.", call.name),
+        )
+    }
+
+    fn translate(&mut self, vm: &mut Vm, mut value: Value) -> Result<Value> {
+        let options = vm.profile.translate;
+        if matches!(value, Value::BigInt(_)) {
+            return Err(self.argument_error("a bigint"));
+        }
+        if matches!(value, Value::Symbol(_)) {
+            return Err(self.argument_error("a symbol"));
+        }
+        if vm.is_callable(&value) || vm.namespace_path(&value).is_some() {
+            value = match options.functions {
+                Functions::Error => return Err(self.argument_error("a function")),
+                Functions::Drop => Value::Undefined,
+                Functions::Source => Value::String(vm.function_source(&value)?),
+            };
+        }
+        if let Some(copy) = vm.data(&value).and_then(builtins::native_json) {
+            return Ok(copy);
+        }
+        let request = self.request.as_mut().ok_or_else(invalid)?;
+        if self.parents.len() == 1 && value == Value::Undefined {
+            self.retained += size_of::<usize>();
+            request.undefined.push(self.parents[0].index);
+        }
+        if options.binary
+            && let Some(bytes) = buffer::view_bytes(vm, &value)?
+        {
+            self.budget.take(bytes.len())?;
+            let mut pointer = String::new();
+            for parent in &self.parents {
+                let Value::String(segment) = vm.key_value(&parent.key()) else {
+                    return Err(invalid());
+                };
+                let segment = host_text(segment);
+                self.budget.take(1 + segment.len())?;
+                pointer.push('/');
+                for ch in segment.chars() {
+                    match ch {
+                        '~' => {
+                            self.budget.take(1)?;
+                            pointer.push_str("~0");
+                        }
+                        '/' => {
+                            self.budget.take(1)?;
+                            pointer.push_str("~1");
+                        }
+                        _ => pointer.push(ch),
+                    }
+                }
+            }
+            let kind = vm.class_name(&value);
+            self.retained += memory::binary(&pointer, kind, bytes.len());
+            vm.check_space(self.retained)?;
+            if request
+                .binary
+                .insert(pointer, Binary::new(kind, bytes.to_vec()))
+                .is_some()
+            {
+                return Err(Fault::invalid(
+                    "Binary paths collide after conversion to host Unicode.",
+                ));
+            }
+            return Ok(Value::Null);
+        }
+        Ok(value)
+    }
+
+    fn suspend(self, vm: &mut Vm, task: &mut Task, action: Action) -> Result<Turn> {
+        vm.add_frame(task, Frame::Export(self))?;
+        task.action = action;
+        Ok(Turn::Continue)
+    }
+
+    fn open(&mut self, vm: &mut Vm, source: Value) -> Result<()> {
+        if self.parents.iter().any(|frame| frame.source == source) {
+            return Err(Fault::invalid("Cannot serialize a cyclic result."));
+        }
+        let (members, output) = match &vm.record(&source)?.kind {
+            Kind::Builtin(Data::Buffer(buffer::Data::Storage(_) | buffer::Data::View(_)))
+                if self.request.is_none() => {
+                return Err(Fault::invalid("Encode binary data as text before returning it."));
+            }
+            Kind::Array(array) => {
+                self.budget.sequence(array.length)?;
+                vm.check_space(
+                    self.retained
+                        .saturating_add(array.length.saturating_mul(size_of::<Json>())),
+                )?;
+                (Members::Array(array.length), Json::Array(Vec::new()))
+            }
+            _ => {
+                if let Some(items) = vm.data(&source).and_then(set_values) {
+                    self.budget.sequence(items.len())?;
+                    (Members::Values(items), Json::Array(Vec::new()))
+                } else {
+                    self.budget.take(2)?;
+                    let mut keys = vm.keys(&source)?;
+                    keys.retain(|key| key != "__proto__");
+                    if vm.class_name(&source).ends_with("Error") {
+                        keys.retain(|key| key != "name" && key != "message");
+                        keys.insert(0, "message".into());
+                        keys.insert(0, "name".into());
+                    }
+                    (Members::Object(keys), Json::Object(BTreeMap::new()))
+                }
+            }
+        };
+        let parent = Parent {
+            source,
+            members,
+            output,
+            index: 0,
+        };
+        self.retained += parent.bytes();
+        vm.check_space(self.retained)?;
+        self.parents.push(parent);
+        Ok(())
+    }
+
+    pub(crate) fn restore_numbers(&mut self) -> std::result::Result<(), Diagnostic> {
+        for parent in &mut self.parents {
+            crate::snapshot::guest_numbers(&mut parent.output)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> std::result::Result<(), Diagnostic> {
+        let retained = self.request.as_ref().map_or(0, Call::storage)
+            + self.parents.iter().map(Parent::bytes).sum::<usize>();
+        if self.retained != retained || self.retained > check.limits().max_heap_bytes {
+            return Err(Diagnostic::snapshot("Invalid result storage accounting."));
+        }
+        if let Stage::Method(receiver) = &self.stage {
+            check.value(receiver)?;
+        }
+        if let Some(promise) = self.promise {
+            check.promise(promise)?;
+        }
+        if let Some(call) = &self.request {
+            if self.parents.is_empty() || call.id != 0 || !call.args.is_empty() {
+                return Err(Diagnostic::snapshot("Invalid pending argument projection."));
+            }
+            check.arguments(call, self.promise.is_some())?;
+        }
+        if self.parents.len() > check.limits().max_value_depth + 1
+            || self.budget.left > check.limits().max_result_bytes
+        {
+            return Err(Diagnostic::snapshot("Invalid result depth or budget."));
+        }
+        for (index, parent) in self.parents.iter().enumerate() {
+            if index == 0 && self.request.is_some() {
+                if parent.source != Value::Undefined
+                    || !matches!(parent.members, Members::Values(_))
+                {
+                    return Err(Diagnostic::snapshot("Invalid argument root."));
+                }
+            } else {
+                check.object(&parent.source)?;
+            }
+            if parent.index >= parent.len() {
+                return Err(Diagnostic::snapshot("Invalid result position."));
+            }
+            if let Members::Values(items) = &parent.members {
+                check.values(items)?;
+            }
+        }
+        Ok(())
+    }
+}

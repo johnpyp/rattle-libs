@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+//! Encoding Standard scalar-to-byte rules. Reverse tables select the
+//! canonical spelling where the decoder accepts more than one.
+
+use crate::Encoding as Codec;
+use crate::tables::{KATAKANA, RANGES, Reverse};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Set {
+    Ascii,
+    Roman,
+    Jis,
+}
+
+impl Set {
+    pub(super) fn escape(self) -> &'static [u8] {
+        match self {
+            Self::Ascii => b"\x1b(B",
+            Self::Roman => b"\x1b(J",
+            Self::Jis => b"\x1b$B",
+        }
+    }
+}
+
+pub(super) struct Unit([u8; 4], usize);
+
+impl Unit {
+    fn one(b: u8) -> Self {
+        Self([b, 0, 0, 0], 1)
+    }
+
+    fn two(a: u8, b: u8) -> Self {
+        Self([a, b, 0, 0], 2)
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
+
+/// A shift is separate from its payload. A short destination may accept
+/// just the escape sequence and leave the scalar for a subsequent call.
+pub(super) fn map(
+    codec: Codec,
+    table: Option<Reverse>,
+    active: Set,
+    c: char,
+) -> (Set, Result<Unit, char>) {
+    if c.is_ascii() && codec != Codec::Iso2022Jp {
+        return (active, Ok(Unit::one(c as u8)))
+    }
+    let code = c as u32;
+    let Some(table) = table else {
+        // UTF-8 and x-user-defined have algorithmic mappings.
+        if codec == Codec::Utf8 {
+            let mut bytes = [0; 4];
+            let len = c.encode_utf8(&mut bytes).len();
+            return (active, Ok(Unit(bytes, len)))
+        }
+        debug_assert_eq!(codec, Codec::XUserDefined);
+        if (0xf780..=0xf7ff).contains(&code) {
+            return (active, Ok(Unit::one((code - 0xf700) as u8)))
+        }
+        return (active, Err(c))
+    };
+    let value = match codec {
+        Codec::Iso2022Jp => return iso_2022_jp(table, active, c),
+        Codec::ShiftJis | Codec::EucJp => japanese(table, code, codec == Codec::ShiftJis),
+        Codec::Gbk | Codec::Gb18030 => chinese(table, code, codec == Codec::Gb18030),
+        Codec::EucKr => table.pointer(code).map(|p| {
+            Unit::two((p / 190 + 0x81) as u8, (p % 190 + 0x41) as u8)
+        }),
+        Codec::Big5 => table.pointer(code).map(|p| {
+            let trail = p % 157;
+            let offset = if trail < 63 { 0x40 } else { 0x62 };
+            Unit::two((p / 157 + 0x81) as u8, (trail + offset) as u8)
+        }),
+        _ => table.pointer(code).map(|p| Unit::one((p + 128) as u8)),
+    };
+    (active, value.ok_or(c))
+}
+
+fn japanese(table: Reverse, code: u32, shift_jis: bool) -> Option<Unit> {
+    match code {
+        0x80 if shift_jis => return Some(Unit::one(0x80)),
+        0xa5 => return Some(Unit::one(0x5c)),
+        0x203e => return Some(Unit::one(0x7e)),
+        0xff61..=0xff9f => {
+            let kana = (code - 0xff61 + 0xa1) as u8;
+            return Some(if shift_jis {
+                Unit::one(kana)
+            } else {
+                Unit::two(0x8e, kana)
+            })
+        }
+        _ => {}
+    }
+    let p = table.pointer(if code == 0x2212 { 0xff0d } else { code })?;
+    if shift_jis {
+        let lead = p / 188;
+        let trail = p % 188;
+        let first = lead + if lead < 31 { 0x81 } else { 0xc1 };
+        let second = trail + if trail < 63 { 0x40 } else { 0x41 };
+        Some(Unit::two(first as u8, second as u8))
+    } else {
+        Some(Unit::two((p / 94 + 0xa1) as u8, (p % 94 + 0xa1) as u8))
+    }
+}
+
+fn iso_2022_jp(table: Reverse, active: Set, c: char) -> (Set, Result<Unit, char>) {
+    let plain = if active == Set::Roman {
+        Set::Roman
+    } else {
+        Set::Ascii
+    };
+    let code = match c as u32 {
+        0x0e | 0x0f | 0x1b => return (plain, Err('\u{fffd}')),
+        0x5c | 0x7e => return (Set::Ascii, Ok(Unit::one(c as u8))),
+        0..=0x7f => return (plain, Ok(Unit::one(c as u8))),
+        0xa5 => return (Set::Roman, Ok(Unit::one(0x5c))),
+        0x203e => return (Set::Roman, Ok(Unit::one(0x7e))),
+        0x2212 => 0xff0d,
+        0xff61..=0xff9f => KATAKANA[c as usize - 0xff61],
+        other => other,
+    };
+    match table.pointer(code) {
+        Some(p) => (
+            Set::Jis,
+            Ok(Unit::two((p / 94 + 0x21) as u8, (p % 94 + 0x21) as u8)),
+        ),
+        None => (plain, Err(c)),
+    }
+}
+
+fn chinese(table: Reverse, code: u32, extended: bool) -> Option<Unit> {
+    if code == 0xe5e5 {
+        return None
+    }
+    if code == 0x20ac && !extended {
+        return Some(Unit::one(0x80))
+    }
+    if let Some(p) = table.pointer(code) {
+        let trail = p % 190;
+        let offset = if trail < 63 { 0x40 } else { 0x41 };
+        return Some(Unit::two((p / 190 + 0x81) as u8, (trail + offset) as u8))
+    }
+    // GB18030-2022 keeps these old private-use mappings on output.
+    // WHATWG data, see LICENSE-WHATWG.
+    let compatibility = match code {
+        0xe78d..=0xe793 => Some((0xa6, (code - 0xe78d + 0xd9) as u8)),
+        0xe794 => Some((0xa6, 0xec)),
+        0xe795 => Some((0xa6, 0xed)),
+        0xe796 => Some((0xa6, 0xf3)),
+        0xe81e => Some((0xfe, 0x59)),
+        0xe826 => Some((0xfe, 0x61)),
+        0xe82b => Some((0xfe, 0x66)),
+        0xe82c => Some((0xfe, 0x67)),
+        0xe832 => Some((0xfe, 0x6d)),
+        0xe843 => Some((0xfe, 0x7e)),
+        0xe854 => Some((0xfe, 0x90)),
+        0xe864 => Some((0xfe, 0xa0)),
+        _ => None,
+    };
+    if let Some((a, b)) = compatibility {
+        return Some(Unit::two(a, b))
+    }
+    if !extended {
+        return None
+    }
+    let pointer = if code == 0xe7c7 {
+        7457
+    } else {
+        let i = RANGES.partition_point(|(_, base)| *base <= code);
+        let (first, base) = RANGES[i - 1];
+        first + code - base
+    };
+    Some(Unit(
+        [
+            (pointer / 12600 + 0x81) as u8,
+            (pointer / 1260 % 10 + 0x30) as u8,
+            (pointer / 10 % 126 + 0x81) as u8,
+            (pointer % 10 + 0x30) as u8,
+        ],
+        4,
+    ))
+}

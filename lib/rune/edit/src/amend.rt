@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+
+//! Model normalization and pointer selection can overlap. Map a stale
+//! hit through at most 16 explicit amendments. Any other edit invalidates
+//! the drag so a later frame never operates on a different document.
+
+use crate::{Caret, Change, Edit, SavedCaret, State, TextEdit, erase, floor};
+use std::collections::VecDeque;
+
+const MAX_AMENDMENTS: usize = 16;
+
+#[derive(Clone)]
+struct Amendment {
+    revision: u64,
+    start: usize,
+    removed: usize,
+    inserted: usize,
+    widths: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Amendment {
+    fn new(revision: u64, start: usize, old: &str, new: &str, secret: bool) -> Self {
+        let widths = if !secret && (!old.is_ascii() || !new.is_ascii()) {
+            let units = |text: &str| text.chars().map(|c| c.len_utf8() as u8).collect();
+            Some((units(old), units(new)))
+        } else {
+            None
+        };
+        Self {
+            revision,
+            start,
+            removed: old.len(),
+            inserted: new.len(),
+            widths,
+        }
+    }
+
+    fn offset(&self, at: usize) -> usize {
+        if at <= self.start {
+            return at;
+        }
+        if at >= self.start + self.removed {
+            return (at - self.removed).saturating_add(self.inserted);
+        }
+        if let Some((old, new)) = &self.widths {
+            let mut pos = self.start;
+            let mut mapped = self.start;
+            for (&a, &b) in old.iter().zip(new) {
+                pos += a as usize;
+                if pos > at {
+                    break;
+                }
+                mapped += b as usize;
+            }
+            mapped
+        } else {
+            at.min(self.start + self.inserted)
+        }
+    }
+
+    fn pair(&self, (a, b): (usize, usize)) -> (usize, usize) {
+        (self.offset(a), self.offset(b))
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Anchor {
+    id: u64,
+    revision: u64,
+    origin: (usize, usize),
+    base: Vec<Caret>,
+    steps: VecDeque<Amendment>,
+}
+
+pub(super) fn diff(old: &str, new: &str) -> (usize, usize, usize) {
+    let common = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = floor(old, common);
+    let mut suffix = old[start..]
+        .bytes()
+        .rev()
+        .zip(new[start..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(old.len() - suffix) {
+        suffix -= 1;
+    }
+    (start, old.len() - suffix, new.len() - suffix)
+}
+
+impl TextEdit {
+    /// Amend the last edit in place, preserving directed selections. The
+    /// caret inside a changed run follows its scalar position in that run.
+    pub fn amend_text(&mut self, next: impl Into<String>) {
+        let mut next = next.into();
+        if !self.multiline {
+            next.retain(|c| !crate::line_break(c));
+        }
+        if self.text == next {
+            if self.password {
+                erase(&mut next);
+            }
+            return;
+        }
+        let (start, end, new_end) = diff(&self.text, &next);
+        let replacement = &next[start..new_end];
+        let revision = self.content_revision();
+        let shift = Amendment::new(
+            revision,
+            start,
+            &self.text[start..end],
+            replacement,
+            self.password,
+        );
+        self.cancel_composition();
+        let prior = self.state.clone();
+        if self.password {
+            let position = |at: usize| {
+                if at <= start || at >= end {
+                    return shift.offset(at);
+                }
+                let chars = self.text[start..at].chars().count();
+                replacement
+                    .char_indices()
+                    .nth(chars)
+                    .map_or(new_end, |(i, _)| i + start)
+            };
+            self.state.primary = Caret::selection(position(self.anchor()), position(self.caret()));
+            erase(&mut self.text);
+            self.text = next;
+        } else {
+            let change = self.apply(start..end, replacement, Edit::Amend);
+            self.state.primary = Caret::selection(
+                shift.offset(self.anchor()),
+                shift.offset(self.caret()),
+            );
+            for caret in &mut self.state.secondary {
+                caret.anchor = shift.offset(caret.anchor);
+                caret.focus = shift.offset(caret.focus);
+            }
+            self.normalize_carets();
+            self.history
+                .record(Edit::Amend, prior, &self.state, [change]);
+        }
+        self.changed();
+        if let Some(anchor) = &mut self.drag
+            && anchor.revision == revision
+            && !self.password
+        {
+            anchor.revision = self.revision;
+            anchor.origin = shift.pair(anchor.origin);
+            for caret in &mut anchor.base {
+                caret.anchor = shift.offset(caret.anchor);
+                caret.focus = shift.offset(caret.focus);
+            }
+            if anchor.steps.len() >= MAX_AMENDMENTS {
+                anchor.steps.pop_front();
+            }
+            anchor.steps.push_back(shift);
+        }
+    }
+
+    /// Replace the document and reset formatting as one separate undo step.
+    pub fn replace_text_recorded(&mut self, next: impl Into<String>) {
+        if self.password {
+            self.set_text(next);
+            return;
+        }
+        let mut next = next.into();
+        if !self.multiline {
+            next.retain(|c| !crate::line_break(c));
+        }
+        self.clear_drag_anchor();
+        self.cancel_composition();
+        self.history.close();
+        self.typing = None;
+        self.column = None;
+        let before = self.state.clone();
+        let changed = self.text != next;
+        let mut changes = Vec::new();
+        if changed {
+            changes.push(Change::new(0, &self.text, &next));
+            self.cache.touch(self.text.len(), 0..self.text.len());
+            self.transforms.shift(0..self.text.len(), next.len());
+            self.text = next;
+            self.changed();
+        }
+        self.state = State::at(self.text.len());
+        self.init_paragraphs();
+        if changed || before.styles != self.state.styles {
+            self.history
+                .record(Edit::Other, before, &self.state, changes);
+        }
+    }
+
+    pub fn set_drag_anchor(
+        &mut self,
+        id: u64,
+        origin: (usize, usize),
+        base: Option<Vec<SavedCaret>>,
+    ) {
+        let origin = (floor(&self.text, origin.0), floor(&self.text, origin.1));
+        let base = base
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.as_caret())
+            .collect();
+        self.drag = Some(Box::new(Anchor {
+            id,
+            revision: self.revision,
+            origin,
+            base,
+            steps: VecDeque::new(),
+        }));
+    }
+
+    pub fn clear_drag_anchor(&mut self) {
+        self.drag = None;
+    }
+
+    pub fn has_drag_anchor(&self, id: u64) -> bool {
+        self.drag.as_ref().is_some_and(|anchor| anchor.id == id && anchor.revision == self.revision)
+    }
+
+    pub fn extend_drag_anchor(&mut self, id: u64, at: (usize, usize)) {
+        if !self.has_drag_anchor(id) {
+            return;
+        }
+        let anchor = self.drag.as_ref().unwrap();
+        let (a, b) = anchor.origin;
+        let primary = if at.0 < a {
+            Caret::selection(b, at.0)
+        } else {
+            Caret::selection(a, b.max(at.1))
+        };
+        let base = anchor.base.clone();
+        self.set_carets(primary, base);
+    }
+
+    pub fn map_amend_range_from(
+        &self,
+        id: u64,
+        revision: u64,
+        mut range: (usize, usize),
+    ) -> Option<(usize, usize)> {
+        if !self.has_drag_anchor(id) {
+            return None;
+        }
+        if self.revision == revision {
+            return Some(range);
+        }
+        let steps = &self.drag.as_ref()?.steps;
+        let from = steps.iter().position(|step| step.revision == revision)?;
+        for step in steps.iter().skip(from) {
+            range = step.pair(range);
+        }
+        Some(range)
+    }
+
+    pub fn prune_drag_amend_steps(&mut self, id: u64, revision: u64) {
+        if let Some(anchor) = &mut self.drag
+            && anchor.id == id
+        {
+            anchor.steps.retain(|step| step.revision >= revision);
+        }
+    }
+
+    pub fn step_drag_anchor(
+        &mut self,
+        id: u64,
+        revision: u64,
+        resolve: impl FnOnce(&Self) -> Option<(usize, usize)>,
+    ) -> bool {
+        if !self.has_drag_anchor(id) {
+            return false;
+        }
+        let Some(at) = resolve(self).and_then(|at| self.map_amend_range_from(id, revision, at))
+        else {
+            return false;
+        };
+        self.extend_drag_anchor(id, at);
+        self.prune_drag_amend_steps(id, revision);
+        true
+    }
+}

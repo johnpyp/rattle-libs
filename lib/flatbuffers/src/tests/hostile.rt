@@ -1,0 +1,174 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn change(buf: &[u8], at: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut changed = buf.to_vec();
+    changed[at..at + bytes.len()].copy_from_slice(bytes);
+    changed
+}
+
+fn read32(buf: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) as usize
+}
+
+#[test]
+fn corrupt_vtables_headers_and_slot_boundaries() {
+    let buf = encode(&packet()).unwrap();
+    let t = root(&buf).unwrap();
+    let vt = t.vtable_position();
+    let body = t.position();
+    for delta in [0u32, 1, u32::MAX, buf.len() as u32] {
+        assert!(root(&change(&buf, 0, &delta.to_le_bytes())).is_err());
+    }
+    for signed in [0i32, i32::MIN, i32::MAX, body as i32] {
+        assert!(root(&change(&buf, body, &signed.to_le_bytes())).is_err());
+    }
+    for bad in [0u16, 1, 2, 3, 5, 65534] {
+        assert!(root(&change(&buf, vt, &bad.to_le_bytes())).is_err());
+    }
+    for bad in [0u16, 2, 3, 65535] {
+        assert!(root(&change(&buf, vt + 2, &bad.to_le_bytes())).is_err());
+    }
+    let table_size = u16::from_le_bytes(buf[vt + 2..vt + 4].try_into().unwrap());
+    for bad in [1u16, 2, 3, table_size - 1, table_size, u16::MAX] {
+        let err = verify::<Packet>(&change(&buf, vt + 4, &bad.to_le_bytes())).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Field);
+        assert_eq!(err.slot, Some(0));
+    }
+    assert_eq!(
+        verify::<Packet>(&change(&buf, vt + 4, &5u16.to_le_bytes()))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Alignment
+    );
+}
+
+#[test]
+fn malformed_references_strings_and_vectors_are_located() {
+    let buf = encode(&packet()).unwrap();
+    let table = root(&buf).unwrap();
+    let field = table.field(1, 4, 4).unwrap().unwrap().at;
+    let text = field + read32(&buf, field);
+    for delta in [0u32, 1, 2, 3, 4, u32::MAX] {
+        let bad = change(&buf, field, &delta.to_le_bytes());
+        let error = decode::<Packet>(&bad).unwrap_err();
+        assert_eq!(error.path, "/name");
+        assert_eq!(error.slot, Some(1));
+    }
+    let err = decode::<Packet>(&change(&buf, text + 4, &[255])).unwrap_err();
+    assert_eq!((err.kind, err.offset), (ErrorKind::Utf8, Some(text + 4)));
+    let err = verify::<Packet>(&change(&buf, text + 6, &[1])).unwrap_err();
+    assert_eq!(
+        (err.kind, err.offset),
+        (ErrorKind::Terminator, Some(text + 6))
+    );
+    let field = table.field(2, 4, 4).unwrap().unwrap().at;
+    let vector = field + read32(&buf, field);
+    let err = decode::<Packet>(&change(&buf, vector, &u32::MAX.to_le_bytes())).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Truncated);
+    assert_eq!(err.path, "/samples");
+    assert_eq!(err.slot, Some(2));
+    assert!(format!("{err}").contains("/samples"));
+}
+
+#[derive(Debug, Serde, Describe)]
+struct Switch {
+    #[serde(id = 1)]
+    flags: Vec<bool>,
+}
+
+#[test]
+fn validate_each_vector_item_including_booleans() {
+    let mut b = Builder::new();
+    let bad = b.bytes(&[0, 1, 2, 0]).unwrap();
+    let table = b.table(&[Field::offset(0, bad)]).unwrap();
+    let buf = b.finish(table).unwrap();
+    let err = verify::<Switch>(&buf).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Boolean);
+    assert_eq!(err.path, "/flags/2");
+    let raw = root(&buf).unwrap().vector::<bool>(0).unwrap().unwrap();
+    assert!(raw.get(1).unwrap());
+    assert_eq!(raw.get(2).unwrap_err().kind, ErrorKind::Boolean);
+}
+
+#[derive(Debug, Serde, Describe)]
+struct Names {
+    #[serde(id = 1)]
+    names: Vec<String>,
+}
+
+#[derive(Debug, Serde, Describe)]
+struct Rows {
+    #[serde(id = 1)]
+    rows: Vec<Names>,
+}
+
+#[test]
+fn repeated_references_are_charged_for_every_use() {
+    let mut b = Builder::new();
+    let name = b.string(&"x".repeat(2048)).unwrap();
+    let names = b.offsets(&[name; 16]).unwrap();
+    let row = b.table(&[Field::offset(0, names)]).unwrap();
+    let rows = b.offsets(&[row; 32]).unwrap();
+    let record = b.table(&[Field::offset(0, rows)]).unwrap();
+    let data = b.finish(record).unwrap();
+    assert!(data.len() < 3000);
+    for limits in [
+        Limits {
+            max_tables: 3,
+            ..Limits::default()
+        },
+        Limits {
+            max_values: 40,
+            ..Limits::default()
+        },
+        Limits {
+            max_expanded_bytes: 65536,
+            ..Limits::default()
+        },
+        Limits {
+            max_depth: 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_bytes: data.len() - 1,
+            ..Limits::default()
+        },
+    ] {
+        let codec = Codec::<Rows>::with_limits(limits).unwrap();
+        assert_eq!(codec.verify(&data).unwrap_err().kind, ErrorKind::Limit);
+        assert_eq!(codec.decode(&data).unwrap_err().kind, ErrorKind::Limit);
+    }
+    let table = root(&data).unwrap();
+    let at = table.field(0, 4, 4).unwrap().unwrap().at;
+    let v = at + read32(&data, at);
+    let err = verify::<Rows>(&change(&data, v + 8, &[0; 4])).unwrap_err();
+    assert_eq!(err.path, "/rows/1");
+}
+
+#[test]
+fn malformed_corpus_never_panics_or_allocates_from_an_unchecked_count() {
+    let codec = Codec::<Packet>::new().unwrap();
+    let original = codec.encode(&packet()).unwrap();
+    for i in 0..original.len() {
+        let _ = codec.verify(&original[..i]);
+        for b in [0u8, 1, 7, 15, 31, 127, 128, 254, 255] {
+            let changed = change(&original, i, &[b]);
+            assert_eq!(
+                codec.verify(&changed).is_ok(),
+                codec.decode(&changed).is_ok()
+            );
+        }
+    }
+    let mut random = 1u32;
+    for len in 0..256 {
+        let mut data = vec![0; len];
+        for byte in &mut data {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (random >> 16) as u8;
+        }
+        let _ = codec.decode(&data);
+        let _ = size_prefixed_root(&data);
+    }
+}

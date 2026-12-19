@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+
+//! Explicit opt-in. Loading an unrelated library, setting a service name,
+//! or leaving an API key in the environment never enables an exporter.
+
+use std::env;
+use std::time::Duration;
+use crate::{Batch, Console, Delivery, Exporter, Fields, Otlp, Sampler, Signal, Telemetry};
+
+type Result<T> = std::result::Result<T, String>;
+
+enum Destination {
+    Console,
+    Collector(Otlp),
+}
+
+struct Routes {
+    traces: Option<Destination>,
+    logs: Option<Destination>,
+    metrics: Option<Destination>,
+}
+
+impl Exporter for Routes {
+    fn enabled(&self, signal: Signal) -> bool {
+        match signal {
+            Signal::Traces => self.traces.is_some(),
+            Signal::Logs => self.logs.is_some(),
+            Signal::Metrics => self.metrics.is_some(),
+        }
+    }
+
+    fn export(&mut self, batch: &Batch) -> Delivery {
+        let selected = match batch.signal {
+            Signal::Traces => &mut self.traces,
+            Signal::Logs => &mut self.logs,
+            Signal::Metrics => &mut self.metrics,
+        };
+        match selected {
+            Some(Destination::Collector(collector)) => collector.export(batch),
+            Some(Destination::Console) => Console.export(batch),
+            None => Delivery::Rejected,
+        }
+    }
+}
+
+fn decoded(value: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut chars = value.bytes();
+    while let Some(byte) = chars.next() {
+        if byte == b'%' {
+            let high = (chars.next()? as char).to_digit(16)?;
+            let low = (chars.next()? as char).to_digit(16)?;
+            bytes.push((high * 16 + low) as u8);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn pairs(config: &str) -> Result<Vec<(String, String)>> {
+    const INVALID: &str = "Invalid telemetry configuration. Supply comma-separated key=value pairs with percent-encoded values.";
+    let mut pairs = Vec::new();
+    for item in config.split(',') {
+        let (key, value) = item.split_once('=').ok_or(INVALID)?;
+        let key = key.trim();
+        if key.is_empty() || key.len() > 255 || pairs.len() >= 128 || value.len() > 24576 {
+            return Err(INVALID.into());
+        }
+        pairs.push((key.to_owned(), decoded(value.trim()).ok_or(INVALID)?));
+    }
+    Ok(pairs)
+}
+
+fn millis(value: &str) -> Result<Duration> {
+    let ms = value.parse::<u64>().map_err(|_| {
+        String::from("Invalid OpenTelemetry duration. Supply a positive integer in milliseconds.")
+    })?;
+    Ok(Duration::from_millis(ms))
+}
+
+fn destination(signal: &str, get: &impl Fn(&str) -> Option<String>) -> Result<Option<Destination>> {
+    let specific = |key: &str| get(&format!("OTEL_EXPORTER_OTLP_{signal}_{key}"));
+    let setting = |key: &str| specific(key).or_else(|| get(&format!("OTEL_EXPORTER_OTLP_{key}")));
+    let exact = specific("ENDPOINT");
+    let base = get("OTEL_EXPORTER_OTLP_ENDPOINT");
+    match get(&format!("OTEL_{signal}_EXPORTER")).as_deref() {
+        Some("none") => return Ok(None),
+        Some("console") => return Ok(Some(Destination::Console)),
+        None if exact.is_none() && base.is_none() => return Ok(None),
+        Some("otlp") | None => {}
+        _ => return Err(
+            format!("Unsupported OTEL_{signal}_EXPORTER. Choose otlp, console or none."),
+        ),
+    }
+    if setting("PROTOCOL").is_some_and(|v| v != "http/json")
+        || setting("COMPRESSION").is_some_and(|v| v != "none")
+    {
+        return Err(
+            "Unsupported OTLP encoding. Set the protocol to http/json and remove compression.".into(),
+        );
+    }
+    let mut otlp = match exact {
+        Some(url) => Otlp::parse(&url, true)?,
+        None => Otlp::http(base.as_deref().unwrap_or("http://127.0.0.1:4318"))?,
+    };
+    if let Some(headers) = setting("HEADERS") {
+        for (key, value) in pairs(&headers)? {
+            otlp = otlp.header(&key, &value)?;
+        }
+    }
+    if let Some(timeout) = setting("TIMEOUT") {
+        otlp = otlp.timeout(millis(&timeout)?)?;
+    }
+    Ok(Some(Destination::Collector(otlp)))
+}
+
+impl Telemetry {
+    pub fn from_env(service: &str) -> Result<Self> {
+        Self::configure(service, |key| env::var(key).ok())
+    }
+
+    /// Provide a host configuration without mutating the process environment.
+    pub fn configure(service: &str, read: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |key: &str| read(key).filter(|value| !value.is_empty());
+        if get("OTEL_SDK_DISABLED").is_some_and(|flag| flag.eq_ignore_ascii_case("true")) {
+            return Ok(Self::disabled());
+        }
+        let routes = Routes {
+            traces: destination("TRACES", &get)?,
+            logs: destination("LOGS", &get)?,
+            metrics: destination("METRICS", &get)?,
+        };
+        if routes.traces.is_none() && routes.logs.is_none() && routes.metrics.is_none() {
+            return Ok(Self::disabled());
+        }
+        let mut fields = Fields::new();
+        let mut name = service.to_owned();
+        if let Some(config) = get("OTEL_RESOURCE_ATTRIBUTES") {
+            for (key, value) in pairs(&config)? {
+                if key == "service.name" {
+                    name = value;
+                } else {
+                    fields.set(&key, value);
+                }
+            }
+        }
+        let name = get("OTEL_SERVICE_NAME").unwrap_or(name);
+        let mut builder = Self::service(&name).resource(fields);
+        if routes.traces.is_some()
+            && let Some(sampler) = get("OTEL_TRACES_SAMPLER")
+        {
+            let ratio = || get("OTEL_TRACES_SAMPLER_ARG")
+                .map_or(Some(1.0), |value| value.parse::<f64>().ok())
+                .ok_or("Invalid OTEL_TRACES_SAMPLER_ARG. Use a ratio from 0 to 1.");
+            builder = builder.sampler(match sampler.as_str() {
+                "always_on" => Sampler::TraceIdRatio(1.0),
+                "always_off" => Sampler::TraceIdRatio(0.0),
+                "traceidratio" => Sampler::TraceIdRatio(ratio()?),
+                "parentbased_always_on" => Sampler::ParentBased(1.0),
+                "parentbased_always_off" => Sampler::ParentBased(0.0),
+                "parentbased_traceidratio" => Sampler::ParentBased(ratio()?),
+                _ => return Err(
+                    "Unsupported OTEL_TRACES_SAMPLER. Choose always_on, always_off or traceidratio, optionally prefixed with parentbased_.".into(),
+                ),
+            });
+        }
+        if let Some(value) = get("OTEL_BSP_SCHEDULE_DELAY") {
+            builder = builder.flush_every(millis(&value)?);
+        }
+        if let Some(value) = get("OTEL_BSP_MAX_QUEUE_SIZE") {
+            builder = builder.queue_capacity(value.parse().unwrap_or(0));
+        }
+        if let Some(value) = get("OTEL_BSP_MAX_EXPORT_BATCH_SIZE") {
+            builder = builder.batch_size(value.parse().unwrap_or(0));
+        }
+        builder.export(routes)
+    }
+}

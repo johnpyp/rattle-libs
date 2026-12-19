@@ -1,0 +1,428 @@
+#![dialect(Rust)]
+
+use crate::builtins::validate::{Check, Checked, require};
+use super::{close, pull, result};
+use crate::builtins::{Continuation, Data, Outcome, callback, describe, incompatible, symbol_key};
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+#[derive(Clone, Debug, Serde)]
+struct Source {
+    iterator: Value,
+    next: Value,
+    site:String,
+}
+
+#[derive(Clone, Debug, Serde)]
+enum Transform {
+    Wrap,
+    Take(usize),
+    Drop(usize),
+    Map(Value),
+    Filter(Value),
+    FlatMap(Value),
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Helper {
+    outer: Source,
+    inner: Option<Source>,
+    transform: Transform,
+    index: usize,
+    done: bool,
+    running: bool,
+}
+
+fn make(vm: &mut Vm, outer: Source, transform: Transform) -> Result<Value> {
+    let state = Helper {
+        outer,
+        inner: None,
+        transform,
+        index: 0,
+        done: false,
+        running: false,
+    };
+    vm.builtin("Iterator Helper", Data::Helper(state))
+}
+
+#[derive(Clone,Copy,Debug,Serde)]
+enum Opening { Method, Iterator, Next }
+
+#[derive(Clone,Debug,Serde)]
+pub(crate) struct Open {
+    target:Value,
+    phase:Opening,
+    transform:Transform,
+    site:String,
+}
+
+impl Open {
+    fn read(mut self, vm: &mut Vm) -> Result<Value> {
+        if !matches!(self.target, Value::Object(_)) {
+            return Err(Fault::type_error("Iterator method result must be an object."));
+        }
+        if matches!(self.transform, Transform::Wrap)
+            && matches!(vm.data(&self.target),Some(Data::Helper(_)|Data::Position(_)))
+        {
+            return Ok(self.target);
+        }
+        self.phase = Opening::Next;
+        vm.get_async(&self.target.clone(), "next", Continuation::Open(self))
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match self.phase {
+            Opening::Method if value.is_nullish() => self.read(vm),
+            Opening::Method if !vm.is_callable(&value) => Err(Fault::type_error(
+                format!("{} is not a function.",self.site),
+            )),
+            Opening::Method => {
+                self.phase = Opening::Iterator;
+                vm.invoke(value, self.target.clone(), vec![], Continuation::Open(self))
+            }
+            Opening::Iterator => {
+                self.target = value;
+                self.read(vm)
+            }
+            Opening::Next => make(
+                vm,
+                Source {
+                    iterator: self.target,
+                    next: value,
+                    site: self.site,
+                },
+                self.transform,
+            ),
+        }
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.value(&self.target)?;
+        require(
+            self.site.len() <= check.limits().max_source_bytes,
+            "iterator call site",
+        )?;
+        self.transform.validate(check)
+    }
+}
+
+pub(super) fn from(vm: &mut Vm, value: Value) -> Result<Value> {
+    if vm.is_promise(&value) {
+        return Err(crate::vm::unawaited());
+    }
+    if !matches!(value, Value::String(_) | Value::Object(_))
+        || vm.namespace_path(&value).is_some()
+    {
+        return Err(Fault::type_error(format!(
+            "Iterator.from expects an iterable or iterator, received {}.", describe(vm, &value)
+        )));
+    }
+    if matches!(value, Value::Object(_)) {
+        let prototype = vm.class_prototype("Iterator")?;
+        let mut current = vm.prototype(&value)?;
+        while matches!(current, Value::Object(_)) {
+            vm.charge(1)?;
+            if current.strict_eq(&prototype) {
+                return Ok(value);
+            }
+            current = vm.prototype(&current)?;
+        }
+    }
+    let key = symbol_key(vm, "iterator")?;
+    let state = Open {
+        target: value.clone(),
+        phase: Opening::Method,
+        transform: Transform::Wrap,
+        site: vm.call_site().unwrap_or("Iterator.from").to_owned(),
+    };
+    vm.get_async(&value, &key, Continuation::Open(state))
+}
+
+pub(super) fn transform(vm: &mut Vm, iterator: Value, op: &str, arg: &Value) -> Result<Value> {
+    let transform = match op {
+        "take" | "drop" => {
+            let count = vm.number(arg)?;
+            if count.is_nan() || count <= -1.0 {
+                return Err(Fault::range(format!(
+                    "Iterator.prototype.{op} expects a non-negative count, received {count}."
+                )));
+            }
+            if op == "take" {
+                Transform::Take(count as usize)
+            } else {
+                Transform::Drop(count as usize)
+            }
+        }
+        _ => {
+            callback(vm, arg, &format!("Iterator.prototype.{op}"))?;
+            match op {
+                "map" => Transform::Map(arg.clone()),
+                "filter" => Transform::Filter(arg.clone()),
+                _ => Transform::FlatMap(arg.clone()),
+            }
+        }
+    };
+    let site = vm
+        .call_site()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Iterator.prototype.{op}"));
+    Open {
+        target: iterator,
+        phase: Opening::Next,
+        transform,
+        site,
+    }
+    .read(vm)
+}
+
+#[derive(Clone, Copy, Debug, Serde)]
+enum Stage {
+    Outer,
+    Callback,
+    InnerMethod,
+    OpenInner,
+    InnerNext,
+    Inner,
+}
+
+/// Keep the helper marked as running while awaiting any program method.
+/// Its cursor is committed once, immediately before yielding or finishing.
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Step {
+    owner: Value,
+    state: Helper,
+    stage: Stage,
+    pending: Value,
+}
+
+impl Step {
+    pub(super) fn start(vm: &mut Vm, owner: Value, returning: bool) -> Result<Value> {
+        let Some(Data::Helper(helper)) = vm.data_mut(&owner) else {
+            return Err(incompatible(vm, "Iterator.prototype.return", &owner));
+        };
+        if helper.done {
+            return result(vm, None);
+        }
+        if helper.running {
+            return Err(Fault::type_error("Iterator helper is already running."));
+        }
+        helper.running = true;
+        let step = Self {
+            owner,
+            state: helper.clone(),
+            stage: Stage::Outer,
+            pending: Value::Undefined,
+        };
+        if returning || matches!(step.state.transform, Transform::Take(0)) {
+            return step.finish(vm, None, true);
+        }
+        step.read(vm)
+    }
+
+    fn read(mut self, vm: &mut Vm) -> Result<Value> {
+        let source = if let Some(inner) = &self.state.inner {
+            self.stage = Stage::Inner;
+            inner
+        } else {
+            self.stage = Stage::Outer;
+            &self.state.outer
+        };
+        if !vm.is_callable(&source.next) {
+            let error = Fault::type_error(format!("{} is not a function.",source.site));
+            return self.abort(vm, error);
+        }
+        pull(
+            vm,
+            source.next.clone(),
+            source.iterator.clone(),
+            Continuation::Helper(self),
+        )
+    }
+
+    fn commit(&mut self, vm: &mut Vm, done: bool) {
+        self.state.running = false;
+        self.state.done = done;
+        if let Some(Data::Helper(helper)) = vm.data_mut(&self.owner) {
+            *helper = self.state.clone();
+        }
+    }
+
+    fn finish(mut self, vm: &mut Vm, item: Option<Value>, closing: bool) -> Result<Value> {
+        self.commit(vm, item.is_none());
+        let value = result(vm, item)?;
+        if !closing {
+            return Ok(value);
+        }
+        let mut sources = vec![self.state.outer.iterator];
+        if let Some(inner) = self.state.inner {
+            sources.push(inner.iterator);
+        }
+        close(vm, sources, Ok(value))
+    }
+
+    fn abort(mut self, vm: &mut Vm, error: Fault) -> Result<Value> {
+        self.commit(vm, true);
+        if matches!(self.stage, Stage::Outer) {
+            return Err(error);
+        }
+        let error = vm.exception(error)?;
+        close(vm, vec![self.state.outer.iterator], Err(error))
+    }
+
+    fn inner(mut self, vm: &mut Vm, iterator: Value) -> Result<Value> {
+        if !matches!(iterator,Value::Object(_)) {
+            return self.abort(
+                vm,
+                Fault::type_error("Iterator method result must be an object."),
+            );
+        }
+        self.stage = Stage::InnerNext;
+        self.pending = iterator.clone();
+        vm.get_async(&iterator, "next", Continuation::Helper(self))
+    }
+
+    fn mapped(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match self.state.transform {
+            Transform::Map(_) => self.finish(vm, Some(value), false),
+            Transform::Filter(_) if value.truthy() => {
+                let item = std::mem::take(&mut self.pending);
+                self.finish(vm, Some(item), false)
+            }
+            Transform::Filter(_) => self.read(vm),
+            _ => {
+                if !matches!(value, Value::Object(_)) {
+                    let what = describe(vm, &value);
+                    return self.abort(
+                        vm,
+                        Fault::type_error(format!(
+                        "Iterator.prototype.flatMap expects an iterable or iterator, received {what}."
+                    )),
+                    );
+                }
+                let key = symbol_key(vm, "iterator")?;
+                self.stage = Stage::InnerMethod;
+                self.pending = value.clone();
+                vm.get_async(&value, &key, Continuation::Helper(self))
+            }
+        }
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, outcome: Outcome) -> Result<Value> {
+        let value = match outcome {
+            Ok(value) => value,
+            Err(error) => return self.abort(vm, Fault::Throw(error)),
+        };
+        match self.stage {
+            Stage::Callback => return self.mapped(vm, value),
+            Stage::InnerMethod => {
+                let source = std::mem::take(&mut self.pending);
+                if value.is_nullish() {
+                    return self.inner(vm, source);
+                }
+                self.stage = Stage::OpenInner;
+                return vm.invoke(value, source, vec![], Continuation::Helper(self));
+            }
+            Stage::OpenInner => return self.inner(vm, value),
+            Stage::InnerNext => {
+                self.state.inner = Some(Source {
+                    iterator: std::mem::take(&mut self.pending),
+                    next: value,
+                    site: String::from("The called value"),
+                });
+                return self.read(vm);
+            }
+            _ => {}
+        }
+        let item = (value != Value::Hole).then_some(value);
+        if matches!(self.stage, Stage::Inner) {
+            if item.is_some() {
+                return self.finish(vm, item, false);
+            }
+            self.state.inner = None;
+            return self.read(vm);
+        }
+        let Some(item) = item else {
+            return self.finish(vm, None, false);
+        };
+        match &mut self.state.transform {
+            Transform::Take(remaining) => {
+                *remaining -= 1;
+                self.finish(vm, Some(item), false)
+            }
+            Transform::Drop(remaining) if *remaining != 0 => {
+                *remaining -= 1;
+                self.read(vm)
+            }
+            Transform::Drop(_) | Transform::Wrap => self.finish(vm, Some(item), false),
+            Transform::Map(function) | Transform::Filter(function) | Transform::FlatMap(function) =>
+                {
+                    let function = function.clone();
+                    let index = self.state.index;
+                    self.state.index += 1;
+                    if matches!(self.state.transform, Transform::Filter(_)) {
+                        self.pending = item.clone();
+                    }
+                    self.stage = Stage::Callback;
+                    let args = vec![item, Value::Number(index as f64)];
+                    vm.invoke(function, Value::Undefined, args, Continuation::Helper(self))
+                }
+        }
+    }
+}
+
+impl Source {
+    fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.iterator)?;
+        check.value(&self.next)?;
+        require(
+            self.site.len() <= check.limits().max_source_bytes,
+            "iterator call site",
+        )?;
+        Ok(())
+    }
+}
+
+impl Transform {
+    fn validate(&self, check: &Check<'_>) -> Checked {
+        if let Self::Map(f) | Self::Filter(f) | Self::FlatMap(f) = self {
+            check.object(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl Helper {
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        self.outer.validate(check)?;
+        if let Some(inner) = &self.inner {
+            require(
+                matches!(self.transform, Transform::FlatMap(_)),
+                "nested iterator",
+            )?;
+            inner.validate(check)?;
+        }
+        self.transform.validate(check)?;
+        require(
+            self.index < usize::MAX
+                && (self.index as u64) <= check.limits().max_steps
+                && !(self.done && self.running),
+            "iterator helper cursor",
+        )
+    }
+}
+
+impl Step {
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.owner)?;
+        check.value(&self.pending)?;
+        self.state.validate(check)?;
+        require(
+            self.state.running
+                && !matches!(self.state.transform, Transform::Take(0))
+                && (matches!(self.stage, Stage::Inner) == self.state.inner.is_some()),
+            "pending iterator helper",
+        )
+    }
+}

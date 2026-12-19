@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+mod adapters;
+
+use crate::stream::{Dispatch, Typed};
+use crate::{
+    Code, Config, Context, Error, Kind, Method, Result, RpcResult, Server, Status, Stream,
+};
+use adapters::{Fold, Map, Produce};
+use rattle_grpc::Connection;
+use rattle_serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+type Factory = dyn Fn(&mut Context) -> RpcResult<Box<dyn Dispatch>> + Send + Sync;
+type Interceptor = dyn Fn(&mut Context) -> RpcResult<()> + Send + Sync;
+
+#[derive(Clone)]
+struct Route {
+    kind: Kind,
+    factory: Arc<Factory>,
+}
+
+/// Routes can be assembled once and shared by independent connections.
+/// All methods and middleware are explicit, including health and reflection.
+#[derive(Default, Clone)]
+pub struct Router(Arc<Routes>);
+
+#[derive(Default, Clone)]
+struct Routes {
+    routes: BTreeMap<String, Route>,
+    interceptors: Vec<Arc<Interceptor>>,
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn server(&self) -> Server {
+        Server::new(self.clone(), Connection::server())
+    }
+
+    pub fn server_with(&self, config: Config) -> Result<Server> {
+        Ok(Server::new(self.clone(), Connection::server_with(config)?))
+    }
+
+    /// Called in registration order before the handler is constructed.
+    /// A rejection ends this call without reading a request body.
+    pub fn intercept(
+        &mut self,
+        check: impl Fn(&mut Context) -> RpcResult<()> + Send + Sync + 'static,
+    ) -> &mut Self {
+        Arc::make_mut(&mut self.0)
+            .interceptors
+            .push(Arc::new(check));
+        self
+    }
+
+    pub fn methods(&self) -> impl Iterator<Item = (&str, Kind)> {
+        self.0
+            .routes
+            .iter()
+            .map(|(path, route)| (path.as_str(), route.kind))
+    }
+
+    pub fn services(&self) -> BTreeSet<String> {
+        self.0
+            .routes
+            .keys()
+            .filter_map(|path| path[1..].split_once('/').map(|(name, _)| name.to_owned()))
+            .collect()
+    }
+
+    /// Atomically add a bundle of methods, preserving existing registrations
+    /// on errors. Bundle interceptors also apply to the existing methods.
+    pub fn merge(&mut self, other: Self) -> Result<&mut Self> {
+        for path in other.0.routes.keys() {
+            if self.0.routes.contains_key(path) {
+                return Err(Error::DuplicateMethod(path.clone()));
+            }
+        }
+        let other = Arc::unwrap_or_clone(other.0);
+        let routes = Arc::make_mut(&mut self.0);
+        routes.routes.extend(other.routes);
+        routes.interceptors.extend(other.interceptors);
+        Ok(self)
+    }
+
+    pub(crate) fn start(&self, ctx: &mut Context) -> RpcResult<Box<dyn Dispatch>> {
+        for check in &self.0.interceptors {
+            check(ctx)?;
+        }
+        if !ctx.request().is_protobuf() {
+            return Err(Status::new(Code::Unimplemented, "Expected Protobuf messages"));
+        }
+        let route = self
+            .0
+            .routes
+            .get(&ctx.request().path)
+            .ok_or_else(|| Status::new(Code::Unimplemented, "Unknown gRPC method"))?;
+        (route.factory)(ctx)
+    }
+
+    /// Register a custom state machine for any of the four cardinalities.
+    pub fn stream<I, O, S>(
+        &mut self,
+        method: &Method<I, O>,
+        make: impl Fn(&mut Context) -> RpcResult<S> + Send + Sync + 'static,
+    ) -> Result<&mut Self>
+    where
+        I: Deserialize + Send + 'static,
+        O: Serialize + 'static,
+        S: Stream<I, O> + 'static,
+    {
+        let path = method.path().to_owned();
+        if self.0.routes.contains_key(&path) {
+            return Err(Error::DuplicateMethod(path));
+        }
+        let kind = method.kind();
+        let method = method.clone();
+        let factory = move |ctx: &mut Context| -> RpcResult<Box<dyn Dispatch>> {
+            Ok(Box::new(Typed::new(method.clone(), make(ctx)?)))
+        };
+        Arc::make_mut(&mut self.0).routes.insert(
+            path,
+            Route {
+                kind,
+                factory: Arc::new(factory),
+            },
+        );
+        Ok(self)
+    }
+
+    pub fn unary<I, O>(
+        &mut self,
+        method: &Method<I, O>,
+        handle: impl Fn(&mut Context, I) -> RpcResult<O> + Send + Sync + 'static,
+    ) -> Result<&mut Self>
+    where
+        I: Deserialize + Send + 'static,
+        O: Serialize + Send + 'static,
+    {
+        if method.kind() != Kind::Unary {
+            return Err(Error::WrongKind);
+        }
+        let handle = Arc::new(handle);
+        self.stream(method, move |_| Ok(Map::new(handle.clone(), true)))
+    }
+
+    /// Transform each input into a reply immediately. For a different
+    /// input-to-output ratio, use stream() with a custom Stream implementation.
+    pub fn bidi<I, O>(
+        &mut self,
+        method: &Method<I, O>,
+        handle: impl Fn(&mut Context, I) -> RpcResult<O> + Send + Sync + 'static,
+    ) -> Result<&mut Self>
+    where
+        I: Deserialize + Send + 'static,
+        O: Serialize + Send + 'static,
+    {
+        if method.kind() != Kind::Bidi {
+            return Err(Error::WrongKind);
+        }
+        let handle = Arc::new(handle);
+        self.stream(method, move |_| Ok(Map::new(handle.clone(), false)))
+    }
+
+    /// The iterator advances only when the peer can accept another message.
+    pub fn server_streaming<I, O, Iter>(
+        &mut self,
+        method: &Method<I, O>,
+        produce: impl Fn(&mut Context, I) -> RpcResult<Iter> + Send + Sync + 'static,
+    ) -> Result<&mut Self>
+    where
+        I: Deserialize + Send + 'static,
+        O: Serialize + 'static,
+        Iter: Iterator<Item = RpcResult<O>> + Send + 'static,
+    {
+        if method.kind() != Kind::ServerStreaming {
+            return Err(Error::WrongKind);
+        }
+        let produce = Arc::new(produce);
+        self.stream(
+            method,
+            move |_| Ok(Produce {
+                produce: produce.clone(),
+                iter: None,
+            }),
+        )
+    }
+
+    /// Fold an arbitrary request stream into one result without retaining
+    /// the entire input. Each call owns an independent accumulator.
+    pub fn client_streaming<I, O, State>(
+        &mut self,
+        method: &Method<I, O>,
+        start: impl Fn(&mut Context) -> RpcResult<State> + Send + Sync + 'static,
+        add: impl Fn(&mut Context, &mut State, I) -> RpcResult<()> + Send + Sync + 'static,
+        finish: impl Fn(&mut Context, State) -> RpcResult<O> + Send + Sync + 'static,
+    ) -> Result<&mut Self>
+    where
+        I: Deserialize + Send + 'static,
+        O: Serialize + Send + 'static,
+        State: Send + 'static,
+    {
+        if method.kind() != Kind::ClientStreaming {
+            return Err(Error::WrongKind);
+        }
+        let add = Arc::new(add);
+        let finish = Arc::new(finish);
+        self.stream(
+            method,
+            move |ctx| Ok(Fold {
+                state: Some(start(ctx)?),
+                output: None,
+                add: add.clone(),
+                finish: finish.clone(),
+            }),
+        )
+    }
+}

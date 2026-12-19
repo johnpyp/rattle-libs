@@ -1,0 +1,372 @@
+#![dialect(Rust)]
+
+//! Flowchart, Agentflow and swimlane share node and link syntax. The
+//! declarations populate a graph before any sizes or routes are chosen.
+
+mod link;
+mod metadata;
+mod scan;
+
+use crate::*;
+use graph::Edge;
+use std::collections::BTreeSet;
+
+fn direction(raw: &str, line: usize) -> Result<&'static str, Error> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "LR" | ">" => Ok("LR"),
+        "RL" | "<" => Ok("RL"),
+        "TB" | "TD" | "V" | "BR" | "" => Ok("TB"),
+        "BT" | "^" => Ok("BT"),
+        _ => Err(Error::new(
+            line,
+            "expected flow direction LR, RL, TD, TB or BT",
+        )),
+    }
+}
+
+struct Parser {
+    graph: Graph,
+    styles: Styles,
+    scopes: Vec<(Option<usize>, usize)>,
+    globals: BTreeSet<usize>,
+    edge_ids: BTreeSet<String>,
+    bytes: usize,
+    agent: bool,
+}
+
+pub(crate) fn parse(doc: &Source) -> Result<Graph, Error> {
+    let mut parser = Parser {
+        graph: Graph::new(direction(&doc.header, doc.line)?),
+        styles: Styles::new(),
+        scopes: Vec::new(),
+        globals: BTreeSet::new(),
+        edge_ids: BTreeSet::new(),
+        bytes: 0,
+        agent: doc.kind == "agentflow",
+    };
+    for stmt in scan::statements(doc)? {
+        parser.statement(&stmt.text, stmt.number)?;
+        limits::check(
+            stmt.number,
+            "graph nodes",
+            Limits::HARD.max_nodes,
+            parser.graph.nodes.len(),
+        )?;
+        limits::check(
+            stmt.number,
+            "group depth",
+            Limits::HARD.max_group_depth,
+            parser.scopes.len(),
+        )?;
+    }
+    if !doc.preview && let Some((_, line)) = parser.scopes.last() {
+        return Err(Error::new(*line, "unclosed group, expected 'end'"));
+    }
+    if doc.config("markdownAlwaysOn") == Some("true") {
+        for node in &mut parser.graph.nodes {
+            if node.text != node.id {
+                node.text = text::emphasis(&node.text);
+            }
+        }
+        for edge in &mut parser.graph.edges {
+            edge.text = text::emphasis(&edge.text);
+        }
+    }
+    parser.styles.apply(&mut parser.graph)?;
+    Ok(parser.graph)
+}
+
+impl Parser {
+    // Mermaid assigns L_<from>_<to>_<occurrence> to unnamed edges.
+    // Resolve only referenced names, without duplicating arbitrarily long
+    // node IDs for every edge of a many-to-many statement.
+    fn is_edge(&self, id: &str) -> bool {
+        if self.edge_ids.contains(id) {
+            return true;
+        }
+        let Some((pair, number)) = id.strip_prefix("L_").and_then(|s| s.rsplit_once('_')) else {
+            return false;
+        };
+        let Ok(goal) = number.parse::<usize>() else {
+            return false;
+        };
+        let mut count = 0;
+        for edge in &self.graph.edges {
+            let a = &self.graph.nodes[edge.from].id;
+            let b = &self.graph.nodes[edge.to].id;
+            if pair.len() == a.len() + b.len() + 1
+                && pair.starts_with(a.as_str())
+                && pair.as_bytes()[a.len()] == b'_'
+                && pair.ends_with(b.as_str())
+            {
+                if count == goal {
+                    return true;
+                }
+                count += 1;
+            }
+        }
+        false
+    }
+
+    fn statement(&mut self, s: &str, line: usize) -> Result<(), Error> {
+        let (keyword, rest) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
+        let body = rest.trim();
+        match keyword {
+            "end" if body.is_empty() => {
+                if self.scopes.pop().is_none() {
+                    return Err(Error::new(line, "unexpected 'end' outside a group"));
+                }
+                return Ok(());
+            }
+            "subgraph" => return self.open_group(rest.trim_start(), line),
+            "flow" if self.agent => return self.open_group(body, line),
+            "global" if self.agent => {
+                self.scopes.push((None, line));
+                return Ok(());
+            }
+            "connector" if self.agent => {
+                let mut input = body;
+                let i = self.node(&mut input, line)?;
+                self.globals.insert(i);
+                self.graph.nodes[i].parent = None;
+                if self.graph.nodes[i].shape == Shape::Rect {
+                    self.graph.nodes[i].shape = Shape::Subroutine;
+                }
+                if !input.is_empty() {
+                    return Err(Error::new(line, "unexpected connector suffix"));
+                }
+                return Ok(());
+            }
+            "direction" => {
+                let dir = direction(body, line)?;
+                if let Some((Some(i), _)) = self.scopes.last() {
+                    self.graph.nodes[*i].direction = dir.to_string();
+                } else {
+                    self.graph.direction = dir.to_string();
+                }
+                return Ok(());
+            }
+            "click" | "href" if !body.is_empty() => return Ok(()),
+            _ => (),
+        }
+        if self.styles.statement(s) {
+            if keyword == "style" {
+                if let Some(names) = body.split_whitespace().next() {
+                    for id in names.split(',') {
+                        if !self.is_edge(id) {
+                            self.graph.ensure(id);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut input = s;
+        let mut left = self.node_list(&mut input, line)?;
+        while !input.is_empty() {
+            if let Some(dir) = input.strip_prefix("direction ") {
+                let tag = direction(dir, line)?;
+                if let Some((Some(i), _)) = self.scopes.last() {
+                    self.graph.nodes[*i].direction = tag.to_string();
+                } else {
+                    self.graph.direction = tag.to_string();
+                }
+                break;
+            }
+            let link = link::parse(&mut input, line)?;
+            if input.is_empty() {
+                return Err(Error::new(line, "expected a target after the edge"));
+            }
+            let right = self.node_list(&mut input, line)?;
+            let count = left.len().saturating_mul(right.len());
+            limits::check(
+                line,
+                "graph edges",
+                Limits::HARD.max_edges,
+                self.graph.edges.len() + count,
+            )?;
+            self.bytes += count * (link.text.len() + link.id.len());
+            limits::check(
+                line,
+                "expanded link bytes",
+                Limits::HARD.max_label_bytes,
+                self.bytes,
+            )?;
+            if !link.id.is_empty() {
+                self.edge_ids.insert(link.id.clone());
+            }
+            for &a in &left {
+                for &b in &right {
+                    self.graph.edges.push(Edge {
+                        id: link.id.clone(),
+                        from: a,
+                        to: b,
+                        text: link.text.clone(),
+                        start: link.start.to_string(),
+                        end: link.end.to_string(),
+                        stroke: link.stroke,
+                        len: link.length,
+                        ink: Ink::Line,
+                        label_ink: Ink::Label,
+                    });
+                }
+            }
+            left = right;
+        }
+        Ok(())
+    }
+
+    fn open_group(&mut self, s: &str, line: usize) -> Result<(), Error> {
+        let (head, tail) = s.split_once("@{").unwrap_or((s, ""));
+        let trailing = head != head.trim_end() && tail.is_empty();
+        let head = head.trim();
+        let (mut id, title) = if let Some((name, text)) = head.split_once('[') {
+            let end = text
+                .strip_suffix(']')
+                .ok_or_else(|| Error::new(line, "expected ']' after group title"))?;
+            (name.trim().to_string(), label(end))
+        } else if head.is_empty() {
+            (
+                String::new(),
+                if self.agent {
+                    "Flow".to_string()
+                } else {
+                    "Group".to_string()
+                },
+            )
+        } else {
+            let name = head.trim_matches('"').trim_matches('`');
+            (name.to_string(), label(head))
+        };
+        if id.is_empty() || id.contains(char::is_whitespace) || (trailing && !head.contains('[')) {
+            let count = self.graph.nodes.iter().filter(|n| n.group).count();
+            id = format!("subGraph{count}");
+        }
+        let i = self.graph.ensure(&id);
+        if self.scopes.iter().any(|(g, _)| *g == Some(i)) {
+            self.scopes.push((Some(i), line));
+            return Ok(());
+        }
+        if !self.graph.nodes[i].group {
+            self.graph.group(&id, &title);
+            self.graph.nodes[i].parent = self.scopes.last().and_then(|p| p.0);
+        }
+        if let Some(body) = tail.strip_suffix('}') {
+            let metadata = metadata::read(body, line)?;
+            self.decorate(i, metadata);
+        }
+        self.scopes.push((Some(i), line));
+        Ok(())
+    }
+
+    fn node_list(&mut self, input: &mut &str, line: usize) -> Result<Vec<usize>, Error> {
+        let mut ids = Vec::new();
+        loop {
+            let i = self.node(input, line)?;
+            ids.push(i);
+            limits::check(
+                line,
+                "graph nodes",
+                Limits::HARD.max_nodes,
+                self.graph.nodes.len(),
+            )?;
+            let Some(rest) = input.strip_prefix('&') else {
+                break;
+            };
+            *input = rest.trim_start();
+        }
+        Ok(ids)
+    }
+
+    fn node(&mut self, input: &mut &str, line: usize) -> Result<usize, Error> {
+        let id = scan::identifier(input);
+        if id.is_empty() {
+            return Err(Error::new(line, "expected a node identifier"));
+        }
+        if input.starts_with("@{") && self.is_edge(id) {
+            *input = &input[2..];
+            let raw = scan::through(input, "}", line)?;
+            let data = metadata::read(raw, line)?;
+            if let Some(text) = data.text {
+                for e in &mut self.graph.edges {
+                    if e.id == id {
+                        self.bytes += text.len();
+                        limits::check(
+                            line,
+                            "expanded link bytes",
+                            Limits::HARD.max_label_bytes,
+                            self.bytes,
+                        )?;
+                        e.text = text.clone();
+                    }
+                }
+            }
+            // Metadata targets the edge, so it must not materialize a node.
+            if !input.is_empty() {
+                return Err(Error::new(line, "unexpected text after edge metadata"));
+            }
+            return Ok(0);
+        }
+        let i = self.graph.ensure(id);
+        self.membership(i);
+        if let Some((shape, text)) = scan::shape(input, line)? {
+            let node = &mut self.graph.nodes[i];
+            node.text = text;
+            node.shape = shape;
+        }
+        loop {
+            if let Some(rest) = input.strip_prefix(":::") {
+                *input = rest;
+                let name = scan::identifier(input);
+                if name.is_empty() {
+                    return Err(Error::new(line, "expected a class after :::"));
+                }
+                self.styles.assign(id, name);
+            } else if let Some(rest) = input.strip_prefix("@{") {
+                *input = rest;
+                let raw = scan::through(input, "}", line)?;
+                self.decorate(i, metadata::read(raw, line)?);
+            } else {
+                break;
+            }
+        }
+        Ok(i)
+    }
+
+    fn membership(&mut self, i: usize) {
+        if let Some(&(scope, _)) = self.scopes.last() {
+            if let Some(group) = scope {
+                let node = &mut self.graph.nodes[i];
+                if i != group && !node.group && !self.globals.contains(&i) && node.parent.is_none()
+                {
+                    node.parent = Some(group);
+                }
+            } else {
+                self.globals.insert(i);
+                self.graph.nodes[i].parent = None;
+            }
+        }
+    }
+
+    fn decorate(&mut self, i: usize, data: metadata::Metadata) {
+        let n = &mut self.graph.nodes[i];
+        if let Some(kind) = data.shape {
+            n.shape = kind
+        }
+        if let Some(text) = data.text {
+            n.text = text
+        }
+        if let Some(collapsed) = data.collapsed {
+            n.collapsed = collapsed
+        }
+        if let Some(icon) = data.icon {
+            let name = icon.rsplit(':').next().unwrap_or(&icon);
+            n.text = format!("[{name}] {}", n.text);
+        } else if data.image && n.text == n.id {
+            n.text = format!("[image] {}", n.text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

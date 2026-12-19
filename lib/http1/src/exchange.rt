@@ -1,0 +1,169 @@
+#![dialect(Rust)]
+
+//! A one-shot client for a caller-owned byte stream, including a TLS stream.
+//! Transport setup, timeouts and cancellation are supplied by the stream.
+
+use crate::{Error, Limits, Request, Response, Result, codec, encode};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+
+/// The first callback has the final response head and an empty byte slice.
+/// Subsequent calls deliver decoded body bytes. Return false to close early
+/// (for example after a terminal server-sent event), or true to keep reading.
+/// The returned response has an empty body and trailers only after completion.
+pub fn exchange(
+    stream: impl Read + Write,
+    request: &Request,
+    limits: &Limits,
+    receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+) -> Result<Response> {
+    exchange_reusable(stream, request, limits, receive).map(|(reply, _)| reply)
+}
+
+/// Passing a borrowed stream allows another exchange only when the returned
+/// flag is true. An early return, protocol error or unsolicited buffered
+/// data always retires the stream.
+pub fn exchange_reusable(
+    stream: impl Read + Write,
+    request: &Request,
+    limits: &Limits,
+    receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+) -> Result<(Response, bool)> {
+    let outgoing = PreparedRequest {
+        frame: encode::request(request, request.body.len(), limits)?,
+        method: request.method.clone(),
+        body: Body::Bytes(&request.body),
+    };
+    outgoing.exchange(stream, limits, receive)
+}
+
+enum Body<'a> {
+    Bytes(&'a [u8]),
+    Reader(&'a mut dyn Read, Option<usize>, Limits),
+}
+
+/// A validated outgoing message borrowing its body until the exchange.
+/// Construct it before opening a socket. The request supplies method, target,
+/// headers and trailers, and its own body must be empty.
+pub struct PreparedRequest<'a> {
+    method: String,
+    frame: encode::Frame,
+    body: Body<'a>,
+}
+
+impl<'a> PreparedRequest<'a> {
+    pub fn bytes(request: Request, bytes: &'a [u8], limits: &Limits) -> Result<Self> {
+        if !request.body.is_empty() {
+            return Err(Error::UnexpectedBody);
+        }
+        Ok(Self {
+            frame: encode::request(&request, bytes.len(), limits)?,
+            method: request.method,
+            body: Body::Bytes(bytes),
+        })
+    }
+
+    /// Some(n) sends exactly the next n bytes. None streams chunks to EOF.
+    /// An early final response to Expect: 100-continue leaves the source alone.
+    pub fn upload(
+        mut request: Request,
+        source: &'a mut dyn Read,
+        length: Option<usize>,
+        limits: &Limits,
+    ) -> Result<Self> {
+        if !request.body.is_empty() {
+            return Err(Error::UnexpectedBody);
+        }
+        if length.is_none() && request.headers.get("transfer-encoding").is_none() {
+            request.headers.append("transfer-encoding", "chunked");
+        }
+        Ok(Self {
+            frame: encode::request(&request, length.unwrap_or(0), limits)?,
+            method: request.method,
+            body: Body::Reader(source, length, *limits),
+        })
+    }
+
+    fn send(&mut self, stream: &mut impl Write) -> Result<()> {
+        match &mut self.body {
+            Body::Bytes(bytes) => self.frame.write_body(stream, bytes),
+            Body::Reader(input, length, limits) => self
+                .frame
+                .write_upload(stream, input, *length, limits),
+        }
+    }
+
+    /// Apply independent response limits. The bool permits connection reuse
+    /// only after a completely consumed and validated message.
+    pub fn exchange(
+        mut self,
+        mut stream: impl Read + Write,
+        limits: &Limits,
+        mut receive: impl FnMut(&Response, &[u8]) -> Result<bool>,
+    ) -> Result<(Response, bool)> {
+        stream.write_all(&self.frame.head)?;
+        let mut waiting = self.frame.plan.expect_continue;
+        let mut close = self.frame.plan.close;
+        if waiting {
+            stream.flush()?;
+        } else {
+            self.send(&mut stream)?;
+        }
+        let mut input = BufReader::new(stream);
+        let mut remaining = limits.max_informational;
+        loop {
+            let (mut reply, plan) = codec::response_head(&mut input, &self.method, limits)?;
+            close = close || plan.close;
+            if reply.status < 200 {
+                remaining = remaining.checked_sub(1).ok_or(Error::InformationalLimit)?;
+                if waiting && reply.status == 100 {
+                    self.send(input.get_mut())?;
+                    waiting = false;
+                }
+                continue;
+            }
+            if receive(&reply, &[])? {
+                let mut body = Sink {
+                    head: &reply,
+                    receive: &mut receive,
+                    stopped: None,
+                };
+                let trailers = codec::response_body(
+                    &mut input,
+                    &mut body,
+                    reply.status,
+                    plan,
+                    limits,
+                );
+                match body.stopped {
+                    Some(Ok(())) => return Ok((reply, false)),
+                    Some(Err(error)) => return Err(error),
+                    None => reply.trailers = trailers?,
+                }
+            } else {
+                return Ok((reply, false));
+            }
+            return Ok((reply, !waiting && !close && input.buffer().is_empty()));
+        }
+    }
+}
+
+struct Sink<'a> {
+    head: &'a Response,
+    receive: &'a mut dyn FnMut(&Response, &[u8]) -> Result<bool>,
+    stopped: Option<Result<()>>,
+}
+
+impl Write for Sink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match (self.receive)(self.head, bytes) {
+            Ok(true) => return Ok(bytes.len()),
+            Ok(false) => self.stopped = Some(Ok(())),
+            Err(error) => self.stopped = Some(Err(error)),
+        }
+        Err(ErrorKind::ConnectionAborted.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

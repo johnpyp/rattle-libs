@@ -1,0 +1,224 @@
+#![dialect(Rust)]
+
+//! Parsing owns the model. Layout borrows it and produces a fresh bounded
+//! canvas, so no positions, wrapping decisions or terminal palettes are cached.
+
+use crate::*;
+
+/// A family-specific model, before terminal layout.
+pub enum Model {
+    Graph(Graph),
+    Lanes { graph: Graph, title: String },
+    Sequence(Sequence),
+    Chart(Chart),
+    Planning(Planning),
+    Architecture(Architecture),
+    Railroad(Grammar),
+    Info { title: String },
+}
+
+/// One parsed diagram. Keeping it alive allows the same data to be laid out
+/// repeatedly, including all visible nested Mermaid blocks.
+pub struct Document {
+    source: String,
+    meta: Source,
+    model: Model,
+    children: Vec<embedded::Child>,
+    limits: Limits,
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("kind", &self.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Document {
+    pub(crate) fn read(source: &str, options: &Options, depth: usize) -> Result<Self, Error> {
+        let meta = document::parse_bounded(source, &options.limits)?;
+        Self::from_source(source, meta, options, depth)
+    }
+
+    pub(crate) fn preview(source: &str, options: &Options) -> Result<Option<Self>, Error> {
+        let mut meta = document::parse_bounded(source, &options.limits)?;
+        meta.preview = true;
+        let doc = Self::from_source(source, meta, options, 0)?;
+        if doc.graph().is_some_and(|graph| graph.nodes.is_empty()) {
+            return Ok(None)
+        }
+        Ok(Some(doc))
+    }
+
+    fn from_source(source: &str, mut meta: Source, options: &Options, depth: usize) -> Result<Self, Error> {
+        let mut children = Vec::new();
+        let model = match meta.kind.as_str() {
+            "flowchart" | "agentflow" | "statediagram" => {
+                let (graph, nested) = embedded::parse(&meta, options, Some(depth))?;
+                children = nested;
+                Model::Graph(graph)
+            }
+            "json" | "yaml" => Model::Graph(record::parse(&meta)?),
+            "classdiagram" | "erdiagram" | "requirementdiagram" | "usecase" => {
+                Model::Graph(models::parse(&meta)?)
+            }
+            "architecture"
+            | "block"
+            | "packet"
+            | "wardley"
+            | "c4"
+            | "c4context"
+            | "c4container"
+            | "c4component"
+            | "c4deployment"
+            | "c4dynamic" => { Model::Architecture(Architecture::parse(&meta, options)?) }
+            "railroad" | "railroad-ebnf" | "railroad-abnf" | "railroad-peg" => {
+                Model::Railroad(railroad::parse(&meta)?)
+            }
+            "gantt"
+            | "gitgraph"
+            | "journey"
+            | "timeline"
+            | "mindmap"
+            | "treeview"
+            | "kanban"
+            | "ishikawa" => Model::Planning(Planning::parse(&meta, options)?),
+            "sequencediagram" | "zenuml" => Model::Sequence(sequence::parse(
+                &meta,
+                options.limits,
+            )?),
+            "swimlane" => Model::Lanes {
+                graph: flowchart::parse(&meta)?,
+                title: String::new(),
+            },
+            "eventmodeling" => {
+                let (graph, title) = sequence::event_model(&meta)?;
+                Model::Lanes { graph, title }
+            }
+            "cynefin"
+            | "pie"
+            | "quadrantchart"
+            | "radar"
+            | "sankey"
+            | "treemap"
+            | "venn"
+            | "xychart" => Model::Chart(Chart::parse(&meta, &options.limits)?),
+            "info" => Model::Info {
+                title: info::parse(&meta)?,
+            },
+            _ => return Err(Error::unsupported(meta.line, "unsupported diagram type")),
+        };
+        if !meta.title.is_empty() && meta.has_inline_title() {
+            meta.title.clear();
+        }
+        // The original input and configuration suffice after parsing.
+        // Release the preprocessed header and lines before caching the model.
+        meta.lines = Vec::new();
+        meta.header = String::new();
+        let document = Self {
+            source: source.to_owned(),
+            meta,
+            model,
+            children,
+            limits: options.limits,
+        };
+        if let Some(graph) = document.graph() {
+            graph.validate(options)?;
+        }
+        Ok(document)
+    }
+
+    /// Original input including any optional fence and frontmatter.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The normalized diagram keyword.
+    pub fn kind(&self) -> &str {
+        &self.meta.kind
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// The same graph as `parse_graph` for families with graph semantics.
+    pub fn graph(&self) -> Option<&Graph> {
+        match &self.model {
+            Model::Graph(graph) | Model::Lanes { graph, .. } => Some(graph),
+            Model::Architecture(arch) => arch.graph(),
+            _ => None,
+        }
+    }
+
+    /// The expanded diagram at a graph node index. Folded children are opaque.
+    pub fn embedded(&self, node: usize) -> Option<&Document> {
+        self.children
+            .iter()
+            .find(|child| child.node == node)
+            .map(|child| &child.document)
+    }
+
+    /// Render the retained model as plain or ANSI text.
+    pub fn render(&self, options: &Options) -> Result<String, Error> {
+        let options = options.normalized()?;
+        let text = self.layout(&options)?.finish(&options)?;
+        self.check_output(&options, text.len())?;
+        Ok(text)
+    }
+
+    /// Return styled, escape-free rows. The color flag only affects strings.
+    pub fn draw(&self, options: &Options) -> Result<Drawing, Error> {
+        let options = options.normalized()?;
+        let drawing = self.layout(&options)?.drawing(&options)?;
+        self.check_output(&options, drawing.text().len())?;
+        Ok(drawing)
+    }
+
+    fn check_output(&self, options: &Options, bytes: usize) -> Result<(), Error> {
+        limits::check(
+            self.meta.line,
+            "output bytes",
+            options.limits.max_output_bytes,
+            bytes,
+        )
+    }
+
+    pub(crate) fn layout(&self, options: &Options) -> Result<Canvas, Error> {
+        // A stricter parse budget must never be bypassed by retaining a model.
+        // Output limits are layout-only and can change on every call.
+        let limits = Limits {
+            max_cells: options.limits.max_cells,
+            max_output_bytes: options.limits.max_output_bytes,
+            ..self.limits
+        };
+        if limits != options.limits {
+            return options.parse(&self.source)?.layout(options);
+        }
+        let doc = &self.meta;
+        let mut out = match &self.model {
+            Model::Graph(g) => embedded::draw(g, &self.children, options)?,
+            Model::Lanes { graph, title } => sequence::draw_lanes(graph, title, doc, options)?,
+            Model::Sequence(seq) => sequence::draw(seq, options, doc),
+            Model::Architecture(arch) => arch.draw(doc, options)?,
+            Model::Chart(chart) => chart.draw(doc, options)?,
+            Model::Planning(plan) => plan.draw(doc, options),
+            Model::Railroad(grammar) => grammar.draw(options)?,
+            Model::Info { title } => info::draw(title),
+        };
+        if out.width() == 0 {
+            out.line(&format!("{} · no visible items", doc.kind), Ink::Muted);
+        }
+        if !doc.title.is_empty() {
+            let mut titled = Canvas::new();
+            for row in wrap(&doc.title, options.width.unwrap_or(canvas::MAX_COLUMNS)) {
+                titled.line(&row, Ink::Title);
+            }
+            titled.paste(0, titled.height() + 1, &out);
+            out = titled;
+        }
+        out.check(options)?;
+        Ok(out)
+    }
+}

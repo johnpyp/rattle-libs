@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+
+//! Bind aliases once, in source order. An anchor redefinition affects only
+//! later aliases. The value pass charges each expansion to the same budget.
+
+use crate::{
+    DEPTH_CEILING, Document, Error, ErrorKind, Kind, Limits, Mark, Node, Result, Style, Value,
+    scalar,
+};
+use rattle_serde::{Deserialize, Segment};
+use std::collections::BTreeMap;
+
+type Targets<'a> = BTreeMap<usize, &'a Node>;
+
+struct Anchors<'a> {
+    names: BTreeMap<&'a str, &'a Node>,
+    ancestors: Vec<usize>,
+    targets: Targets<'a>,
+}
+
+impl<'a> Anchors<'a> {
+    fn collect(&mut self, node: &'a Node) -> Result<()> {
+        if self.ancestors.len() > DEPTH_CEILING {
+            return Err(Error::limit(node.mark, "nesting"));
+        }
+        if let Some(name) = &node.anchor {
+            self.names.insert(name, node);
+        }
+        if let Kind::Alias(name) = &node.kind {
+            let target = *self.names.get(name.as_str()).ok_or_else(|| {
+                Error::invalid(
+                    node.mark,
+                    "This alias has no earlier anchor in the same document.",
+                )
+            })?;
+            if self.ancestors.contains(&target.mark.offset)
+                || matches!(target.kind, Kind::Alias(_))
+            {
+                return Err(Error::invalid(
+                    node.mark,
+                    "A cyclic alias cannot be represented as an owned value.",
+                ));
+            }
+            self.targets.insert(node.mark.offset, target);
+            return Ok(());
+        }
+        self.ancestors.push(node.mark.offset);
+        match &node.kind {
+            Kind::Sequence(_, items) => {
+                for item in items {
+                    self.collect(item)?;
+                }
+            }
+            Kind::Mapping(_, entries) => {
+                for (key, value) in entries {
+                    self.collect(key)?;
+                    self.collect(value)?;
+                }
+            }
+            _ => {}
+        }
+        self.ancestors.pop();
+        Ok(())
+    }
+}
+
+fn targets(document: &Document) -> Result<Targets<'_>> {
+    let mut anchors = Anchors {
+        names: BTreeMap::new(),
+        ancestors: Vec::new(),
+        targets: BTreeMap::new(),
+    };
+    anchors.collect(&document.root)?;
+    Ok(anchors.targets)
+}
+
+/// One stream-wide budget bounds the materialized tree, including copies
+/// made for aliases, and the text reachable through those copies.
+pub(crate) struct Budget {
+    limits: Limits,
+    merge_keys: bool,
+    tagged_enums: bool,
+    nodes: usize,
+    aliases: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    pub(crate) fn new(limits: Limits, merge_keys: bool, tagged_enums: bool) -> Self {
+        Self {
+            limits,
+            merge_keys,
+            tagged_enums,
+            nodes: 0,
+            aliases: 0,
+            bytes: 0,
+        }
+    }
+
+    fn consume(&mut self, mark: Mark, len: usize) -> Result<()> {
+        if len > self.limits.max_expanded_bytes.saturating_sub(self.bytes) {
+            return Err(Error::limit(mark, "expanded byte"));
+        }
+        self.bytes += len;
+        Ok(())
+    }
+
+    fn visit<'a>(
+        &mut self,
+        targets: &Targets<'a>,
+        node: &'a Node,
+        depth: usize,
+    ) -> Result<&'a Node> {
+        if depth > self.limits.max_depth.min(DEPTH_CEILING) {
+            return Err(Error::limit(node.mark, "nesting"));
+        }
+        self.nodes += 1;
+        if self.nodes > self.limits.max_nodes {
+            return Err(Error::limit(node.mark, "expanded node"));
+        }
+        let actual = if matches!(node.kind, Kind::Alias(_)) {
+            self.aliases += 1;
+            if self.aliases > self.limits.max_aliases {
+                return Err(Error::limit(node.mark, "expanded alias"));
+            }
+            *targets
+                .get(&node.mark.offset)
+                .ok_or_else(|| Error::invalid(node.mark, "Unknown alias."))?
+        } else {
+            node
+        };
+        if let Some(text) = actual.scalar() {
+            self.consume(node.mark, text.len())?;
+        }
+        if let Some(tag) = &actual.tag {
+            self.consume(node.mark, tag.len())?;
+        }
+        Ok(actual)
+    }
+
+    fn key<'a>(
+        &mut self,
+        targets: &Targets<'a>,
+        node: &'a Node,
+        depth: usize,
+    ) -> Result<(&'a str, bool)> {
+        let key = self.visit(targets, node, depth)?;
+        let Kind::Scalar(style, text) = &key.kind else {
+            return Err(Error::invalid(key.mark, "Use the document API for complex mapping keys."));
+        };
+        let tag = key.tag.as_deref();
+        let merge = self.merge_keys
+            && text == "<<"
+            && (*style == Style::Plain && tag.is_none() || tag == Some("tag:yaml.org,2002:merge"));
+        if !merge && tag.is_some_and(|tag| !matches!(tag, "!" | "tag:yaml.org,2002:str")) {
+            return Err(Error::invalid(key.mark, "Use the document API for tagged mapping keys."));
+        }
+        Ok((text.as_str(), merge))
+    }
+
+    fn mapping<'a>(
+        &mut self,
+        targets: &Targets<'a>,
+        entries: &'a [(Node, Node)],
+        depth: usize,
+    ) -> Result<Value> {
+        let mut fields = BTreeMap::new();
+        let mut merged = None;
+        for (key, item) in entries {
+            let (name, merge) = self.key(targets, key, depth)?;
+            if merge {
+                if merged.is_some() {
+                    return Err(Error::invalid(key.mark, "Duplicate merge key."));
+                }
+                merged = Some((item.mark, self.value(targets, item, depth)?));
+            } else {
+                if fields.contains_key(name) {
+                    return Err(Error::invalid(key.mark, "Duplicate YAML mapping key."));
+                }
+                fields.insert(name.to_owned(), self.value(targets, item, depth)?);
+            }
+        }
+        // Explicit fields win regardless of the position of <<. Within a
+        // sequence of defaults, earlier mappings take precedence.
+        if let Some((mark, defaults)) = merged {
+            let maps = match defaults {
+                Value::Array(list) => list,
+                other => vec![other],
+            };
+            for map in maps {
+                let Value::Object(values) = map else {
+                    return Err(Error::invalid(
+                        mark,
+                        "A merge requires a mapping or a sequence of mappings.",
+                    ));
+                };
+                for (key, value) in values {
+                    fields.entry(key).or_insert(value);
+                }
+            }
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn value<'a>(&mut self, targets: &Targets<'a>, node: &'a Node, depth: usize) -> Result<Value> {
+        let actual = self.visit(targets, node, depth)?;
+        if self.tagged_enums
+            && let Some(name) = actual
+                .tag
+                .as_deref()
+                .and_then(|tag| tag.strip_prefix('!'))
+                .filter(|name| !name.is_empty())
+        {
+            if self.limits.max_nodes.saturating_sub(self.nodes) < 2 {
+                return Err(Error::limit(actual.mark, "expanded node"));
+            }
+            if depth >= self.limits.max_depth.min(DEPTH_CEILING) {
+                return Err(Error::limit(actual.mark, "nesting"));
+            }
+            self.nodes += 2;
+            let payload = self.content(targets, actual, depth + 1, None)?;
+            let mut map = BTreeMap::new();
+            map.insert(name.to_owned(), payload);
+            return Ok(Value::Object(map));
+        }
+        let tag = match actual.tag.as_deref() {
+            None => None,
+            Some("!") => Some("!"),
+            Some(value) => Some(
+                value.strip_prefix(scalar::STANDARD).ok_or_else(|| {
+                    Error::invalid(
+                        actual.mark,
+                        "Use the document API to interpret a custom YAML tag.",
+                    )
+                })?,
+            ),
+        };
+        self.content(targets, actual, depth, tag)
+    }
+
+    fn content<'a>(
+        &mut self,
+        targets: &Targets<'a>,
+        actual: &'a Node,
+        depth: usize,
+        tag: Option<&str>,
+    ) -> Result<Value> {
+        match &actual.kind {
+            Kind::Scalar(style, text) => scalar::resolve(actual.mark, *style, text, tag),
+            Kind::Sequence(_, items) if matches!(tag, None | Some("seq" | "!")) => {
+                let mut values = Vec::with_capacity(items.len().min(1024));
+                for item in items {
+                    values.push(self.value(targets, item, depth + 1)?);
+                }
+                Ok(Value::Array(values))
+            }
+            Kind::Mapping(_, entries) if matches!(tag, None | Some("map" | "!")) => {
+                self.mapping(targets, entries, depth + 1)
+            }
+            _ => Err(Error::invalid(actual.mark, "The YAML tag does not match this collection.")),
+        }
+    }
+
+    pub(crate) fn document(&mut self, doc: &Document) -> Result<Value> {
+        let aliases = targets(doc)?;
+        self.value(&aliases, &doc.root, 0)
+    }
+}
+
+impl Document {
+    pub fn to_value(&self) -> Result<Value> {
+        Budget::new(Limits::default(), false, false).document(self)
+    }
+
+    pub fn deserialize<T: Deserialize>(&self) -> Result<T> {
+        self.decode(&self.to_value()?)
+    }
+
+    pub(crate) fn decode<T: Deserialize>(&self, value: &Value) -> Result<T> {
+        rattle_serde::from_value(value).map_err(|error| {
+            let current = error.nearest_by(&self.root, |node, segment| match segment {
+                Segment::Field(key) => node.get(key),
+                Segment::Index(index) => node.sequence().and_then(|items| items.get(*index)),
+            });
+            Error::at(current.mark, ErrorKind::Data(error))
+        })
+    }
+}

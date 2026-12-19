@@ -1,0 +1,175 @@
+#![dialect(Rust)]
+
+//! File access and connection policy. Inspect the header before changing
+//! persistent journal settings, even when opening a file for the first time.
+
+use super::{
+    Db, DbResult, check, failure, sqlite3_busy_timeout, sqlite3_db_readonly, sqlite3_open_v2,
+    sqlite3_threadsafe,
+};
+use std::ffi::CString;
+use std::ptr;
+use std::time::Duration;
+
+const READ_ONLY: i32 = 0x01;
+const READ_WRITE: i32 = 0x02;
+const CREATE: i32 = 0x04;
+const FULL_MUTEX: i32 = 0x0001_0000;
+const NO_FOLLOW: i32 = 0x0100_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMode {
+    ReadOnly,
+    ReadWrite,
+    ReadWriteCreate,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum JournalMode {
+    Preserve,
+    Wal,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Synchronous {
+    Normal,
+    Full,
+    Extra,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OpenOptions {
+    pub mode: OpenMode,
+    /// Applied only to writable files. In-memory databases keep their own journal.
+    pub journal_mode: JournalMode,
+    /// Applied only to writable connections.
+    pub synchronous: Synchronous,
+    pub busy_timeout: Duration,
+    pub foreign_keys: bool,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            mode: OpenMode::ReadWriteCreate,
+            journal_mode: JournalMode::Wal,
+            synchronous: Synchronous::Full,
+            busy_timeout: Duration::from_secs(5),
+            foreign_keys: true,
+        }
+    }
+}
+
+impl OpenOptions {
+    pub fn open(&self, path: &str) -> DbResult<Db> {
+        self.open_checked(path, |_| Ok(()))
+    }
+
+    pub fn open_checked(
+        &self,
+        path: &str,
+        inspect: impl FnOnce(&Db) -> DbResult<()>,
+    ) -> DbResult<Db> {
+        if unsafe { sqlite3_threadsafe() } == 0 {
+            return Err("This SQLite build lacks locks. Install a thread-safe build.".into());
+        }
+        if path.is_empty() || path.starts_with("file:") {
+            return Err("Invalid database path. Supply a local filename or :memory:.".into());
+        }
+        if path == ":memory:" && self.mode != OpenMode::ReadWriteCreate {
+            return Err("Use ReadWriteCreate for an isolated in-memory database.".into());
+        }
+        let timeout = i32::try_from(self.busy_timeout.as_millis()).map_err(|_| {
+            "SQLite busy timeout exceeds 2147483647 milliseconds. Choose a shorter duration."
+                .to_string()
+        })?;
+        let name = CString::new(path)
+            .map_err(|_| "Invalid database path. Remove embedded NUL bytes.".to_string())?;
+        let access = match self.mode {
+            OpenMode::ReadOnly => READ_ONLY,
+            OpenMode::ReadWrite => READ_WRITE,
+            OpenMode::ReadWriteCreate => READ_WRITE | CREATE,
+        };
+        let flags = access | FULL_MUTEX | NO_FOLLOW;
+        let mut handle = ptr::null_mut();
+        let status =
+            unsafe { sqlite3_open_v2(name.as_c_str().as_ptr(), &mut handle, flags, ptr::null()) };
+        // Even a failed open can return a connection we must close.
+        let read_only = self.mode == OpenMode::ReadOnly;
+        let db = Db { handle, read_only };
+        check(status)?;
+        // SQLite can silently fall back to opening an existing file read-only.
+        if unsafe { sqlite3_db_readonly(handle, c"main".as_ptr()) } != read_only as i32 {
+            return Err(failure(8));
+        }
+        check(unsafe { sqlite3_busy_timeout(handle, timeout) })?;
+        db.exec("PRAGMA trusted_schema=OFF", &[])?;
+        let foreign_keys = if self.foreign_keys {
+            "PRAGMA foreign_keys=ON"
+        } else {
+            "PRAGMA foreign_keys=OFF"
+        };
+        db.exec(foreign_keys, &[])?;
+        if db.query_one("PRAGMA foreign_keys", &[], |r| r.int(0))? != Some(self.foreign_keys as i64)
+        {
+            return Err("Cannot configure foreign keys. Check the SQLite build settings.".into());
+        }
+        db.exec("PRAGMA query_only=ON", &[])?;
+        inspect(&db)?;
+        if read_only {
+            return Ok(db);
+        }
+        db.exec("PRAGMA query_only=OFF", &[])?;
+        if path != ":memory:" {
+            self.set_journal(&db)?;
+        }
+        let (pragma, level) = match self.synchronous {
+            Synchronous::Normal => ("PRAGMA synchronous=NORMAL", 1),
+            Synchronous::Full => ("PRAGMA synchronous=FULL", 2),
+            Synchronous::Extra => ("PRAGMA synchronous=EXTRA", 3),
+        };
+        db.exec(pragma, &[])?;
+        if db.query_one("PRAGMA synchronous", &[], |r| r.int(0))? != Some(level) {
+            return Err(
+                "Cannot configure synchronization. Check the SQLite build settings.".into(),
+            );
+        }
+        Ok(db)
+    }
+
+    fn set_journal(&self, db: &Db) -> DbResult<()> {
+        let (pragma, expected) = match self.journal_mode {
+            JournalMode::Preserve => return Ok(()),
+            JournalMode::Wal => ("PRAGMA journal_mode=WAL", "wal"),
+            JournalMode::Delete => ("PRAGMA journal_mode=DELETE", "delete"),
+        };
+        if db.query_one(pragma, &[], |r| r.text(0))?.as_deref() != Some(expected) {
+            return Err("Cannot change the journal mode. Close other connections and check file permissions.".into());
+        }
+        Ok(())
+    }
+}
+
+impl Db {
+    /// Open or create a local database with WAL, full sync and foreign keys.
+    /// The special name `:memory:` creates an isolated database without WAL.
+    pub fn open(path: &str) -> DbResult<Self> {
+        OpenOptions::default().open(path)
+    }
+
+    /// Inspect the schema with query_only enabled before switching to WAL.
+    /// The callback also runs when the database is new and empty.
+    pub fn open_checked(path: &str, inspect: impl FnOnce(&Db) -> DbResult<()>) -> DbResult<Self> {
+        OpenOptions::default().open_checked(path, inspect)
+    }
+
+    /// Read an existing file without creating it or changing its journal mode.
+    pub fn open_read_only(path: &str) -> DbResult<Self> {
+        OpenOptions {
+            mode: OpenMode::ReadOnly,
+            ..OpenOptions::default()
+        }
+        .open(path)
+    }
+}

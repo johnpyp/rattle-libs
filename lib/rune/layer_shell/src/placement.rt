@@ -1,0 +1,363 @@
+#![dialect(Rust)]
+
+//! Output-local geometry following Rune's layer-shell placement machine (MIT).
+//! Distinguish the compositor's zero-size stretch request from a client's fixed size.
+
+use crate::{Input, Keyboard};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layer {
+    Background,
+    Bottom,
+    Top,
+    #[default]
+    Overlay,
+}
+
+/// Wayland's signed exclusive-zone policy, measured in logical points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExclusiveZone {
+    /// Full-screen layers ignore reserved space. Other placements stay clear of it.
+    #[default]
+    Auto,
+    None,
+    Reserve(u32),
+    Ignore,
+}
+
+impl From<i32> for ExclusiveZone {
+    fn from(value: i32) -> Self {
+        if value < 0 {
+            Self::Ignore
+        } else if value == 0 {
+            Self::None
+        } else {
+            Self::Reserve(value as u32)
+        }
+    }
+}
+
+impl ExclusiveZone {
+    pub fn resolve(self, placement: Placement) -> i32 {
+        match self {
+            Self::Auto if matches!(placement, Placement::FullScreen) => -1,
+            Self::Auto | Self::None => 0,
+            Self::Reserve(points) => points.min(i32::MAX as u32) as i32,
+            Self::Ignore => -1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge { Top, Bottom, Left, Right }
+
+/// Alignment along a display edge. Insets may be negative.
+/// Span asks the compositor to choose the dimension parallel to the edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Align {
+    Start(f32),
+    #[default]
+    Center,
+    End(f32),
+    Span { start: f32, end: f32 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerEdgePolicy {
+    #[default]
+    Clamp,
+    /// Try the opposite side independently on each axis, then clamp if neither fits.
+    Flip,
+    /// Clamp only the pointer itself. Let the overlay extend past the output.
+    AllowOverflow,
+}
+
+/// All placement coordinates are logical points local to the selected output.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Placement {
+    #[default]
+    Center,
+    FullScreen,
+    Rect { x: f32, y: f32 },
+    Edge { edge: Edge, margin: f32, align: Align },
+    /// Pass explicit coordinates from the application. Missing or invalid coordinates center it.
+    AtPointer {
+        anchor: Option<(f32, f32)>,
+        offset: (f32, f32),
+        policy: PointerEdgePolicy,
+    },
+}
+
+impl Placement {
+    pub const fn edge(edge: Edge, margin: f32, align: Align) -> Self {
+        Self::Edge {
+            edge,
+            margin,
+            align,
+        }
+    }
+
+    /// A full edge with equal insets on either end.
+    pub const fn span(edge: Edge, margin: f32, inset: f32) -> Self {
+        Self::edge(
+            edge,
+            margin,
+            Align::Span {
+                start: inset,
+                end: inset,
+            },
+        )
+    }
+
+    /// Override the parallel insets on a spanning edge. An absent edge
+    /// or non-finite pair leaves the original placement intact.
+    pub fn with_span_insets(mut self, start: f32, end: f32) -> Self {
+        if start.is_finite()
+            && end.is_finite()
+            && let Self::Edge {
+                align: Align::Span { start: a, end: b },
+                ..
+            } = &mut self
+        {
+            *a = start;
+            *b = end;
+        }
+        self
+    }
+}
+
+/// The live, double-buffered portion of a layer surface's configuration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub size: (f32, f32),
+    pub placement: Placement,
+    pub layer: Layer,
+    pub exclusive_zone: ExclusiveZone,
+    pub keyboard: Keyboard,
+    pub input: Input,
+}
+
+impl Layout {
+    pub fn new(width: f32, height: f32) -> Self {
+        Self {
+            size: (width, height),
+            placement: Placement::Center,
+            layer: Layer::Overlay,
+            exclusive_zone: ExclusiveZone::Auto,
+            keyboard: Keyboard::None,
+            input: Input::Interactive,
+        }
+    }
+
+    pub fn geometry(self, output: Option<(f32, f32)>) -> Geometry {
+        let (w, h) = (dimension(self.size.0), dimension(self.size.1));
+        let mut g = Geometry {
+            size: (w.ceil() as u32, h.ceil() as u32),
+            exclusive_zone: self.exclusive_zone.resolve(self.placement),
+            ..Geometry::default()
+        };
+        let area = output.map(|(x, y)| (finite(x).max(0.0), finite(y).max(0.0)));
+        match self.placement {
+            Placement::FullScreen => {
+                g.size = (0, 0);
+                g.anchors = Anchors::ALL;
+                g.origin = Some((0.0, 0.0));
+            }
+            Placement::Rect { x, y } => g.position(x, y),
+            Placement::AtPointer {
+                anchor: Some((x, y)),
+                offset: (dx, dy),
+                policy,
+            } if x.is_finite() && y.is_finite() => {
+                g.position(
+                    pointer_axis(x, dx, w, area.map(|a| a.0), policy),
+                    pointer_axis(y, dy, h, area.map(|a| a.1), policy),
+                );
+            }
+            Placement::Center | Placement::AtPointer { .. } => {
+                g.origin = area.map(|(aw, ah)| (
+                    ((aw - w).max(0.0) * 0.5).round(),
+                    ((ah - h).max(0.0) * 0.5).round(),
+                ));
+            }
+            Placement::Edge {
+                edge,
+                margin,
+                align,
+            } => {
+                g.edge(edge, margin, align, (w, h), area);
+            }
+        }
+        g
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Anchors {
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl Anchors {
+    pub const ALL: Self = Self {
+        top: true,
+        bottom: true,
+        left: true,
+        right: true,
+    };
+
+    pub(crate) fn bits(self) -> u32 {
+        self.top as u32
+            | (self.bottom as u32) << 1
+            | (self.left as u32) << 2
+            | (self.right as u32) << 3
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Margins {
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Geometry {
+    /// Zero requests compositor sizing along an axis anchored at both ends.
+    pub size: (u32, u32),
+    pub anchors: Anchors,
+    pub margins: Margins,
+    pub exclusive_zone: i32,
+    /// Expected logical top-left on an otherwise empty output.
+    pub origin: Option<(f32, f32)>,
+}
+
+impl Geometry {
+    fn position(&mut self, x: f32, y: f32) {
+        self.anchors.top = true;
+        self.anchors.left = true;
+        self.margins.top = round(y);
+        self.margins.left = round(x);
+        self.origin = Some((self.margins.left as f32, self.margins.top as f32));
+    }
+
+    fn edge(
+        &mut self,
+        edge: Edge,
+        margin: f32,
+        align: Align,
+        size: (f32, f32),
+        area: Option<(f32, f32)>,
+    ) {
+        let horizontal = matches!(edge, Edge::Top | Edge::Bottom);
+        let near = matches!(edge, Edge::Top | Edge::Left);
+        let span = matches!(align, Align::Span { .. });
+        let (start, end) = match align {
+            Align::Start(d) => (round(d), 0),
+            Align::End(d) => (0, round(d)),
+            Align::Span { start, end } if start.is_finite() && end.is_finite() => (
+                round(start),
+                round(end),
+            ),
+            _ => (0, 0),
+        };
+        let first = matches!(align, Align::Start(_) | Align::Span{..});
+        let last = matches!(align, Align::End(_) | Align::Span{..});
+        let m = round(margin);
+        let before = if near { m } else { 0 };
+        let after = if near { 0 } else { m };
+        let (width, height) = if horizontal { size } else { (size.1, size.0) };
+        if horizontal {
+            self.anchors = Anchors {
+                top: near,
+                bottom: !near,
+                left: first,
+                right: last,
+            };
+            self.margins = Margins {
+                top: before,
+                bottom: after,
+                left: start,
+                right: end,
+            };
+            if span {
+                self.size.0 = 0;
+            }
+        } else {
+            self.anchors = Anchors {
+                top: first,
+                bottom: last,
+                left: near,
+                right: !near,
+            };
+            self.margins = Margins {
+                top: start,
+                bottom: end,
+                left: before,
+                right: after,
+            };
+            if span {
+                self.size.1 = 0;
+            }
+        }
+        let (length, depth) = match area {
+            Some((x, y)) if horizontal => (x, y),
+            Some((x, y)) => (y, x),
+            None if first && near => (0.0, 0.0),
+            None => return,
+        };
+        let along = match align {
+            Align::Start(_) | Align::Span { .. } => start as f32,
+            Align::Center => (length - width) * 0.5,
+            Align::End(inset) => length - width - finite(inset),
+        };
+        let across = if near {
+            m as f32
+        } else {
+            depth - height - if span { m as f32 } else { finite(margin) }
+        };
+        self.origin = Some(if horizontal {
+            (along.round(), across.round())
+        } else {
+            (across.round(), along.round())
+        });
+    }
+}
+
+fn finite(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+fn dimension(x: f32) -> f32 {
+    finite(x).max(1.0)
+}
+
+fn round(x: f32) -> i32 {
+    finite(x).round() as i32
+}
+
+fn pointer_axis(
+    p: f32,
+    delta: f32,
+    length: f32,
+    area: Option<f32>,
+    policy: PointerEdgePolicy,
+) -> f32 {
+    let p = f64::from(p);
+    let delta = f64::from(finite(delta));
+    let width = f64::from(length);
+    let limit = area.map(f64::from).unwrap_or(f64::INFINITY);
+    let primary = p + delta;
+    let max_origin = (limit - width).max(0.0);
+    let fits = |x: f64| x >= 0.0 && x + width <= limit;
+    let origin = match policy {
+        PointerEdgePolicy::AllowOverflow if area.is_none() => primary,
+        PointerEdgePolicy::AllowOverflow => p.clamp(0.0, limit) + delta,
+        PointerEdgePolicy::Flip if !fits(primary) && fits(p - delta - width) => p - delta - width,
+        PointerEdgePolicy::Flip | PointerEdgePolicy::Clamp => primary.clamp(0.0, max_origin),
+    };
+    origin.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+}

@@ -1,0 +1,314 @@
+#![dialect(Rust)]
+
+//! Compile painter order into runs of compatible quads. Integer clips just
+//! narrow the quad's raster bounds. Fractional and transformed clips retain
+//! their inverse transform at push time for per-pixel coverage.
+
+mod layers;
+
+pub use layers::Pass;
+
+mod textures;
+mod tiles;
+
+use crate::{Error, cache::{Cache, Shadow}, quad::{Lane, Pose, Primitive, Quad, color, rect}};
+use rune_paint::{
+    Brush, Color, Command, DisplayList, FillRule, Error as PaintError, Layer, Gradient, Point,
+    Rect, Transform,
+};
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Clip {
+    pub analytic: Vec<[Lane; 4]>,
+    pub mask: u32,
+    pub mask_bounds: Lane,
+}
+
+pub struct Batch {
+    pub clip: Clip,
+    pub texture: u32,
+    pub gradient: Option<Gradient>,
+    pub quads: Vec<Quad>,
+}
+
+enum Scope {
+    Layer {
+        bounds: Lane,
+        clip: Clip,
+        layer: Layer,
+    },
+    Transform(Pose),
+    Clip { bounds: Lane, previous: Clip },
+}
+
+pub struct Plan {
+    pub passes: Vec<Pass>,
+    pub targets: usize,
+    depth: usize,
+    pub instances: usize,
+    pose: Pose,
+    bounds: Lane,
+    clip: Clip,
+}
+
+impl Plan {
+    fn add(&mut self, quad: Quad, texture: u32, gradient: Option<&Gradient>) {
+        if quad.empty() {
+            return
+        }
+        if let Some(Pass::Draw(b)) = self.passes.last_mut()
+            && (b.texture == 0 || texture == 0 || texture == b.texture)
+            && (b.gradient.is_none() || gradient.is_none() || b.gradient.as_ref() == gradient)
+            && b.clip == self.clip
+        {
+            if texture != 0 {
+                b.texture = texture;
+            }
+            if b.gradient.is_none() {
+                b.gradient = gradient.cloned();
+            }
+            b.quads.push(quad);
+        } else {
+            self.passes.push(Pass::Draw(Batch {
+                clip: self.clip.clone(),
+                texture,
+                gradient: gradient.cloned(),
+                quads: vec![quad],
+            }));
+        }
+        self.instances += 1;
+    }
+
+    fn fill(&mut self, kind: Primitive, r: Rect, radii: Lane, fill: &Brush) {
+        let mut q = self.pose.quad(kind, r, radii, self.bounds);
+        let stops = q.paint(fill, r);
+        self.add(q, 0, stops);
+    }
+
+    fn border(&mut self, r: Rect, radii: Lane, width: f32, c: Color) {
+        if width <= 0. {
+            return
+        }
+        let mut q = self.pose.quad(Primitive::Border, r, radii, self.bounds);
+        q.params[0] = width;
+        q.tint = color(c);
+        self.add(q, 0, None);
+    }
+
+    fn line(&mut self, a: Point, b: Point, width: f32, c: Color) {
+        if width <= 0. {
+            return
+        }
+        let r = width * 0.5;
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let bounds = Rect::new(
+            a.x.min(b.x) - r,
+            a.y.min(b.y) - r,
+            dx.abs() + width,
+            dy.abs() + width,
+        );
+        let mut q = self
+            .pose
+            .quad(Primitive::Line, bounds, [0.; 4], self.bounds);
+        q.shape = [a.x, a.y, dx, dy];
+        q.params[0] = r;
+        q.tint = color(c);
+        self.add(q, 0, None);
+    }
+
+    fn saved_clip(&self) -> Scope {
+        Scope::Clip {
+            bounds: self.bounds,
+            previous: self.clip.clone(),
+        }
+    }
+
+    fn push_clip(&mut self, r: Rect, radii: Lane) {
+        let q = self.pose.quad(Primitive::Rect, r, radii, self.bounds);
+        self.bounds = q.bounds;
+        let m = self.pose.world;
+        let fast = m.b == 0.
+            && m.c == 0.
+            && q.radii == [0.; 4]
+            && rect(m.bounds(r)).iter().all(|v| v.fract() == 0.);
+        if !q.empty() && !fast {
+            self.clip
+                .analytic
+                .push([q.shape, q.radii, q.inverse_x, q.inverse_y]);
+        }
+    }
+
+    pub fn build(
+        cache: &mut Cache,
+        list: &DisplayList,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<Option<Self>, Error> {
+        let world = Transform::scale(scale, scale);
+        if world.inverse().is_none() {
+            return Ok(None)
+        }
+        let frame = [0., 0., width as f32, height as f32];
+        let mut plan = Self {
+            passes: Vec::new(),
+            targets: 1,
+            depth: 0,
+            instances: 0,
+            pose: Pose {
+                world,
+                inverse: Transform::scale(1. / scale, 1. / scale),
+                scale,
+            },
+            clip: Clip::default(),
+            bounds: frame,
+        };
+        let mut stack = Vec::new();
+        for command in &list.commands {
+            if stack.len() > 256 {
+                return Err(PaintError::Limit.into())
+            }
+            if plan.instances > 262144 {
+                return Ok(None)
+            }
+            match command {
+                Command::Rect { rect, radii, fill } => plan.fill(
+                    Primitive::Rect,
+                    *rect,
+                    *radii,
+                    fill,
+                ),
+                Command::Ellipse { rect, fill } => plan.fill(
+                    Primitive::Ellipse,
+                    *rect,
+                    [0.; 4],
+                    fill,
+                ),
+                Command::Border {
+                    rect,
+                    radii,
+                    width,
+                    color,
+                } => plan.border(*rect, *radii, *width, *color),
+                Command::Line {
+                    from,
+                    to,
+                    width,
+                    color,
+                } => plan.line(*from, *to, *width, *color),
+                Command::Text {
+                    origin,
+                    layout,
+                    color,
+                } => {
+                    if !plan.text(cache, *origin, layout, *color)? {
+                        return Ok(None)
+                    }
+                }
+                Command::Image {
+                    rect,
+                    radii,
+                    image,
+                    style,
+                } => {
+                    if !plan.image(cache, *rect, *radii, image, *style)? {
+                        return Ok(None)
+                    }
+                }
+                Command::Shadow {
+                    rect,
+                    radii,
+                    dx,
+                    dy,
+                    blur,
+                    spread,
+                    color,
+                } => {
+                    let key = Shadow {
+                        rect: rect.translated(*dx, *dy),
+                        radii: *radii,
+                        blur: *blur,
+                        spread: *spread,
+                        color: *color,
+                    };
+                    if !plan.shadow(cache, key)? {
+                        return Ok(None)
+                    }
+                }
+                Command::Path { path, rule, fill } => {
+                    if !plan.path(cache, path, *rule, None, fill)? {
+                        return Ok(None)
+                    }
+                }
+                Command::Stroke { path, style, fill } => {
+                    if !plan.path(cache, path, FillRule::NonZero, Some(*style), fill)? {
+                        return Ok(None)
+                    }
+                }
+                Command::PushPathClip { path, rule } => {
+                    stack.push(plan.saved_clip());
+                    if !plan.path_clip(cache, path, *rule)? {
+                        return Ok(None)
+                    }
+                }
+                Command::PushClip { rect, radii } => {
+                    stack.push(plan.saved_clip());
+                    plan.push_clip(*rect, *radii);
+                    if plan.clip.analytic.len() > 8 {
+                        return Ok(None)
+                    }
+                }
+                Command::PopClip => {
+                    let Some(Scope::Clip { bounds, previous }) = stack.pop() else {
+                        return Err(PaintError::Unbalanced.into())
+                    };
+                    plan.bounds = bounds;
+                    plan.clip = previous;
+                }
+                Command::PushTransform(t) => {
+                    stack.push(Scope::Transform(plan.pose));
+                    plan.pose = Pose::new(t.then(plan.pose.world))?;
+                }
+                Command::PopTransform => {
+                    let Some(Scope::Transform(saved)) = stack.pop() else {
+                        return Err(PaintError::Unbalanced.into())
+                    };
+                    plan.pose = saved;
+                }
+                Command::PushLayer(layer) => stack.push(plan.push_layer(frame, *layer)),
+                Command::PopLayer => {
+                    let Some(
+                        Scope::Layer {
+                            bounds,
+                            clip,
+                            layer,
+                        },
+                    ) = stack.pop()
+                    else {
+                        return Err(PaintError::Unbalanced.into())
+                    };
+                    plan.bounds = bounds;
+                    plan.clip = clip;
+                    if !plan.pop_layer(frame, layer)? {
+                        return Ok(None)
+                    }
+                }
+                Command::BackdropBlur { rect, radii, blur } => {
+                    if !plan.backdrop(*rect, *radii, *blur)? {
+                        return Ok(None)
+                    }
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Err(PaintError::Unbalanced.into())
+        }
+        if plan.targets > 12
+            || plan.targets * width as usize * height as usize * 4 > 256 * 1024 * 1024
+        {
+            return Ok(None)
+        }
+        Ok(Some(plan))
+    }
+}

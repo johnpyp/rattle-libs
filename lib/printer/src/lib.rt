@@ -1,0 +1,348 @@
+#![dialect(Rust)]
+
+//! Render borrowed byte-search records to any writer. A printer can be
+//! shared across threads. Each file has its own buffer, capture expansion
+//! plan, clock and byte count.
+//!
+//! Search output behavior adapted from grep-printer in ripgrep 16.0.0.
+//! Copyright (c) 2015 Andrew Gallant. See LICENSE-MIT.
+
+mod builder;
+mod stream;
+
+pub use builder::{
+    StandardBuilder, SummaryBuilder, SummaryKind, JSONBuilder, PathPrinterBuilder, PathPrinter,
+};
+pub use stream::{Standard, Summary, JSON, StandardSink, SummarySink, JSONSink};
+
+mod buffer;
+
+use buffer::Buffer;
+
+mod color;
+mod error;
+
+pub use error::Error;
+
+mod json;
+mod path;
+mod standard;
+mod stats;
+#[cfg(test)]
+mod tests;
+
+use color::Palette;
+pub use color::{
+    validate_color, Color, ColorError, ColorSpec, ColorSpecs, UserColorSpec, default_color_specs,
+};
+pub use path::{
+    HyperlinkAlias, HyperlinkConfig, HyperlinkEnvironment, HyperlinkFormat, HyperlinkFormatError,
+    hyperlink_aliases, replace_controls, validate_hyperlink,
+};
+use path::Location;
+pub use path::hostname;
+use rattle_search::Replacement as Template;
+pub use stats::Stats;
+use rattle_search::{Binary, Matcher, Options as Search, Record, Stats as Counts};
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Standard,
+    Json,
+    Count,
+    CountMatches,
+    FilesWithMatches,
+    FilesWithoutMatch,
+    Quiet,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub mode: Mode,
+    pub with_filename: bool,
+    pub heading: bool,
+    pub line_number: bool,
+    pub column: bool,
+    pub byte_offset: bool,
+    pub only_matching: bool,
+    pub vimgrep: bool,
+    pub trim: bool,
+    pub include_zero: bool,
+    pub max_columns: Option<u64>,
+    pub max_columns_preview: bool,
+    pub path_separator: Option<u8>,
+    pub path_terminator: Option<u8>,
+    pub context_separator: Option<Vec<u8>>,
+    pub field_match_separator: Vec<u8>,
+    pub field_context_separator: Vec<u8>,
+    pub replacement: Option<Vec<u8>>,
+    pub color: bool,
+    pub colors: Vec<String>,
+    pub hyperlink_format: String,
+    pub hostname: String,
+    pub escape_path: bool,
+    pub stats: bool,
+    pub quiet: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Standard,
+            with_filename: true,
+            heading: false,
+            line_number: false,
+            column: false,
+            byte_offset: false,
+            only_matching: false,
+            vimgrep: false,
+            trim: false,
+            include_zero: false,
+            max_columns: None,
+            max_columns_preview: false,
+            path_separator: None,
+            path_terminator: None,
+            context_separator: Some(b"--".to_vec()),
+            field_match_separator: b":".to_vec(),
+            field_context_separator: b"-".to_vec(),
+            replacement: None,
+            color: false,
+            colors: Vec::new(),
+            hyperlink_format: String::new(),
+            hostname: String::new(),
+            escape_path: false,
+            stats: false,
+            quiet: false,
+        }
+    }
+}
+
+impl Options {
+    fn output(&self) -> Mode {
+        if self.quiet { Mode::Quiet } else { self.mode }
+    }
+}
+
+/// Presentation controls specific to streams that own a writer across searches.
+#[derive(Clone, Debug)]
+struct Layout {
+    per_match_one_line:bool,
+    separator_search:Option<Vec<u8>>,
+    separator_count:Vec<u8>,
+    pretty:bool,
+    always_begin_end:bool,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            per_match_one_line: true,
+            separator_search: None,
+            separator_count: b":".to_vec(),
+            pretty: false,
+            always_begin_end: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Printer {
+    options: Options,
+    palette: Palette,
+    link: HyperlinkConfig,
+    layout: Layout,
+}
+
+impl Printer {
+    /// Parse all styles and link variables before accepting search records.
+    pub fn new(options: Options) -> Result<Self, String> {
+        let palette = Palette::parse(&options)?;
+        let link = HyperlinkConfig::parse(&options)?;
+        Ok(Self {
+            options,
+            palette,
+            link,
+            layout: Layout::default(),
+        })
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// Whether the format needs individual match offsets in addition to
+    /// selected lines. Multiline search may still require them internally.
+    pub fn needs_match_granularity(&self) -> bool {
+        let o = &self.options;
+        o.stats
+            || matches!(o.mode, Mode::Json | Mode::CountMatches)
+            || o.mode == Mode::Standard
+                && (!self.palette.matched.is_empty()
+                    || o.column
+                    || o.only_matching
+                    || o.replacement.is_some()
+                    || o.vimgrep)
+    }
+
+    /// Write one path without searching the file.
+    pub fn print_path(&self, writer: &mut impl Write, path: &Path) -> io::Result<()> {
+        let mut line = Buffer::default();
+        self.path_line(&mut line, &Location::new(self, path), b"\n");
+        writer.write_all(line.as_slice())
+    }
+
+    /// Start an independent file, resolving named replacement groups once.
+    pub fn file<'a, W: Write>(
+        &'a self,
+        writer: &'a mut W,
+        path: Option<&Path>,
+        matcher: &dyn Matcher,
+        search: &Search,
+    ) -> File<'a, W> {
+        let location = path.map(|p| Location::new(self, p));
+        let template = self
+            .options
+            .replacement
+            .as_deref()
+            .map(|t| Template::new(t, matcher));
+        File {
+            printer: self,
+            writer,
+            location,
+            search: *search,
+            template,
+            staging: Buffer::default(),
+            bytes_printed: 0,
+            start: Instant::now(),
+            prior_output: false,
+        }
+    }
+
+    /// Emit a final summary for JSON or an explicitly requested text report.
+    pub fn summary(
+        &self,
+        writer: &mut impl Write,
+        stats: &Stats,
+        total: Duration,
+    ) -> io::Result<()> {
+        if self.options.mode == Mode::Json {
+            json::summary(writer, stats, total)
+        } else if self.options.stats {
+            stats.text(writer, total)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// One search. Whenever visit returns false, stop feeding records and finish.
+pub struct File<'a, W: Write> {
+    printer: &'a Printer,
+    writer: &'a mut W,
+    location: Option<Location>,
+    search: Search,
+    template: Option<Template>,
+    staging: Buffer,
+    bytes_printed: u64,
+    start: Instant,
+    prior_output: bool,
+}
+
+impl<W: Write> File<'_, W> {
+    fn send(&mut self) -> Result<(), Error> {
+        if self.printer.layout.pretty {
+            let pretty = json::pretty(self.staging.as_slice());
+            self.writer.write_all(&pretty)?;
+            self.bytes_printed += pretty.len() as u64;
+        } else {
+            self.writer.write_all(self.staging.as_slice())?;
+            self.bytes_printed += self.staging.payload() as u64;
+        }
+        self.staging.reset();
+        Ok(())
+    }
+
+    /// Present one record. A converted binary record stops plain text output.
+    pub fn visit(&mut self, record: Record<'_>) -> Result<bool, String> {
+        self.try_visit(record).map_err(|e| e.to_string())
+    }
+
+    pub fn try_visit(&mut self, record: Record<'_>) -> Result<bool, Error> {
+        let opts = &self.printer.options;
+        let mut cursor = 0;
+        for hit in record.matches {
+            if hit.start < cursor || hit.start > hit.end || hit.end > record.bytes.len() {
+                return Err(Error::InvalidRecord(
+                    "Search matches must be ordered, disjoint and inside the record.".into(),
+                ))
+            }
+            cursor = hit.end;
+        }
+        match opts.output() {
+            Mode::Standard => {
+                if matches!(self.search.binary, Binary::Convert(_))
+                    && record.binary_offset.is_some()
+                {
+                    return Ok(false)
+                }
+                self.standard(record)?;
+            }
+            Mode::Json => self.json(record)?,
+            Mode::FilesWithMatches | Mode::Quiet => {
+                return Ok(
+                    opts.stats
+                        || matches!(opts.mode,Mode::Json | Mode::FilesWithoutMatch)
+                        || !record.matched(),
+                )
+            }
+            Mode::Count | Mode::CountMatches | Mode::FilesWithoutMatch => return Ok(true),
+        }
+        self.send()?;
+        Ok(true)
+    }
+
+    /// Flush any pending binary notice, JSON end event or per-file report.
+    pub fn finish(self, counts: &Counts) -> Result<Stats, String> {
+        self.try_finish(counts).map_err(|e| e.to_string())
+    }
+
+    pub fn try_finish(mut self, counts: &Counts) -> Result<Stats, Error> {
+        self.finish_inner(counts)
+    }
+
+    fn finish_inner(&mut self, counts: &Counts) -> Result<Stats, Error> {
+        let mode = self.printer.options.output();
+        if mode == Mode::Standard && counts.matched_records > 0 {
+            if let Some(offset) = counts.binary_offset {
+                self.binary(offset);
+                self.send()?;
+            }
+        }
+        let stats = Stats {
+            elapsed: self.start.elapsed(),
+            searches: 1,
+            searches_with_match: (counts.matched_records > 0) as u64,
+            bytes_searched: counts.bytes_searched,
+            bytes_printed: self.bytes_printed,
+            matched_lines: counts.matched_lines,
+            matches: if matches!(mode, Mode::Standard | Mode::Json) {
+                counts.matches
+            } else {
+                counts.matches.max(counts.matched_records)
+            },
+        };
+        match mode {
+            Mode::Standard | Mode::Quiet => {}
+            Mode::Json if self.bytes_printed > 0 => self.json_end(counts, &stats),
+            Mode::Json => {}
+            _ => self.summary(counts, &stats)?,
+        }
+        if !self.staging.is_empty() {
+            self.send()?;
+        }
+        Ok(stats)
+    }
+}

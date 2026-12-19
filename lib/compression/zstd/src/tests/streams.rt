@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+use crate::{
+    DecodeOptions, Dictionary, EncodeOptions, Error, IncrementalDecoder, Level, Result, decoder,
+    decompress, encoder, skippable_frame,
+};
+use std::io::{self, BufReader, BufRead, Write, Read, ErrorKind};
+
+#[test]
+fn chunk_boundaries_do_not_affect_encoding() -> Result<()> {
+    let data = b"split\x00across blocks\n".repeat(12500);
+    for level in [Level::Stored, Level::Fast, Level::Balanced, Level::Best] {
+        let mut whole = encoder(Vec::new(), level)?;
+        whole.push(&data)?;
+        let expected = whole.finish()?;
+        let mut writer = encoder(Vec::new(), level)?;
+        for part in data.chunks(37) {
+            writer.write_all(part)?;
+        }
+        assert_eq!(writer.finish()?, expected);
+        assert_eq!(decompress(&expected, data.len())?, data);
+    }
+    Ok(())
+}
+
+#[test]
+fn read_interfaces_share_one_cursor_and_check_trailer() -> Result<()> {
+    let data = b"streaming text".repeat(30000);
+    let mut writer = encoder(Vec::new(), Level::Balanced)?;
+    for part in data.chunks(62004) {
+        writer.push(part)?;
+        writer.sync_flush()?;
+    }
+    let wire = writer.finish()?;
+    let source = BufReader::with_capacity(3, wire.as_slice());
+    let mut reader = decoder(source, data.len());
+    let mut out = vec![0; 7];
+    reader.read_exact(&mut out)?;
+    let bytes = reader.fill_buf()?;
+    out.extend_from_slice(&bytes[..2]);
+    reader.consume(2);
+    while let Some(chunk) = reader.next_chunk()? {
+        out.extend_from_slice(chunk);
+    }
+    assert_eq!(out, data);
+    assert!(reader.finish()?.fill_buf()?.is_empty());
+    let mut limited = decoder(wire.as_slice(), data.len() - 1);
+    assert_eq!(limited.read(&mut[])?, 0);
+    assert_eq!(limited.collect(), Err(Error::LimitExceeded));
+    Ok(())
+}
+
+#[test]
+fn skip_payload_is_not_collected_and_empty_blocks_do_not_hide_truncation() -> Result<()> {
+    let mut writer = encoder(Vec::new(), Level::Best)?;
+    writer.push(b"streaming data")?;
+    writer.sync_flush()?;
+    let marker = skippable_frame(6, &vec![0; 140000])?;
+    let encoded = writer.finish()?;
+    let wire = [marker.as_slice(), &encoded, &marker].concat();
+    let mut stream = IncrementalDecoder::new(14);
+    let mut out = Vec::new();
+    for mut fragment in wire.chunks(19) {
+        while let Some(chunk) = stream.next_chunk(&mut fragment)? {
+            out.extend_from_slice(chunk);
+        }
+    }
+    assert_eq!(out, b"streaming data");
+    stream.finish()?;
+    let mut partial = IncrementalDecoder::new(0);
+    let mut tail = &marker[..marker.len() - 1];
+    assert!(partial.next_chunk(&mut tail)?.is_none());
+    assert_eq!(partial.finish(), Err(Error::Truncated));
+    Ok(())
+}
+
+struct Sink {
+    left: usize,
+    interrupted: bool,
+}
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.interrupted = !self.interrupted;
+        if self.interrupted {
+            return Err(ErrorKind::Interrupted.into())
+        }
+        if self.left == 0 {
+            return Err(ErrorKind::Other.into())
+        }
+        let n = self.left.min(bytes.len()).min(3);
+        self.left -= n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn partial_sink_failure_poisons_the_writer() -> Result<()> {
+    let mut writer = encoder(
+        Sink {
+            left: 11,
+            interrupted: false,
+        },
+        Level::Stored,
+    )?;
+    writer.push(b"do not duplicate")?;
+    assert_eq!(writer.sync_flush(), Err(Error::Io(ErrorKind::Other)));
+    assert_eq!(writer.push(b"again"), Err(Error::Failed));
+    assert!(matches!(writer.finish(), Err(Error::Failed)));
+    Ok(())
+}
+
+#[test]
+fn a_raw_dictionary_is_a_prefix_and_is_restored_each_frame() -> Result<()> {
+    let dict = b"dictionary data includes a special phrase and the next command";
+    let text = &dict[8..];
+    let wire = EncodeOptions::new()
+        .dictionary(Dictionary::raw(dict))
+        .compress(text)?;
+    assert!(wire.len()<text.len());
+    assert_eq!(decompress(&wire, text.len()), Err(Error::InvalidDistance));
+    let frames = [wire.as_slice(), &wire].concat();
+    let output = DecodeOptions::new(text.len() * 2)
+        .dictionary(Dictionary::raw(dict))
+        .decompress(&frames)?;
+    assert_eq!(output, text.repeat(2));
+    Ok(())
+}
+
+#[test]
+fn short_flushes_reuse_history_across_window_compaction() -> Result<()> {
+    let mut expected = Vec::new();
+    let mut writer = encoder(Vec::new(), Level::Balanced)?;
+    for i in 0..1800 {
+        let id = i % 31;
+        let line = format!("Texture layer {id} has a solid color, 3 channels and a test label.\n");
+        for _ in 0..3 {
+            expected.extend_from_slice(line.as_bytes());
+            writer.push(line.as_bytes())?;
+        }
+        writer.sync_flush()?;
+    }
+    let encoded = writer.finish()?;
+    assert!(encoded.len()<expected.len()/5);
+    assert_eq!(decompress(&encoded, expected.len())?, expected);
+    Ok(())
+}
+
+#[test]
+fn public_buffer_and_packet_paths_have_the_same_frame_policy() -> Result<()> {
+    use crate::{compress_with, decompress_single, incremental, single_decoder, single_incremental};
+    for level in [Level::Stored, Level::Fast, Level::Balanced, Level::Best] {
+        let first = compress_with(b"one", level)?;
+        let second = compress_with(b"two", level)?;
+        let pair = [first.as_slice(), &second].concat();
+        assert_eq!(decompress(&pair, 6)?, b"onetwo");
+        assert_eq!(decompress_single(&pair, 6), Err(Error::TrailingData));
+        assert_eq!(single_decoder(pair.as_slice(), 3).finish()?, second);
+        let mut packet = pair.as_slice();
+        let mut single = single_incremental(3);
+        assert_eq!(single.next_chunk(&mut packet)?, Some(&b"one"[..]));
+        assert!(single.next_chunk(&mut packet)?.is_none());
+        single.finish()?;
+        assert_eq!(packet, second);
+
+        let mut stream = incremental(6);
+        let mut out = Vec::new();
+        for mut part in pair.chunks(1) {
+            while let Some(bytes) = stream.next_chunk(&mut part)? {
+                out.extend_from_slice(bytes);
+            }
+        }
+        stream.finish()?;
+        assert_eq!(out, b"onetwo");
+    }
+    Ok(())
+}

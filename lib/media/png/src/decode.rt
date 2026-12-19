@@ -1,0 +1,273 @@
+#![dialect(Rust)]
+
+use crate::{
+    Error, Format as ImageFormat, Info, Limits, Pixels, Result, SIGNATURE, samples::passes,
+};
+use rattle_compression::{crc32, zlib};
+use std::io::{self, BufRead, Read};
+
+const TRUNCATED: Error = Error::Truncated;
+const ORDER: Error = Error::Invalid("Check the required chunks and their order.");
+const HEADER: Error = Error::Invalid("Invalid image header or sample format.");
+const PALETTE: Error = Error::Invalid("Invalid palette or transparent colour key.");
+const DATA: Error = Error::Invalid("Invalid compressed image data or scanline size.");
+
+#[derive(Clone, Copy)]
+pub(super) struct Format {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+    pub kind: u8,
+    pub channels: usize,
+    pub interlaced: bool,
+}
+
+impl Format {
+    fn read(bytes: &[u8], limits: &Limits) -> Result<Self> {
+        if bytes.len() != 13 || bytes[10] != 0 || bytes[11] != 0 || bytes[12] > 1 {
+            return Err(HEADER)
+        }
+        let width = word(bytes);
+        let height = word(&bytes[4..]);
+        if width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(HEADER)
+        }
+        limits.rgba_len(width, height)?;
+        let (depth, kind) = (bytes[8], bytes[9]);
+        let channels = match (kind, depth) {
+            (0, 1 | 2 | 4 | 8 | 16) | (3, 1 | 2 | 4 | 8) => 1,
+            (2, 8 | 16) => 3,
+            (4, 8 | 16) => 2,
+            (6, 8 | 16) => 4,
+            _ => return Err(HEADER),
+        };
+        Ok(Self {
+            width: width as usize,
+            height: height as usize,
+            depth: depth as usize,
+            kind,
+            channels,
+            interlaced: bytes[12] == 1,
+        })
+    }
+}
+
+pub(super) fn word(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn chunk<'a>(input: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
+    let bytes = *input;
+    if bytes.len() < 12 {
+        return Err(TRUNCATED)
+    }
+    let length = word(bytes) as usize;
+    if length > i32::MAX as usize {
+        return Err(Error::Invalid("PNG chunk length"))
+    }
+    if length > bytes.len() - 12 {
+        return Err(TRUNCATED)
+    }
+    let name = &bytes[4..8];
+    if !name.iter().all(u8::is_ascii_alphabetic) || !name[2].is_ascii_uppercase() {
+        return Err(Error::Invalid("Invalid chunk name."))
+    }
+    let end = length + 8;
+    if crc32(0, &bytes[4..end]) != word(&bytes[end..]) {
+        return Err(Error::Invalid("Chunk checksum mismatch."))
+    }
+    *input = &bytes[end + 4..];
+    Ok((name, &bytes[8..end]))
+}
+
+fn begin<'a>(bytes: &'a [u8], limits: &Limits) -> Result<(Format, &'a [u8])> {
+    limits.check_input(bytes.len())?;
+    let mut input = bytes.strip_prefix(SIGNATURE).ok_or(Error::UnknownFormat)?;
+    let (first, header) = chunk(&mut input)?;
+    if first != b"IHDR" {
+        return Err(ORDER)
+    }
+    Ok((Format::read(header, limits)?, input))
+}
+
+/// Validate the signature, header CRC, sample format and dimensions.
+pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Info> {
+    let (format, _) = begin(bytes, limits)?;
+    Info::new(
+        ImageFormat::Png,
+        format.width as u32,
+        format.height as u32,
+        limits,
+    )
+}
+
+// Traversal is confined to ranges already checked for length, type,
+// order and CRC by parse(). Subframes reuse this reader without copying.
+pub(super) fn next_chunk<'a>(input: &mut &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    let bytes = *input;
+    let end = 8 + word(bytes) as usize;
+    *input = &bytes[end + 4..];
+    (&bytes[4..8], &bytes[8..end])
+}
+
+// Each frame owns one zlib stream. fdAT data omits the sequence number.
+// Ancillary chunks between frame data chunks do not enter the inflater.
+struct Blocks<'a> {
+    chunks: &'a [u8],
+    buf: &'a [u8],
+}
+
+impl BufRead for Blocks<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.buf.is_empty() && !self.chunks.is_empty() {
+            let (name, data) = next_chunk(&mut self.chunks);
+            self.buf = match name {
+                b"IDAT" => data,
+                b"fdAT" => &data[4..],
+                _ => &[],
+            };
+        }
+        Ok(self.buf)
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.buf = &self.buf[n.min(self.buf.len())..];
+    }
+}
+
+impl Read for Blocks<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let data = self.fill_buf()?;
+        let n = data.len().min(out.len());
+        out[..n].copy_from_slice(&data[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+/// Decode the default image. APNG may use a separate static poster.
+pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Pixels> {
+    let image = parse(bytes, limits, |_, _, _, _| Ok(()))?;
+    image.raster(image.format, image.default, limits)
+}
+
+pub(super) struct Image<'a> {
+    pub format: Format,
+    palette: &'a [u8],
+    alpha: &'a [u8],
+    default: &'a [u8],
+}
+
+/// The animation reader can check its controls during the ordinary PNG
+/// envelope pass. The still decoder ignores ancillary animation chunks.
+pub(super) fn parse<'a>(
+    bytes: &'a [u8],
+    limits: &Limits,
+    mut observe: impl FnMut(Format, &'a [u8], &'a [u8], &'a [u8]) -> Result<()>,
+) -> Result<Image<'a>> {
+    let (format, mut input) = begin(bytes, limits)?;
+    let mut palette = &[][..];
+    let mut alpha = &[][..];
+    let (mut start, mut end) = (0, 0);
+    let mut data = false;
+    let mut closed = false;
+    loop {
+        let offset = bytes.len() - input.len();
+        let rest = input;
+        let (name, part) = chunk(&mut input)?;
+        observe(format, name, part, rest)?;
+        if data && name != b"IDAT" {
+            closed = true
+        }
+        match name {
+            b"PLTE" => {
+                if data
+                    || !palette.is_empty()
+                    || !alpha.is_empty()
+                    || matches!(format.kind,0|4)
+                    || part.is_empty()
+                    || part.len() > 768
+                    || part.len() % 3 != 0
+                    || format.kind == 3 && part.len() / 3 > (1usize << format.depth)
+                {
+                    return Err(PALETTE)
+                }
+                palette = part;
+            }
+            b"tRNS" => {
+                let valid = match format.kind {
+                    0 | 2 => part.len() == 2 * format.channels
+                        && part.chunks_exact(2).all(|c| (u16::from_be_bytes([c[0], c[1]]) as usize)
+                            < (1usize << format.depth)),
+                    3 => !part.is_empty() && part.len() <= palette.len() / 3,
+                    _ => false,
+                };
+                if !valid || data || !alpha.is_empty() {
+                    return Err(PALETTE)
+                }
+                alpha = part;
+            }
+            b"IDAT" => {
+                if closed || format.kind == 3 && palette.is_empty() {
+                    return Err(ORDER)
+                }
+                if !data {
+                    start = offset;
+                }
+                data = true;
+                end = bytes.len() - input.len();
+            }
+            b"IEND" => {
+                if !data || !part.is_empty() || !input.is_empty() {
+                    return Err(ORDER)
+                }
+                break
+            }
+            _ if name[0].is_ascii_uppercase() => return Err(Error::Invalid(
+                "Unknown critical chunk.",
+            )),
+            _ => {}
+        }
+    }
+    Ok(Image {
+        format,
+        palette,
+        alpha,
+        default: &bytes[start..end],
+    })
+}
+
+impl Image<'_> {
+    pub fn raster(&self, format: Format, chunks: &[u8], limits: &Limits) -> Result<Pixels> {
+        let layout = passes(format, format.interlaced);
+        let mut size = 0usize;
+        for pass in &layout {
+            size = size
+                .checked_add(pass.bytes()?)
+                .ok_or(Error::Limit("PNG stream size"))?;
+            limits.check_scratch(pass.scratch()?)?;
+        }
+        let blocks = Blocks { chunks, buf: &[] };
+        let mut stream = zlib::decoder(blocks, size).map_err(|_| DATA)?;
+        let mut pixels = Pixels::new(format.width as u32, format.height as u32, limits)?;
+        for pass in layout {
+            pass.draw(
+                format,
+                &mut stream,
+                self.palette,
+                self.alpha,
+                pixels.rgba_mut(),
+            )?;
+        }
+        if !stream
+            .finish()
+            .map_err(|_| DATA)?
+            .fill_buf()
+            .map_err(|_| DATA)?
+            .is_empty()
+        {
+            return Err(DATA)
+        }
+        Ok(pixels)
+    }
+}

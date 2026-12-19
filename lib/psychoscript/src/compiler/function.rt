@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+
+use super::*;
+
+impl Compiler<'_> {
+    fn reserve_function(&mut self) -> Compile<usize> {
+        let id = self.program.functions.len();
+        if id >= self.limits.max_functions {
+            return Err(self.goal.limit(self.source, self.at, "Program exceeds the function limit"))
+        }
+        self.program.functions.push(Function::default());
+        Ok(id)
+    }
+
+    pub(super) fn closure(
+        &mut self,
+        index: usize,
+        inferred: Option<&str>,
+        expression: bool,
+    ) -> Compile<()> {
+        let id = self.compile_function(index, inferred, expression)?;
+        self.emit(Op::Closure(id))?;
+        Ok(())
+    }
+
+    fn compile_function(
+        &mut self,
+        index: usize,
+        inferred: Option<&str>,
+        expression: bool,
+    ) -> Compile<usize> {
+        let id = self.reserve_function()?;
+        let tree = self.tree;
+        let function = &tree.functions[index];
+        let arity = function
+            .params
+            .iter()
+            .take_while(|p| {
+                !matches!(tree.expr(**p).kind, Expression::Assign(_, _, _) | Expression::Spread(_))
+            })
+            .count();
+        let nested = Frame {
+            function: Function {
+                name: function
+                    .name
+                    .as_deref()
+                    .or(inferred)
+                    .unwrap_or("")
+                    .to_owned(),
+                arity,
+                is_async: function.is_async,
+                arrow: function.arrow,
+                generator: function.generator,
+                strict: function.strict,
+                start: function.start,
+                end: function.end,
+                ..Function::default()
+            },
+            ..Frame::default()
+        };
+        let outer = std::mem::replace(&mut self.frame, nested);
+        let saved = self.at;
+        self.at = function.start;
+        self.enter()?;
+        if expression
+            && let Some(name) = &function.name
+        {
+            self.emit(Op::Declare(name.clone(), false))?;
+            self.emit(Op::Callee)?;
+            self.emit(Op::Initialize(name.clone()))?;
+            self.frame.scopes += 1;
+            self.emit(Op::EnterVariables)?;
+        }
+        let params = self.parameters(function)?;
+        if function.generator {
+            self.emit(Op::GeneratorStart)?;
+        }
+        if !params.is_empty() || !function.arrow {
+            // A closure in a default parameter cannot see body declarations.
+            if function.params.iter().any(|p| !matches!(tree.expr(*p).kind, Expression::Name(_))) {
+                self.frame.scopes += 1;
+                self.emit(Op::EnterVariables)?;
+            } else {
+                self.open_scope()?;
+            }
+        }
+        self.declarations(&function.body, true, &params)?;
+        for &statement in &function.body {
+            self.statement(statement)?;
+        }
+        self.finish()?;
+        self.depth -= 1;
+        self.program.functions[id] = std::mem::replace(&mut self.frame, outer).function;
+        self.at = saved;
+        Ok(id)
+    }
+
+    fn parameters(&mut self, function: &parser::Function) -> Compile<BTreeSet<String>> {
+        let tree = self.tree;
+        let simple = function
+            .params
+            .iter()
+            .all(|p| matches!(tree.expr(*p).kind, Expression::Name(_)));
+        let duplicates = simple && !function.strict && !function.arrow;
+        let mut names = BTreeSet::new();
+        for &id in &function.params {
+            for (name, at) in self.names(id)? {
+                if function.is_async && name == "await" || function.generator && name == "yield" {
+                    return Err(self.error(at, format!("Cannot use '{name}' as an identifier here")))
+                }
+                if names.insert(name.clone()) {
+                    self.emit(Op::Variable(name, true))?;
+                } else if !duplicates {
+                    return Err(self.error(at, "Argument name clash"))
+                }
+            }
+        }
+        let source = &self.source[function.start..function.end];
+        if !function.arrow
+            && !names.contains("arguments")
+            && (source.contains("arguments") || source.contains("eval") || source.contains('\\'))
+        {
+            self.emit(Op::Variable("arguments".into(), true))?;
+            self.emit(Op::Arguments)?;
+            self.emit(Op::Initialize("arguments".into()))?;
+        }
+        let mut initialized = BTreeSet::new();
+        for (index, &id) in function.params.iter().enumerate() {
+            self.at = tree.expr(id).start;
+            if let Expression::Spread(target) = tree.expr(id).kind {
+                self.emit(Op::Rest(index))?;
+                self.pattern(target, Mode::Initialize)?;
+            } else {
+                let duplicate = match &tree.expr(id).kind {
+                    Expression::Name(name) if duplicates => !initialized.insert(name.clone()),
+                    _ => false
+                };
+                self.emit(Op::Argument(index))?;
+                self.pattern(
+                    id,
+                    if duplicate {
+                        Mode::Assign
+                    } else {
+                        Mode::Initialize
+                    },
+                )?;
+            }
+        }
+        Ok(names)
+    }
+
+    pub(super) fn method(&mut self, index: usize, key: &Key, kind: MethodKind) -> Compile<()> {
+        let name = match key {
+            Key::Name(name) => match kind {
+                MethodKind::Get => format!("get {name}"),
+                MethodKind::Set => format!("set {name}"),
+                MethodKind::Method => name.clone(),
+            },
+            Key::Computed(_) => String::new(),
+        };
+        self.closure(index, Some(&name), false)
+    }
+
+    fn field_initializer(&mut self, member: &ClassMember, value: Option<Expr>) -> Compile<()> {
+        let id = self.reserve_function()?;
+        let name = match &member.key {
+            Key::Name(name) => Some(name.as_str()),
+            Key::Computed(_) => None,
+        };
+        let saved = self.at;
+        let frame = Frame {
+            function: Function {
+                name: initializer_name(member.is_static).into(),
+                strict: true,
+                start: saved,
+                end: value.map_or(saved, |id| self.tree.expr(id).end),
+                ..Function::default()
+            },
+            ..Frame::default()
+        };
+        let outer = std::mem::replace(&mut self.frame, frame);
+        if let Some(value) = value {
+            self.named_expression(value, name)?;
+        } else {
+            self.emit(Op::Undef)?;
+        }
+        self.emit(Op::Return)?;
+        self.program.functions[id] = std::mem::replace(&mut self.frame, outer).function;
+        self.at = saved;
+        self.emit(Op::Closure(id))?;
+        Ok(())
+    }
+
+    pub(super) fn class(&mut self, index: usize, inferred: Option<&str>) -> Compile<()> {
+        let class = &self.tree.classes[index];
+        if let Some((at, kind)) = class.unsupported {
+            self.at = at;
+            self.emit(Op::Unsupported(kind.into()))?;
+            return Ok(())
+        }
+        let name = class.name.as_deref().or(inferred).unwrap_or("");
+        if let Some(explicit) = &class.name {
+            self.open_scope()?;
+            self.emit(Op::Declare(explicit.clone(), false))?;
+        }
+        if let Some(base) = class.base {
+            self.expression(base)?;
+        } else {
+            self.emit(Op::Undef)?;
+        }
+        let mut constructor = None;
+        for item in &class.members {
+            if !item.is_static
+                && matches!(&item.key, Key::Name(key) if key == "constructor")
+                && let ClassValue::Method(_, function) = item.value
+            {
+                constructor = Some(self.compile_function(function, Some(name), false)?);
+            }
+        }
+        self.emit(Op::Class(
+            name.to_owned(),
+            constructor,
+            class.base.is_some(),
+            class.start,
+            class.end,
+        ))?;
+        if let Some(explicit) = &class.name {
+            self.emit(Op::Dup)?;
+            self.emit(Op::Initialize(explicit.clone()))?;
+        }
+        for item in &class.members {
+            if !item.is_static && matches!(&item.key, Key::Name(key) if key == "constructor") {
+                continue
+            }
+            self.at = item.start;
+            self.key(&item.key)?;
+            match item.value {
+                ClassValue::Method(kind, function) => {
+                    self.method(function, &item.key, kind)?;
+                    self.emit(Op::DefineMethod(item.is_static, kind))?;
+                }
+                ClassValue::Field(value) => {
+                    self.field_initializer(item, value)?;
+                    self.emit(Op::DefineField(item.is_static))?;
+                }
+            }
+        }
+        self.emit(Op::InitClass)?;
+        if class.name.is_some() {
+            self.close_scope()?;
+        }
+        Ok(())
+    }
+}

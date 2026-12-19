@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+//! Move ownership to a worker for a single application callback or source
+//! poll. Every completion carries the original connection token.
+
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender}};
+use std::thread;
+use std::time::{Duration, Instant};
+use crate::head::Plan;
+use crate::{Error, Limits, RequestHead, Response, Result};
+use super::{Admission, Authorize, Exchange, Server, StreamStep};
+use super::buffer::Memory;
+use super::exchange::{Feed, Reply};
+use super::output::Output;
+use super::ready::Bell;
+use super::workers::Workers;
+
+pub(super) enum Part {
+    Wait(Duration),
+    Chunk(Output),
+    Last(Output),
+}
+
+pub(super) enum Completed<C> {
+    Admission(RequestHead, Plan, Admission<C>),
+    Response(Option<Reply>, bool),
+    Stream(Feed, Result<Part>),
+}
+
+struct Mailbox<C> {
+    tx: Sender<(u64, Completed<C>)>,
+    bell: Arc<Bell>,
+}
+
+impl<C> Mailbox<C> {
+    fn post(&self, id: u64, done: Completed<C>) {
+        if self.tx.send((id, done)).is_ok() {
+            self.bell.ring();
+        }
+    }
+}
+
+type Handler<C> = dyn Fn(C, &mut Exchange, RequestHead) -> Result<()> + Send + Sync;
+type Errors = dyn Fn(Error) -> Response + Send + Sync;
+
+pub(super) struct Dispatch<C> {
+    workers: Workers,
+    streams: Workers,
+    mailbox: Arc<Mailbox<C>>,
+    pub errors: Arc<Errors>,
+    handle: Arc<Handler<C>>,
+    pub memory: Memory,
+    pub limits: Limits,
+}
+
+impl<C: Send + 'static> Dispatch<C> {
+    pub fn new(
+        server: &Server,
+        bell: Arc<Bell>,
+        errors: impl Fn(Error) -> Response + Send + Sync + 'static,
+        handle: impl Fn(C, &mut Exchange, RequestHead) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<(Self, Receiver<(u64, Completed<C>)>)> {
+        let (tx, rx) = mpsc::channel();
+        let limits = server.limits;
+        // At most one outstanding submission per admitted connection.
+        let dispatch = Self {
+            workers: Workers::new(server.workers, limits.max_connections)?,
+            streams: Workers::new(server.stream_workers, limits.max_connections)?,
+            mailbox: Arc::new(Mailbox { tx, bell }),
+            errors: Arc::new(errors),
+            handle: Arc::new(handle),
+            memory: Memory::new(server.buffer_bytes),
+            limits,
+        };
+        Ok((dispatch, rx))
+    }
+
+    pub fn admit(
+        &self,
+        id: u64,
+        head: RequestHead,
+        plan: Plan,
+        authorize: Arc<Authorize<C>>,
+        deadline: Option<Instant>,
+        closing: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let mailbox = self.mailbox.clone();
+        self.workers.run(move || {
+            if closing.load(Ordering::Acquire) || deadline.is_some_and(|at| Instant::now() >= at) {
+                return;
+            }
+            let decision = authorize(&head);
+            mailbox.post(id, Completed::Admission(head, plan, decision));
+        })
+    }
+
+    pub fn request(
+        &self,
+        id: u64,
+        mut exchange: Exchange,
+        head: RequestHead,
+        context: C,
+        upgrade: bool,
+    ) -> Result<()> {
+        let handle = self.handle.clone();
+        let errors = self.errors.clone();
+        let mailbox = self.mailbox.clone();
+        let work = move || {
+            let result = if exchange.stopping() {
+                Err(Error::Stopping)
+            } else {
+                handle(context, &mut exchange, head)
+            };
+            let response = exchange.complete(result, errors.as_ref());
+            mailbox.post(id, Completed::Response(response, upgrade));
+        };
+        if upgrade {
+            // Protocol handoffs have their own cap. A long-lived protocol
+            // cannot occupy a normal request or response source worker.
+            thread::Builder::new().spawn(work)?;
+            Ok(())
+        } else {
+            self.workers.run(work)
+        }
+    }
+
+    pub fn poll(&self, id: u64, mut feed: Feed, stopping: bool) -> Result<()> {
+        let mailbox = self.mailbox.clone();
+        let memory = self.memory.clone();
+        let limits = self.limits;
+        self.streams.run(move || {
+            let step = (feed.source)(stopping).and_then(|step| match step {
+                StreamStep::Wait(delay) if !stopping => Ok(Part::Wait(delay.max(
+                    Duration::from_millis(1),
+                ))),
+                StreamStep::Data(data) if !stopping => {
+                    Output::chunk(data, false, &limits, &memory).map(Part::Chunk)
+                }
+                StreamStep::Data(data) | StreamStep::Last(data) => {
+                    Output::chunk(data, true, &limits, &memory).map(Part::Last)
+                }
+                StreamStep::Wait(_) | StreamStep::End => {
+                    Output::chunk(Vec::new(), true, &limits, &memory).map(Part::Last)
+                }
+            });
+            mailbox.post(id, Completed::Stream(feed, step));
+        })
+    }
+}

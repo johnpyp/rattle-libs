@@ -1,0 +1,332 @@
+#![dialect(Rust)]
+
+use crate::{Codec, Error, Kind, Limits, Result};
+use rattle_protobuf::wire::{self, Reader, Value, Writer};
+use rattle_protobuf_descriptor::{Enumeration, Field, File, Message};
+use rattle_serde::Bytes;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+/// A method found in a descriptor set. Type names are fully qualified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodInfo {
+    pub path: String,
+    pub kind: Kind,
+    pub input: String,
+    pub output: String,
+}
+
+#[derive(Clone)]
+struct Source {
+    bytes: Arc<[u8]>,
+    dependencies: Vec<String>,
+}
+
+/// A searchable, import-complete schema registry. Retains each serialized
+/// FileDescriptorProto verbatim, including options unknown to this library.
+#[derive(Default, Clone)]
+pub struct Reflection {
+    files: Vec<Source>,
+    names: BTreeMap<String, usize>,
+    symbols: BTreeMap<String, usize>,
+    messages: BTreeSet<String>,
+    extensions: BTreeMap<String, BTreeMap<i32, usize>>,
+    services: BTreeSet<String>,
+    methods: BTreeMap<String, MethodInfo>,
+    bytes: usize,
+}
+
+fn invalid(reason: impl Into<String>) -> Error {
+    Error::Descriptor(reason.into())
+}
+
+fn canonical(name: &str) -> &str {
+    name.strip_prefix('.').unwrap_or(name)
+}
+
+fn identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl Reflection {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Import a FileDescriptorSet, such as a code generator's FILE_DESCRIPTOR_SET.
+    pub fn from_descriptor_set(bytes: &[u8]) -> Result<Self> {
+        let mut registry = Self::new();
+        registry.add_descriptor_set(bytes)?;
+        Ok(registry)
+    }
+
+    /// Add a set atomically. Repeated byte-identical files are shared.
+    pub fn add_descriptor_set(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut files = Vec::new();
+        for field in Reader::new(bytes)? {
+            let field = field?;
+            if field.number != 1 {
+                continue;
+            }
+            let Value::Bytes(file) = field.value else {
+                return Err(invalid("Expected a length-delimited file descriptor"));
+            };
+            files.push(file);
+        }
+        self.add(files)
+    }
+
+    /// Merge a reflection reply into a client-side registry. Imports can be in
+    /// any order, or already present from previous replies on the same stream.
+    pub fn add_files(&mut self, files: &[Bytes]) -> Result<()> {
+        self.add(files.iter().map(|file| file.0.as_slice()))
+    }
+
+    fn add<'a>(&mut self, files: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
+        let mut next = self.clone();
+        let codec = Codec::<File>::new()?;
+        for bytes in files {
+            let file = codec.decode(bytes)?;
+            if let Some(&id) = next.names.get(&file.name) {
+                if next.files[id].bytes.as_ref() != bytes {
+                    return Err(invalid(format!("Conflicting file {:?}", file.name)));
+                }
+                continue;
+            }
+            next.index(file, bytes)?;
+        }
+        next.import_order()?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn services(&self) -> impl Iterator<Item = &str> {
+        self.services.iter().map(String::as_str)
+    }
+
+    pub fn methods(&self) -> impl Iterator<Item = &MethodInfo> {
+        self.methods.values()
+    }
+
+    pub fn method(&self, path: &str) -> Option<&MethodInfo> {
+        self.methods.get(path)
+    }
+
+    pub fn file(&self, name: &str) -> Option<&[u8]> {
+        Some(&self.files[*self.names.get(name)?].bytes)
+    }
+
+    pub fn file_containing_symbol(&self, name: &str) -> Option<&[u8]> {
+        Some(&self.files[*self.symbols.get(canonical(name))?].bytes)
+    }
+
+    pub fn file_containing_extension(&self, name: &str, number: i32) -> Option<&[u8]> {
+        let id = self.extensions.get(canonical(name))?.get(&number)?;
+        Some(&self.files[*id].bytes)
+    }
+
+    pub fn extension_numbers(&self, name: &str) -> Option<Vec<i32>> {
+        let base = canonical(name);
+        if !self.messages.contains(base) {
+            return None;
+        }
+        Some(match self.extensions.get(base) {
+            Some(entries) => entries.keys().copied().collect(),
+            None => Vec::new(),
+        })
+    }
+
+    /// Rebuild a FileDescriptorSet in dependency-first order for other tools.
+    pub fn descriptor_set(&self) -> Result<Vec<u8>> {
+        let mut out = Writer::new();
+        for id in self.import_order()? {
+            out.bytes(1, &self.files[id].bytes)?;
+        }
+        Ok(out.finish())
+    }
+
+    pub(super) fn by_name(&self, name: &str) -> Option<Vec<Bytes>> {
+        Some(self.closure(*self.names.get(name)?))
+    }
+
+    pub(super) fn by_symbol(&self, name: &str) -> Option<Vec<Bytes>> {
+        Some(self.closure(*self.symbols.get(canonical(name))?))
+    }
+
+    pub(super) fn by_extension(&self, name: &str, number: i32) -> Option<Vec<Bytes>> {
+        Some(self.closure(*self.extensions.get(canonical(name))?.get(&number)?))
+    }
+
+    // Reflection replies start with the requested file, followed by its imports.
+    fn closure(&self, root: usize) -> Vec<Bytes> {
+        let mut queue = VecDeque::new();
+        let mut seen = BTreeSet::new();
+        let mut files = Vec::new();
+        queue.push_back(root);
+        seen.insert(root);
+        while let Some(id) = queue.pop_front() {
+            let file = &self.files[id];
+            files.push(Bytes(file.bytes.to_vec()));
+            for name in &file.dependencies {
+                let dependency = self.names[name];
+                if seen.insert(dependency) {
+                    queue.push_back(dependency);
+                }
+            }
+        }
+        files
+    }
+
+    // Iterative topological sort, independent of descriptor-set order. This
+    // also detects incomplete sets and cycles before the registry is published.
+    fn import_order(&self) -> Result<Vec<usize>> {
+        let mut remaining = Vec::new();
+        let mut importers = vec![Vec::new(); self.files.len()];
+        let mut order = Vec::new();
+        for (id, file) in self.files.iter().enumerate() {
+            remaining.push(file.dependencies.len());
+            if file.dependencies.is_empty() {
+                order.push(id);
+            }
+            for name in &file.dependencies {
+                let &dependency = self.names.get(name).ok_or_else(|| invalid(
+                    format!("Missing import {name:?}. Include transitive dependencies"),
+                ))?;
+                importers[dependency].push(id);
+            }
+        }
+        let mut i = 0;
+        while i < order.len() {
+            for &importer in &importers[order[i]] {
+                remaining[importer] -= 1;
+                if remaining[importer] == 0 {
+                    order.push(importer);
+                }
+            }
+            i += 1;
+        }
+        if order.len() != self.files.len() {
+            return Err(invalid("Cyclic file imports"));
+        }
+        Ok(order)
+    }
+
+    fn index(&mut self, file: File, bytes: &[u8]) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .saturating_add(1 + wire::varint_len(bytes.len() as u64) + bytes.len());
+        if self.bytes > Limits::default().max_bytes {
+            return Err(invalid("Descriptor set exceeds its byte budget"));
+        }
+        if file.name.is_empty() {
+            return Err(invalid("Missing file name"));
+        }
+        if !file.package.is_empty() && !file.package.split('.').all(identifier) {
+            return Err(invalid("Invalid package name"));
+        }
+        let id = self.files.len();
+        self.names.insert(file.name, id);
+        self.files.push(Source {
+            bytes: Arc::from(bytes),
+            dependencies: file.dependencies,
+        });
+        for message in &file.messages {
+            self.message(id, &file.package, message)?;
+        }
+        for enumeration in &file.enums {
+            self.enumeration(id, &file.package, enumeration)?;
+        }
+        for field in &file.extensions {
+            self.extension(id, &file.package, field)?;
+        }
+        for service in &file.services {
+            let name = self.symbol(id, &file.package, &service.name)?;
+            self.services.insert(name.clone());
+            for method in &service.methods {
+                self.symbol(id, &name, &method.name)?;
+                let path = format!("/{name}/{}", method.name);
+                let kind = match (method.client_streaming, method.server_streaming) {
+                    (true, true) => Kind::Bidi,
+                    (true, false) => Kind::ClientStreaming,
+                    (false, true) => Kind::ServerStreaming,
+                    (false, false) => Kind::Unary,
+                };
+                self.methods.insert(
+                    path.clone(),
+                    MethodInfo {
+                        path,
+                        kind,
+                        input: canonical(&method.input).to_owned(),
+                        output: canonical(&method.output).to_owned(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn symbol(&mut self, id: usize, scope: &str, name: &str) -> Result<String> {
+        if !identifier(name) {
+            return Err(invalid(format!("Invalid symbol {name:?}")));
+        }
+        let full = if scope.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{scope}.{name}")
+        };
+        if full.len() > 1024 || self.symbols.len() >= Limits::default().max_fields {
+            return Err(invalid("Descriptor symbol budget exceeded"));
+        }
+        if self.symbols.insert(full.clone(), id).is_some() {
+            return Err(invalid(format!("Duplicate symbol {full:?}")));
+        }
+        Ok(full)
+    }
+
+    fn message(&mut self, id: usize, scope: &str, desc: &Message) -> Result<()> {
+        let name = self.symbol(id, scope, &desc.name)?;
+        self.messages.insert(name.clone());
+        for field in &desc.fields {
+            self.symbol(id, &name, &field.name)?;
+        }
+        for oneof in &desc.oneofs {
+            self.symbol(id, &name, &oneof.name)?;
+        }
+        for nested in &desc.nested {
+            self.message(id, &name, nested)?;
+        }
+        for enumeration in &desc.enums {
+            self.enumeration(id, &name, enumeration)?;
+        }
+        for field in &desc.extensions {
+            self.extension(id, &name, field)?;
+        }
+        Ok(())
+    }
+
+    fn enumeration(&mut self, id: usize, scope: &str, desc: &Enumeration) -> Result<()> {
+        self.symbol(id, scope, &desc.name)?;
+        // Protobuf enum values live in the enclosing scope.
+        for value in &desc.values {
+            self.symbol(id, scope, &value.name)?;
+        }
+        Ok(())
+    }
+
+    fn extension(&mut self, id: usize, scope: &str, field: &Field) -> Result<()> {
+        self.symbol(id, scope, &field.name)?;
+        let base = canonical(&field.extendee);
+        if base.is_empty() || field.number == 0 || field.number > wire::MAX_FIELD_NUMBER {
+            return Err(invalid("Invalid Protobuf extension"));
+        }
+        let extensions = self.extensions.entry(base.to_owned()).or_default();
+        if extensions.insert(field.number as i32, id).is_some() {
+            return Err(invalid(format!("Duplicate extension number for {base}")));
+        }
+        Ok(())
+    }
+}

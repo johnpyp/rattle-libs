@@ -1,0 +1,308 @@
+#![dialect(Rust)]
+
+//! Depth-first matching with an explicit stack of alternatives. Branches
+//! own their captures. A failed branch cannot leak captures into a later
+//! choice. Lookarounds are atomic and do not consume the parent cursor.
+
+use super::{
+    Atom, Fault, Flags, MAX_ASSERTIONS, Program, Reference, Result, Subject, Term, Vm, test,
+};
+use crate::DiagnosticKind;
+use std::mem::size_of;
+
+#[derive(Clone, Copy)]
+struct Address {
+    group: usize,
+    branch: usize,
+    term: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Task {
+    Enter(usize, usize),
+    Capture(usize, usize),
+    Sequence(Address),
+    Repeat(Address, usize, bool),
+    Progress(Address, usize, usize),
+}
+
+type Capture = Option<(usize, usize)>;
+
+#[derive(Clone)]
+pub(super) struct State {
+    pub position: usize,
+    pub captures: Vec<Capture>,
+    pending: Vec<Task>,
+}
+
+struct Runner<'a> {
+    program: &'a Program,
+    subject: &'a Subject<'a>,
+    backwards: bool,
+    depth: usize,
+    alternatives: Vec<State>,
+}
+
+impl Program {
+    pub(super) fn at(
+        &self,
+        vm: &mut Vm,
+        subject: &Subject<'_>,
+        start: usize,
+    ) -> Result<Option<State>> {
+        vm.charge(1 + self.names.len())?;
+        let state = State {
+            position: start,
+            captures: vec![None;self.names.len()],
+            pending: vec![Task::Enter(0,0)],
+        };
+        Runner {
+            program: self,
+            subject,
+            backwards: false,
+            depth: 0,
+            alternatives: Vec::new(),
+        }
+        .run(vm, state)
+    }
+
+    fn term(&self, at: Address) -> &Term {
+        &self.groups[at.group].alternatives[at.branch][at.term]
+    }
+}
+
+impl Runner<'_> {
+    fn run(&mut self, vm: &mut Vm, mut state: State) -> Result<Option<State>> {
+        loop {
+            vm.charge(1)?;
+            let Some(task) = state.pending.pop() else {
+                return Ok(Some(state))
+            };
+            if self.step(vm, &mut state, task)? {
+                continue
+            }
+            let Some(previous) = self.alternatives.pop() else {
+                return Ok(None)
+            };
+            state = previous;
+        }
+    }
+
+    fn fork(&mut self, vm: &mut Vm, state: &State, next: Option<Task>) -> Result<()> {
+        if self.alternatives.len() >= vm.limits().max_stack {
+            return Err(Fault::limit(
+                DiagnosticKind::StackLimitExceeded,
+                "Regular expression choice limit exceeded.",
+            ));
+        }
+        vm.charge(1 + state.pending.len() + state.captures.len())?;
+        vm.reserve(
+            size_of::<State>()
+                + (state.pending.len() + 1) * size_of::<Task>()
+                + state.captures.len() * size_of::<Capture>(),
+        )?;
+        let mut alternative = state.clone();
+        if let Some(task) = next {
+            alternative.pending.push(task)
+        }
+        self.alternatives.push(alternative);
+        Ok(())
+    }
+
+    fn step(&mut self, vm: &mut Vm, state: &mut State, task: Task) -> Result<bool> {
+        match task {
+            Task::Enter(group, branch) => {
+                let current = &self.program.groups[group];
+                if branch + 1 < current.alternatives.len() {
+                    self.fork(vm, state, Some(Task::Enter(group, branch + 1)))?;
+                }
+                if let Some(slot) = current.capture {
+                    state.pending.push(Task::Capture(slot, state.position))
+                }
+                state.pending.push(Task::Sequence(Address {
+                    group,
+                    branch,
+                    term: 0,
+                }));
+            }
+            Task::Capture(slot, start) => {
+                let end = state.position;
+                state.captures[slot] = Some((start.min(end), start.max(end)));
+            }
+            Task::Sequence(mut at) => {
+                let len = self.program.groups[at.group].alternatives[at.branch].len();
+                if at.term == len {
+                    return Ok(true)
+                }
+                if at.term + 1 < len {
+                    state.pending.push(Task::Sequence(Address {
+                        term: at.term + 1,
+                        ..at
+                    }));
+                }
+                if self.backwards {
+                    at.term = len - 1 - at.term;
+                }
+                state.pending.push(Task::Repeat(at, 0, false));
+            }
+            Task::Repeat(at, count, required) => {
+                let term = self.program.term(at);
+                if count >= term.max {
+                    return Ok(true)
+                }
+                if count >= term.min && !required {
+                    if term.lazy {
+                        self.fork(vm, state, Some(Task::Repeat(at, count, true)))?;
+                        return Ok(true)
+                    }
+                    self.fork(vm, state, None)?;
+                }
+                if count != 0 {
+                    vm.charge(term.captures.len())?;
+                    state.captures[term.captures.clone()].fill(None);
+                }
+                if term.max > 1 || term.min == 0 {
+                    state
+                        .pending
+                        .push(Task::Progress(at, count + 1, state.position));
+                }
+                return self.atom(vm, state, term)
+            }
+            Task::Progress(at, count, start) => {
+                let term = self.program.term(at);
+                if start == state.position && count > term.min {
+                    return Ok(false)
+                }
+                if count < term.max {
+                    state.pending.push(Task::Repeat(at, count, false))
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn atom(&self, vm: &mut Vm, state: &mut State, term: &Term) -> Result<bool> {
+        let text = self.subject;
+        let at = state.position;
+        let flags = term.flags;
+        Ok(match &term.atom {
+            Atom::Match(test) => {
+                let c = if self.backwards {
+                    text.before(at)
+                } else {
+                    text.at(at)
+                };
+                let Some(c) = c else { return Ok(false) };
+                if !test.matches(vm, c, flags)? {
+                    return Ok(false)
+                }
+                state.position = if self.backwards { at - 1 } else { at + 1 };
+                true
+            }
+            Atom::Start => at == 0
+                || flags.multiline && text.before(at).is_some_and(test::line_break),
+            Atom::End => at == text.len()
+                || flags.multiline && text.at(at).is_some_and(test::line_break),
+            Atom::Boundary(positive) => {
+                let word = |ch| test::word(ch, flags);
+                (text.before(at).is_some_and(word) != text.at(at).is_some_and(word)) == *positive
+            }
+            Atom::Group(group) => {
+                state.pending.push(Task::Enter(*group, 0));
+                true
+            }
+            Atom::Reference(id) => self.reference(vm, state, id, flags)?,
+            Atom::Assertion {
+                group,
+                back,
+                positive,
+            } => {
+                if self.depth >= MAX_ASSERTIONS {
+                    return Err(Fault::range("Regular expression assertion depth exceeded."));
+                }
+                vm.charge(1 + state.captures.len())?;
+                vm.reserve(state.captures.len() * size_of::<Capture>())?;
+                let mut child = Runner {
+                    program: self.program,
+                    subject: text,
+                    backwards: *back,
+                    depth: self.depth + 1,
+                    alternatives: vec![],
+                };
+                let result = child.run(
+                    vm,
+                    State {
+                        position: at,
+                        captures: state.captures.clone(),
+                        pending: vec![Task::Enter(*group,0)],
+                    },
+                )?;
+                if let Some(hit) = result {
+                    if *positive {
+                        state.captures = hit.captures;
+                    }
+                    *positive
+                } else {
+                    !*positive
+                }
+            }
+        })
+    }
+
+    fn reference(
+        &self,
+        vm: &mut Vm,
+        state: &mut State,
+        id: &Reference,
+        flags: Flags,
+    ) -> Result<bool> {
+        let span = match id {
+            Reference::Index(i) => state.captures.get(*i).copied().flatten(),
+            Reference::Named(name) => {
+                vm.charge(self.program.names.len())?;
+                self.program.names.iter().zip(&state.captures).find_map(|(candidate, &span)| {
+                    if candidate.as_ref() == Some(name) {
+                        span
+                    } else {
+                        None
+                    }
+                })
+            }
+        };
+        // A forward reference or a capture in an unused alternative is empty.
+        let Some((start, end)) = span else {
+            return Ok(true)
+        };
+        let width = end - start;
+        let at = state.position;
+        let offset = if self.backwards {
+            let Some(left) = at.checked_sub(width) else {
+                return Ok(false)
+            };
+            left
+        } else {
+            if width > self.subject.len() - at {
+                return Ok(false)
+            }
+            at
+        };
+        for i in 0..width {
+            vm.charge(1)?;
+            let Some(a) = self.subject.at(start + i) else {
+                return Ok(false)
+            };
+            let Some(b) = self.subject.at(offset + i) else {
+                return Ok(false)
+            };
+            if !test::equal(a, b, flags) {
+                return Ok(false)
+            }
+        }
+        state.position = if self.backwards {
+            offset
+        } else {
+            offset + width
+        };
+        Ok(true)
+    }
+}

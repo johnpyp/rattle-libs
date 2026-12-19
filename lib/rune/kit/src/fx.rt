@@ -1,0 +1,277 @@
+#![dialect(Rust)]
+
+//! Typed element decorators. Each registry belongs to the application or
+//! window that created it. Share it explicitly to subscribe several windows.
+
+use rune_runtime::{Cx, El, LiveRev};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, RwLock, Weak};
+
+pub type FxFn<S> = fn(El<S>) -> El<S>;
+pub type SharedFx<S> = Arc<dyn Fn(El<S>) -> El<S> + Send + Sync>;
+
+struct Registry<S> {
+    effects: RwLock<HashMap<String, SharedFx<S>>>,
+    revision: LiveRev,
+}
+
+impl<S> Registry<S> {
+    fn get(&self, name: &str) -> Option<SharedFx<S>> {
+        self.effects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+}
+
+/// Clones share installed decorators. Installation can come from a worker,
+/// but the decorator only runs on the UI thread while building an element.
+pub struct Effects<S>(Arc<Registry<S>>);
+
+impl<S> Clone for Effects<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<S> Default for Effects<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> Effects<S> {
+    pub fn new() -> Self {
+        Self(Arc::new(Registry {
+            effects: RwLock::new(HashMap::new()),
+            revision: LiveRev::new(),
+        }))
+    }
+
+    /// Subscribe during a view to wake the window on a registration change.
+    pub fn watch(&self, cx: &mut Cx<S>) -> u64 {
+        cx.watch_revision(&self.0.revision)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0.revision.get()
+    }
+
+    pub fn install(
+        &self,
+        name: impl Into<String>,
+        f: impl Fn(El<S>) -> El<S> + Send + Sync + 'static,
+    ) {
+        self.install_shared(name, Arc::new(f));
+    }
+
+    pub fn install_shared(&self, name: impl Into<String>, f: SharedFx<S>) {
+        let name = name.into();
+        let prior = self
+            .0
+            .effects
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name, f);
+        self.0.revision.bump();
+        drop(prior);
+    }
+
+    pub fn uninstall(&self, name: &str) -> bool {
+        let removed = self
+            .0
+            .effects
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        if removed.is_some() {
+            self.0.revision.bump();
+        }
+        removed.is_some()
+    }
+
+    pub fn is_installed(&self, name: &str) -> bool {
+        self.0.get(name).is_some()
+    }
+
+    /// Resolve after construction. A missing registration leaves the node unchanged.
+    pub fn named(&self, name: impl Into<String>) -> Fx<S> {
+        Fx(Decorator::Named(Arc::downgrade(&self.0), name.into()))
+    }
+
+    pub fn apply(&self, name: &str, el: El<S>) -> El<S> {
+        match self.0.get(name) {
+            Some(f) => f(el),
+            None => el
+        }
+    }
+}
+
+enum Decorator<S> {
+    Identity,
+    Function(FxFn<S>),
+    Local(Rc<dyn Fn(El<S>) -> El<S>>),
+    Named(Weak<Registry<S>>, String),
+    Sequence(Rc<Vec<Fx<S>>>),
+}
+
+/// One typed visual transformation, or a chain applied from left to right.
+pub struct Fx<S>(Decorator<S>);
+
+impl<S> Clone for Fx<S> {
+    fn clone(&self) -> Self {
+        Self(match &self.0 {
+            Decorator::Identity => Decorator::Identity,
+            Decorator::Function(f) => Decorator::Function(*f),
+            Decorator::Local(f) => Decorator::Local(f.clone()),
+            Decorator::Named(registry, name) => Decorator::Named(registry.clone(), name.clone()),
+            Decorator::Sequence(chain) => Decorator::Sequence(chain.clone()),
+        })
+    }
+}
+
+impl<S> Default for Fx<S> {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl<S> Fx<S> {
+    pub const fn identity() -> Self {
+        Self(Decorator::Identity)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        matches!(self.0,Decorator::Identity)
+    }
+
+    pub const fn from_fn(f: FxFn<S>) -> Self {
+        Self(Decorator::Function(f))
+    }
+
+    pub fn new(f: impl Fn(El<S>) -> El<S> + 'static) -> Self {
+        Self(Decorator::Local(Rc::new(f)))
+    }
+
+    pub fn apply(&self, el: El<S>) -> El<S> {
+        match &self.0 {
+            Decorator::Identity => el,
+            Decorator::Function(f) => f(el),
+            Decorator::Local(f) => f(el),
+            Decorator::Named(registry, name) => match registry.upgrade().and_then(|r| r.get(name)) {
+                Some(f) => f(el),
+                None => el,
+            },
+            Decorator::Sequence(chain) => chain.iter().fold(el, |e, f| f.apply(e)),
+        }
+    }
+
+    /// Flatten chains as they grow to bound call depth even for generated themes.
+    pub fn then(self, next: Self) -> Self {
+        if self.is_identity() {
+            return next
+        }
+        if next.is_identity() {
+            return self
+        }
+        let mut parts = match self.0 {
+            Decorator::Sequence(sequence) => sequence,
+            _ => Rc::new(vec![self]),
+        };
+        match next.0 {
+            Decorator::Sequence(chain) => Rc::make_mut(&mut parts).extend(chain.iter().cloned()),
+            _ => Rc::make_mut(&mut parts).push(next),
+        }
+        Self(Decorator::Sequence(parts))
+    }
+}
+
+/// Poll registration changes from a host without a Rune view context.
+pub struct FxClient {
+    revision: LiveRev,
+    seen: u64,
+}
+
+impl FxClient {
+    pub fn new<S>(effects: &Effects<S>) -> Self {
+        Self {
+            revision: effects.0.revision.clone(),
+            seen: effects.generation(),
+        }
+    }
+
+    pub fn changed(&mut self) -> bool {
+        let next = self.revision.get();
+        let changed = next != self.seen;
+        self.seen = next;
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune_runtime::{Env, Runtime, el};
+
+    #[test]
+    fn late_effects_wake_only_subscribers_and_do_not_hold_the_registry_alive() {
+        let fx = Effects::<()>::new();
+        let independent = Effects::<()>::new();
+        let mut changes = FxClient::new(&fx);
+        let named = fx.named("count");
+        let other = independent.named("count");
+        let reader = fx.clone();
+        let brush = named.clone();
+        let mut ui = Runtime::new(
+            (),
+            move |_, cx| {
+                reader.watch(cx);
+                brush.apply(el().key("count").size(64.0, 30.0))
+            },
+            (100.0, 48.0),
+            Env::default(),
+        );
+        ui.frame(0.0);
+        let before = ui.commit_count();
+        independent.install("count", |e| e.label("Elsewhere"));
+        ui.frame(0.1);
+        assert_eq!(before,ui.commit_count());
+        assert_eq!(other.apply(el()).semantics.label,"Elsewhere");
+        assert!(!changes.changed());
+        let worker = fx.clone();
+        std::thread::spawn(move || worker.install("count", |e| e.label("Here")))
+            .join()
+            .unwrap();
+        assert!(changes.changed());
+        assert!(!changes.changed());
+        ui.frame(0.1);
+        assert!(before<ui.commit_count());
+        assert_eq!(named.apply(el()).semantics.label,"Here");
+        drop(ui);
+        drop(fx);
+        assert_eq!(named.apply(el()).semantics.label,"");
+    }
+
+    #[test]
+    fn composition_is_ordered_and_effects_can_uninstall_themselves() {
+        fn first(e:El<usize>)->El<usize>{e.label("first")}
+        let fx = Effects::<usize>::new();
+        let owner = fx.clone();
+        fx.install("once", move |e| {
+            owner.uninstall("once");
+            e.label("last")
+        });
+        let chain = Fx::from_fn(first)
+            .then(Fx::identity())
+            .then(fx.named("once"));
+        assert_eq!(chain.apply(el()).semantics.label,"last");
+        assert_eq!(chain.apply(el()).semantics.label,"first");
+        let mut long = Fx::identity();
+        for _ in 0..4096 {
+            long = long.then(Fx::from_fn(first));
+        }
+        assert_eq!(long.apply(el()).semantics.label,"first");
+    }
+}

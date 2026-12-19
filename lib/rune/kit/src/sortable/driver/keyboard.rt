@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+use super::{
+    Driver, Gesture, Item, Outcome, Position, SortableKeyboardMode, SortablePhase, SortableState,
+    SortableTarget,
+};
+use rune_runtime::{KeyEvent, Tx};
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Up,
+    Down,
+    Start,
+    End,
+}
+
+impl Step {
+    fn decode(key: &str) -> Option<Self> {
+        match key {
+            "ArrowUp" | "PageUp" => Some(Self::Up),
+            "ArrowDown" | "PageDown" => Some(Self::Down),
+            "Home" => Some(Self::Start),
+            "End" => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    fn forward(self) -> bool {
+        matches!(self, Self::Down|Self::Start)
+    }
+}
+
+impl<S: 'static> Driver<S> {
+    pub(super) fn first(&self, s: &S, state: &mut SortableState) {
+        if let Some(p) = state.focus.as_ref().and_then(|f| self.layout.current(s, f)) {
+            if let Some(f) = &mut state.focus {
+                f.position = p;
+            }
+            return
+        }
+        state.focus = None;
+        if let Some(group) = self.layout.groups.iter().position(|g| g.visible()) {
+            let p = Position { group, index: 0 };
+            if let Some(item) = self.item(s, p) {
+                self.focus(state, p, &item);
+            }
+        }
+    }
+
+    fn step(
+        &self,
+        s: &S,
+        current: Position,
+        step: Step,
+        held: Option<&Gesture>,
+    ) -> Option<Position> {
+        let sections = &self.layout.groups;
+        let forward = step.forward();
+        let usable = |g: usize| match held {
+            Some(a) => self.permits(s, a, g),
+            None => sections[g].visible(),
+        };
+        let last = |g: usize| sections[g]
+            .count
+            .saturating_sub(held.map_or(1, |a| a.count(g)));
+        let group = current.group;
+        if usable(group) && !sections[group].collapsed {
+            if step == Step::Up && current.index > 0 {
+                return Some(Position {
+                    group,
+                    index: current.index - 1,
+                })
+            }
+            if step == Step::Down && current.index < last(group) {
+                return Some(Position {
+                    group,
+                    index: current.index + 1,
+                })
+            }
+        }
+        let next = match step {
+            Step::Up => (0..group).rev().find(|&i| usable(i)),
+            Step::Down => (group + 1..sections.len()).find(|&i| usable(i)),
+            Step::Start => (0..sections.len()).find(|&i| usable(i)),
+            Step::End => (0..sections.len()).rev().find(|&i| usable(i)),
+        }?;
+        let index = if forward && !sections[next].collapsed {
+            0
+        } else {
+            last(next)
+        };
+        Some(Position { group: next, index })
+    }
+
+    fn target(&self, a: &mut Gesture, p: Position) {
+        let g = &self.layout.groups[p.group];
+        let source = a.source.position;
+        let gap = p.index + usize::from(p.group == source.group && p.index > source.index);
+        a.target = Some(SortableTarget {
+            group: g.id.clone(),
+            index: p.index,
+            gap,
+            on_header: g.collapsed,
+        });
+    }
+
+    pub(super) fn activate(
+        &self,
+        s: &S,
+        state: &mut SortableState,
+        p: Position,
+        item: Rc<Item<S>>,
+        tx: &mut Tx,
+        accessible: bool,
+    ) -> Outcome<S> {
+        if let Some(mut a) = state.active.take() {
+            if a.phase == SortablePhase::KeyboardLifted {
+                if accessible && p != a.source.position {
+                    let last = self.layout.groups[p.group].count - a.count(p.group);
+                    self.target(
+                        &mut a,
+                        Position {
+                            index: p.index.min(last),
+                            ..p
+                        },
+                    );
+                }
+                return self.commit(s, state, a)
+            }
+            state.active = Some(a);
+            return Outcome::Ignored
+        }
+        self.focus(state, p, &item);
+        if self.options.keyboard != SortableKeyboardMode::Standard
+            || !self.can_reorder()
+            || !item.draggable
+            || !self.layout.valid
+            || accessible && item.press.is_some()
+        {
+            return Outcome::Press(item, false)
+        }
+        let a = self.begin(&item, p, SortablePhase::KeyboardLifted, tx);
+        state.announcement = Some(
+            format!("Picked up {}, {}. Use arrows to move, Enter to drop or Escape to cancel.", item.label, self.where_to(p, &a)),
+        );
+        state.active = Some(a);
+        Outcome::Handled
+    }
+
+    pub(super) fn key(
+        &self,
+        s: &S,
+        state: &mut SortableState,
+        e: &KeyEvent,
+        tx: &mut Tx,
+    ) -> Outcome<S> {
+        if e.key == "Escape" && state.is_active() {
+            state.cancel();
+            return Outcome::Handled
+        }
+        if e.mods.cmd || e.mods.ctrl || e.mods.logo || e.mods.shift {
+            return Outcome::Ignored
+        }
+        if state.is_held() || !state.focused {
+            return Outcome::Ignored
+        }
+        self.first(s, state);
+        let Some(p) = state.focus.as_ref().map(|f| f.position) else {
+            return Outcome::Ignored
+        };
+        if matches!(e.key.as_str(), "Enter"|" ") && !e.mods.alt {
+            if e.repeat {
+                return Outcome::Handled
+            }
+            let Some(item) = self.item(s, p) else {
+                return Outcome::Ignored
+            };
+            return self.activate(s, state, p, item, tx, false)
+        }
+        let Some(step) = Step::decode(&e.key) else {
+            return Outcome::Ignored
+        };
+        let mode = self.options.keyboard;
+        let arrow = matches!(e.key.as_str(), "ArrowUp"|"ArrowDown");
+        let direct = arrow && (e.mods.alt || mode == SortableKeyboardMode::DirectArrows);
+        let mut held = state.active.take();
+        let lifted = held.is_some();
+        if !lifted && direct {
+            if mode == SortableKeyboardMode::Disabled || !self.can_reorder() || !self.layout.valid {
+                return Outcome::Ignored
+            }
+            let Some(item) = self.item(s, p) else {
+                return Outcome::Ignored
+            };
+            if !item.draggable {
+                return Outcome::Ignored
+            }
+            held = Some(self.begin(&item, p, SortablePhase::KeyboardLifted, tx));
+        } else if !lifted && e.mods.alt {
+            return Outcome::Ignored
+        }
+        let mut current = held
+            .as_ref()
+            .and_then(|a| a.target.as_ref())
+            .and_then(|t| self
+                .layout
+                .group_for(t.group.as_deref())
+                .map(|group| Position {
+                    group,
+                    index: t.index,
+                }))
+            .unwrap_or(p);
+        let count = if matches!(e.key.as_str(), "PageUp"|"PageDown") {
+            let height = self.layout.groups[p.group].rect(p.index).1;
+            ((tx.rect.h / (height + self.options.gap).max(1.)).floor() as usize).clamp(1, 1024)
+        } else {
+            1
+        };
+        for _ in 0..count {
+            let Some(next) = self.step(s, current, step, held.as_ref()) else {
+                break
+            };
+            current = next;
+        }
+        self.reveal(current, tx);
+        if let Some(mut a) = held {
+            self.target(&mut a, current);
+            if !lifted {
+                return self.commit(s, state, a)
+            }
+            state.announcement = Some(
+                format!("{}, {}.", a.source.label, self.where_to(current, &a)),
+            );
+            state.active = Some(a);
+        } else if let Some(item) = self.item(s, current) {
+            self.focus(state, current, &item);
+            state.announcement = None;
+        }
+        Outcome::Handled
+    }
+}

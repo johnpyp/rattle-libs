@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+use crate::{
+    DecodeOptions, Dictionary, EncodeOptions, Error, Header, IncrementalDecoder, Level, Result,
+    compress, decompress, decompress_single, decompress_exact, skippable_frame,
+};
+
+#[test]
+fn exact_mode_rejects_suffixes_and_nonstandard_frames() -> Result<()> {
+    let a = compress(b"one")?;
+    let b = compress(b"two")?;
+    let marker = skippable_frame(15, b"index")?;
+    let wire = [marker.as_slice(), &a, &marker, &b].concat();
+    assert_eq!(decompress(&wire, 6)?, b"onetwo");
+    assert_eq!(decompress(&wire, 5), Err(Error::LimitExceeded));
+    assert_eq!(decompress(&marker, 0)?, b"");
+    assert_eq!(decompress_single(&marker, 5), Err(Error::InvalidHeader));
+    assert_eq!(decompress_single(&wire, 6), Err(Error::InvalidHeader));
+    for suffix in [&[0][..], &b, &marker] {
+        let both = [a.as_slice(), suffix].concat();
+        assert_eq!(decompress_single(&both, 12), Err(Error::TrailingData));
+        assert_eq!(decompress_exact(&both, 3), Err(Error::TrailingData));
+        let rest = DecodeOptions::new(3)
+            .single_decoder(both.as_slice())
+            .finish()?;
+        assert_eq!(rest, suffix);
+        let mut pieces = DecodeOptions::new(3).single_incremental();
+        let mut input = both.as_slice();
+        assert_eq!(pieces.next_chunk(&mut input)?, Some(&b"one"[..]));
+        assert!(!pieces.at_frame_boundary());
+        assert!(pieces.next_chunk(&mut input)?.is_none());
+        assert!(pieces.at_frame_boundary());
+        assert_eq!(input, suffix);
+        pieces.finish()?;
+    }
+    assert_eq!(decompress_exact(&a, 4), Err(Error::SizeMismatch));
+    assert_eq!(decompress_exact(&a, 2), Err(Error::LimitExceeded));
+    Ok(())
+}
+
+#[test]
+fn metadata_and_window_fields_have_independent_limits() -> Result<()> {
+    assert_eq!(skippable_frame(16, &[]), Err(Error::InvalidHeader));
+    let huge_skip = [0x50, 0x2a, 0x4d, 0x18, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(decompress(&huge_skip, usize::MAX), Err(Error::SkipLimitExceeded));
+    let metadata = skippable_frame(0, b"123")?;
+    let frame = compress(b"ok")?;
+    let track = [metadata.as_slice(), &frame, &metadata].concat();
+    assert_eq!(DecodeOptions::new(2).max_skippable_bytes(5).decompress(&track), Err(Error::SkipLimitExceeded));
+    assert_eq!(DecodeOptions::new(2).max_frames(2).decompress(&track), Err(Error::FrameLimitExceeded));
+    assert_eq!(DecodeOptions::new(2).max_blocks(0).decompress(&frame), Err(Error::BlockLimitExceeded));
+    let advertised = [0x28, 0xb5, 0x2f, 0xfd, 0, 0xff, 1, 0, 0];
+    assert_eq!(decompress(&advertised, 0), Err(Error::WindowLimitExceeded));
+    let Header::Standard(info) = Header::parse(&advertised)?.0 else {
+        panic!()
+    };
+    assert_eq!(info.window_size, 15u64<<38);
+    let mut wanted = advertised;
+    wanted[5] = 0;
+    assert_eq!(DecodeOptions::new(0).max_window(1023).decompress(&wanted), Err(Error::WindowLimitExceeded));
+    assert_eq!(DecodeOptions::new(0).max_window(1024).decompress(&wanted)?, b"");
+    let mut huge_content = vec![0x28,0xb5,0x2f,0xfd,0xc0,0];
+    huge_content.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(decompress(&huge_content, 64), Err(Error::LimitExceeded));
+    Ok(())
+}
+
+#[test]
+fn header_fields_and_dictionary_ids() {
+    let mut raw = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
+    raw[4] |= 16; // unused flag is ignored
+    assert_eq!(decompress(&raw, 0).unwrap(), b"");
+    raw[4] |= 8; // reserved flag must be clear
+    assert_eq!(Header::parse(&raw), Err(Error::InvalidHeader));
+    for (kind, width) in [(1, 1), (2, 2), (3, 4)] {
+        let mut bytes = vec![0x28,0xb5,0x2f,0xfd,0x20|kind];
+        bytes.extend_from_slice(&[0x12, 0x34, 0x56, 0x78][..width]);
+        bytes.extend_from_slice(&[0, 1, 0, 0]);
+        let Header::Standard(header) = Header::parse(&bytes).unwrap().0 else {
+            panic!()
+        };
+        assert_eq!(header.dictionary_id, [0, 0x12, 0x3412, 0x78563412][kind as usize]);
+        assert_eq!(decompress(&bytes, 0), Err(Error::DictionaryRequired(header.dictionary_id)));
+        assert_eq!(DecodeOptions::new(0).dictionary(Dictionary::raw(b"first")).decompress(&bytes), Err(Error::DictionaryMismatch));
+    }
+}
+
+#[test]
+fn every_truncation_is_detected_including_incomplete_trailers() -> Result<()> {
+    let data = b"the bounded message ".repeat(257);
+    let single = compress(&data)?;
+    for n in 0..single.len() {
+        assert!(decompress(&single[..n], data.len()).is_err(), "len={n}");
+        let mut stream = IncrementalDecoder::new(data.len());
+        let mut fragment = &single[..n];
+        while stream.next_chunk(&mut fragment)?.is_some() {}
+        assert_eq!(stream.finish(), Err(Error::Truncated));
+    }
+    let mut bad = single;
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(decompress(&bad, data.len()), Err(Error::ChecksumMismatch));
+    let mut reader = DecodeOptions::new(data.len()).single_decoder(bad.as_slice());
+    assert_eq!(reader.next_chunk()?.unwrap(), data);
+    assert_eq!(reader.next_chunk(), Err(Error::ChecksumMismatch));
+    assert_eq!(reader.next_chunk(), Err(Error::Failed));
+    assert_eq!(reader.finish(), Err(Error::Failed));
+    let mut wrong = EncodeOptions::new()
+        .level(Level::Stored)
+        .checksum(false)
+        .compress(b"abc")?;
+    wrong[5] = 4;
+    assert_eq!(decompress(&wrong, 4), Err(Error::SizeMismatch));
+    Ok(())
+}

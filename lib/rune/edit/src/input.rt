@@ -1,0 +1,284 @@
+#![dialect(Rust)]
+
+use super::{Block, Mark, Edit, Event, KeyEvent, TextEdit};
+use rune_text::Layout;
+use crate::{KeyPlatform, classify_caret_key_on};
+
+/// Clipboard operations are explicit effects. Paste arrives as Event::Paste
+/// from the host, and the editor itself never accesses a system clipboard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditResult {
+    pub handled: bool,
+    pub copy: Option<String>,
+    pub submitted: bool,
+}
+
+impl EditResult {
+    pub(crate) fn handled() -> Self {
+        Self {
+            handled: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl TextEdit {
+    pub fn handle(&mut self, event: &Event, layout: &Layout) -> EditResult {
+        match event {
+            Event::KeyDown(key) => return self.key(key, layout),
+            Event::Focus(false) if self.is_composing() => {
+                self.finish_composition();
+            }
+            Event::Preedit { text, cursor } if !self.password && !self.read_only => {
+                self.compose(text, *cursor);
+            }
+            Event::Text(text) if !self.read_only => {
+                if !text.chars().any(|ch| !ch.is_control()
+                    || ch == '\t'
+                    || self.multiline && matches!(ch, '\n' | '\r'))
+                {
+                    return EditResult::default();
+                }
+                let kind = if text.contains(super::line_break) {
+                    Edit::Newline
+                } else {
+                    Edit::Text
+                };
+                self.type_text(text, kind);
+            }
+            Event::Paste(text) if !self.read_only => self.paste(text),
+            _ => return EditResult::default(),
+        }
+        EditResult::handled()
+    }
+
+    pub fn key(&mut self, event: &KeyEvent, layout: &Layout) -> EditResult {
+        self.key_in_on(event, layout, KeyPlatform::Linux)
+    }
+
+    pub fn key_in_read_only_on(
+        &mut self,
+        event: &KeyEvent,
+        layout: &Layout,
+        platform: KeyPlatform,
+    ) -> EditResult {
+        let prior = self.read_only;
+        self.read_only = true;
+        let result = self.key_in_on(event, layout, platform);
+        self.read_only = prior;
+        result
+    }
+
+    pub fn key_in_on(
+        &mut self,
+        event: &KeyEvent,
+        layout: &Layout,
+        platform: KeyPlatform,
+    ) -> EditResult {
+        let key = event.key.as_str();
+        let mods = event.mods;
+        if self.is_composing() {
+            // The platform owns candidate navigation and confirmation.
+            // Suppress field submission until the following commit/cancel.
+            return if matches!(key, "Enter" | "Escape" | "Backspace" | "Delete"
+                | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End")
+            {
+                EditResult::handled()
+            } else {
+                EditResult::default()
+            };
+        }
+        if !matches!(key,"Enter"|"Backspace"|"Delete") {
+            self.history.close();
+        }
+        if !self.read_only
+            && self.multiline
+            && !self.password
+            && self.is_rich()
+            && self.caret() == self.text.len()
+            && !self.has_any_selection()
+            && !self.has_extra_carets()
+            && mods.is_empty()
+            && matches!(key,"ArrowRight"|"ArrowDown")
+            && matches!(self.active_block(),Block::Code|Block::Quote|Block::Rule)
+        {
+            if self.fits(self.selection(), "\n", true) {
+                self.undo_group(|e| {
+                    e.insert("\n");
+                    e.set_block(Block::Paragraph);
+                });
+            }
+            return EditResult::handled();
+        }
+        if let Some((movement, extend)) = classify_caret_key_on(event, platform, self.line_home_end)
+        {
+            self.navigate(movement, extend, layout, platform);
+            return EditResult::handled();
+        }
+        if mods.ctrl && mods.alt || mods.logo && !mods.cmd {
+            return EditResult::default();
+        }
+        if !self.read_only
+            && let Some(mark) = self.format_chord_on(event, platform)
+        {
+            self.toggle_mark(mark);
+            return EditResult::handled();
+        }
+        if (mods.cmd || platform != KeyPlatform::Mac && mods.ctrl) && !mods.alt && key.len() == 1 {
+            let command = key.as_bytes()[0].to_ascii_lowercase();
+            return self.shortcut(command, mods.shift);
+        }
+        match key {
+            "Escape" if self.has_extra_carets() => {
+                self.clear_extra_carets();
+            }
+            "Tab" if !self.read_only && self.selection_in_list() => {
+                if mods.shift {
+                    self.outdent_list();
+                } else {
+                    self.indent_list();
+                }
+            }
+            "Backspace" | "Delete" if !self.read_only => {
+                if self.has_extra_carets() {
+                    let mut carets = self.carets();
+                    for caret in &mut carets {
+                        if caret.is_empty() {
+                            let at = caret.focus;
+                            let edge = self.horizontal(layout, at, key == "Delete", mods, true);
+                            caret.focus = self.atomic_edge(edge, edge > at);
+                        }
+                    }
+                    self.replace_many(carets, "", Edit::Delete, true);
+                    return EditResult::handled();
+                }
+                let mut range = self.user_selection();
+                if range.is_empty() {
+                    let at = range.start;
+                    if key == "Backspace"
+                        && mods.is_empty()
+                        && self.is_rich()
+                        && (at == 0 || self.text.as_bytes()[at - 1] == b'\n')
+                    {
+                        let line = self.line_of_byte(at);
+                        let block = self.block(line);
+                        if !self.soft_breaks().contains(&(line as u32))
+                            && block != Block::Paragraph
+                            && (!matches!(block,Block::Quote|Block::Code)
+                                || at == 0
+                                || self.line_range(line).is_empty())
+                        {
+                            if !self.outdent_list() {
+                                self.set_block(Block::Paragraph);
+                            }
+                            return EditResult::handled();
+                        }
+                    }
+                    let edge = self.horizontal(layout, at, key == "Delete", mods, true);
+                    let edge = self.atomic_edge(edge, edge > at);
+                    range = at.min(edge)..at.max(edge);
+                }
+                if mods.alt || mods.ctrl || mods.cmd {
+                    self.history.close();
+                }
+                self.replace(range, "", Edit::Delete, true);
+            }
+            "Enter" if !self.read_only => {
+                let primary = mods.cmd || mods.ctrl;
+                let newline = self.multiline
+                    && !primary
+                    && (self.return_newline || self.password || mods.shift || mods.alt);
+                if newline {
+                    self.newline(mods.shift);
+                } else {
+                    self.history.close();
+                    return EditResult {
+                        submitted: true,
+                        ..EditResult::handled()
+                    };
+                }
+            }
+            _ => return EditResult::default(),
+        }
+        EditResult::handled()
+    }
+
+    pub(crate) fn newline(&mut self, soft: bool) {
+        if self.password || !self.is_rich() || self.has_extra_carets() {
+            self.replace(self.user_selection(), "\n", Edit::Newline, true);
+            return;
+        }
+        let block = self.active_block();
+        let line = self.line_of_byte(self.selection().start);
+        if !soft
+            && self.line_range(line).is_empty()
+            && self.selection().is_empty()
+            && block != Block::Paragraph
+            && !(block == Block::Code && self.block(line + 1) == Block::Code)
+        {
+            self.set_block(Block::Paragraph);
+            return;
+        }
+        if !soft {
+            self.replace(self.user_selection(), "\n", Edit::Newline, true);
+            return;
+        }
+        self.replace(self.user_selection(), "\n", Edit::SoftBreak, true);
+    }
+
+    pub fn format_chord(&self, event: &KeyEvent) -> Option<Mark> {
+        self.format_chord_on(event, KeyPlatform::Linux)
+    }
+
+    pub fn format_chord_on(&self, event: &KeyEvent, platform: KeyPlatform) -> Option<Mark> {
+        if !self.is_rich()
+            || platform == KeyPlatform::Mac && !event.mods.cmd
+            || event.mods.alt
+            || event.mods.shift
+            || !(event.mods.ctrl || event.mods.cmd)
+        {
+            return None;
+        }
+        let mark = match event.key.as_str() {
+            "b" | "B" => Mark::Bold,
+            "i" | "I" => Mark::Italic,
+            "u" | "U" => Mark::Underline,
+            _ => return None,
+        };
+        self.allows_mark(&mark).then_some(mark)
+    }
+
+    fn shortcut(&mut self, command: u8, shift: bool) -> EditResult {
+        if shift && command != b'z' {
+            return EditResult::default();
+        }
+        let mut outcome = EditResult::handled();
+        match command {
+            b'a' => self.select_all(),
+            b'd' if !self.password => {
+                self.add_next_occurrence();
+            }
+            b'c' | b'x' if command == b'c' || !self.read_only => {
+                self.history.close();
+                if command == b'x' {
+                    self.clear_typing_style();
+                }
+                if !self.password && self.has_any_selection() {
+                    outcome.copy = Some(self.selected_all());
+                    if command == b'x' {
+                        self.insert("");
+                    }
+                }
+            }
+            b'z' | b'y' if !self.read_only => {
+                if shift || command == b'y' {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+            }
+            _ => return EditResult::default(),
+        }
+        outcome
+    }
+}

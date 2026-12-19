@@ -1,0 +1,7 @@
+# WebP sources
+
+The VP8, VP8L and alpha codecs adapt [Bun's WebP implementation](https://github.com/oven-sh/bun/tree/a3362f02d662fde79adbfcbea00ad2d55380e0fb/src/webp) at revision `a3362f02d662fde79adbfcbea00ad2d55380e0fb`. References for the native Rattle kernels include [the kernel interface](https://github.com/oven-sh/bun/blob/a3362f02d662fde79adbfcbea00ad2d55380e0fb/src/highway/webp.rs), [encoder](https://github.com/oven-sh/bun/blob/a3362f02d662fde79adbfcbea00ad2d55380e0fb/src/jsc/bindings/highway_webp_encoder.cpp) and [decoder](https://github.com/oven-sh/bun/blob/a3362f02d662fde79adbfcbea00ad2d55380e0fb/src/jsc/bindings/highway_webp_decoder.cpp). See the [Bun MIT license](../LICENSE.bun).
+
+Both Bun and this port include work derived from [libwebp](https://github.com/webmproject/libwebp/tree/4fa21912338357f89e4fd51cf2368325b59e9bd9), revision `4fa21912338357f89e4fd51cf2368325b59e9bd9`. This includes probability tables, transforms, filtering, mode selection, and the RGBA compositing arithmetic from [anim_decode.c](https://github.com/webmproject/libwebp/blob/4fa21912338357f89e4fd51cf2368325b59e9bd9/src/demux/anim_decode.c). This directory carries the upstream [BSD 3-Clause license](LICENSE.libwebp) and [additional patent grant](PATENTS.libwebp).
+
+The codec uses Rattle for its scalar kernels, container validation, allocation accounting and animation handling. Builds and tests have no Bun, Highway or libwebp dependency. The small independent test vectors use synthetic RGBA inputs and libwebp 1.6.0.

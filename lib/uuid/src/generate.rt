@@ -1,0 +1,140 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::io;
+use std::os::linux;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+use super::Uuid;
+use rattle_uuid_codec::v7::{self, MAX_MS};
+
+/// No generated value is returned if its clock or randomness is unavailable.
+#[derive(Debug)]
+pub enum GenerateError {
+    Clock(io::Error),
+    Entropy(io::Error),
+    TicksOutOfRange,
+    SequenceOutOfRange,
+    NanosOutOfRange,
+    TimestampOutOfRange,
+    Exhausted,
+}
+
+impl fmt::Display for GenerateError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Clock(error) => write!(out, "Cannot read Unix time ({error})."),
+            Self::Entropy(error) => write!(out, "Cannot read OS randomness ({error})."),
+            Self::TicksOutOfRange => out.write_str("UUID Gregorian timestamps require 60 bits."),
+            Self::SequenceOutOfRange => out.write_str("UUID clock sequences require 14 bits."),
+            Self::NanosOutOfRange => out.write_str("Nanoseconds must be less than one billion."),
+            Self::TimestampOutOfRange => out.write_str(
+                "UUIDv7 requires a 48-bit Unix millisecond timestamp.",
+            ),
+            Self::Exhausted => out.write_str("The UUIDv7 timestamp and counter are exhausted."),
+        }
+    }
+}
+
+impl std::error::Error for GenerateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Clock(error) | Self::Entropy(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+// Ask the OS for each UUID, including the first in a forked child. No cached
+// file descriptor, buffered entropy or process-local pseudo-random state.
+pub(super) fn random<const N: usize>() -> Result<[u8; N], GenerateError> {
+    let mut bytes = [0u8; N];
+    let mut filled = 0;
+    while filled < N {
+        let count = linux::getrandom(&mut bytes[filled..], 0);
+        if count < 0 {
+            let error = io::Error::from_raw_os_error(-count as i32);
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(GenerateError::Entropy(error));
+        }
+        if count == 0 {
+            return Err(GenerateError::Entropy(io::ErrorKind::UnexpectedEof.into()));
+        }
+        filled += count as usize;
+    }
+    Ok(bytes)
+}
+
+impl Uuid {
+    /// Install version and variant in 16 random bytes.
+    pub const fn from_v4(bytes: [u8; 16]) -> Self {
+        Self::rfc(bytes, 4)
+    }
+
+    /// Generate a random UUID. Panics if OS randomness is unavailable.
+    pub fn new_v4() -> Self {
+        Self::try_new_v4().expect("Cannot generate a UUIDv4")
+    }
+
+    pub fn try_new_v4() -> Result<Self, GenerateError> {
+        Ok(Self::from_v4(random()?))
+    }
+
+    /// Build a UUIDv7 without touching the process sequence. Version and
+    /// variant overwrite the high four bits of random[0] and two of random[2].
+    pub fn from_v7(millis: u64, random: [u8; 10]) -> Result<Self, GenerateError> {
+        if millis > MAX_MS {
+            return Err(GenerateError::TimestampOutOfRange);
+        }
+        let mut bytes = [0; 16];
+        bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+        bytes[6..].copy_from_slice(&random);
+        Ok(Self::rfc(bytes, 7))
+    }
+
+    /// Use the supplied Unix milliseconds and 74 fresh random bits. This
+    /// constructor does not affect the process-wide `now_v7` sequence.
+    pub fn new_v7(millis: u64) -> Result<Self, GenerateError> {
+        Self::from_v7(millis, random()?)
+    }
+
+    /// Generate a process-monotone UUIDv7. Panics on generator failure.
+    pub fn now_v7() -> Self {
+        Self::try_now_v7().expect("Cannot generate a UUIDv7")
+    }
+
+    /// Concurrent calls are ordered at the successful atomic update. A clock
+    /// rollback keeps the last timestamp until wall time catches up.
+    pub fn try_now_v7() -> Result<Self, GenerateError> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = UNIX_EPOCH.try_elapsed().map_err(GenerateError::Clock)?;
+        let millis = u64::try_from(now.as_millis()).map_err(
+            |_| GenerateError::TimestampOutOfRange,
+        )?;
+        generate(&LAST, millis, random()?)
+    }
+}
+
+// RFC 9562 §6.2, method 1. Only the packed timestamp and sequence
+// participate in synchronization. No other memory is published.
+fn generate(last: &AtomicU64, millis: u64, bytes: [u8; 10]) -> Result<Uuid, GenerateError> {
+    let [hi, lo, a, b, c, d, e, f, g, h] = bytes;
+    let seed = u16::from_be_bytes([hi, lo]);
+    let tail = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
+    let mut prev = last.load(Ordering::Relaxed);
+    loop {
+        let next = v7::advance(prev, millis, seed).map_err(|error| match error {
+            v7::Error::Timestamp => GenerateError::TimestampOutOfRange,
+            v7::Error::Exhausted => GenerateError::Exhausted,
+        })?;
+        match last.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(Uuid::from_u128(v7::pack(next, tail))),
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

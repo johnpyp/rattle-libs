@@ -1,0 +1,258 @@
+#![dialect(Rust)]
+
+use crate::{
+    Describe, Deserialize, Deserializer, ErrorKind, Optional, Result, Serde, Serialize, Serializer,
+    Type, Value, from_value, to_value, wire,
+};
+
+fn object(entries: Vec<(&str, Value)>) -> Value {
+    Value::Object(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
+#[derive(Debug, PartialEq, Serde, Describe)]
+struct Patch {
+    #[serde(rename = "limit", alias = "old")]
+    strict: Optional<u8>,
+    nullable: Optional<Option<bool>>,
+    #[serde(serialize_always)]
+    explicit: Option<String>,
+    omitted: Option<String>,
+}
+
+#[test]
+fn missing_and_null_are_independent_of_output_omission() {
+    let patch: Patch = from_value(&object(vec![])).unwrap();
+    assert_eq!(patch.strict.as_ref(), None);
+    assert_eq!(patch.nullable, Optional(None));
+    assert_eq!(patch.explicit, None);
+    assert_eq!(to_value(&patch).unwrap(), object(vec![("explicit", Value::Null)]));
+
+    let null = object(vec![("old", Value::Null)]);
+    let error = from_value::<Patch>(&null).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Type);
+    assert_eq!(error.pointer(), "/old");
+
+    let input = object(vec![
+        ("limit", Value::Number("12".into())),
+        ("nullable", Value::Null),
+        ("explicit", Value::String("hello".into())),
+    ]);
+    let updated: Patch = from_value(&input).unwrap();
+    assert_eq!(updated.strict.as_ref(), Some(&12));
+    assert_eq!(updated.nullable, Optional(Some(None)));
+    assert_eq!(to_value(&updated).unwrap(), input);
+    assert_eq!(updated.strict.into_option(), Some(12));
+
+    let Type::Record { fields, .. } = Patch::describe() else {
+        panic!()
+    };
+    let Type::Optional(child) = (fields[0].ty)() else {
+        panic!()
+    };
+    assert!(matches!(child(), Type::Unsigned(8)));
+    assert!(matches!((fields[2].ty)(), Type::Optional(_)));
+}
+
+mod port {
+    use super::*;
+
+    pub type Schema = Option<String>;
+
+    pub fn fallback() -> Option<u16> {
+        Some(8080)
+    }
+
+    pub fn serialize<S: Serializer>(value: &Option<u16>, out: S) -> Result<S::Output> {
+        match value {
+            Some(port) => out.string(&port.to_string()),
+            None => out.null(),
+        }
+    }
+
+    pub fn deserialize<D: Deserializer>(input: &D) -> Result<Option<u16>> {
+        Option::<String>::deserialize(input)?
+            .map(|text| text
+                .parse()
+                .map_err(|_| crate::Error::expected("a port number")))
+            .transpose()
+    }
+
+    pub fn describe() -> Type {
+        Schema::describe()
+    }
+}
+
+#[derive(Debug, PartialEq, Serde, Describe)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    #[serde(default, alias = "count")]
+    retries: u8,
+    #[serde(default = port::fallback, rename = "port", alias = "old/port", hint = "tcp")]
+    #[serde(id = 3, with = port, serialize_always)]
+    endpoint: Option<u16>,
+}
+
+#[test]
+fn defaults_use_the_typed_value_and_keep_the_adapter_schema() {
+    let settings: Settings = from_value(&object(vec![])).unwrap();
+    assert_eq!(settings.retries, 0);
+    assert_eq!(settings.endpoint, Some(8080));
+    let wire = object(vec![
+        ("retries", Value::Number("0".into())),
+        ("port", Value::String("8080".into())),
+    ]);
+    assert_eq!(to_value(&settings).unwrap(), wire);
+
+    let alias = object(vec![("old/port", Value::Null), ("count", Value::Number("1".into()))]);
+    let cleared: Settings = from_value(&alias).unwrap();
+    assert_eq!(cleared.endpoint, None);
+    assert_eq!(cleared.retries, 1);
+    let Value::Object(fields) = to_value(&cleared).unwrap() else {
+        panic!()
+    };
+    assert_eq!(fields["port"], Value::Null);
+    let Type::Record { fields, .. } = Settings::describe() else {
+        panic!()
+    };
+    assert_eq!(fields[1].id, Some(3));
+    assert_eq!(fields[1].name, "port");
+    assert_eq!(fields[1].hints, &["tcp"]);
+    let Type::Optional(child) = (fields[1].ty)() else {
+        panic!()
+    };
+    assert!(matches!(child(), Type::String));
+
+    assert!(wire!(@serialize_always value [default, serialize_always]));
+    assert!(!wire!(@serialize_always value [default]));
+    assert!(wire!(@has_default value [default = port::fallback, alias = "legacy"]));
+    assert!(wire!(@has_default value [default]));
+    assert!(!wire!(@has_default value [serialize_always]));
+}
+
+#[test]
+fn present_and_ambiguous_members_never_use_the_fallback() {
+    fn unexpected() -> u8 {
+        panic!("a default ran for a present field")
+    }
+    #[derive(Debug, Deserialize)]
+    struct Request {
+        #[serde(alias = "old", default = unexpected)]
+        size: u8,
+    }
+    let present = object(vec![("old", Value::Number("3".into()))]);
+    assert_eq!(from_value::<Request>(&present).unwrap().size, 3);
+    let ambiguous = object(vec![("size", Value::Null), ("old", Value::Null)]);
+    let error = from_value::<Request>(&ambiguous).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::DuplicateField);
+    assert_eq!(error.pointer(), "/size");
+    for value in [Value::Null, Value::Bool(false)] {
+        let bad = object(vec![("old", value)]);
+        let error = from_value::<Request>(&bad).unwrap_err();
+        assert_eq!(error.pointer(), "/old");
+    }
+    let bad = object(vec![("count", Value::Null)]);
+    assert_eq!(from_value::<Settings>(&bad).unwrap_err().pointer(), "/count");
+    let bad = object(vec![("old/port", Value::String("nan".into()))]);
+    assert_eq!(from_value::<Settings>(&bad).unwrap_err().pointer(), "/old~1port");
+}
+
+mod adapter {
+    use super::*;
+
+    pub fn serialize<S: Serializer, T: Serialize>(value: &T, output: S) -> Result<S::Output> {
+        value.serialize(output)
+    }
+
+    pub fn deserialize<D: Deserializer, T: Deserialize>(input: &D) -> Result<T> {
+        T::deserialize(input)
+    }
+}
+
+#[derive(Serde, Debug, PartialEq)]
+struct NoDefault {
+    name: String,
+}
+
+#[derive(Serde, Debug, PartialEq)]
+struct Group<T, U> {
+    #[serde(default)]
+    first: T,
+    #[serde(default, with = adapter)]
+    members: Vec<U>,
+    #[serde(serialize_always, with = adapter)]
+    last: Option<U>,
+    #[serde(default)]
+    extra: Optional<U>,
+}
+
+#[derive(Serde, Debug, PartialEq)]
+enum Change<T> {
+    #[serde(with = adapter)]
+    Added(T),
+}
+
+#[test]
+fn defaults_constrain_the_field_type_only_and_adapters_can_be_generic() {
+    let mut group: Group<u32, NoDefault> = from_value(&object(vec![])).unwrap();
+    assert_eq!(group.first, 0);
+    assert!(group.members.is_empty());
+    assert_eq!(group.extra, Optional::default());
+    let Value::Object(fields) = to_value(&group).unwrap() else {
+        panic!()
+    };
+    assert_eq!(fields["last"], Value::Null);
+    assert!(!fields.contains_key("extra"));
+    group.last = Some(NoDefault { name: "Kim".into() });
+    super::check(Change::Added(group));
+}
+
+// Deliberately use names that also occur in generated code.
+mod names {
+    use crate::{Serde, Serializer, Deserializer, Deserialize, Serialize, Result};
+
+    struct Default;
+
+    struct Ok;
+
+    struct Err;
+
+    fn fields() -> u8 {
+        42
+    }
+
+    fn input() -> u8 {
+        7
+    }
+
+    fn source<D: Deserializer>(value: &D) -> Result<u8> {
+        u8::deserialize(value)
+    }
+
+    fn writer<S: Serializer>(value: &u8, output: S) -> Result<S::Output> {
+        value.serialize(output)
+    }
+
+    #[derive(Serde, Debug, PartialEq)]
+    struct Record {
+        #[serde(default = fields, serialize_with = writer, deserialize_with = source)]
+        fields: u8,
+        #[serde(default = input)]
+        input: u8,
+        #[serde(default)]
+        output: u8,
+    }
+
+    #[test]
+    fn generated_names_do_not_capture_user_items() {
+        let record: Record = crate::from_value(&super::object(vec![])).unwrap();
+        assert_eq!(record.fields, 42);
+        assert_eq!(record.input, 7);
+        assert_eq!(record.output, 0);
+        super::super::check(record);
+    }
+}

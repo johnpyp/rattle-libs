@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+
+use super::*;
+use h2::{Config, Event, Role};
+
+fn peers(window: u32) -> (Connection, Connection) {
+    let mut a = Connection::client();
+    let mut b = Connection::new(
+        Role::Server,
+        Config {
+            enable_connect_protocol: true,
+            initial_window_size: window,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    b.receive(&a.take_output()).unwrap();
+    a.receive(&b.take_output()).unwrap();
+    b.receive(&a.take_output()).unwrap();
+    (a, b)
+}
+
+fn exchange(tx: &mut Connection, rx: &mut Connection) -> (StreamId, Headers, bool) {
+    let mut events = rx.receive(&tx.take_output()).unwrap();
+    let Event::Headers {
+        stream_id,
+        headers,
+        end_stream,
+    } = events.pop().unwrap()
+    else {
+        panic!()
+    };
+    (stream_id, headers, end_stream)
+}
+
+fn tunnels(a: &mut Connection, b: &mut Connection) -> (Tunnel, Tunnel) {
+    let client = Client::new()
+        .origin("https://example.test")
+        .protocol("demo")
+        .require_protocol(true)
+        .header("authorization", "Bearer disposable")
+        .deflate(ws::Deflate::default());
+    let server = Server::new()
+        .protocol("demo")
+        .allow_origin("https://example.test")
+        .deflate(ws::Deflate::default());
+    let pending = open(a, &client, "https", "example.test", "/socket?x=y").unwrap();
+    let (id, request, end) = exchange(a, b);
+    assert_eq!(id, pending.stream_id());
+    assert_eq!(request.get(":method"), Some("CONNECT"));
+    assert_eq!(request.get(":protocol"), Some("websocket"));
+    assert_eq!(request.get(":path"), Some("/socket?x=y"));
+    assert_eq!(request.get("authorization"),Some("Bearer disposable"));
+    assert_eq!(request.get("sec-websocket-version"),Some("13"));
+    for name in ["host", "connection", "upgrade", "sec-websocket-key"] {
+        assert!(request.get(name).is_none());
+    }
+    let server = accept(b, &server, id, &request, end).unwrap();
+    let (id, response, end) = exchange(b, a);
+    assert_eq!(response.status(),Some(200));
+    assert!(response.get("sec-websocket-accept").is_none());
+    let client = pending.finish(id, &response, end).unwrap();
+    assert_eq!(client.socket().protocol(),Some("demo"));
+    assert_eq!(client.socket().deflate(),Some(ws::Deflate::default()));
+    (client, server)
+}
+
+#[test]
+fn connect_requires_advertisement_and_correct_request() {
+    let client = Client::new();
+    let mut a = Connection::client();
+    assert!(matches!(open(&mut a,&client,"https","local","/"),Err(Error::Unsupported)));
+    let (mut a, mut b) = peers(1024);
+    assert!(matches!(open(&mut a,&client,"wss","local","/"), Err(Error::InvalidHandshake)));
+    let pending = open(&mut a, &client, "https", "local", "/").unwrap();
+    let (id, mut fields, end) = exchange(&mut a, &mut b);
+    let server = Server::new();
+    assert!(accept(&mut b,&server,id,&fields,true).is_err());
+    fields.append("sec-websocket-key", "forbidden");
+    assert!(accept(&mut b,&server,id,&fields,end).is_err());
+    b.send_headers(id, &Headers::response(403), true).unwrap();
+    let (id, reply, end) = exchange(&mut b, &mut a);
+    assert!(matches!(pending.finish(id,&reply,end),Err(Error::Rejected(403))));
+}
+
+#[test]
+fn one_byte_window_ping_during_message_and_orderly_end_stream() {
+    let (mut a, mut b) = peers(1);
+    let (mut client, mut server) = tunnels(&mut a, &mut b);
+    let id = client.stream_id();
+    client
+        .socket_mut()
+        .send_binary_fragment(b"first", false)
+        .unwrap();
+    client.socket_mut().ping(b"check").unwrap();
+    client
+        .socket_mut()
+        .send_binary_fragment(b"last", true)
+        .unwrap();
+    let mut events = Vec::new();
+    let mut responses = Vec::new();
+    for _ in 0..128 {
+        client.flush(&mut a).unwrap();
+        for event in b.receive(&a.take_output()).unwrap() {
+            if let Event::Data {
+                stream_id,
+                data,
+                end_stream,
+            } = event
+            {
+                assert!(data.len() <= 1);
+                server
+                    .receive(&mut b, stream_id, &data, end_stream, |socket, msg| {
+                        if let Message::Binary(bytes) = &msg {
+                            socket.send_binary(bytes)?;
+                        }
+                        events.push(msg);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        server.flush(&mut b).unwrap();
+        for event in a.receive(&b.take_output()).unwrap() {
+            if let Event::Data {
+                stream_id,
+                data,
+                end_stream,
+            } = event
+            {
+                client
+                    .receive(&mut a, stream_id, &data, end_stream, |_, msg| {
+                        responses.push(msg);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        if responses.len() == 2 && client.socket().state() == ws::State::Open {
+            client.socket_mut().close(None).unwrap();
+        }
+        if !a.is_open(id) && !b.is_open(id) {
+            break;
+        }
+    }
+    assert_eq!(events,[Message::Ping(b"check".to_vec()),Message::Binary(b"firstlast".to_vec()),Message::Close(None)]);
+    assert_eq!(responses,[Message::Pong(b"check".to_vec()),Message::Binary(b"firstlast".to_vec()),Message::Close(None)]);
+    assert!(!a.is_open(id) && !b.is_open(id));
+    a.finish().unwrap();
+    b.finish().unwrap();
+}
+
+#[test]
+fn abrupt_end_or_reset_affects_only_one_stream() {
+    let (mut a, mut b) = peers(4096);
+    let (first, mut remote) = tunnels(&mut a, &mut b);
+    let (mut second, mut peer) = tunnels(&mut a, &mut b);
+    let id = first.stream_id();
+    assert!(matches!(remote.receive(&mut b,second.stream_id(),b"",false,|_,_| Ok(())),Err(Error::WrongStream)));
+    a.send_data(id, b"", true).unwrap();
+    let mut events = b.receive(&a.take_output()).unwrap();
+    let Event::Data {
+        stream_id,
+        data,
+        end_stream,
+    } = events.pop().unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(remote.receive(&mut b,stream_id,&data,end_stream,|_,_| Ok(())), Err(Error::WebSocket(ws::Error::UnexpectedEof))));
+    remote.cancel(&mut b).unwrap();
+    assert_eq!(a.receive(&b.take_output()).unwrap(),[Event::Reset { stream_id: id, code: h2::Code::CANCEL }]);
+    second.socket_mut().send_text("active").unwrap();
+    second.flush(&mut a).unwrap();
+    let mut events = b.receive(&a.take_output()).unwrap();
+    let Event::Data {
+        stream_id,
+        data,
+        end_stream,
+    } = events.pop().unwrap()
+    else {
+        panic!()
+    };
+    let mut received = None;
+    peer.receive(&mut b, stream_id, &data, end_stream, |_, msg| {
+        received = Some(msg);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(received,Some(Message::Text("active".into())));
+}

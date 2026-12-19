@@ -1,0 +1,215 @@
+#![dialect(Rust)]
+
+//! Level-triggered accept and notification fds, one-shot client interests
+//! and one timer per live deadline. A quiet stream consumes no worker or
+//! periodic scan. Always bound the work of a single readiness event.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::net::TcpListener;
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::Receiver};
+use std::time::{Duration, Instant};
+use crate::socket::Socket;
+use crate::{Error, RequestHead, Response, Result, codec};
+use super::connection::{Connection, Service};
+use super::dispatch::{Completed, Dispatch};
+use super::ready::{self, Bell, Poller};
+use super::{Exchange, Routing, Server, bounded_error};
+
+const ACCEPT: u64 = 0;
+const NOTIFY: u64 = 1;
+const ACCEPT_BATCH: usize = 64;
+const MAIL_BATCH: usize = 256;
+// The caller owns the stop predicate, so no descriptor may signal it.
+const STOP_CHECK_MS: u32 = 50;
+
+struct Reactor<C> {
+    listener: Option<TcpListener>,
+    poller: Poller,
+    service: Service<C>,
+    next_id: u64,
+    clients: BTreeMap<u64, Connection<C>>,
+    timers: BTreeSet<(Instant, u64)>,
+    replies: Receiver<(u64, Completed<C>)>,
+    notified: Receiver<(u64, usize)>,
+}
+
+pub(super) fn serve<C: Send + 'static>(
+    server: Server,
+    stopping: impl Fn() -> bool,
+    errors: impl Fn(Error) -> Response + Send + Sync + 'static,
+    routing: Routing<C>,
+    handle: impl Fn(C, &mut Exchange, RequestHead) -> Result<()> + Send + Sync + 'static,
+) -> Result<()> {
+    if server.workers == 0 || server.stream_workers == 0 {
+        return Err(Error::Io(ErrorKind::InvalidInput));
+    }
+    let poller = Poller::new()?;
+    let (bell, notified) = Bell::new()?;
+    poller.add(server.listener.as_raw_fd(), ACCEPT, ready::READ)?;
+    poller.add(bell.fd(), NOTIFY, ready::READ)?;
+    let (jobs, replies) = Dispatch::new(&server, bell.clone(), errors, handle)?;
+    let closing = Arc::new(AtomicBool::new(false));
+    let mut reactor = Reactor {
+        listener: Some(server.listener),
+        poller,
+        service: Service {
+            jobs,
+            bell,
+            closing: closing.clone(),
+            routing,
+            allow_upgrade: server.allow_upgrade,
+            max_upgrades: server.max_upgrades,
+            upgrades: 0,
+        },
+        next_id: 2,
+        clients: BTreeMap::new(),
+        timers: BTreeSet::new(),
+        replies,
+        notified,
+    };
+    let result = reactor.run(stopping);
+    closing.store(true, Ordering::Release);
+    result
+}
+
+impl<C: Send + 'static> Reactor<C> {
+    fn accept(&mut self) -> Result<()> {
+        let Some(listener) = &self.listener else {
+            return Ok(());
+        };
+        let limits = &self.service.jobs.limits;
+        for _ in 0..ACCEPT_BATCH {
+            let (stream, _) = match listener.accept() {
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) =>
+                    continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                result => result?,
+            };
+            let Ok(mut socket) = Socket::new(stream, limits, Some(self.service.closing.clone()))
+            else {
+                continue;
+            };
+            if socket.set_nonblocking(true).is_err() {
+                continue;
+            }
+            if self.clients.len() >= limits.max_connections {
+                // Overload must not allocate another queue or stall accept.
+                let mut error = bounded_error((self.service.jobs.errors)(Error::Busy), limits);
+                error.headers.set("connection", "close");
+                let _ = codec::write_response(&mut socket, "", &error, limits);
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id = id.checked_add(1).ok_or(Error::InvalidState)?;
+            self.poller
+                .add(socket.as_raw_fd(), id, ready::READ | ready::ONESHOT)?;
+            let client = Connection::new(id, socket, &self.service);
+            if let Some(at) = client.deadline() {
+                self.timers.insert((at, id));
+            }
+            self.clients.insert(id, client);
+        }
+        Ok(())
+    }
+
+    fn drive(&mut self, id: u64, mask: u32, done: Option<Completed<C>>) {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        if let Some(old) = client.deadline() {
+            self.timers.remove(&(old, id));
+        }
+        if !client.advance(&mut self.service, mask, done) {
+            self.clients.remove(&id);
+            return;
+        }
+        if let Some((fd, interest)) = client.interest()
+            && self.poller.arm(fd, id, interest).is_err()
+        {
+            self.clients.remove(&id);
+            return;
+        }
+        if let Some(at) = client.deadline() {
+            self.timers.insert((at, id));
+        }
+    }
+
+    fn callbacks(&mut self) {
+        self.service.bell.drain();
+        for i in 0..MAIL_BATCH {
+            let Ok((id, done)) = self.replies.try_recv() else {
+                break;
+            };
+            self.drive(id, 0, Some(done));
+            if i + 1 == MAIL_BATCH {
+                self.service.bell.ring();
+            }
+        }
+        for i in 0..MAIL_BATCH {
+            let Ok((id, request)) = self.notified.try_recv() else {
+                break;
+            };
+            if self
+                .clients
+                .get(&id)
+                .is_some_and(|client| client.notified(request))
+            {
+                self.drive(id, 0, None);
+            }
+            if i + 1 == MAIL_BATCH {
+                self.service.bell.ring();
+            }
+        }
+    }
+
+    fn timeouts(&mut self, now: Instant) -> u32 {
+        while let Some((deadline, id)) = self.timers.iter().next().copied() {
+            if deadline > now {
+                return timeout(deadline.saturating_duration_since(now));
+            }
+            self.drive(id, 0, None);
+        }
+        STOP_CHECK_MS
+    }
+
+    fn run(&mut self, stopping: impl Fn() -> bool) -> Result<()> {
+        let mut events = Vec::new();
+        let mut drain = None;
+        loop {
+            if self.listener.is_some() && stopping() {
+                self.listener = None;
+                self.service.closing.store(true, Ordering::Release);
+                drain = Instant::now().checked_add(self.service.jobs.limits.write_timeout);
+                let ids = self.clients.keys().copied().collect::<Vec<_>>();
+                for id in ids {
+                    self.drive(id, 0, None);
+                }
+            }
+            let now = Instant::now();
+            if self.listener.is_none()
+                && (self.clients.is_empty() || drain.is_some_and(|at| at <= now))
+            {
+                return Ok(());
+            }
+            let mut wait = self.timeouts(now);
+            if let Some(end) = drain {
+                wait = wait.min(timeout(end.saturating_duration_since(now)));
+            }
+            self.poller.wait(wait, &mut events)?;
+            for &(id, mask) in &events {
+                match id {
+                    ACCEPT => self.accept()?,
+                    NOTIFY => self.callbacks(),
+                    _ => self.drive(id, mask, None),
+                }
+            }
+        }
+    }
+}
+
+fn timeout(delay: Duration) -> u32 {
+    ((delay.as_nanos() + 999_999) / 1_000_000).min(STOP_CHECK_MS as u128) as u32
+}

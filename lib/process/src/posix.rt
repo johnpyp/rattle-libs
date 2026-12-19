@@ -1,0 +1,385 @@
+#![dialect(Rust)]
+
+//! glibc boundary for x86-64 Linux. Only this module owns raw process identifiers.
+
+mod jobs;
+
+use super::{Cancel, Program, Environment, Exit, pipe_error, pty};
+use std::ffi::{AsOsStr, OsStr, CString, c_char};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::linux;
+use std::ptr;
+use std::path::Path;
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
+
+pub(super) fn nonblocking<T: AsRawFd>(pipe: T) -> Result<T, String> {
+    if unsafe { fcntl(pipe.as_raw_fd(), F_SETFL, O_NONBLOCK) } < 0 {
+        return Err(pipe_error(io::Error::from_raw_os_error(errno())));
+    }
+    Ok(pipe)
+}
+
+/// Opening a named pipe must not stall the polling thread waiting for a
+/// writer. Return the blocking descriptor a child normally expects on stdin.
+pub(super) fn open_input(path: &Path) -> Result<OwnedFd, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("Could not open child stdin ({e}). Check the input file."))?;
+    if unsafe { fcntl(file.as_raw_fd(), F_SETFL, 0) } < 0 {
+        return Err(pipe_error(io::Error::from_raw_os_error(errno())));
+    }
+    Ok(OwnedFd::from(file))
+}
+
+#[repr(C)]
+pub(super) struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+impl PollFd {
+    fn new<T: AsRawFd>(pipe: &Option<T>, events: i16) -> Self {
+        let fd = match pipe {
+            Some(p) => p.as_raw_fd(),
+            None => -1,
+        };
+        PollFd {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+
+    pub(super) fn for_read<T: AsRawFd>(pipe: &Option<T>) -> Self {
+        Self::new(pipe, POLLIN)
+    }
+
+    pub(super) fn for_write<T: AsRawFd>(pipe: &Option<T>) -> Self {
+        Self::new(pipe, POLLOUT)
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.revents != 0
+    }
+}
+
+pub(super) fn wait(fds: &mut [PollFd], timeout_ms: i32) -> Result<bool, String> {
+    // The slice stays in place until poll returns, with one initialized entry per descriptor.
+    let count = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout_ms) };
+    if count >= 0 {
+        return Ok(count > 0);
+    }
+    if errno() == EINTR {
+        return Ok(false);
+    }
+    Err("Could not monitor the child process. Check system resource limits.".to_string())
+}
+
+pub(super) fn available(reader: &impl AsRawFd) -> Result<usize, String> {
+    let mut count = [0u8; 4];
+    let status = linux::ioctl_fionread(reader.as_raw_fd() as u32, FIONREAD, &mut count);
+    if status < 0 {
+        return Err(pipe_error(io::Error::from_raw_os_error(-status as i32)));
+    }
+    Ok(u32::from_ne_bytes(count) as usize)
+}
+
+fn pidfd(pid: u32) -> Option<OwnedFd> {
+    let raw = linux::pidfd_open(pid, 0);
+    if raw < 0 {
+        return None;
+    }
+    // pidfd_open returns a fresh close-on-exec descriptor on success.
+    Some(unsafe { OwnedFd::from_raw_fd(raw as i32) })
+}
+
+pub(super) struct Child(i32);
+
+impl Child {
+    pub(super) fn id(&self) -> u32 {
+        self.0 as u32
+    }
+
+    pub(super) fn exit_fd(&self) -> Option<OwnedFd> {
+        pidfd(self.id())
+    }
+
+    pub(super) fn try_wait(&mut self) -> Result<Option<Exit>, String> {
+        self.wait(WNOHANG)
+    }
+
+    fn wait(&mut self, flags: i32) -> Result<Option<Exit>, String> {
+        let mut status = 0;
+        loop {
+            let pid = unsafe { waitpid(self.0, &mut status, flags) };
+            if pid == 0 {
+                return Ok(None);
+            }
+            if pid > 0 {
+                self.0 = 0;
+                let signal = status & 127;
+                return Ok(Some(if signal == 0 {
+                    Exit::Code((status >> 8) & 255)
+                } else {
+                    Exit::Signal(signal)
+                }));
+            }
+            if errno() != EINTR {
+                self.0 = 0;
+                return Err(
+                    "Lost child exit status. Inspect the workspace before retrying.".to_string(),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // Keep the leader unreaped until the last signal so its PID cannot be reused.
+        if self.0 > 0 {
+            jobs::terminate_descendants(self.id());
+            unsafe { kill(-self.0, SIGKILL) };
+            let _ = self.wait(0);
+        }
+    }
+}
+
+fn c_string(text: &OsStr) -> Result<CString, String> {
+    CString::new(text.as_bytes()).map_err(
+        |_| "Remove NUL bytes from the command and working directory.".to_string(),
+    )
+}
+
+fn check(code: i32) -> Result<(), String> {
+    if code == 0 {
+        return Ok(());
+    }
+    let error = io::Error::from_raw_os_error(code);
+    Err(format!("Could not launch process ({error}). Check the executable and working directory."))
+}
+
+pub(super) enum Stdio {
+    Pipes([OwnedFd; 3]),
+    Terminal(pty::Slave),
+}
+
+pub(super) fn spawn<A: AsOsStr>(
+    command: Program<'_, A>,
+    stdio: Stdio,
+    fd3: Option<OwnedFd>,
+    cancel: &Cancel,
+) -> Result<Option<Child>, String> {
+    if command.argv.is_empty() || !command.argv[0].as_ref().as_bytes().starts_with(b"/") {
+        return Err("Choose an absolute path for the executable.".to_string());
+    }
+    let cwd = c_string(command.cwd)?;
+    let mut strings = Vec::new();
+    for arg in command.argv {
+        strings.push(c_string(arg.as_ref())?);
+    }
+    let mut argv = Vec::new();
+    for arg in &strings {
+        argv.push(arg.as_c_str().as_ptr());
+    }
+    argv.push(ptr::null());
+    let terminal = matches!(&stdio, Stdio::Terminal(_));
+    let extra = command.env;
+    let removed = command.removed;
+    if removed.iter().any(|name| name.is_empty() || name.contains('=') || name.contains('\0')) {
+        return Err("Use nonempty environment names without NUL bytes or equals signs.".into());
+    }
+    let excluded = |key: &[u8]| removed.iter().any(|name| name.as_bytes() == key);
+    let overridden = |key: &[u8]| excluded(key)
+        || extra.iter().any(|(name, _)| name.as_bytes() == key);
+    let mut needs_term = terminal && !excluded(b"TERM");
+    let mut environment = Vec::new();
+    for (i, (key, value)) in extra.iter().enumerate() {
+        if key.is_empty() || key.contains('=') || extra[..i].iter().any(|(name, _)| name == key) {
+            return Err("Use unique, nonempty environment names without equals signs.".into());
+        }
+        if terminal && key == "TERM" {
+            if value.is_empty() {
+                continue;
+            }
+            needs_term = false;
+        }
+        let entry = CString::new(format!("{key}={value}")).map_err(|_| String::from(
+            "Remove NUL bytes from the child environment.",
+        ))?;
+        environment.push(entry);
+    }
+    if command.base == Environment::Parent {
+        for (mut key, value) in std::env::vars_os() {
+            if overridden(key.as_os_str().as_bytes()) {
+                continue;
+            }
+            if terminal && key.as_os_str().as_bytes() == b"TERM" {
+                if value.is_empty() {
+                    continue;
+                }
+                needs_term = false;
+            }
+            key.push("=");
+            key.push(value);
+            environment.push(c_string(key.as_os_str())?);
+        }
+    }
+    let mut env = Vec::new();
+    for (key, default) in [
+        ("PATH", c"PATH=/usr/bin:/bin".as_ptr()),
+        ("LC_ALL", c"LC_ALL=C.UTF-8".as_ptr()),
+        ("HOME", c"HOME=/nonexistent".as_ptr()),
+    ] {
+        if command.base == Environment::Minimal && !overridden(key.as_bytes()) {
+            env.push(default);
+        }
+    }
+    if needs_term {
+        env.push(c"TERM=xterm-256color".as_ptr());
+    }
+    for entry in &environment {
+        env.push(entry.as_c_str().as_ptr());
+    }
+    env.push(ptr::null());
+
+    let mut actions = [0u64; 10];
+    let mut attrs = [0u64; 42];
+    let mut signals = [0u64; 16];
+    let mut pid = 0;
+    // glibc borrows these arrays and strings synchronously through posix_spawn.
+    unsafe {
+        check(posix_spawn_file_actions_init(&mut actions))?;
+        let mut actions = Actions(&mut actions);
+        check(posix_spawnattr_init(&mut attrs))?;
+        let attrs = Attributes(&mut attrs);
+        check(sigemptyset(&mut signals))?;
+        check(posix_spawnattr_setsigmask(attrs.0, &signals))?;
+        check(sigfillset(&mut signals))?;
+        check(posix_spawnattr_setsigdefault(attrs.0, &signals))?;
+        check(posix_spawnattr_setflags(attrs.0, SETSID | SETSIGMASK | SETSIGDEF))?;
+
+        // Resolve a pinned /proc/self/fd/<n> directory before dup2 can replace it.
+        check(posix_spawn_file_actions_addchdir_np(actions.0, cwd.as_c_str().as_ptr()))?;
+        match &stdio {
+            Stdio::Pipes(ends) => {
+                for (i, end) in ends.iter().enumerate() {
+                    actions.copy(end, i as i32)?;
+                }
+            }
+            Stdio::Terminal(slave) => {
+                // SETSID runs before file actions. Opening the slave as the
+                // session leader (without O_NOCTTY) makes it controlling.
+                check(posix_spawn_file_actions_addopen(actions.0, 0, slave.path(), O_RDWR, 0))?;
+                check(posix_spawn_file_actions_adddup2(actions.0, 0, 1))?;
+                check(posix_spawn_file_actions_adddup2(actions.0, 0, 2))?;
+            }
+        }
+        if let Some(input) = &fd3 {
+            actions.copy(input, 3)?;
+        }
+        check(posix_spawn_file_actions_addclosefrom_np(
+            actions.0,
+            if fd3.is_some() { 4 } else { 3 },
+        ))?;
+        if cancel.cancelled() {
+            return Ok(None);
+        }
+        check(posix_spawn(
+            &mut pid,
+            argv[0],
+            actions.0,
+            attrs.0,
+            argv.as_ptr(),
+            env.as_ptr(),
+        ))?;
+    }
+    Ok(Some(Child(pid)))
+}
+
+// Opaque storage matching <spawn.h> and <signal.h> on x86-64 glibc >= 2.34.
+type SpawnActions = [u64; 10];
+type SpawnAttrs = [u64; 42];
+type SignalSet = [u64; 16];
+
+struct Actions<'a>(&'a mut SpawnActions);
+
+struct Attributes<'a>(&'a mut SpawnAttrs);
+
+impl Actions<'_> {
+    fn copy(&mut self, end: &OwnedFd, target: i32) -> Result<(), String> {
+        if end.as_raw_fd() < target {
+            return Err("Child pipe collision. Run with all standard streams open.".to_string());
+        }
+        check(unsafe { posix_spawn_file_actions_adddup2(self.0, end.as_raw_fd(), target) })
+    }
+}
+
+impl Drop for Actions<'_> {
+    fn drop(&mut self) {
+        unsafe { posix_spawn_file_actions_destroy(self.0) };
+    }
+}
+
+impl Drop for Attributes<'_> {
+    fn drop(&mut self) {
+        unsafe { posix_spawnattr_destroy(self.0) };
+    }
+}
+
+const SETSIGDEF: i16 = 4;
+const SETSIGMASK: i16 = 8;
+const SETSID: i16 = 128;
+const SIGKILL: i32 = 9;
+const WNOHANG: i32 = 1;
+const EINTR: i32 = 4;
+const F_SETFL: i32 = 4;
+const O_RDWR: i32 = 2;
+const O_NONBLOCK: i32 = 0o4000;
+const FIONREAD: u32 = 0x541b;
+const POLLIN: i16 = 1;
+const POLLOUT: i16 = 4;
+
+fn errno() -> i32 {
+    unsafe { *__errno_location() }
+}
+
+unsafe extern "C" {
+    fn posix_spawn(
+        pid: &mut i32,
+        path: *const c_char,
+        actions: &SpawnActions,
+        attrs: &SpawnAttrs,
+        argv: *const *const c_char,
+        env: *const *const c_char,
+    ) -> i32;
+    fn posix_spawn_file_actions_init(actions: &mut SpawnActions) -> i32;
+    fn posix_spawn_file_actions_destroy(actions: &mut SpawnActions) -> i32;
+    fn posix_spawn_file_actions_addchdir_np(actions: &mut SpawnActions, path: *const c_char) -> i32;
+    fn posix_spawn_file_actions_addopen(
+        actions: &mut SpawnActions,
+        fd: i32,
+        path: *const c_char,
+        flags: i32,
+        mode: u32,
+    ) -> i32;
+    fn posix_spawn_file_actions_adddup2(actions: &mut SpawnActions, from: i32, to: i32) -> i32;
+    fn posix_spawn_file_actions_addclosefrom_np(actions: &mut SpawnActions, from: i32) -> i32;
+    fn posix_spawnattr_init(attrs: &mut SpawnAttrs) -> i32;
+    fn posix_spawnattr_destroy(attrs: &mut SpawnAttrs) -> i32;
+    fn posix_spawnattr_setflags(attrs: &mut SpawnAttrs, flags: i16) -> i32;
+    fn posix_spawnattr_setsigmask(attrs: &mut SpawnAttrs, signals: &SignalSet) -> i32;
+    fn posix_spawnattr_setsigdefault(attrs: &mut SpawnAttrs, signals: &SignalSet) -> i32;
+    fn sigemptyset(signals: &mut SignalSet) -> i32;
+    fn sigfillset(signals: &mut SignalSet) -> i32;
+    fn __errno_location() -> *const i32;
+    fn fcntl(fd: i32, cmd: i32, value: i32) -> i32;
+    fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
+    fn kill(pid: i32, signal: i32) -> i32;
+    fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
+}

@@ -1,0 +1,385 @@
+#![dialect(Rust)]
+
+//! Display coordinates for composition and masking. A preedit replaces
+//! the visible selection but leaves the document untouched until commit.
+
+use super::{Edit, TextEdit, floor, normalize};
+use std::ops::Range;
+
+pub const MULTILINE_SECURE_MASK: &str = "••••••••••••";
+pub const IME_WINDOW_BYTES: usize = 4096;
+const BULLET: char = '•';
+
+#[derive(Clone)]
+pub(super) struct Preedit {
+    text: String,
+    cursor: Option<Range<usize>>,
+    clauses: Vec<Clause>,
+}
+
+/// A substring for a platform input method. The selection is local to
+/// this string, whose byte zero corresponds to `start` in the document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImeText {
+    pub text: String,
+    pub start: usize,
+    pub selection: Range<usize>,
+}
+
+impl TextEdit {
+    pub fn password(mut self, enabled: bool) -> Self {
+        self.set_password(enabled);
+        self
+    }
+
+    /// Clear any existing history and composition before entering password
+    /// mode. An explicitly revealed password keeps the same restrictions.
+    pub fn set_password(&mut self, enabled: bool) {
+        if enabled == self.password {
+            return;
+        }
+        self.cache = crate::Cache::default();
+        self.clear_drag_anchor();
+        self.password = enabled;
+        self.revealed = false;
+        self.cancel_composition();
+        self.history.clear();
+        self.typing = None;
+        if enabled {
+            self.transforms = Transforms::default();
+            self.state = super::State::at(self.caret());
+        } else {
+            self.init_paragraphs();
+        }
+        self.column = None;
+    }
+
+    pub fn is_password(&self) -> bool {
+        self.password
+    }
+
+    pub fn set_revealed(&mut self, visible: bool) {
+        self.revealed = visible && self.password;
+        self.column = None;
+    }
+
+    pub fn is_revealed(&self) -> bool {
+        self.revealed
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.password && !self.revealed
+    }
+
+    pub(super) fn hidden_multiline(&self) -> bool {
+        self.multiline && self.is_masked()
+    }
+
+    // A fixed-length mask has no meaningful interior. A pristine hidden
+    // document is replaced on its first edit rather than appended to.
+    pub(super) fn user_selection(&self) -> Range<usize> {
+        if !self.hidden_multiline() {
+            return self.selection();
+        }
+        let n = self.text.len();
+        if self.is_pristine() || self.anchor() != self.caret() {
+            0..n
+        } else {
+            n..n
+        }
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.composition.is_some()
+    }
+
+    pub fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
+        let active = self.composition.as_ref()?;
+        Some((
+            &active.text,
+            active.cursor.as_ref().map(|c| (c.start, c.end)),
+        ))
+    }
+
+    pub(super) fn compose(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        if self.password || self.read_only || text.is_empty() {
+            self.cancel_composition();
+            return;
+        }
+        let text = normalize(text, self.multiline, false).into_owned();
+        let cursor = cursor.map(|(a, b)| floor(&text, a.min(b))..floor(&text, a.max(b)));
+        self.transforms.invalidate();
+        self.composition = (!text.is_empty()).then_some(Preedit {
+            text,
+            cursor,
+            clauses: Vec::new(),
+        });
+        self.column = None;
+    }
+
+    pub fn cancel_composition(&mut self) {
+        if self.composition.take().is_some() {
+            self.transforms.invalidate();
+        }
+    }
+
+    pub fn finish_composition(&mut self) -> bool {
+        let Some(active) = self.composition.take() else {
+            return false;
+        };
+        self.transforms.invalidate();
+        self.replace(self.selection(), &active.text, Edit::Text, true);
+        true
+    }
+
+    pub fn display_text(&self) -> String {
+        if self.hidden_multiline() && !self.text.is_empty() {
+            return MULTILINE_SECURE_MASK.to_owned();
+        }
+        if self.is_masked() {
+            return "•".repeat(self.text.chars().count());
+        }
+        if self.is_direct_display() {
+            self.text.clone()
+        } else {
+            self.transformed_text(true)
+        }
+    }
+
+    pub fn display_preedit(&self) -> Option<Range<usize>> {
+        self.composition.as_ref()?;
+        self.display_map_cow().preedit()
+    }
+
+    pub fn display_selection(&self) -> Range<usize> {
+        let range = self.selection();
+        if let Some(active) = &self.composition {
+            let start = self.display_preedit_start();
+            return match &active.cursor {
+                Some(cursor) => start + cursor.start..start + cursor.end,
+                None => {
+                    let end = start + active.text.len();
+                    end..end
+                }
+            };
+        }
+        let (start, end) = self.display_selection_range(range.start, range.end);
+        start..end
+    }
+
+    /// Project directed endpoints, covering a whole replacement label
+    /// when either edge of a non-empty selection lies inside its source.
+    pub fn display_selection_range(&self, a: usize, b: usize) -> (usize, usize) {
+        let (a, b) = (floor(&self.text, a), floor(&self.text, b));
+        if self.hidden_multiline() {
+            return if a == b {
+                (0, 0)
+            } else {
+                (0, MULTILINE_SECURE_MASK.len())
+            };
+        }
+        if a == b || !self.has_replacements() {
+            return (self.display_index(a), self.display_index(b));
+        }
+        let map = self.display_map_cow();
+        if a < b {
+            (map.model_to_display(a), map.model_to_display_end(b))
+        } else {
+            (map.model_to_display_end(a), map.model_to_display(b))
+        }
+    }
+
+    pub fn display_caret(&self) -> usize {
+        if self.is_composing() {
+            self.display_selection().end
+        } else {
+            self.display_index(self.caret())
+        }
+    }
+
+    pub fn display_index(&self, byte: usize) -> usize {
+        let byte = floor(&self.text, byte);
+        if self.hidden_multiline() {
+            return if self.text.is_empty() {
+                0
+            } else {
+                MULTILINE_SECURE_MASK.len()
+            };
+        }
+        if self.is_masked() {
+            return self.text[..byte].chars().count() * BULLET.len_utf8();
+        }
+        self.display_map_cow().model_to_display(byte)
+    }
+
+    pub fn model_index(&self, byte: usize) -> usize {
+        if self.hidden_multiline() {
+            return self.text.len();
+        }
+        if self.is_masked() {
+            return self
+                .text
+                .char_indices()
+                .nth(byte / BULLET.len_utf8())
+                .map_or(self.text.len(), |(at, _)| at);
+        }
+        floor(&self.text, self.display_map_cow().display_to_model(byte))
+    }
+
+    /// A pointer action settles any visible composition before applying
+    /// the hit-test result. The clicked byte is in the displayed text.
+    pub fn select_at(&mut self, byte: usize, extend: bool) {
+        self.finish_composition();
+        self.history.close();
+        let focus = self.model_index_nearest(byte);
+        let anchor = if extend { self.anchor() } else { focus };
+        self.set_selection(anchor, focus);
+    }
+
+    pub fn ime_text(&self) -> Option<ImeText> {
+        if self.password || self.is_composing() {
+            return None;
+        }
+        let range = self.selection();
+        let lo = self
+            .text
+            .ceil_char_boundary(range.start.saturating_sub(1024));
+        let hi = floor(&self.text, range.end.saturating_add(1024));
+        let start = self.text[lo..range.start]
+            .rfind('\n')
+            .map_or(lo, |i| lo + i + 1);
+        let end = self.text[range.end..hi]
+            .find('\n')
+            .map_or(hi, |i| range.end + i);
+        Some(self.context(start, end))
+    }
+
+    /// Keep the previous start until the selection approaches an edge.
+    /// Never split a UTF-8 scalar or CRLF at either edge of the window.
+    pub fn ime_text_window(&self, previous: Option<usize>, limit: usize) -> Option<ImeText> {
+        if self.password || self.is_composing() {
+            return None;
+        }
+        let range = self.selection();
+        let text = self.text();
+        if range.len() > limit {
+            return None;
+        }
+        if text.len() <= limit {
+            return Some(self.context(0, text.len()));
+        }
+        let slack = limit - range.len();
+        let margin = (limit / 8).min(slack / 2);
+        let split = |at: usize| at > 0
+            && at < text.len()
+            && text.as_bytes()[at - 1..=at] == *b"\r\n";
+        let end_at = |start: usize| {
+            let end = floor(text, start.saturating_add(limit));
+            if split(end) { end - 1 } else { end }
+        };
+        if let Some(start) = previous.filter(|&i| text.is_char_boundary(i)
+            && i <= range.start
+            && !split(i))
+        {
+            let end = end_at(start);
+            if (start == 0 || range.start - start >= margin)
+                && (end == text.len() || end >= range.end.saturating_add(margin))
+            {
+                return Some(self.context(start, end));
+            }
+        }
+        let mut start = range
+            .start
+            .saturating_sub(slack / 2)
+            .min(text.len() - limit);
+        start = text.ceil_char_boundary(start);
+        if split(start) {
+            start += 1;
+        }
+        if start > range.start {
+            start = range.start;
+        }
+        if split(start) {
+            start -= 1;
+        }
+        let mut end = end_at(start);
+        if end < range.end {
+            start = text.ceil_char_boundary(range.end.saturating_sub(limit));
+            if split(start) {
+                start += 1;
+            }
+            end = end_at(start);
+        }
+        if start > range.start || end < range.end {
+            return None;
+        }
+        Some(self.context(start, end))
+    }
+
+    fn context(&self, start: usize, end: usize) -> ImeText {
+        let range = self.selection();
+        ImeText {
+            text: self.text[start..end].to_string(),
+            start,
+            selection: range.start - start..range.end - start,
+        }
+    }
+}
+
+mod accessibility;
+mod ime;
+
+pub use ime::{Clause, Ime};
+
+mod map;
+mod transforms;
+
+pub use map::{DisplayMap, DisplaySpan};
+pub(crate) use transforms::Transforms;
+
+mod rich;
+
+pub use accessibility::AccessibleText;
+pub use rich::{CodeBlockLayout, CodeBlockStyle, RichSnapshot, RichStyle};
+
+impl TextEdit {
+    pub fn display_secondary(&self) -> Vec<super::Caret> {
+        self.secondary_carets()
+            .map(|c| super::Caret::selection(
+                self.display_index(c.anchor),
+                self.display_index(c.focus),
+            ))
+            .collect()
+    }
+
+    pub fn is_direct_display(&self) -> bool {
+        !self.is_masked() && !self.is_composing() && !self.has_display_transforms()
+    }
+
+    pub fn display(&self) -> (String, Option<(usize, usize)>) {
+        (
+            self.display_text(),
+            self.display_preedit().map(|r| (r.start, r.end)),
+        )
+    }
+
+    /// Split a model range around temporary IME text. The replacement is
+    /// under the input method's control until a commit.
+    pub fn map_range_to_display(&self, start: usize, end: usize) -> Vec<(u32, u32)> {
+        if self.password {
+            return Vec::new();
+        }
+        self.display_map_cow()
+            .map_range(floor(&self.text, start), floor(&self.text, end))
+    }
+
+    pub fn display_pills(&self) -> Vec<(u32, u32, &str)> {
+        self.pills()
+            .filter_map(|(r, id)| {
+                let spans = self.map_range_to_display(r.start, r.end);
+                let &(a, b) = spans.first()?;
+                (spans.len() == 1 && b - a == r.len() as u32).then_some((a, b, id))
+            })
+            .collect()
+    }
+}

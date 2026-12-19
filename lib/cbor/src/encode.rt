@@ -1,0 +1,285 @@
+#![dialect(Rust)]
+
+//! Emit scalars and arrays straight into one buffer. A map holds offsets
+//! until its final length and ordering are known. Each typed field is serialized once.
+
+mod records;
+
+use crate::{Error, ErrorKind, Limits, MAX_DEPTH, Result, Serialize, Value, float};
+use records::{Fields, Items};
+use rattle_serde::{Error as DataError, ErrorKind as DataKind, Result as Emit};
+use std::collections::BTreeSet;
+use std::io::Write;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Encoder {
+    limits: Limits,
+    preserve: bool,
+    indefinite: bool,
+}
+
+impl Encoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Retain record declaration order and the order supplied by map writers.
+    pub fn preserve_order(mut self) -> Self {
+        self.preserve = true;
+        self
+    }
+
+    /// Use a break-terminated outer array or map. Nested lengths stay definite.
+    pub fn indefinite_root(mut self) -> Self {
+        self.indefinite = true;
+        self
+    }
+
+    pub fn to_vec<T: Serialize>(&self, value: &T) -> Result<Vec<u8>> {
+        self.emit(false, |out| value.serialize(out))
+    }
+
+    pub fn to_writer<T: Serialize>(&self, mut writer: impl Write, value: &T) -> Result<()> {
+        writer
+            .write_all(&self.to_vec(value)?)
+            .map_err(|e| Error::from(ErrorKind::Write(e.kind())))
+    }
+
+    pub fn encode(&self, value: &Value) -> Result<Vec<u8>> {
+        self.emit(false, |out| out.raw(value))
+    }
+
+    fn emit(&self, identity: bool, write: impl FnOnce(&mut Writer) -> Emit<()>) -> Result<Vec<u8>> {
+        let mut writer = Writer {
+            settings: *self,
+            bytes: Vec::new(),
+            failure: None,
+            depth: 0,
+            identity,
+        };
+        let result = write(&mut writer);
+        if let Some(kind) = writer.failure {
+            return Err(kind.into())
+        }
+        result?;
+        Ok(writer.bytes)
+    }
+}
+
+pub fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    Encoder::new().to_vec(value)
+}
+
+pub fn to_writer<T: Serialize>(writer: impl Write, value: &T) -> Result<()> {
+    Encoder::new().to_writer(writer, value)
+}
+
+impl Limits {
+    pub fn to_vec<T: Serialize>(&self, value: &T) -> Result<Vec<u8>> {
+        Encoder::new().with_limits(*self).to_vec(value)
+    }
+
+    pub fn to_writer<T: Serialize>(&self, writer: impl Write, value: &T) -> Result<()> {
+        Encoder::new().with_limits(*self).to_writer(writer, value)
+    }
+
+    pub fn encode(&self, value: &Value) -> Result<Vec<u8>> {
+        Encoder::new().with_limits(*self).encode(value)
+    }
+}
+
+/// The caller has already checked the key against its enclosing item budget.
+/// A map used as a key compares independently of pair order (RFC 8949 §5.6.1).
+pub(super) fn identity(key: &Value) -> Result<Vec<u8>> {
+    let limits = Limits {
+        max_bytes: usize::MAX,
+        max_values: usize::MAX,
+        max_depth: MAX_DEPTH,
+    };
+    Encoder::new()
+        .with_limits(limits)
+        .emit(true, |out| out.raw(key))
+}
+
+struct Writer {
+    settings: Encoder,
+    bytes: Vec<u8>,
+    failure: Option<ErrorKind>,
+    depth: usize,
+    // Only map-key comparisons identify the two zeroes and ignore NaN signs.
+    identity: bool,
+}
+
+fn argument(n: u64) -> u8 {
+    match n {
+        0..=23 => n as u8,
+        24..=255 => 24,
+        256..=65535 => 25,
+        65536..=4294967295 => 26,
+        _ => 27,
+    }
+}
+
+impl Writer {
+    fn reject(&mut self, kind: ErrorKind) -> DataError {
+        self.failure.get_or_insert(kind);
+        DataError::custom("CBOR encoding failed.")
+    }
+
+    fn visit(&mut self, container: bool) -> Emit<()> {
+        self.settings
+            .limits
+            .visit(self.depth, container)
+            .map_err(|e| self.reject(e))
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Emit<()> {
+        if bytes.len() > self.settings.limits.max_bytes - self.bytes.len() {
+            return Err(self.reject(ErrorKind::ByteLimit))
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn head(&mut self, major: u8, info: u8, n: u64) -> Emit<()> {
+        self.push(&[(major << 5) | info])?;
+        if info >= 24 {
+            let count = 1usize << (info - 24);
+            self.push(&n.to_be_bytes()[8 - count..])?;
+        }
+        Ok(())
+    }
+
+    fn scalar(&mut self, major: u8, n: u64) -> Emit<()> {
+        self.visit(false)?;
+        self.head(major, argument(n), n)
+    }
+
+    fn binary(&mut self, major: u8, bytes: &[u8]) -> Emit<()> {
+        self.scalar(major, bytes.len() as u64)?;
+        self.push(bytes)
+    }
+
+    fn signed_integer(&mut self, n: i128) -> Emit<()> {
+        // Major type 1 encodes -1 - n, including the most negative i128.
+        self.integer(n < 0, if n < 0 { !n } else { n } as u128)
+    }
+
+    fn integer(&mut self, negative: bool, magnitude: u128) -> Emit<()> {
+        if magnitude <= u64::MAX as u128 {
+            return self.scalar(u8::from(negative), magnitude as u64)
+        }
+        self.raw(&Value::integer(negative, magnitude))
+    }
+
+    fn real(&mut self, mut n: f64) -> Emit<()> {
+        self.visit(false)?;
+        if self.identity && (n == 0.0 || n.is_nan()) {
+            n = f64::from_bits(n.to_bits() & (u64::MAX >> 1));
+        }
+        let (info, bits) = float::shortest(n);
+        self.head(7, info, bits)
+    }
+
+    fn array<'a>(
+        &'a mut self,
+        len: usize,
+        write: impl FnOnce(&mut Items<'a>) -> Emit<()>,
+    ) -> Emit<()> {
+        self.visit(true)?;
+        let indefinite = self.depth == 0 && self.settings.indefinite;
+        if indefinite {
+            self.push(&[0x9f])?;
+        } else {
+            self.head(4, argument(len as u64), len as u64)?;
+        }
+        self.depth += 1;
+        let mut items = Items {
+            out: self,
+            count: 0,
+        };
+        write(&mut items)?;
+        items.out.depth -= 1;
+        if items.count != len {
+            return Err(DataError::new(
+                DataKind::Length,
+                "CBOR array length disagrees with its declaration.",
+            ))
+        }
+        if indefinite {
+            items.out.push(&[0xff])?;
+        }
+        Ok(())
+    }
+
+    fn fields<'a>(&'a mut self, write: impl FnOnce(&mut Fields<'a>) -> Emit<()>) -> Emit<()> {
+        self.visit(true)?;
+        let start = self.bytes.len();
+        // Reserve the one-byte head shared by maps of up to 23 pairs.
+        self.push(&[0])?;
+        self.depth += 1;
+        let mut fields = Fields {
+            out: self,
+            entries: Vec::new(),
+        };
+        write(&mut fields)?;
+        fields.out.depth -= 1;
+        fields.finish(start)
+    }
+
+    fn raw(&mut self, value: &Value) -> Emit<()> {
+        match value {
+            Value::Null => self.scalar(7, 22),
+            Value::Undefined => self.scalar(7, 23),
+            Value::Bool(v) => self.scalar(7, 20 + u64::from(*v)),
+            Value::Integer(n) => self.signed_integer(*n),
+            Value::Float(x) => self.real(*x),
+            Value::Simple(20..=31) => Err(self.reject(ErrorKind::InvalidSimple)),
+            Value::Simple(n) => self.scalar(7, *n as u64),
+            Value::Text(s) => self.binary(3, s.as_bytes()),
+            Value::Bytes(bytes) => self.binary(2, bytes),
+            Value::Tag(tag, inner) => {
+                self.visit(true)?;
+                self.head(6, argument(*tag), *tag)?;
+                self.depth += 1;
+                self.raw(inner)?;
+                self.depth -= 1;
+                Ok(())
+            }
+            Value::Array(values) => self.array(values.len(), |items| {
+                for item in values {
+                    items.out.raw(item)?;
+                    items.count += 1;
+                }
+                Ok(())
+            }),
+            Value::Map(values) => self.fields(|fields| {
+                let mut keys = BTreeSet::new();
+                for (key, value) in values {
+                    let start = fields.out.bytes.len();
+                    fields.out.raw(key)?;
+                    // Sorting the actual encodings already detects identical
+                    // scalar keys. Compound keys may contain signed zeroes,
+                    // NaNs or maps in differing entry orders.
+                    if !fields.out.identity
+                        && matches!(key, Value::Float(_) | Value::Array(_) | Value::Map(_) | Value::Tag(..))
+                    {
+                        let bytes = identity(key).map_err(|e| fields.out.reject(e.kind))?;
+                        if !keys.insert(bytes) {
+                            return Err(fields.out.reject(ErrorKind::DuplicateKey))
+                        }
+                    }
+                    let split = fields.out.bytes.len();
+                    fields.out.raw(value)?;
+                    fields.record(start, split);
+                }
+                Ok(())
+            }),
+        }
+    }
+}

@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+
+//! One interpreter loop owns all script calls, queued reactions and native
+//! continuations. Async calls start immediately, then release the caller at
+//! the first await. Promise jobs run only when the active stack is empty.
+
+use super::{Vm, memory, stack::invalid};
+use crate::error::{Diagnostic, DiagnosticKind, Fault, Result};
+use crate::host::{Call, Step};
+use crate::object::Scope;
+use crate::promise::Outcome;
+use crate::state::Terminal;
+use crate::task::{Action, Finish, Frame, Script, Task};
+use crate::value::Value;
+use std::mem::size_of;
+
+pub(super) enum Turn {
+    Continue,
+    Start(Task),
+    Park,
+    Sync(Call),
+    Complete(Outcome),
+    Done(rattle_json::Json),
+}
+
+impl Vm<'_> {
+    pub(crate) fn start_program(&mut self, program: usize) -> Result<()> {
+        // Check the entire admission cost before changing a finished session.
+        let bytes = self.programs[program].bytes();
+        self.check_space(
+            bytes + size_of::<Scope>() + size_of::<Frame>() + size_of::<Option<Task>>(),
+        )?;
+        let cell = self.enter_variables(self.state.cell)?;
+        self.reserve(bytes)?;
+        self.capture(cell);
+        let mut task = Task::new(Action::Execute, Finish::Top);
+        self.add_frame(&mut task, Frame::Script(Script::entry(program, cell)))?;
+        self.activate(task)?;
+        self.state.cell = cell;
+        if let Some(Terminal::Done(value)) = self.state.terminal.take() {
+            self.state.heap_bytes = self.state.heap_bytes.saturating_sub(memory::json(&value));
+        }
+        self.state.steps = 0;
+        self.state.log_bytes = 0;
+        self.state.logs.clear();
+        self.state.host_calls = 0;
+        Ok(())
+    }
+
+    pub(super) fn activate(&mut self, task: Task) -> Result<()> {
+        if task.frames.len().saturating_add(task.parent_calls) > self.limits().max_call_depth {
+            return Err(Fault::limit(
+                DiagnosticKind::StackLimitExceeded,
+                "Call depth budget exceeded.",
+            ));
+        }
+        let id = if let Some(i) = self.state.free_tasks.pop() {
+            if self.state.tasks.get(i).is_none_or(Option::is_some) {
+                return Err(invalid());
+            }
+            self.state.tasks[i] = Some(task);
+            i
+        } else {
+            if self.state.tasks.len() >= self.profile.limits.max_tasks {
+                return Err(Fault::limit(
+                    DiagnosticKind::TaskLimitExceeded,
+                    "Task budget exceeded.",
+                ));
+            }
+            self.reserve(size_of::<Option<Task>>())?;
+            let i = self.state.tasks.len();
+            self.state.tasks.push(Some(task));
+            i
+        };
+        self.state.active.push(id);
+        Ok(())
+    }
+
+    pub(crate) fn advance(&mut self) -> std::result::Result<Step, Diagnostic> {
+        if let Some(done) = &self.state.terminal {
+            return terminal(done);
+        }
+        if let Err(fault) = self.check_cancelled() {
+            return Err(self.stop_run(fault, None));
+        }
+        if let Some(sync) = self
+            .state
+            .pending
+            .iter()
+            .find(|p| p.target.blocking().is_some())
+        {
+            return Ok(Step::Sync(sync.call.clone()));
+        }
+        loop {
+            if let Some(done) = &self.state.terminal {
+                return terminal(done);
+            }
+            let Some(&id) = self.state.active.last() else {
+                if let Some(job) = self.state.jobs.pop() {
+                    if let Err(fault) = self.charge(1).and_then(|_| self.job(job)) {
+                        return Err(self.stop_run(fault, None));
+                    }
+                    continue;
+                }
+                if self.state.pending.is_empty() {
+                    return Err(self.stop_run(
+                        Fault::error("Awaited promise has no remaining work."),
+                        None,
+                    ));
+                }
+                return Ok(Step::Waiting(
+                    self.state.pending.iter().map(|p| p.call.clone()).collect(),
+                ));
+            };
+            let Some(mut task) = self.state.tasks.get_mut(id).and_then(Option::take) else {
+                return Err(self.stop_run(invalid(), None));
+            };
+            let step = self.charge(1).and_then(|_| self.step(id, &mut task));
+            let turn = match step.or_else(|fault| self.recover(&mut task, fault)) {
+                Ok(turn) => turn,
+                Err(fault) => return Err(self.stop_run(fault, Some(&task))),
+            };
+            if !self.new_errors.is_empty()
+                && let Err(fault) = self.capture_errors(&task)
+            {
+                return Err(self.stop_run(fault, Some(&task)));
+            }
+            if let Turn::Done(result) = turn {
+                if let Err(fault) = self.reserve(memory::json(&result)) {
+                    return Err(self.stop_run(fault, None));
+                }
+                self.terminate(Terminal::Done(result));
+            } else if let Turn::Complete(outcome) = turn {
+                self.state.active.pop();
+                self.state.free_tasks.push(id);
+                if let Err(fault) = self.finish(task.finish, outcome) {
+                    return Err(self.stop_run(fault, None));
+                }
+            } else {
+                let parent_calls = task.parent_calls.saturating_add(task.calls);
+                if matches!(turn, Turn::Park) {
+                    task.parent_calls = 0;
+                }
+                self.state.tasks[id] = Some(task);
+                match turn {
+                    Turn::Continue => (),
+                    Turn::Start(mut child) => {
+                        child.parent_calls = parent_calls;
+                        if let Err(fault) = self.activate(child) {
+                            return Err(self.stop_run(fault, None));
+                        }
+                    }
+                    Turn::Park => {
+                        self.state.active.pop();
+                    }
+                    Turn::Sync(call) => return Ok(Step::Sync(call)),
+                    Turn::Complete(_) | Turn::Done(_) => return Err(self.stop_run(invalid(), None)),
+                }
+            }
+        }
+    }
+
+    fn step(&mut self, id: usize, task: &mut Task) -> Result<Turn> {
+        match std::mem::replace(&mut task.action, Action::Execute) {
+            Action::Execute => self.instruction(id, task),
+            Action::Resume(request) => self.resume_generator(task, request),
+            Action::Await(value) => self.wait(id, task, value),
+            Action::Call(call) => self.call(id, task, call),
+            Action::Return(value) => self.receive(id, task, Ok(value)),
+            Action::Throw(reason) => self.receive(id, task, Err(reason)),
+            Action::Parked => Err(invalid()),
+        }
+    }
+
+    pub(super) fn wait(&mut self, id: usize, task: &mut Task, value: Value) -> Result<Turn> {
+        let promise = self.as_promise(value)?;
+        self.listen(promise, crate::promise::Listener::Wake(id))?;
+        task.action = Action::Parked;
+        Ok(Turn::Park)
+    }
+
+    fn recover(&mut self, task: &mut Task, fault: Fault) -> Result<Turn> {
+        match fault {
+            Fault::Deferred => {
+                let effect = self.effect.take().ok_or_else(invalid)?;
+                for frame in effect.frames {
+                    self.add_frame(task, frame)?;
+                }
+                task.action = effect.action;
+            }
+            Fault::Stop(_) => return Err(fault),
+            other => task.action = Action::Throw(self.exception(other)?),
+        }
+        Ok(Turn::Continue)
+    }
+
+    pub(super) fn finish(&mut self, finish: Finish, result: Outcome) -> Result<()> {
+        match finish {
+            Finish::Top => self.finish_top(result),
+            Finish::Resolve(id) => self.settle(id, result),
+            Finish::Finally(next) => self.finish_finally(next, result),
+            Finish::Ignore => Ok(()),
+        }
+    }
+
+    pub(super) fn finish_top(&mut self, result: Outcome) -> Result<()> {
+        match result {
+            Outcome::Fulfilled(value) => {
+                if matches!(value, Value::Object(_))
+                    && self.namespace_path(&value).is_none()
+                    && (self.is_promise(&value) || self.has(&value, "then")?)
+                {
+                    let id = self.as_promise(value)?;
+                    self.listen(id, crate::promise::Listener::Top)
+                } else {
+                    self.export_result(value)
+                }
+            }
+            Outcome::Rejected(reason) => Err(Fault::Throw(reason)),
+        }
+    }
+
+    pub(super) fn stop_run(&mut self, fault: Fault, task: Option<&Task>) -> Diagnostic {
+        let diagnostic = self.diagnostic(fault, task);
+        self.terminate(Terminal::Failed(diagnostic.clone()));
+        diagnostic
+    }
+
+    fn terminate(&mut self, result: Terminal) {
+        self.state.heap_bytes = self
+            .state
+            .heap_bytes
+            .saturating_sub(self.state.cell_bytes());
+        self.state.active.clear();
+        self.state.tasks.clear();
+        self.state.free_tasks.clear();
+        self.state.pending.clear();
+        self.state.jobs = Default::default();
+        self.state.groups.clear();
+        self.state.stack_slots = self
+            .state
+            .generators
+            .iter_mut()
+            .map(|generator| generator.stop())
+            .sum();
+        for object in &mut self.state.heap.objects {
+            if let crate::object::Kind::Promise(promise) = &mut object.kind {
+                promise.listeners.clear();
+            }
+        }
+        self.state.terminal = Some(result);
+    }
+}
+
+fn terminal(status: &Terminal) -> std::result::Result<Step, Diagnostic> {
+    match status {
+        Terminal::Done(value) => Ok(Step::Done(value.clone())),
+        Terminal::Failed(diagnostic) => Err(diagnostic.clone()),
+    }
+}

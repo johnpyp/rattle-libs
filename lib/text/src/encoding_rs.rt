@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+//! Encoding Standard API modeled on encoding_rs 0.8.44.
+//! Adapted from encoding_rs, copyright Mozilla Foundation. See LICENSE-encoding_rs.
+//! For streaming conversions, pass last=true on the final input and keep
+//! resubmitting the unread suffix after OutputFull, even if it is empty.
+
+mod decoder;
+mod encoder;
+mod mapping;
+pub mod mem;
+mod names;
+
+pub use decoder::{Decoder, DecoderResult};
+pub use encoder::{Encoder, EncoderResult};
+pub use names::*;
+use crate::Encoding as Codec;
+use std::borrow::Cow;
+
+/// Why an incremental conversion stopped.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoderResult {
+    InputEmpty,
+    OutputFull,
+}
+
+/// A web encoding. All instances have static storage. The special
+/// replacement encoding has no corresponding file decoder.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Encoding(Option<Codec>);
+
+impl Encoding {
+    pub fn for_label(label: &[u8]) -> Option<&'static Self> {
+        let text = std::str::from_utf8(label).ok()?;
+        let trimmed = text.trim_matches(|c| matches!(c,' '|'\t'|'\r'|'\n'|'\x0c'));
+        if trimmed.len() > 19 || !trimmed.is_ascii() {
+            return None
+        }
+        let mut lower = [0; 19];
+        for (b, dst) in trimmed.bytes().zip(lower.iter_mut()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let name = std::str::from_utf8(&lower[..trimmed.len()]).unwrap();
+        if names::is_replacement(name) {
+            return Some(REPLACEMENT)
+        }
+        Codec::label(name)?.as_web_encoding()
+    }
+
+    pub fn for_label_no_replacement(label: &[u8]) -> Option<&'static Self> {
+        Self::for_label(label).filter(|e| e.0.is_some())
+    }
+
+    pub fn for_bom(input: &[u8]) -> Option<(&'static Self, usize)> {
+        let (codec, len) = Codec::for_bom(input)?;
+        Some((codec.as_web_encoding()?, len))
+    }
+
+    /// File decoding identity, or None for replacement-only labels.
+    pub fn codec(&self) -> Option<Codec> {
+        self.0
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.0.map_or("replacement", |codec| codec.name())
+    }
+
+    /// UTF-16 and replacement labels use UTF-8 for web output.
+    pub fn output_encoding(&'static self) -> &'static Self {
+        match self.0 {
+            None | Some(Codec::Utf16Le | Codec::Utf16Be) => UTF_8,
+            _ => self,
+        }
+    }
+
+    pub fn can_encode_everything(&'static self) -> bool {
+        self.output_encoding() == UTF_8
+    }
+
+    pub fn is_ascii_compatible(&self) -> bool {
+        !matches!(self.0, None | Some(Codec::Utf16Le | Codec::Utf16Be | Codec::Iso2022Jp))
+    }
+
+    pub fn is_single_byte(&self) -> bool {
+        self.0 == Some(Codec::XUserDefined) || self.0.and_then(|c| c.single_byte()).is_some()
+    }
+
+    pub fn utf8_valid_up_to(bytes: &[u8]) -> usize {
+        match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(err) => err.valid_up_to(),
+        }
+    }
+
+    pub fn ascii_valid_up_to(bytes: &[u8]) -> usize {
+        bytes.iter().take_while(|b| b.is_ascii()).count()
+    }
+
+    /// The safe ASCII prefix excludes ESC, SO and SI.
+    pub fn iso_2022_jp_ascii_valid_up_to(bytes: &[u8]) -> usize {
+        bytes
+            .iter()
+            .position(|b| matches!(*b, 0x0e|0x0f|0x1b|0x80..=0xff))
+            .unwrap_or(bytes.len())
+    }
+
+    fn unchanged(&self, bytes: &[u8]) -> bool {
+        if self.0 == Some(Codec::Iso2022Jp) {
+            return Self::iso_2022_jp_ascii_valid_up_to(bytes) == bytes.len()
+        }
+        self.is_ascii_compatible() && (self.0 == Some(Codec::Utf8) || bytes.is_ascii())
+    }
+
+    /// Return the text, the encoding after BOM sniffing and whether any
+    /// malformed sequences were replaced with U+FFFD.
+    pub fn decode<'a>(&'static self, bytes: &'a [u8]) -> (Cow<'a, str>, &'static Self, bool) {
+        let (encoding, skip) = Self::for_bom(bytes).unwrap_or((self, 0));
+        let (text, errors) = encoding.decode_without_bom_handling(&bytes[skip..]);
+        (text, encoding, errors)
+    }
+
+    /// Strip a matching signature only. A foreign BOM remains data.
+    pub fn decode_with_bom_removal<'a>(&'static self, bytes: &'a [u8]) -> (Cow<'a, str>, bool) {
+        let skip = match Self::for_bom(bytes) {
+            Some((enc, n)) if enc == self => n,
+            _ => 0,
+        };
+        self.decode_without_bom_handling(&bytes[skip..])
+    }
+
+    pub fn decode_without_bom_handling<'a>(&'static self, bytes: &'a [u8]) -> (Cow<'a, str>, bool) {
+        decoder::collect(self, bytes, false).expect("Replacement decoding always succeeds")
+    }
+
+    pub fn decode_without_bom_handling_and_without_replacement<'a>(
+        &'static self,
+        bytes: &'a [u8],
+    ) -> Option<Cow<'a, str>> {
+        decoder::collect(self, bytes, true).map(|(text, _)| text)
+    }
+
+    /// Return the bytes, the output encoding and whether any unmappable
+    /// characters were replaced with HTML decimal character references.
+    pub fn encode<'a>(&'static self, text: &'a str) -> (Cow<'a, [u8]>, &'static Self, bool) {
+        let enc = self.output_encoding();
+        let (bytes, errors) = encoder::collect(enc, text);
+        (bytes, enc, errors)
+    }
+}
+
+/// Rattle supports owned mutable String buffers. Temporarily move the
+/// allocation out, then repair any partial scalar at the end of the prefix.
+fn overwrite<T>(dst: &mut String, write: impl FnOnce(&mut [u8]) -> (usize, T)) -> T {
+    let mut bytes = std::mem::take(dst).into_bytes();
+    let (mut end, result) = write(&mut bytes);
+    while end < bytes.len() && (bytes[end] & 0xc0) == 0x80 {
+        bytes[end] = 0;
+        end += 1;
+    }
+    *dst = String::from_utf8(bytes).expect("Codec wrote invalid UTF-8");
+    result
+}
+
+#[cfg(test)]
+mod tests;

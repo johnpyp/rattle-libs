@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+
+//! Descriptor-backed service discovery and grpc.reflection.v1 server reflection.
+//! Clients can also import file replies into a Reflection registry and query
+//! method names, input and output types and streaming modes locally.
+
+mod index;
+
+pub use index::{MethodInfo, Reflection};
+pub use rattle_grpc_standard::grpc::reflection::{v1, v1alpha};
+pub use v1::*;
+pub use v1::server_reflection_request::MessageRequest;
+pub use v1::server_reflection_response::MessageResponse;
+use crate::{Code, Error, Kind, Method, Result, Router};
+use rattle_serde::Bytes;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+pub const SERVICE_NAME: &str = "grpc.reflection.v1.ServerReflection";
+pub const ALPHA_SERVICE_NAME: &str = "grpc.reflection.v1alpha.ServerReflection";
+
+/// The built-in health, reflection v1 and reflection v1alpha definitions.
+pub const STANDARD_DESCRIPTORS: &[u8] = rattle_grpc_standard::FILE_DESCRIPTOR_SET;
+
+pub fn query(message: MessageRequest) -> ServerReflectionRequest {
+    ServerReflectionRequest {
+        host: String::new(),
+        message_request: Some(message),
+    }
+}
+
+impl Reflection {
+    /// Register reflection after the application's methods. ListServices
+    /// advertises the current route names, including both reflection versions.
+    pub fn register(&self, router: &mut Router) -> Result<()> {
+        self.install(router, true)
+    }
+
+    /// Install only v1. The older v1alpha service is useful for some tooling.
+    pub fn register_v1(&self, router: &mut Router) -> Result<()> {
+        self.install(router, false)
+    }
+
+    fn install(&self, router: &mut Router, alpha: bool) -> Result<()> {
+        let mut index = self.clone();
+        index.add_descriptor_set(STANDARD_DESCRIPTORS)?;
+        for (path, kind) in router.methods() {
+            if let Some(info) = index.method(path) {
+                if info.kind != kind {
+                    return Err(Error::Descriptor(format!("Incorrect streaming mode for {path}")));
+                }
+            }
+        }
+        let mut services = router.services();
+        services.insert(SERVICE_NAME.to_owned());
+        if alpha {
+            services.insert(ALPHA_SERVICE_NAME.to_owned());
+        }
+        let endpoint = Arc::new(Endpoint { index, services });
+        let methods = ServerReflectionMethods::new()?;
+        let mut routes = Router::new();
+        let current = endpoint.clone();
+        routes.bidi(
+            &methods.server_reflection_info,
+            move |_, req| Ok(current.reply(req)),
+        )?;
+        if alpha {
+            // Both pinned protocols have identical field numbers and types.
+            // Serve both paths with the same implementation and v1 wire plan.
+            let old = v1alpha::ServerReflectionMethods::new()?;
+            let method = Method::<ServerReflectionRequest, ServerReflectionResponse>::new(
+                old.server_reflection_info.path(),
+                Kind::Bidi,
+            )?;
+            routes.bidi(&method, move |_, req| Ok(endpoint.reply(req)))?;
+        }
+        router.merge(routes)?;
+        Ok(())
+    }
+}
+
+struct Endpoint {
+    index: Reflection,
+    services: BTreeSet<String>,
+}
+
+impl Endpoint {
+    fn reply(&self, input: ServerReflectionRequest) -> ServerReflectionResponse {
+        // Reflection failures are correlated in-band. Later queries on the
+        // same bidirectional stream can still succeed.
+        let answer = match &input.message_request {
+            Some(MessageRequest::ListServices(_)) => {
+                let service = self
+                    .services
+                    .iter()
+                    .map(|name| ServiceResponse { name: name.clone() })
+                    .collect();
+                MessageResponse::ListServicesResponse(ListServiceResponse { service })
+            }
+            Some(MessageRequest::FileByFilename(name)) => files(self.index.by_name(name)),
+            Some(MessageRequest::FileContainingSymbol(symbol)) => files(
+                self.index.by_symbol(symbol),
+            ),
+            Some(MessageRequest::FileContainingExtension(ext)) => files(
+                self.index
+                    .by_extension(&ext.containing_type, ext.extension_number),
+            ),
+            Some(MessageRequest::AllExtensionNumbersOfType(base)) => match self
+                .index
+                .extension_numbers(base)
+            {
+                Some(extension_number) => MessageResponse::AllExtensionNumbersResponse(
+                    ExtensionNumberResponse {
+                        base_type_name: base.clone(),
+                        extension_number,
+                    },
+                ),
+                None => error(Code::NotFound, "Unknown message type"),
+            },
+            None => error(Code::InvalidArgument, "Missing reflection query"),
+        };
+        ServerReflectionResponse {
+            valid_host: input.host.clone(),
+            original_request: Some(input),
+            message_response: Some(answer),
+        }
+    }
+}
+
+fn files(result: Option<Vec<Bytes>>) -> MessageResponse {
+    match result {
+        Some(file_descriptor_proto) => MessageResponse::FileDescriptorResponse(
+            FileDescriptorResponse {
+                file_descriptor_proto,
+            },
+        ),
+        None => error(Code::NotFound, "Descriptor not found"),
+    }
+}
+
+fn error(code: Code, reason: &str) -> MessageResponse {
+    MessageResponse::ErrorResponse(ErrorResponse {
+        error_code: code as i32,
+        error_message: reason.to_owned(),
+    })
+}

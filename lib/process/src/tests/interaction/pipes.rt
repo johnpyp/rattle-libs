@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn pinned_dir(dir: &Workspace) -> (File, String) {
+    let handle = File::open(&dir.0).unwrap();
+    let path = format!("/proc/self/fd/{}", handle.as_raw_fd());
+    (handle, path)
+}
+
+#[test]
+fn unbuffered_binary_exchange_keeps_stderr_out_of_the_protocol() {
+    let dir = Workspace::new();
+    let (_handle, cwd) = pinned_dir(&dir);
+    let command = [
+        "/bin/bash",
+        "-c",
+        r#"
+            [[ -p /proc/$$/fd/0 && -p /proc/$$/fd/1 ]] || exit 10
+            [[ /proc/$$/fd/2 -ef /dev/null && ! -e /proc/$$/fd/3 ]] || exit 11
+            [[ $HOME = /nonexistent && -z $USER && $VAR = "custom entry" ]] || exit 12
+            printf '%s' "$1" > argument
+            head -c 524288 /dev/zero >&2 || exit 13
+            printf 'ready'
+            head -c 4 || exit 14
+            exec head -c 524288
+        "#,
+        "worker",
+        "$HOME; *",
+    ];
+    let result = with_pipes(
+        &command,
+        &cwd,
+        &[("VAR".into(), "custom entry".into())],
+        &Cancel::new(),
+        |mut stdout, mut stdin| {
+            let mut greeting = [0u8; 5];
+            stdout.read_exact(&mut greeting).unwrap();
+            assert_eq!(&greeting, b"ready");
+            stdin.write_all(b"\0\xff\r\n").unwrap();
+            let mut ack = [0u8; 4];
+            stdout.read_exact(&mut ack).unwrap();
+            assert_eq!(&ack, b"\0\xff\r\n");
+
+            // Neither side can hold a full request. Let the driver write
+            // concurrently while it reads through the child's stdout EOF.
+            let bytes = b"\xf0\0\r\n".repeat(131072);
+            let mut reply = Vec::new();
+            std::thread::scope(|scope| {
+                scope.spawn(|| stdin.write_all(&bytes).unwrap());
+                stdout.read_to_end(&mut reply).unwrap();
+            });
+            assert_eq!(reply, bytes);
+            reply.len()
+        },
+    )
+    .unwrap();
+    assert_eq!(result, Some(524288));
+    assert_eq!(fs::read(dir.0.join("argument")).unwrap(), b"$HOME; *");
+}
+
+#[test]
+fn scoped_callback_returns_its_value_and_stops_the_group_on_early_return() {
+    let dir = Workspace::new();
+    let (_handle, cwd) = pinned_dir(&dir);
+    let command = [
+        "/bin/bash",
+        "-c",
+        "sleep 3 & echo $! > worker; echo $$ > leader; printf R; wait",
+    ];
+    let error = String::from("stop reading");
+    let result = with_pipes(&command, &cwd, &[], &Cancel::new(), |mut stdout, _| {
+        let mut ready = [0u8; 1];
+        stdout.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"R");
+        Err::<usize, String>(error)
+    })
+    .unwrap();
+    assert_eq!(result, Some(Err("stop reading".to_string())));
+    let leader = fs::read_to_string(dir.0.join("leader")).unwrap();
+    assert!(!Path::new(&format!("/proc/{}", leader.trim())).exists());
+    check_worker_gone(&dir);
+}
+
+#[test]
+fn cancellation_before_launch_and_launch_errors_skip_the_callback() {
+    let dir = Workspace::new();
+    let (_handle, cwd) = pinned_dir(&dir);
+    let stop = Cancel::new();
+    stop.cancel();
+    let result = with_pipes::<()>(&["/missing-program"], &cwd, &[], &stop, |_, _| panic!());
+    assert_eq!(result, Ok(None));
+    for program in ["relative", "/missing-program"] {
+        let result = with_pipes::<()>(&[program], &cwd, &[], &Cancel::new(), |_, _| panic!());
+        assert!(result.is_err());
+    }
+    let invalid = [("bad=key".into(), "private value".into())];
+    let error = with_pipes::<()>(
+        &["/bin/true"],
+        &cwd,
+        &invalid,
+        &Cancel::new(),
+        |_, _| panic!(),
+    )
+    .unwrap_err();
+    assert!(!error.contains("private value"));
+}
+
+#[test]
+fn after_launch_the_driver_owns_cancellation_and_can_complete_its_exchange() {
+    let dir = Workspace::new();
+    let (_handle, cwd) = pinned_dir(&dir);
+    let stop = Cancel::new();
+    let result = with_pipes(&["/bin/cat"], &cwd, &[], &stop, |mut stdout, mut stdin| {
+        stop.cancel();
+        stdin.write_all(b"done").unwrap();
+        let mut reply = [0u8; 4];
+        stdout.read_exact(&mut reply).unwrap();
+        reply
+    })
+    .unwrap();
+    assert_eq!(result, Some(*b"done"));
+}

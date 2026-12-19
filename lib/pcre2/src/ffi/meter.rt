@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+
+//! Meter an entire batch, including unsuccessful candidate positions.
+//! PCRE2's native match limit restarts for each candidate, so we keep it
+//! alongside an independent count of automatically inserted callouts.
+
+use super::{
+    AUTO_CALLOUT, BAD_OPTION, CALLOUT, Context, Jit, NO_MATCH, Options, Program, Scratch, check,
+};
+use crate::{Error, ErrorKind};
+use std::ffi::c_void;
+use std::os::linux;
+use std::time::Duration;
+
+type Callout = extern "C" fn(*mut c_void, *mut c_void) -> i32;
+
+unsafe extern "C" {
+    fn pcre2_set_callout_8(context: *mut Context, callout: Callout, data: *mut c_void) -> i32;
+}
+
+/// A caller-owned allowance shared across any number of metered patterns.
+/// Only time spent in a search on the calling thread counts. Time between
+/// searches, including time waiting for another thread, is free.
+#[derive(Debug)]
+pub struct MatchBudget {
+    callouts: u32,
+    cpu: Duration,
+}
+
+impl MatchBudget {
+    pub fn new(callouts: u32, cpu: Duration) -> Self {
+        Self { callouts, cpu }
+    }
+
+    pub fn remaining_callouts(&self) -> u32 {
+        self.callouts
+    }
+
+    pub fn remaining_cpu(&self) -> Duration {
+        self.cpu
+    }
+
+    /// At least one allowance is empty. With CPU time left and zero callouts,
+    /// PCRE2 can still rule out a subject without entering the pattern.
+    pub fn exhausted(&self) -> bool {
+        self.callouts == 0 || self.cpu.is_zero()
+    }
+}
+
+// The Linux clock_gettime syscall fills two native 64-bit words. Read the
+// same timespec layout as std::time, using the per-thread CPU clock.
+fn thread_cpu() -> Option<Duration> {
+    const CLOCK_THREAD_CPUTIME_ID: u32 = 3;
+    let mut bytes = [0u8; 16];
+    if linux::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut bytes) != 0 {
+        return None;
+    }
+    let seconds = u64::from_ne_bytes(bytes[..8].try_into().ok()?);
+    let nanos = u64::from_ne_bytes(bytes[8..].try_into().ok()?);
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    Some(Duration::new(seconds, nanos as u32))
+}
+
+// Held by one stack frame throughout a synchronous match. The callback
+// does not allocate, retain native addresses or call arbitrary user code.
+struct Meter<'a> {
+    started: Duration,
+    budget: &'a mut MatchBudget,
+}
+
+impl Meter<'_> {
+    fn remaining(&self) -> Duration {
+        let Some(elapsed) = thread_cpu().and_then(|now| now.checked_sub(self.started)) else {
+            return Duration::ZERO;
+        };
+        self.budget.cpu.saturating_sub(elapsed)
+    }
+
+    fn execute(&mut self, program: &Program, subject: &[u8], start: usize) -> Result<bool, Error> {
+        let mut scratch = Scratch::new(program)?;
+        // This context is private to the call. Drop it before the borrow
+        // ends, including setup failures and errors from the interpreter.
+        let data = (self as *mut Self).cast::<c_void>();
+        check(
+            unsafe { pcre2_set_callout_8(scratch.ctx, charge, data) },
+            ErrorKind::Option,
+        )?;
+        // With one output pair PCRE2 returns zero on a successful match
+        // involving captures. Only NO_MATCH is an ordinary negative answer.
+        Ok(scratch.execute(program, subject, start)? != NO_MATCH)
+    }
+}
+
+extern "C" fn charge(_: *mut c_void, data: *mut c_void) -> i32 {
+    // PCRE2 passes back exactly the address registered by Meter::execute.
+    let meter = unsafe { &mut *(data as *mut Meter<'_>) };
+    if meter.budget.callouts == 0 {
+        return CALLOUT;
+    }
+    meter.budget.callouts -= 1;
+    if meter.budget.callouts % 128 == 0 && meter.remaining().is_zero() {
+        meter.budget.cpu = Duration::ZERO;
+        return CALLOUT;
+    }
+    0
+}
+
+impl Program {
+    pub fn compile_metered(text: &str, mut opts: Options) -> Result<Self, Error> {
+        if matches!(opts.jit, Jit::Required) {
+            return Err(Error::new(ErrorKind::Option, BAD_OPTION));
+        }
+        opts.jit = Jit::Off;
+        opts.flags |= AUTO_CALLOUT;
+        Self::compile(text, opts)
+    }
+
+    pub fn is_match_metered(
+        &self,
+        subject: &[u8],
+        start: usize,
+        budget: &mut MatchBudget,
+    ) -> Result<bool, Error> {
+        let exhausted = || Error::new(ErrorKind::Match, CALLOUT);
+        // A prefilter miss can cost zero callouts. Charge them only in
+        // the callback, while charging CPU time on every path.
+        if budget.cpu.is_zero() {
+            return Err(exhausted());
+        }
+        let Some(started) = thread_cpu() else {
+            budget.cpu = Duration::ZERO;
+            return Err(exhausted());
+        };
+        let mut meter = Meter { started, budget };
+        let result = meter.execute(self, subject, start);
+        meter.budget.cpu = meter.remaining();
+        if meter.budget.cpu.is_zero() {
+            return Err(exhausted());
+        }
+        result
+    }
+}

@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+//! A second client acting as a desktop watcher. The daemon allows no
+//! activation, so every registration and host transition belongs to this test.
+
+use super::{Connection, PrivateBus, Tray, TrayEvent, WAIT, mpsc, spec};
+use crate::tray::protocol::{ITEM, ITEM_PATH};
+use crate::tray::worker::{WATCHER, WATCHER_PATH};
+use rattle_dbus::{
+    CallContext, DbusDecode, Decoder, EncodedBody, Interface, MethodError, PollSource,
+    dbus_properties, fdo, poll_until,
+};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+struct Panel {
+    visible: Arc<AtomicBool>,
+    registrations: mpsc::Sender<String>,
+    probes: mpsc::Sender<bool>,
+    gate: Option<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl Panel {
+    fn visible(&self) -> bool {
+        let visible = self.visible.load(Ordering::Acquire);
+        self.probes.send(visible).unwrap();
+        visible
+    }
+}
+
+impl Interface for Panel {
+    fn name(&self) -> &'static str {
+        WATCHER
+    }
+
+    fn expected_method_signature(&self, member: &str) -> Option<&'static str> {
+        (member == "RegisterStatusNotifierItem").then_some("s")
+    }
+
+    fn call(
+        &self,
+        context: &CallContext<'_>,
+        member: &str,
+        input: &mut Decoder<'_>,
+    ) -> fdo::Result<EncodedBody> {
+        if member != "RegisterStatusNotifierItem" {
+            return Err(MethodError::unknown_method(member))
+        }
+        let name = String::decode(input)?;
+        assert_eq!(context.sender(), Some(name.as_str()));
+        // Real watchers can query the item before acknowledging registration.
+        let title: String = context
+            .conn
+            .get_property(&name, ITEM_PATH, ITEM, "Title", WAIT)
+            .unwrap();
+        assert_eq!(title, "Agent");
+        self.registrations.send(name).unwrap();
+        if let Some(gate) = &self.gate {
+            let _ = gate.lock().unwrap().recv_timeout(WAIT);
+        }
+        Ok(EncodedBody::empty())
+    }
+
+    dbus_properties!(self, get: {
+        "IsStatusNotifierHostRegistered": "b" => Ok::<_, MethodError>(self.visible()),
+    });
+}
+
+struct Watcher {
+    bus: Connection,
+    visible: Arc<AtomicBool>,
+    registered: mpsc::Receiver<String>,
+    probed: mpsc::Receiver<bool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Watcher {
+    fn start(daemon: &PrivateBus, shown: bool, gate: Option<mpsc::Receiver<()>>) -> Self {
+        let bus = Connection::connect_address(daemon.address(), WAIT).unwrap();
+        let visible = Arc::new(AtomicBool::new(shown));
+        let (registrations, registered) = mpsc::channel();
+        let (probes, probed) = mpsc::channel();
+        let panel = Panel {
+            visible: visible.clone(),
+            registrations,
+            probes,
+            gate: gate.map(Mutex::new),
+        };
+        assert!(bus.serve_at(WATCHER_PATH, panel));
+        let acquired = bus
+            .request_name(WATCHER, fdo::REQUEST_NAME_DO_NOT_QUEUE, WAIT)
+            .unwrap();
+        assert_eq!(acquired, fdo::REQUEST_NAME_REPLY_PRIMARY_OWNER);
+        let service = bus.clone();
+        let worker = thread::spawn(move || {
+            while !service.is_closed() {
+                let mut sources = [PollSource::read(service.as_fd())];
+                if poll_until(&mut sources, None).is_err() || service.pump_incoming().is_err() {
+                    break
+                }
+            }
+        });
+        Self {
+            bus,
+            visible,
+            registered,
+            probed,
+            worker: Some(worker),
+        }
+    }
+
+    fn registered(&self, tray: &Tray) {
+        assert_eq!(self.registered.recv_timeout(WAIT).unwrap(), tray.bus_name());
+    }
+
+    fn signal(&self, member: &str, shown: bool) {
+        self.visible.store(shown, Ordering::Release);
+        self.bus
+            .emit_signal(None, WATCHER_PATH, WATCHER, member, &())
+            .unwrap();
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.bus.close();
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn late_watcher_multi_host_reprobe_and_replacement() {
+    let daemon = PrivateBus::start();
+    let (emit, events) = mpsc::channel();
+    let tray = Tray::new(spec(&daemon), move |event| emit.send(event).unwrap()).unwrap();
+    let expect = |shown: bool| {
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::HostChanged(shown));
+        assert_eq!(tray.host_shown(), Some(shown));
+    };
+    expect(false);
+    let first = Watcher::start(&daemon, true, None);
+    first.registered(&tray);
+    assert!(first.probed.recv_timeout(WAIT).unwrap());
+    expect(true);
+    // Duplicate registration and the loss of just one of two active hosts
+    // must not produce spurious visibility changes.
+    first.signal("StatusNotifierHostRegistered", true);
+    first.signal("StatusNotifierHostUnregistered", true);
+    assert!(first.probed.recv_timeout(WAIT).unwrap());
+    first.signal("StatusNotifierHostUnregistered", false);
+    assert!(!first.probed.recv_timeout(WAIT).unwrap());
+    expect(false);
+    first.signal("StatusNotifierHostRegistered", true);
+    expect(true);
+    drop(first);
+    expect(false);
+    let second = Watcher::start(&daemon, true, None);
+    second.registered(&tray);
+    expect(true);
+}
+
+#[test]
+fn stalled_registration_cannot_hold_the_item_open() {
+    let daemon = PrivateBus::start();
+    let (release, gate) = mpsc::channel();
+    let watcher = Watcher::start(&daemon, true, Some(gate));
+    let inspector = Connection::connect_address(daemon.address(), WAIT).unwrap();
+    let tray = Tray::new(spec(&daemon), |_| {}).unwrap();
+    watcher.registered(&tray);
+    let name = tray.bus_name().to_owned();
+    assert_eq!(tray.host_shown(), None);
+    let before = Instant::now();
+    drop(tray);
+    assert!(before.elapsed() < Duration::from_secs(2));
+    assert!(!inspector.name_has_owner(&name, WAIT).unwrap());
+    release.send(()).unwrap();
+}
+
+#[test]
+fn lost_bus_does_not_reconnect_to_an_ambient_session() {
+    let mut daemon = PrivateBus::start();
+    let (emit, events) = mpsc::channel();
+    let watcher = Watcher::start(&daemon, true, None);
+    let tray = Tray::new(spec(&daemon), move |event| emit.send(event).unwrap()).unwrap();
+    watcher.registered(&tray);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::HostChanged(true));
+    daemon.stop();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::HostChanged(false));
+    assert!(!tray.is_connected());
+}

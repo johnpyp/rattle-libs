@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+
+use crate::{FrameRgba, ImageError, ImageLimits, Result, SurfaceFit};
+use crate::decode::{self, Decoded, Target};
+use rattle_blake3::Hasher;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+use super::ImageId;
+
+pub(super) enum Source {
+    Bytes(Arc<[u8]>),
+    Rgba(FrameRgba),
+    File(PathBuf),
+}
+
+#[derive(Clone)]
+pub(super) struct Fonts {
+    data: Arc<crate::FontSet>,
+    id: ImageId,
+}
+
+impl Fonts {
+    // Include declaration order, TTC bytes and the fallback family. Hash
+    // these once per installation, never once per image.
+    pub fn new(data: Arc<crate::FontSet>) -> Self {
+        let mut hash = Hasher::new();
+        let family = data.fallback_family().unwrap_or("").as_bytes();
+        hash.update(&(family.len() as u64).to_le_bytes())
+            .update(family);
+        for blob in data.blobs() {
+            hash.update(&(blob.len() as u64).to_le_bytes()).update(blob);
+        }
+        Self {
+            data,
+            id: hash.finalize(),
+        }
+    }
+}
+
+pub(super) struct Request {
+    pub fonts: Option<Fonts>,
+    pub source: Source,
+    pub target: Target,
+    pub limits: ImageLimits,
+}
+
+impl Request {
+    pub fn cost(&self) -> usize {
+        match &self.source {
+            Source::Bytes(data) => data.len(),
+            Source::Rgba(frame) => frame.rgba.len(),
+            Source::File(path) => path.as_os_str().as_encoded_bytes().len(),
+        }
+    }
+
+    /// Size and limits form part of the identity. A denied preview cannot
+    /// poison an unrestricted load, or vice versa.
+    pub fn id(&self) -> ImageId {
+        let mut hash = Hasher::new();
+        if let Some(fonts) = &self.fonts {
+            hash.update(b"rune-svg-fonts\0").update(&fonts.id);
+        }
+        if self.limits != ImageLimits::default() {
+            hash.update(b"rune-limits\0");
+            let limits = self.limits;
+            for value in [
+                u64::from(limits.max_side()),
+                limits.max_pixels(),
+                limits.max_alloc(),
+                limits.max_encoded_bytes(),
+                u64::from(limits.max_source_side()),
+                limits.max_source_pixels(),
+                limits.max_source_alloc(),
+                limits.max_frames() as u64,
+            ] {
+                hash.update(&value.to_le_bytes());
+            }
+            hash.update(&[
+                limits.first_frame_only() as u8,
+                limits.mips() as u8,
+                limits.fast_jpeg() as u8,
+            ]);
+        }
+        match &self.source {
+            Source::Bytes(bytes) => {
+                match self.target {
+                    Target::Original => {
+                        hash.update(b"rune-encoded\0");
+                    }
+                    Target::Scaled(side) => {
+                        hash.update(b"rune-encoded-scaled\0")
+                            .update(&side.to_le_bytes());
+                    }
+                    Target::Resized(w, h, fit) => {
+                        hash.update(b"rune-encoded-resized\0")
+                            .update(&w.to_le_bytes())
+                            .update(&h.to_le_bytes())
+                            .update(&[fit_tag(fit)]);
+                    }
+                    Target::Vector(side) => {
+                        hash.update(b"rune-svg\0").update(&side.to_le_bytes());
+                    }
+                }
+                hash.update(bytes);
+            }
+            Source::Rgba(frame) => {
+                hash.update(b"rune-rgba\0")
+                    .update(&frame.width.to_le_bytes())
+                    .update(&frame.height.to_le_bytes())
+                    .update(&frame.rgba);
+            }
+            Source::File(path) => {
+                hash.update(b"rune-file\0");
+                match self.target {
+                    Target::Original => {
+                        hash.update(&[0]);
+                    }
+                    Target::Scaled(n) => {
+                        hash.update(&[1]).update(&n.to_le_bytes());
+                    }
+                    Target::Vector(n) => {
+                        hash.update(&[2]).update(&n.to_le_bytes());
+                    }
+                    Target::Resized(w, h, fit) => {
+                        hash.update(&[3, fit_tag(fit)])
+                            .update(&w.to_le_bytes())
+                            .update(&h.to_le_bytes());
+                    }
+                }
+                hash.update(path.as_os_str().as_encoded_bytes());
+            }
+        }
+        hash.finalize()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match &self.source {
+            Source::Bytes(bytes) => self.limits.check_bytes(bytes.len()),
+            Source::File(_) => Ok(()),
+            Source::Rgba(frame) => {
+                self.limits.source(frame.width, frame.height)?;
+                self.limits.output(frame.width, frame.height, 1)?;
+                if FrameRgba::byte_len(frame.width, frame.height)? != frame.rgba.len() {
+                    return Err(ImageError::Invalid("RGBA byte length"))
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn run(self) -> Result<Decoded> {
+        let limits = self.limits;
+        let fonts = self.fonts.map(|fonts| fonts.data);
+        match self.source {
+            Source::Bytes(bytes) => decode::encoded(&bytes, limits, self.target, fonts),
+            Source::Rgba(frame) => {
+                let intrinsic = [frame.width as f32, frame.height as f32];
+                Ok(Decoded::still(decode::build(frame, limits)?, intrinsic))
+            }
+            Source::File(path) => {
+                let info = fs::metadata(&path)?;
+                if !info.is_file() {
+                    return Err(ImageError::Invalid("image file"))
+                }
+                let mut file = File::open(&path)?;
+                let info = file.metadata()?;
+                if !info.is_file() {
+                    return Err(ImageError::Invalid("image file"))
+                }
+                let cap = limits.max_encoded_bytes();
+                let n = info.len().min(decode::ktx::MAGIC.len() as u64);
+                if n > cap {
+                    return Err(ImageError::Limit("encoded bytes"))
+                }
+                let mut bytes = vec![0;n as usize];
+                file.read_exact(&mut bytes)?;
+                if bytes.starts_with(decode::ktx::MAGIC) {
+                    return decode::ktx::read(file, limits, self.target)
+                }
+                if info.len() > cap {
+                    return Err(ImageError::Limit("encoded bytes"))
+                }
+                file.take(cap - n + 1).read_to_end(&mut bytes)?;
+                let target = if matches!(self.target,Target::Vector(_))
+                    && !rattle_svg::sniff(&bytes)
+                {
+                    Target::Original
+                } else {
+                    self.target
+                };
+                decode::encoded(&bytes, limits, target, fonts)
+            }
+        }
+    }
+}
+
+fn fit_tag(fit: SurfaceFit) -> u8 {
+    match fit {
+        SurfaceFit::Fit => 0,
+        SurfaceFit::Fill => 1,
+        SurfaceFit::Stretch => 2
+    }
+}

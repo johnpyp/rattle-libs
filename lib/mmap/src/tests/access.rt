@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+//! Protection changes, copy-on-write and descriptor access.
+
+use super::*;
+use std::os::fd::{AsFd, AsRawFd};
+
+#[test]
+fn file_and_raw_fd_map_the_same_sparse_window() -> io::Result<()> {
+    let file = fixture(b"", false)?;
+    let offset = u32::MAX as u64 + 2;
+    file.set_len(offset + 5432)?;
+    let options = MmapOptions::new()
+        .offset(offset)
+        .populate()
+        .no_reserve_swap();
+    let mut map = unsafe { options.map_mut(file.as_raw_fd()) }?;
+    assert_eq!(map.len(), 5432);
+    assert!(map.iter().all(|&b| b == 0));
+    let expected: Vec<u8> = (0..map.len()).map(|i| i as u8).collect();
+    map.copy_from_slice(&expected);
+    map.flush_async_range(2, 4099)?;
+    map.flush()?;
+    drop(map);
+    let view = unsafe { options.len(5432).no_probe_handle().map(&file.as_fd()) }?;
+    assert_eq!(view.as_slice(), &expected[..]);
+    assert_eq!(file.metadata()?.len(), offset + 5432);
+    Ok(())
+}
+
+#[test]
+fn shared_upgrade_writes_back_but_requires_write_permission() -> io::Result<()> {
+    let file = fixture(b"--before--", false)?;
+    let options = MmapOptions::new().offset(2).len(6);
+    let original = unsafe { options.map(&file) }?;
+    let mut writer = original.make_mut()?;
+    writer.copy_from_slice(b"middle");
+    writer.flush_async()?;
+    let frozen = writer.make_read_only()?;
+    assert_eq!(frozen.as_slice(), b"middle");
+    let mut writer = frozen.make_mut()?;
+    writer[0] = b'M';
+    writer.flush_range(0, 1)?;
+    drop(writer);
+    let actual = unsafe { Mmap::map(&file) }?;
+    assert_eq!(actual.as_slice(), b"--Middle--");
+
+    let reader = fixture(b"read only", true)?;
+    let map = unsafe { Mmap::map(&reader) }?;
+    assert_eq!(map.make_mut().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    Ok(())
+}
+
+#[test]
+fn private_upgrades_stay_private_on_read_only_descriptors() -> io::Result<()> {
+    let file = fixture(b"original", true)?;
+    let map = unsafe { MmapOptions::new().map_copy_read_only(&file) }?;
+    let mut copy = map.make_mut()?;
+    copy[..4].copy_from_slice(b"ORIG");
+    copy.flush_async()?;
+    copy.flush_range(1, 2)?;
+    let mut copy = copy.make_read_only()?.make_mut()?;
+    copy[4] = b'I';
+    assert_eq!(copy.as_slice(), b"ORIGInal");
+    let actual = unsafe { Mmap::map(&file) }?;
+    assert_eq!(actual.as_slice(), b"original");
+    Ok(())
+}
+
+#[test]
+fn raw_views_own_pages_without_borrowing_bytes() -> io::Result<()> {
+    let file = fixture(b"--mapped--", false)?;
+    let raw = MmapOptions::new().offset(2).len(6).map_raw(&file)?;
+    assert_eq!(raw.len(), 6);
+    assert!(!raw.as_ptr().is_null());
+    // This unlinked file has no other users. Both accesses are in bounds.
+    unsafe {
+        assert_eq!(*raw.as_ptr(), b'm');
+        *raw.as_mut_ptr().add(5) = b'!';
+    }
+    raw.flush_async()?;
+    raw.flush_async_range(5, 1)?;
+    raw.flush_range(5, 1)?;
+    raw.flush()?;
+    invalid(raw.flush_range(5, 2));
+    invalid(raw.flush_async_range(1, usize::MAX));
+    drop(raw);
+
+    let raw = MmapRaw::map_raw(file.as_raw_fd())?;
+    drop(file);
+    assert_eq!(unsafe { *raw.as_ptr().add(7) }, b'!');
+
+    let file = fixture(b"read", true)?;
+    let read = MmapOptions::new().map_raw_read_only(&file)?;
+    assert_eq!(unsafe { *read.as_ptr() }, b'r');
+    assert_eq!(MmapRaw::map_raw(&file).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    Ok(())
+}
+
+#[test]
+fn converting_to_raw_preserves_the_address_and_contents() -> io::Result<()> {
+    let mut page = MmapMut::map_anon(3)?;
+    page.copy_from_slice(b"xyz");
+    let address = page.as_ptr();
+    let raw = MmapRaw::from(page);
+    assert_eq!(raw.as_ptr(), address);
+    assert_eq!(unsafe { *raw.as_ptr().add(2) }, b'z');
+    raw.flush()?;
+
+    let mut page = MmapMut::map_anon(1)?;
+    page[0] = 42;
+    let raw: MmapRaw = page.make_read_only()?.into();
+    let worker = thread::spawn(move || unsafe { *raw.as_ptr() });
+    assert_eq!(worker.join().unwrap(), 42);
+    Ok(())
+}
+
+// Read only this process's permissions. Check execute permission without
+// calling any bytes in a mapping.
+fn permissions(address: *const u8) -> io::Result<String> {
+    let address = address as usize;
+    let maps = fs::read_to_string("/proc/self/maps")?;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (lo, hi) = fields.next().unwrap().split_once('-').unwrap();
+        let lo = usize::from_str_radix(lo, 16).unwrap();
+        let hi = usize::from_str_radix(hi, 16).unwrap();
+        if lo <= address && address < hi {
+            return Ok(fields.next().unwrap().to_string())
+        }
+    }
+    Err(io::Error::other("Missing process mapping."))
+}
+
+#[test]
+fn executable_pages_are_readable_and_never_writable() -> io::Result<()> {
+    let mut scratch = MmapOptions::new().stack().populate().len(123).map_anon()?;
+    scratch[0] = 41;
+    assert_eq!(permissions(scratch.as_ptr())?, "rw-p");
+    let read = scratch.make_read_only()?;
+    assert_eq!(permissions(read.as_ptr())?, "r--p");
+    let executable = read.make_mut()?.make_exec()?;
+    assert_eq!(permissions(executable.as_ptr())?, "r-xp");
+    assert_eq!(executable[0], 41);
+    let mut scratch = executable.make_mut()?;
+    assert_eq!(permissions(scratch.as_ptr())?, "rw-p");
+    scratch[0] += 1;
+    assert_eq!(scratch[0], 42);
+
+    let file = fixture(b"readable", true)?;
+    let executable = unsafe { MmapOptions::new().offset(2).map_exec(&file) }?;
+    assert_eq!(permissions(executable.as_ptr())?, "r-xs");
+    assert_eq!(executable.as_slice(), b"adable");
+    Ok(())
+}

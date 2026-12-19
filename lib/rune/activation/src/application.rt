@@ -1,0 +1,209 @@
+#![dialect(Rust)]
+
+//! org.freedesktop.Application activation for an already-running window.
+//! The app chooses permitted URL schemes and whether to accept file names.
+//! No request opens a file, runs a named action or starts another process.
+
+use super::{Registration, Service, registration::{bus, timeout}};
+use rune_core::{Event, transfer::{file_path, sanitize_url}};
+use rune_host::{Window, WindowSender};
+use rattle_dbus::{
+    CallContext, DbusDecode, Decoder, EncodedBody, Interface, MethodError, Value, VarDict, fdo,
+};
+use std::collections::BTreeSet;
+
+pub struct Application {
+    name: String,
+    schemes: BTreeSet<String>,
+    files: bool,
+}
+
+impl Application {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            name: id.into(),
+            schemes: BTreeSet::new(),
+            files: false,
+        }
+    }
+
+    pub fn files(mut self, enable: bool) -> Self {
+        self.files = enable;
+        self
+    }
+
+    pub fn scheme(mut self, name: &str) -> Self {
+        self.schemes.insert(name.to_ascii_lowercase());
+        self
+    }
+
+    pub fn listen(self, window: &Window) -> Result<Registration, String> {
+        self.start(window.sender(), None)
+    }
+
+    pub fn listen_at(self, window: &Window, address: &str) -> Result<Registration, String> {
+        self.start(window.sender(), Some(address.into()))
+    }
+
+    fn start(self, sender: WindowSender, address: Option<String>) -> Result<Registration, String> {
+        let path = object_path(&self.name).ok_or("Invalid desktop application ID.")?;
+        for scheme in &self.schemes {
+            if scheme.contains(':') || sanitize_url(&format!("{scheme}:a")).is_none() {
+                return Err("Invalid application URL scheme.".into())
+            }
+        }
+        Registration::start("rune-open", sender, move |service| {
+            self.serve(service, &path, address.as_deref())
+        })
+    }
+
+    fn serve(self, service: &Service, path: &str, address: Option<&str>) -> Result<(), String> {
+        let connection = bus(address)?;
+        let name = self.name.clone();
+        let listener = Listener {
+            app: self,
+            sender: service.sender.clone(),
+        };
+        if !connection.serve_at(path, listener) {
+            return Err("Cannot register the application object.".into())
+        }
+        let claim = connection
+            .request_name(&name, fdo::REQUEST_NAME_DO_NOT_QUEUE, timeout())
+            .map_err(|e| e.to_string())?;
+        if claim != fdo::REQUEST_NAME_REPLY_PRIMARY_OWNER {
+            return Err("Another process owns this application name.".into())
+        }
+        service.ready();
+        while service.wait(connection.as_fd())? {
+            connection.pump_incoming().map_err(|e| e.to_string())?;
+        }
+        let _ = connection.release_name(&name, timeout());
+        connection.close();
+        Ok(())
+    }
+
+    /// Prepare the complete delivery before enqueueing anything. Unknown
+    /// schemes, remote file authorities or an oversized call reject the batch.
+    fn open(&self, uris: Vec<String>) -> Result<Vec<Event>, MethodError> {
+        if uris.len() > 64 || uris.iter().map(|uri| uri.len()).sum::<usize>() > 256 * 1024 {
+            return Err(MethodError::invalid_args("Open request is too large."))
+        }
+        let mut files = Vec::new();
+        let mut events = Vec::new();
+        for uri in uris {
+            if self.files
+                && let Some(path) = file_path(&uri)
+            {
+                files.push(path);
+            } else if let Some(url) = sanitize_url(&uri)
+                && let Some((scheme, _)) = url.split_once(':')
+                && self.schemes.contains(&scheme.to_ascii_lowercase())
+            {
+                events.push(Event::OpenUrl(url.into()));
+            } else {
+                return Err(MethodError::invalid_args("Unsupported application URI."))
+            }
+        }
+        if !files.is_empty() {
+            events.push(Event::OpenFiles(files));
+        }
+        if events.is_empty() {
+            events.push(Event::Activate);
+        }
+        Ok(events)
+    }
+}
+
+fn object_path(id: &str) -> Option<String> {
+    if !id.contains('.') || id.len() > 255 {
+        return None
+    }
+    let mut path = String::new();
+    for part in id.split('.') {
+        if part.is_empty()
+            || part.as_bytes()[0].is_ascii_digit()
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'))
+        {
+            return None
+        }
+        path.push('/');
+        path.push_str(&part.replace('-', "_"));
+    }
+    Some(path)
+}
+
+struct Listener {
+    app: Application,
+    sender: WindowSender,
+}
+
+impl Interface for Listener {
+    fn name(&self) -> &'static str {
+        "org.freedesktop.Application"
+    }
+
+    fn expected_method_signature(&self, member: &str) -> Option<&'static str> {
+        match member {
+            "Activate" => Some("a{sv}"),
+            "Open" => Some("asa{sv}"),
+            "ActivateAction" => Some("sava{sv}"),
+            _ => None,
+        }
+    }
+
+    fn introspect_methods(&self, out: &mut String) {
+        out.push_str(
+            r#"
+    <method name="Activate"><arg type="a{sv}" direction="in"/></method>
+    <method name="Open"><arg type="as" direction="in"/><arg type="a{sv}" direction="in"/></method>
+    <method name="ActivateAction"><arg type="s" direction="in"/><arg type="av" direction="in"/><arg type="a{sv}" direction="in"/></method>
+"#,
+        );
+    }
+
+    fn call(
+        &self,
+        _: &CallContext<'_>,
+        member: &str,
+        args: &mut Decoder<'_>,
+    ) -> Result<EncodedBody, MethodError> {
+        let events = match member {
+            "Open" => self.app.open(Vec::<String>::decode(args)?)?,
+            "Activate" => vec![Event::Activate],
+            "ActivateAction" => {
+                let _ = String::decode(args)?;
+                let _ = Vec::<Value>::decode(args)?;
+                vec![Event::Activate]
+            }
+            _ => return Err(MethodError::unknown_method(member)),
+        };
+        let _platform = VarDict::decode(args)?;
+        if !self.sender.post_all(events) {
+            return Err(MethodError::failed("The window is closed or busy."))
+        }
+        Ok(EncodedBody::empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_and_scheme_boundaries_keep_open_explicit() {
+        assert_eq!(object_path("dev.example.My-Notes").as_deref(), Some("/dev/example/My_Notes"));
+        for id in ["", "notes", "dev..notes", "dev.1", "dev.a/b", "app."] {
+            assert!(object_path(id).is_none());
+        }
+        let app = Application::new("dev.example.Notes");
+        assert!(app.open(vec!["file:///tmp/notes".into()]).is_err());
+        assert!(app.open(vec!["notes://day".into()]).is_err());
+        let app = app.scheme("notes").files(true);
+        assert!(app.open(vec!["notes://ok".into(),"file://host/file".into()]).is_err());
+        assert!(app.open(vec!["javascript:x".into()]).is_err());
+        assert_eq!(app.open(vec!["notes://day".into(),"file:///tmp/a%20b".into()]).unwrap(),
+            [Event::OpenUrl("notes://day".into()), Event::OpenFiles(vec!["/tmp/a b".into()])]);
+    }
+}

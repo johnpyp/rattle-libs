@@ -1,0 +1,278 @@
+#![dialect(Rust)]
+
+//! RFC 9649 §2. Chunk payloads never include the next tag, padding,
+//! or bytes past the enclosing RIFF or ANMF boundary.
+
+use rattle_media_codec::animation::Budget;
+use crate::animation::{Animation, AnimationData, FrameData};
+use crate::decoder::Image;
+use crate::{Error, Format, Info, Limits, Result};
+
+type Tag = [u8; 4];
+const RIFF: Tag = *b"RIFF";
+const WEBP: Tag = *b"WEBP";
+const VP8X: Tag = *b"VP8X";
+pub(crate) const VP8: Tag = *b"VP8 ";
+pub(crate) const VP8L: Tag = *b"VP8L";
+pub(crate) const ALPH: Tag = *b"ALPH";
+pub(crate) const ANIM: Tag = *b"ANIM";
+pub(crate) const ANMF: Tag = *b"ANMF";
+const ICCP: Tag = *b"ICCP";
+pub(crate) const ALPHA_FLAG: u8 = 0x10;
+pub(crate) const ANIMATION_FLAG: u8 = 0x02;
+// A WebP file has an even total size strictly below 2^32.
+const MAX_FILE: usize = u32::MAX as usize - 1;
+
+pub(crate) struct Container<'a> {
+    pub(crate) info: Info,
+    pub(crate) content: Content<'a>,
+}
+
+pub(crate) enum Content<'a> {
+    Still(Image<'a>),
+    Animated(AnimationData<'a>),
+}
+
+/// Also used for the nested chunk sequence in each animation frame.
+#[derive(Clone, Copy)]
+pub(crate) struct Chunks<'a>(&'a [u8]);
+
+impl<'a> Chunks<'a> {
+    pub(crate) fn next(&mut self) -> Result<Option<(Tag, &'a [u8])>> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let (&[a, b, c, d, l0, l1, l2, l3], bytes) = self
+            .0
+            .split_first_chunk()
+            .ok_or(Error::Truncated)?;
+        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+        let (payload, rest) = bytes.split_at_checked(len).ok_or(Error::Truncated)?;
+        self.0 = rest.get(len & 1..).ok_or(Error::Truncated)?;
+        Ok(Some(([a, b, c, d], payload)))
+    }
+}
+
+pub(crate) fn u24([lo, mid, hi]: [u8; 3]) -> u32 {
+    u32::from_le_bytes([lo, mid, hi, 0])
+}
+
+pub(crate) fn le24(value: u32) -> [u8; 3] {
+    let [lo, mid, hi, _] = value.to_le_bytes();
+    [lo, mid, hi]
+}
+
+#[derive(Default)]
+struct ImageChunks<'a> {
+    alpha: Option<&'a [u8]>,
+    image: Option<Image<'a>>,
+}
+
+impl<'a> ImageChunks<'a> {
+    fn add(&mut self, tag: Tag, data: &'a [u8]) -> Result<()> {
+        if self.image.is_some() {
+            return Err(Error::Invalid("duplicate WebP image"));
+        }
+        match tag {
+            ALPH if self.alpha.is_none() && !data.is_empty() => self.alpha = Some(data),
+            VP8 => self.image = Some(Image::lossy(data, self.alpha.take())?),
+            VP8L if self.alpha.is_none() => self.image = Some(Image::lossless(data)?),
+            _ => return Err(Error::Invalid("WebP image chunk order")),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Image<'a>> {
+        self.image.ok_or(Error::Invalid("missing WebP image"))
+    }
+}
+
+pub(crate) fn subimage<'a>(data: &'a [u8], metadata: &mut usize) -> Result<Image<'a>> {
+    let mut chunks = Chunks(data);
+    let mut parts = ImageChunks::default();
+    while let Some((tag, data)) = chunks.next()? {
+        match tag {
+            ALPH | VP8 | VP8L => parts.add(tag, data)?,
+            VP8X | ANIM | ANMF | ICCP => return Err(Error::Invalid("nested WebP container")),
+            _ => *metadata += data.len(),
+        }
+    }
+    parts.finish()
+}
+
+impl<'a> Container<'a> {
+    pub(crate) fn parse(bytes: &'a [u8], limits: &Limits) -> Result<Self> {
+        limits.check_input(bytes.len())?;
+        let (&[r, i, f, f2, l0, l1, l2, l3, w, e, b, p], rest) = bytes
+            .split_first_chunk()
+            .ok_or(Error::Truncated)?;
+        if [r, i, f, f2] != RIFF || [w, e, b, p] != WEBP {
+            return Err(Error::UnknownFormat);
+        }
+        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+        if !(4..=MAX_FILE - 8).contains(&len) || len % 2 != 0 {
+            return Err(Error::Invalid("WebP RIFF length"));
+        }
+        let mut chunks = Chunks(rest.get(..len - 4).ok_or(Error::Truncated)?);
+        let (tag, data) = chunks.next()?.ok_or(Error::Invalid("empty WebP file"))?;
+        if tag != VP8X {
+            let mut parts = ImageChunks::default();
+            parts.add(tag, data)?;
+            let image = parts.finish()?;
+            if chunks.next()?.is_some() {
+                return Err(Error::Invalid("extra chunks in simple WebP"));
+            }
+            let (width, height) = image.dimensions();
+            let info = Info::new(Format::Webp, width, height, limits)?;
+            return Ok(Self {
+                info,
+                content: Content::Still(image),
+            });
+        }
+        let &[flags, _, _, _, w0, w1, w2, h0, h1, h2, ..] = data else {
+            return Err(Error::Invalid("WebP VP8X length"));
+        };
+        let width = 1 + u24([w0, w1, w2]);
+        let height = 1 + u24([h0, h1, h2]);
+        width
+            .checked_mul(height)
+            .ok_or(Error::Invalid("WebP canvas area"))?;
+        let info = Info::new(Format::Webp, width, height, limits)?;
+        let animated = flags & ANIMATION_FLAG != 0;
+        let mut parts = ImageChunks::default();
+        let mut animation = None;
+        let mut budget = Budget::default();
+        let mut metadata = 0;
+        while let Some((tag, data)) = chunks.next()? {
+            match tag {
+                VP8X => return Err(Error::Invalid("duplicate WebP VP8X header")),
+                // RFC 9649 §2.7.1.1 explicitly ignores stray ANIM if
+                // VP8X does not set the animation flag.
+                ANIM if !animated => continue,
+                ANIM if animation.is_none() => {
+                    let header = Animation::parse(info, data)?;
+                    animation = Some(AnimationData {
+                        header,
+                        chunks,
+                        count: 0,
+                    });
+                }
+                ANMF if animated => {
+                    let animation = animation
+                        .as_mut()
+                        .ok_or(Error::Invalid("WebP frame before ANIM"))?;
+                    FrameData::parse(animation.header, data, &mut metadata)?.charge(
+                        &mut budget,
+                        limits,
+                    )?;
+                    animation.count = budget.frames();
+                }
+                ALPH | VP8 | VP8L if !animated => parts.add(tag, data)?,
+                ALPH | VP8 | VP8L | ANIM | ANMF => return Err(Error::Invalid(
+                    "WebP animation chunk order",
+                )),
+                ICCP if parts.image.is_some() || animation.is_some() => return Err(Error::Invalid(
+                    "late WebP color profile",
+                )),
+                _ => metadata += data.len(),
+            }
+            limits.check_metadata(metadata)?;
+        }
+        let content = if animated {
+            let animation = animation
+                .filter(|a| a.count != 0)
+                .ok_or(Error::Invalid("empty WebP animation"))?;
+            Content::Animated(animation)
+        } else {
+            let image = parts.finish()?;
+            if (width, height) != image.dimensions() {
+                return Err(Error::Invalid("WebP canvas and frame dimensions differ"));
+            }
+            Content::Still(image)
+        };
+        Ok(Self { info, content })
+    }
+}
+
+/// The final byte vector is independent of the codec scratch buffers.
+/// A chunk is reserved in full before any of its bytes are copied.
+pub(crate) struct Writer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Writer {
+    pub(crate) fn new(limits: &Limits) -> Result<Self> {
+        let limit = limits
+            .max_output_bytes
+            .min(MAX_FILE)
+            .min(isize::MAX as usize);
+        let mut writer = Self {
+            bytes: Vec::new(),
+            limit,
+        };
+        writer.reserve(12)?;
+        writer.bytes.extend_from_slice(b"RIFF\0\0\0\0WEBP");
+        Ok(writer)
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.limit - self.bytes.len()
+    }
+
+    fn reserve(&mut self, extra: usize) -> Result<()> {
+        if extra > self.remaining() {
+            return Err(Error::Limit("output bytes"));
+        }
+        let required = self.bytes.len() + extra;
+        if required > self.bytes.capacity() {
+            let capacity = required.max(self.bytes.capacity().saturating_mul(2).min(self.limit));
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(|_| Error::Allocation)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn chunk(&mut self, tag: Tag, payload: &[u8]) -> Result<()> {
+        let padding = payload.len() & 1;
+        let extra = payload
+            .len()
+            .checked_add(8 + padding)
+            .ok_or(Error::Limit("output bytes"))?;
+        self.reserve(extra)?;
+        self.bytes.extend_from_slice(&tag);
+        self.bytes
+            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(payload);
+        if padding != 0 {
+            self.bytes.push(0);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn canvas(&mut self, width: u32, height: u32, flags: u8) -> Result<()> {
+        let [w0, w1, w2] = le24(width - 1);
+        let [h0, h1, h2] = le24(height - 1);
+        self.chunk(VP8X, &[flags, 0, 0, 0, w0, w1, w2, h0, h1, h2])
+    }
+
+    pub(crate) fn frame(
+        &mut self,
+        header: &[u8; 16],
+        body: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let offset = self.bytes.len();
+        self.chunk(ANMF, header)?;
+        body(self)?;
+        let len = (self.bytes.len() - offset - 8) as u32;
+        self.bytes[offset + 4..offset + 8].copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        let len = (self.bytes.len() - 8) as u32;
+        self.bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        self.bytes
+    }
+}

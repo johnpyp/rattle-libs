@@ -1,0 +1,194 @@
+#![dialect(Rust)]
+
+//! Supply arbitrary fragments without a blocking reader. The normal pull
+//! decoder handles all DEFLATE symbols, windows, limits and trailer checks.
+
+use super::{Block, CHUNK, Decoder, Mode};
+use crate::checksum::Checksum;
+use crate::gzip::HeaderReader;
+use crate::{Error, Format, Result, WINDOW, zlib};
+use std::io::Cursor;
+
+enum Phase {
+    ZlibHeader,
+    GzipHeader(HeaderReader),
+    Body,
+}
+
+/// An incremental, bounded decoder. Feed each available slice using
+/// next_chunk until it returns None. Call finish at the end of input.
+pub struct IncrementalDecoder {
+    stream: Decoder<Cursor<Vec<u8>>>,
+    phase: Phase,
+    single: bool,
+}
+
+impl IncrementalDecoder {
+    /// The decoded byte budget is shared by all members. Input is never
+    /// allocated according to this limit or an advertised size.
+    pub fn new(format: Format, max_size: usize) -> Self {
+        let (phase, checksum) = match format {
+            Format::Deflate => (Phase::Body, Checksum::None),
+            Format::Zlib => (Phase::ZlibHeader, Checksum::Adler(1)),
+            Format::Gzip => (Phase::GzipHeader(HeaderReader::default()), Checksum::gzip()),
+        };
+        Self {
+            stream: Decoder::new(
+                Cursor::new(Vec::new()),
+                max_size,
+                Mode::Stream,
+                checksum,
+                WINDOW,
+                &[],
+            ),
+            phase,
+            single: false,
+        }
+    }
+
+    pub(crate) fn single(format: Format, max_bytes: usize) -> Self {
+        Self { single: true, ..Self::new(format, max_bytes) }
+    }
+
+    /// A complete stream or member has been validated. A regular gzip
+    /// decoder can still accept additional members after this point.
+    pub fn at_frame_boundary(&self) -> bool {
+        !self.stream.failed && matches!(self.stream.block, Block::Done)
+    }
+
+    /// Apply aggregate DEFLATE block and empty block limits before the
+    /// first input fragment, just like `Decoder::with_block_limits`.
+    pub fn with_block_limits(mut self, max_blocks: usize, max_empty_blocks: usize) -> Self {
+        self.stream = self.stream.with_block_limits(max_blocks, max_empty_blocks);
+        self
+    }
+
+    /// Advance the slice and borrow available output. None requests more
+    /// input, or signals a boundary for single_incremental. Call finish
+    /// before committing any output.
+    pub fn next_chunk<'a>(&'a mut self, input: &mut &[u8]) -> Result<Option<&'a [u8]>> {
+        if self.stream.failed {
+            return Err(Error::Failed);
+        }
+        self.stream.failed = true;
+        let fragment = *input;
+        self.drain(input)?;
+        let stream = &mut self.stream;
+        // An embedded decoder must never keep read-ahead across a yield.
+        // Give back unread bytes from this packet before the caller can
+        // replace the slice. Only an incomplete symbol or header survives
+        // a request for more input.
+        if self.single && (stream.consumed < stream.bytes.len() || matches!(stream.block, Block::Done)) {
+            let cursor = &mut stream.input;
+            let copied = fragment.len() - input.len();
+            let unread = cursor.get_ref().len() - cursor.position() as usize;
+            let tail = copied.min(unread);
+            let keep = cursor.get_ref().len() - tail;
+            cursor.get_mut().truncate(keep);
+            *input = &fragment[copied - tail..];
+        }
+        stream.failed = false;
+        let start = stream.consumed;
+        if start == stream.bytes.len() {
+            return Ok(None);
+        }
+        let bytes = &stream.bytes[start..];
+        stream.checksum.update(bytes);
+        stream.consumed = stream.bytes.len();
+        Ok(Some(bytes))
+    }
+
+    /// Reject a partial stream, including an incomplete second gzip member.
+    pub fn finish(self) -> Result<()> {
+        if self.stream.failed {
+            Err(Error::Failed)
+        } else if matches!(self.stream.block, Block::Done) {
+            Ok(())
+        } else {
+            Err(Error::Truncated)
+        }
+    }
+
+    fn drain(&mut self, input: &mut &[u8]) -> Result<()> {
+        self.stream.trim_window();
+        loop {
+            let ready = self.stream.bytes.len() - self.stream.consumed;
+            // Publish and checksum all bytes before reading their trailer.
+            if ready >= CHUNK || (ready != 0 && matches!(self.stream.block, Block::Trailer)) {
+                return Ok(());
+            }
+            if self.single && matches!(self.stream.block, Block::Done) {
+                return Ok(());
+            }
+            if self.step(CHUNK - ready)? {
+                continue;
+            }
+            if input.is_empty() {
+                return Ok(());
+            }
+            // Retain only an incomplete symbol, block header or trailer.
+            let cursor = &mut self.stream.input;
+            let offset = cursor.position() as usize;
+            let buf = cursor.get_mut();
+            buf.copy_within(offset.., 0);
+            buf.truncate(buf.len() - offset);
+            let n = input.len().min(CHUNK);
+            buf.extend_from_bytes(&input[..n]);
+            *input = &input[n..];
+            cursor.set_position(0);
+        }
+    }
+
+    fn step(&mut self, room: usize) -> Result<bool> {
+        let stream = &mut self.stream;
+        if let Phase::GzipHeader(reader) = &mut self.phase {
+            if !reader.read(&mut stream.input)? {
+                return Ok(false);
+            }
+            self.phase = Phase::Body;
+        }
+        if matches!(stream.block, Block::Done) {
+            if stream.input.position() as usize == stream.input.get_ref().len() {
+                return Ok(false);
+            }
+            if !matches!(stream.checksum, Checksum::Crc { .. }) {
+                return Err(Error::TrailingData);
+            }
+            self.phase = Phase::GzipHeader(HeaderReader::default());
+            stream.checksum = Checksum::gzip();
+            stream.bytes.clear();
+            stream.consumed = 0;
+            stream.block = Block::Header;
+            return Ok(true);
+        }
+
+        // A symbol consumes at most 48 bits. A dynamic block header has at
+        // most 318 code lengths. Neither operation commits output until all
+        // required bits arrive. Restore just the cursor and bit accumulator
+        // on a short read. A retried header rebuilds its own Huffman tables.
+        let offset = stream.input.position();
+        let bits = stream.bits;
+        let result = if matches!(self.phase, Phase::ZlibHeader) {
+            zlib::read_header(&mut stream.input, None).map(|(window, _)| {
+                stream.window = window;
+                self.phase = Phase::Body;
+            })
+        } else {
+            let wanted = if matches!(stream.block, Block::Compressed) {
+                1
+            } else {
+                room
+            };
+            stream.advance(wanted)
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(Error::Truncated) => {
+                stream.input.set_position(offset);
+                stream.bits = bits;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}

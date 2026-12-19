@@ -1,0 +1,290 @@
+#![dialect(Rust)]
+
+//! Indexed multi-pattern matching. Each pattern belongs to exactly one
+//! bucket. Bucket membership supplies a necessary condition. The same compiled
+//! matcher checks every candidate, including special cases and delimiters.
+
+use super::{Candidate, Error, Glob, Scratch, Strategy, candidate};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::AsPath;
+
+#[derive(Clone, Debug, Default)]
+pub struct GlobSetBuilder {
+    pats: Vec<Glob>,
+}
+
+impl GlobSetBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, pat: Glob) -> &mut Self {
+        self.pats.push(pat);
+        self
+    }
+
+    pub fn build(&self) -> Result<GlobSet, Error> {
+        GlobSet::new(&self.pats)
+    }
+}
+
+/// A collection with stable insertion indices. Reuse `matches_into`'s
+/// buffer across a traversal, or use `last_match` for ordered filters.
+#[derive(Clone, Default)]
+pub struct GlobSet {
+    globs: Vec<Glob>,
+    index: Option<Box<Index>>,
+}
+
+impl fmt::Debug for GlobSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "GlobSet({:?})", self.globs)
+    }
+}
+
+// A straight loop is cheaper for small sets, especially for basename globs.
+const INDEX_AT: usize = 8;
+
+impl GlobSet {
+    pub fn builder() -> GlobSetBuilder {
+        GlobSetBuilder::new()
+    }
+
+    pub const fn empty() -> Self {
+        Self {
+            globs: Vec::new(),
+            index: None,
+        }
+    }
+
+    pub fn new<G: AsRef<Glob>>(globs: impl IntoIterator<Item = G>) -> Result<Self, Error> {
+        let mut result = Self::empty();
+        for glob in globs {
+            result.add(glob.as_ref().clone());
+        }
+        Ok(result)
+    }
+
+    pub fn len(&self) -> usize {
+        self.globs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.globs.is_empty()
+    }
+
+    pub fn add(&mut self, glob: Glob) -> usize {
+        let id = self.len();
+        if self.index.is_none() && id + 1 == INDEX_AT {
+            let mut index = Index::default();
+            for (i, prev) in self.globs.iter().enumerate() {
+                index.insert(i, prev)
+            }
+            self.index = Some(Box::new(index));
+        }
+        if let Some(index) = &mut self.index {
+            index.insert(id, &glob)
+        }
+        self.globs.push(glob);
+        id
+    }
+
+    pub fn globs(&self) -> &[Glob] {
+        &self.globs
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Glob> {
+        self.globs.get(index)
+    }
+
+    pub fn is_match(&self, path: impl AsPath) -> bool {
+        self.is_match_candidate(&Candidate::new(path.as_ref()))
+    }
+
+    pub fn is_match_candidate(&self, path: &Candidate<'_>) -> bool {
+        let mut scratch = Scratch::default();
+        let mut check = |glob: &Glob| matches(glob, path, &mut scratch);
+        let Some(index) = &self.index else {
+            return self.globs.iter().any(check);
+        };
+        for group in index.groups(path) {
+            if group.iter().any(|&id| check(&self.globs[id])) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn matches_all(&self, path: impl AsPath) -> bool {
+        self.matches_all_candidate(&Candidate::new(path.as_ref()))
+    }
+
+    pub fn matches_all_candidate(&self, path: &Candidate<'_>) -> bool {
+        let mut scratch = Scratch::default();
+        self.globs
+            .iter()
+            .all(|glob| matches(glob, path, &mut scratch))
+    }
+
+    pub fn last_match(&self, path: impl AsPath) -> Option<usize> {
+        self.last_match_candidate(&Candidate::new(path.as_ref()))
+    }
+
+    pub fn last_match_candidate(&self, path: &Candidate<'_>) -> Option<usize> {
+        self.last_match_where(path, |_| true)
+    }
+
+    /// Find the highest matching index permitted by an additional rule.
+    /// The predicate is a filter and may run in any order, before matching.
+    pub fn last_match_where(
+        &self,
+        path: &Candidate<'_>,
+        accept: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let mut scratch = Scratch::default();
+        let mut check = |id: usize| accept(id) && matches(&self.globs[id], path, &mut scratch);
+        let Some(index) = &self.index else {
+            return (0..self.globs.len()).rev().find(|&id| check(id));
+        };
+        let mut best = None;
+        for group in index.groups(path) {
+            for &id in group.iter().rev() {
+                if best.is_some_and(|found| id <= found) {
+                    break;
+                }
+                if check(id) {
+                    best = Some(id);
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    pub fn matches(&self, path: impl AsPath) -> Vec<usize> {
+        self.matches_candidate(&Candidate::new(path.as_ref()))
+    }
+
+    pub fn matches_candidate(&self, path: &Candidate<'_>) -> Vec<usize> {
+        let mut indices = Vec::new();
+        self.matches_candidate_into(path, &mut indices);
+        indices
+    }
+
+    pub fn matches_into(&self, path: impl AsPath, indices: &mut Vec<usize>) {
+        self.matches_candidate_into(&Candidate::new(path.as_ref()), indices);
+    }
+
+    pub fn matches_candidate_into(&self, path: &Candidate<'_>, indices: &mut Vec<usize>) {
+        self.matches_with(path, indices, &mut Scratch::default());
+    }
+
+    /// Clear `indices` before appending matches in insertion order. Keeping
+    /// both buffers across calls amortizes the NFA and result allocations.
+    pub fn matches_with(
+        &self,
+        path: &Candidate<'_>,
+        indices: &mut Vec<usize>,
+        scratch: &mut Scratch,
+    ) {
+        indices.clear();
+        if let Some(index) = &self.index {
+            for group in index.groups(path) {
+                for &id in group {
+                    if matches(&self.globs[id], path, scratch) {
+                        indices.push(id)
+                    }
+                }
+            }
+            indices.sort_unstable();
+        } else {
+            for (id, glob) in self.globs.iter().enumerate() {
+                if matches(glob, path, scratch) {
+                    indices.push(id)
+                }
+            }
+        }
+    }
+}
+
+fn matches(glob: &Glob, path: &Candidate<'_>, scratch: &mut Scratch) -> bool {
+    // Globset's literal basename strategy treats the parent component as
+    // having no file name. Regex-like globs still test the original bytes.
+    if path.name == b".."
+        && glob.0.basename
+        && !glob.0.options.fold
+        && matches!(&glob.0.strategy, Strategy::Exact(_))
+    {
+        return false;
+    }
+    glob.test(path, scratch)
+}
+
+type Buckets = BTreeMap<Vec<u8>, Vec<usize>>;
+
+#[derive(Clone, Default)]
+struct Index {
+    exact: Buckets,
+    names: Buckets,
+    extensions: Buckets,
+    leading: BTreeMap<u8, Vec<usize>>,
+    name_leading: BTreeMap<u8, Vec<usize>>,
+    trailing: BTreeMap<u8, Vec<usize>>,
+    remaining: Vec<usize>,
+}
+
+impl Index {
+    fn insert(&mut self, id: usize, glob: &Glob) {
+        if glob.0.options.fold {
+            self.remaining.push(id);
+            return;
+        }
+        let bucket = match &glob.0.strategy {
+            Strategy::Exact(name) if glob.0.basename => self.names.entry(name.clone()).or_default(),
+            Strategy::Exact(path) => self.exact.entry(path.clone()).or_default(),
+            Strategy::Nfa(program) => match &program.extension {
+                Some(ext) => self.extensions.entry(ext.clone()).or_default(),
+                None => &mut self.remaining,
+            },
+            Strategy::Edges { prefix, suffix, .. } => {
+                if let Some(ext) = candidate::extension(candidate::basename(suffix)) {
+                    self.extensions.entry(ext.to_vec()).or_default()
+                } else if let Some(&first) = prefix.first() {
+                    let map = if glob.0.basename {
+                        &mut self.name_leading
+                    } else {
+                        &mut self.leading
+                    };
+                    map.entry(first).or_default()
+                } else if let Some(&last) = suffix.last() {
+                    self.trailing.entry(last).or_default()
+                } else {
+                    &mut self.remaining
+                }
+            }
+            _ => &mut self.remaining,
+        };
+        bucket.push(id);
+    }
+
+    fn groups<'a>(&'a self, path: &Candidate<'_>) -> [&'a [usize]; 7] {
+        [
+            slice(self.exact.get(path.path)),
+            slice(self.names.get(path.name)),
+            slice(self.extensions.get(path.extension)),
+            slice(path.path.first().and_then(|byte| self.leading.get(byte))),
+            slice(
+                path.name
+                    .first()
+                    .and_then(|byte| self.name_leading.get(byte)),
+            ),
+            slice(path.path.last().and_then(|byte| self.trailing.get(byte))),
+            &self.remaining,
+        ]
+    }
+}
+
+fn slice(group: Option<&Vec<usize>>) -> &[usize] {
+    group.map(|ids| ids.as_slice()).unwrap_or_default()
+}

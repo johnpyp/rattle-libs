@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+//! Iterative depth-first traversal. Each directory's entries are collected
+//! and closed before descending, so deep trees do not consume one open
+//! descriptor per level. Ignore files are read only in visited directories.
+
+mod builder;
+mod engine;
+mod filters;
+pub(crate) mod global;
+pub(crate) mod incremental;
+mod parallel;
+
+use crate::{Error, Overrides, RuleSet, TypeChange, TypeDefinitions, Types};
+pub use builder::WalkBuilder;
+pub use engine::{DirEntry, Walk};
+use filters::Filters;
+pub use parallel::{ParallelVisitor, ParallelVisitorBuilder, WalkParallel, WalkState};
+use std::cmp::Ordering;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub cwd: Option<PathBuf>,
+    pub follow: bool,
+    /// Include hidden names unless an ignore rule excludes them.
+    pub hidden: bool,
+    pub globs: Vec<String>,
+    pub iglobs: Vec<String>,
+    pub glob_case_insensitive: bool,
+    pub ignore_file: Vec<PathBuf>,
+    pub ignore_file_case_insensitive: bool,
+    pub no_ignore_dot: bool,
+    pub no_ignore_exclude: bool,
+    pub no_ignore_files: bool,
+    pub no_ignore_global: bool,
+    pub no_ignore_parent: bool,
+    pub no_ignore_vcs: bool,
+    pub no_require_git: bool,
+    pub one_file_system: bool,
+    pub max_depth: Option<usize>,
+    pub max_filesize: Option<u64>,
+    pub type_changes: Vec<TypeChange>,
+    pub sort_by_name: bool,
+    pub skip_stdout: bool,
+    pub custom_ignore: Vec<String>,
+    /// Prefix I/O errors with the operation and path.
+    pub io_context: bool,
+}
+
+impl Options {
+    /// Use only caller-specified filters. Symlinks are still opt-in.
+    pub fn unfiltered() -> Self {
+        Self {
+            hidden: true,
+            no_ignore_dot: true,
+            no_ignore_global: true,
+            no_ignore_parent: true,
+            no_ignore_vcs: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub depth: usize,
+}
+
+impl Entry {
+    pub fn is_explicit(&self) -> bool {
+        self.depth == 0
+    }
+}
+
+type Skipped = dyn Fn(&Path, &str) + Send + Sync;
+type Filter = dyn Fn(&DirEntry) -> bool + Send + Sync;
+type CompareNames = dyn Fn(&OsStr, &OsStr) -> Ordering + Send + Sync;
+type ComparePaths = dyn Fn(&Path, &Path) -> Ordering + Send + Sync;
+
+#[derive(Clone)]
+enum Sort {
+    Names(Arc<CompareNames>),
+    Paths(Arc<ComparePaths>),
+}
+
+#[derive(Clone)]
+struct Settings {
+    options: Options,
+    cwd: PathBuf,
+    overrides: Arc<Overrides>,
+    types: Arc<Types>,
+    custom: Vec<OsString>,
+    explicit: Vec<Arc<RuleSet>>,
+    skipped: Option<Arc<Skipped>>,
+    min_depth: Option<usize>,
+    git_ignore: bool,
+    filter: Option<Arc<Filter>>,
+    sorter: Option<Sort>,
+    stdout: Option<(u64, u64)>,
+    threads: usize,
+    // The streaming adapter emits only regular files. WalkBuilder also
+    // yields directories, links, special files and the stdin marker.
+    files_only: bool,
+}
+
+impl Settings {
+    fn new(options: Options, cwd: PathBuf, overrides: Overrides, types: Types) -> Self {
+        let custom = options
+            .custom_ignore
+            .iter()
+            .map(|name| OsString::from(name.as_str()))
+            .collect();
+        let stdout = Self::output(options.skip_stdout);
+        Self {
+            options,
+            cwd,
+            overrides: Arc::new(overrides),
+            types: Arc::new(types),
+            custom,
+            explicit: Vec::new(),
+            min_depth: None,
+            git_ignore: true,
+            filter: None,
+            sorter: None,
+            skipped: None,
+            stdout,
+            threads: 0,
+            files_only: true,
+        }
+    }
+
+    fn output(skip: bool) -> Option<(u64, u64)> {
+        if !skip {
+            return None;
+        }
+        fs::metadata("/proc/self/fd/1")
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| (m.dev(), m.ino()))
+    }
+
+    fn skip(&self, path: &Path, reason: &str) {
+        if let Some(report) = &self.skipped {
+            report(path, reason)
+        }
+    }
+
+    fn actual(&self, path: &Path) -> PathBuf {
+        self.options
+            .cwd
+            .as_ref()
+            .map_or_else(|| path.to_owned(), |dir| dir.join(path))
+    }
+
+    fn vcs(&self) -> bool {
+        !self.options.no_ignore_vcs
+    }
+}
+
+/// File-oriented adapter. For directory entries, incremental queries or
+/// parallel visitors use `WalkBuilder`.
+#[derive(Clone)]
+pub struct Walker {
+    settings: Arc<Settings>,
+}
+
+impl Walker {
+    pub fn new(options: Options) -> Result<Self, Error> {
+        let cwd = match &options.cwd {
+            Some(path) => path.clone(),
+            None => std::env::current_dir()?,
+        };
+        let overrides = Overrides::compile(
+            &cwd,
+            &options.globs,
+            &options.iglobs,
+            options.glob_case_insensitive,
+        )?;
+        let types = if options.type_changes.is_empty() {
+            Types::default()
+        } else {
+            TypeDefinitions::with_defaults()
+                .apply(&options.type_changes)?
+                .build()?
+        };
+        Ok(Self {
+            settings: Arc::new(Settings::new(options, cwd, overrides, types)),
+        })
+    }
+
+    /// Report why a candidate was skipped. With no callback the walker
+    /// never formats diagnostics for ordinary filtered paths.
+    pub fn on_skip(mut self, callback: impl Fn(&Path, &str) + Send + Sync + 'static) -> Self {
+        Arc::make_mut(&mut self.settings).skipped = Some(Arc::new(callback));
+        self
+    }
+
+    pub fn type_list(&self) -> String {
+        TypeDefinitions::with_defaults()
+            .apply(&self.settings.options.type_changes)
+            .expect("checked type changes")
+            .type_list()
+    }
+
+    /// Emit files only. Explicit file arguments bypass filtering. Return
+    /// false to stop early. The issue callback's second argument distinguishes
+    /// ignore-file diagnostics (true) from traversal failures (false).
+    pub fn walk(
+        &self,
+        roots: &[PathBuf],
+        mut visit: impl FnMut(Entry) -> bool,
+        mut issue: impl FnMut(&str, bool),
+    ) {
+        let (filters, warnings) = Filters::new(self.settings.clone());
+        for warning in warnings {
+            issue(&warning.to_string(), true)
+        }
+        let context = self.settings.options.io_context;
+        for result in Walk::start(filters, roots) {
+            if file_event(result, context, roots.len(), &mut visit, &mut issue) == WalkState::Quit {
+                break;
+            }
+        }
+    }
+
+    /// Visit files with worker-local state. A callback returning false
+    /// cancels the shared queue. Work already in progress is allowed to finish.
+    pub fn walk_parallel<V>(
+        &self,
+        roots: &[PathBuf],
+        threads: usize,
+        mut make: impl FnMut() -> V,
+        issue: impl Fn(&str, bool) + Sync,
+    )
+    where
+        V: FnMut(Entry) -> bool + Send,
+    {
+        let (filters, warnings) = Filters::new(self.settings.clone());
+        for warning in warnings {
+            issue(&warning.to_string(), true)
+        }
+        let issue = &issue;
+        let context = self.settings.options.io_context;
+        let count = roots.len();
+        let parallel = WalkParallel::new(filters, roots.to_vec());
+        parallel.run_files(threads, || {
+            let mut visit = make();
+            move |event| {
+                file_event(
+                    event,
+                    context,
+                    count,
+                    &mut visit,
+                    &mut |message, warning| issue(message, warning),
+                )
+            }
+        });
+    }
+}
+
+fn file_event(
+    event: Result<DirEntry, Error>,
+    context: bool,
+    roots: usize,
+    visit: &mut dyn FnMut(Entry) -> bool,
+    issue: &mut dyn FnMut(&str, bool),
+) -> WalkState {
+    let entry = match event {
+        Ok(entry) => entry,
+        Err(error) => {
+            let io_context = context || roots == 1 && error.depth() == Some(0);
+            let msg = if io_context
+                && let Some(e) = error.io_error()
+                && let Some(path) = error.path()
+            {
+                let path = path.display();
+                format!("{path}: IO error for operation on {path}: {e}")
+            } else {
+                error.to_string()
+            };
+            issue(&msg, false);
+            return WalkState::Continue;
+        }
+    };
+    if let Some(error) = entry.error() {
+        issue(&error.to_string(), true)
+    }
+    let depth = entry.depth();
+    if entry.is_dir() || (depth > 0 && !entry.is_file()) {
+        return WalkState::Continue;
+    }
+    if visit(Entry {
+        path: entry.into_path(),
+        depth,
+    }) {
+        WalkState::Continue
+    } else {
+        WalkState::Quit
+    }
+}

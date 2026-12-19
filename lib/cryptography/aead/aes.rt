@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+use super::{Aead, Error, Nonce, Tag};
+use rattle_crypto_core::{cpu, wipe, wipe_words};
+
+type Context = [u64; 129];
+
+macro_rules! backend {
+    ($init:ident, $prepare:ident, $seal:ident, $open:ident) => {
+        unsafe extern "C" {
+            fn $init(key: &[u8], state: *mut [u64; 32]);
+            fn $prepare(state: &mut Context);
+            fn $seal(state: &Context, rounds: usize, nonce: &[u8], aad: &[u8],
+                     src: *const u8, dst: *mut u8, len: usize, tag: &mut Tag);
+            fn $open(state: &Context, rounds: usize, nonce: &[u8], aad: &[u8],
+                     data: &mut [u8], tag: &[u8]) -> u32;
+        }
+    };
+}
+backend!(vg_aes_gcm_init, vg_aes_gcm_prepare, vg_aes_gcm_seal_contiguous_prepared,
+         vg_aes_gcm_open_prepared);
+backend!(vg_aes_gcm_init_aesni, vg_aes_gcm_prepare_pclmul_avx,
+         vg_aes_gcm_seal_contiguous_prepared_aesni_pclmul_avx,
+         vg_aes_gcm_open_prepared_aesni_pclmul_avx);
+
+/// AES-GCM with a 128-, 192- or 256-bit key.
+pub struct AesGcm {
+    ctx: Context,
+    rounds: usize,
+    accelerated: bool,
+}
+
+pub(super) fn rounds(key: &[u8]) -> Result<usize, Error> {
+    match key.len() {
+        16 => Ok(10),
+        24 => Ok(12),
+        32 => Ok(14),
+        _ => Err(Error::InvalidKeyLength),
+    }
+}
+
+impl AesGcm {
+    pub fn new(key: &[u8]) -> Result<Self, Error> {
+        Self::initialize(key, true)
+    }
+
+    fn initialize(key: &[u8], allow_aes: bool) -> Result<Self, Error> {
+        let rounds = rounds(key)?;
+        let accelerated = allow_aes && cpu::aes_pclmul();
+        let mut ctx = [0u64; 129];
+        // SAFETY: init writes the first 32 words. prepare consumes that exact
+        // layout and uses the rest of the 129-word exclusive buffer for powers.
+        unsafe {
+            if accelerated {
+                vg_aes_gcm_init_aesni(key, ctx.as_mut_ptr().cast());
+                vg_aes_gcm_prepare_pclmul_avx(&mut ctx);
+            } else {
+                vg_aes_gcm_init(key, ctx.as_mut_ptr().cast());
+                vg_aes_gcm_prepare(&mut ctx);
+            }
+        }
+        Ok(Self {
+            ctx,
+            rounds,
+            accelerated,
+        })
+    }
+}
+
+impl Drop for AesGcm {
+    fn drop(&mut self) {
+        wipe_words(&mut self.ctx)
+    }
+}
+
+impl Aead for AesGcm {
+    fn check_lengths(&self, aad: usize, data: usize) -> Result<(), Error> {
+        // NIST SP 800-38D §5.2.1.1, in whole bytes.
+        if data > (1usize << 36) - 32 || aad > (1usize << 61) - 1 {
+            return Err(Error::InputTooLong);
+        }
+        Ok(())
+    }
+
+    fn encrypt_in_place(&self, nonce: &Nonce, aad: &[u8], data: &mut [u8]) -> Result<Tag, Error> {
+        self.check_lengths(aad.len(), data.len())?;
+        let ptr = data.as_mut_ptr();
+        let mut tag = [0; 16];
+        // SAFETY: the contiguous seal contract allows identical src and dst.
+        // The prepared context, nonce, AAD and tag are separate from data.
+        unsafe {
+            if self.accelerated {
+                vg_aes_gcm_seal_contiguous_prepared_aesni_pclmul_avx(
+                    &self.ctx,
+                    self.rounds,
+                    nonce,
+                    aad,
+                    ptr,
+                    ptr,
+                    data.len(),
+                    &mut tag,
+                );
+            } else {
+                vg_aes_gcm_seal_contiguous_prepared(
+                    &self.ctx,
+                    self.rounds,
+                    nonce,
+                    aad,
+                    ptr,
+                    ptr,
+                    data.len(),
+                    &mut tag,
+                );
+            }
+        }
+        Ok(tag)
+    }
+
+    fn decrypt_in_place(
+        &self,
+        nonce: &Nonce,
+        aad: &[u8],
+        data: &mut [u8],
+        tag: &Tag,
+    ) -> Result<(), Error> {
+        self.check_lengths(aad.len(), data.len())?;
+        // SAFETY: prepared key and round count match. Only the ciphertext
+        // is writable and it cannot overlap the other borrowed inputs.
+        let valid = unsafe {
+            if self.accelerated {
+                vg_aes_gcm_open_prepared_aesni_pclmul_avx(
+                    &self.ctx,
+                    self.rounds,
+                    nonce,
+                    aad,
+                    data,
+                    tag,
+                )
+            } else {
+                vg_aes_gcm_open_prepared(&self.ctx, self.rounds, nonce, aad, data, tag)
+            }
+        };
+        if valid != 1 {
+            wipe(data);
+            return Err(Error::AuthenticationFailed);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn portable(key: &[u8]) -> AesGcm {
+    AesGcm::initialize(key, false).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn gcm_limits() {
+    let aead = AesGcm::new(&[0; 16]).unwrap();
+    let (aad, data) = ((1usize << 61) - 1, (1usize << 36) - 32);
+    assert!(aead.check_lengths(aad, data).is_ok());
+    assert_eq!(aead.check_lengths(aad + 1, data), Err(Error::InputTooLong));
+    assert_eq!(aead.check_lengths(aad, data + 1), Err(Error::InputTooLong));
+}

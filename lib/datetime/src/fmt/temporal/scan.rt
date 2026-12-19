@@ -1,0 +1,188 @@
+#![dialect(Rust)]
+
+//! The calendar, clock and offset grammars permit basic and extended forms.
+//! After reading the first separator in a component, require a consistent
+//! spelling for the rest of that component.
+
+use super::{PiecesNumericOffset, PiecesOffset};
+use crate::Error;
+use crate::civil::{Date, ISOWeekDate, Time, Weekday};
+use crate::fmt::input::Input;
+use crate::round::SECOND;
+use crate::tz::Offset;
+
+#[derive(Clone, Copy)]
+pub(super) enum ParsedOffset {
+    Zulu,
+    Numeric {
+        negative: bool,
+        has_seconds: bool,
+        nanos: i128,
+    },
+}
+
+impl ParsedOffset {
+    pub fn nanos(self) -> i128 {
+        match self {
+            Self::Zulu => 0,
+            Self::Numeric { nanos, .. } => nanos,
+        }
+    }
+
+    pub fn has_seconds(self) -> bool {
+        matches!(
+            self,
+            Self::Numeric {
+                has_seconds: true,
+                ..
+            }
+        )
+    }
+
+    // A Timestamp uses the exact fraction. Offset and Pieces have integral
+    // seconds and round ties away from zero. Keep the sign of negative zero
+    // for callers that want to re-emit a numeric offset with its original sign.
+    pub fn offset(self) -> Result<Offset, Error> {
+        let nanos = self.nanos();
+        let seconds = (nanos.abs() + SECOND / 2) / SECOND;
+        Offset::from_seconds((seconds * nanos.signum()) as i32).map_err(|_| Error::new(
+            "rounded offset exceeds 25:59:59",
+        ))
+    }
+
+    pub fn pieces(self) -> Result<PiecesOffset, Error> {
+        let Self::Numeric { negative, .. } = self else {
+            return Ok(PiecesOffset::Zulu);
+        };
+        let value = PiecesNumericOffset::from(self.offset()?);
+        Ok(if negative {
+            value.with_negative_zero()
+        } else {
+            value
+        }
+        .into())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OffsetSyntax {
+    // After a clock time, seconds and fractional seconds are permitted.
+    DateTime,
+    // A bare time zone supports whole seconds.
+    Zone,
+    // A bracketed RFC 9557 annotation uses at most minutes.
+    Annotation,
+}
+
+impl Input<'_> {
+    fn year(&mut self) -> Result<i16, Error> {
+        let sign = self.sign();
+        let n = self.number(if sign.is_some() { 6 } else { 4 }, 9999, "year")? as i16;
+        if sign == Some(true) {
+            if n == 0 {
+                return Err(Error::new("year zero cannot have a negative sign"));
+            }
+            Ok(-n)
+        } else {
+            Ok(n)
+        }
+    }
+
+    fn ordinal(&mut self, width: usize, max: i32, name: &str) -> Result<i8, Error> {
+        let value = self.number(width, max, name)?;
+        if value == 0 {
+            return Err(Error::range(format!("{name} starts at one")));
+        }
+        Ok(value as i8)
+    }
+
+    pub(super) fn date(&mut self) -> Result<Date, Error> {
+        let year = self.year()?;
+        let extended = self.take(b'-');
+        let month = self.ordinal(2, 12, "month")?;
+        if self.take(b'-') != extended {
+            return Err(Error::new("inconsistent date separators"));
+        }
+        let day = self.ordinal(2, 31, "day")?;
+        Date::new(year, month, day)
+    }
+
+    pub(super) fn iso_week_date(&mut self) -> Result<ISOWeekDate, Error> {
+        let year = self.year()?;
+        let extended = self.take(b'-');
+        if !(self.take(b'W') || self.take(b'w')) {
+            return Err(Error::new("expected W before the ISO week number"));
+        }
+        let week = self.ordinal(2, 53, "week")?;
+        if self.take(b'-') != extended {
+            return Err(Error::new("inconsistent ISO date separators"));
+        }
+        let weekday = Weekday::from_monday_one_offset(self.ordinal(1, 7, "weekday")?)?;
+        ISOWeekDate::new(year, week, weekday)
+    }
+
+    // A plain basic time may also be an ISO partial date, e.g. 1120.
+    // A preceding T or an extended clock (11:20) removes the ambiguity.
+    pub(super) fn looks_like_date(bytes: &[u8]) -> bool {
+        fn month_day(mut input: Input<'_>) -> Result<Date, Error> {
+            let month = input.ordinal(2, 12, "month")?;
+            input.take(b'-');
+            let day = input.ordinal(2, 31, "day")?;
+            Date::new(2024, month, day)
+        }
+        fn year_month(mut input: Input<'_>) -> Result<Date, Error> {
+            let year = input.year()?;
+            input.take(b'-');
+            let month = input.ordinal(2, 12, "month")?;
+            Date::new(year, month, 1)
+        }
+        let input = Input { rest: bytes };
+        month_day(input).is_ok() || year_month(input).is_ok()
+    }
+
+    pub(super) fn clock(&mut self) -> Result<(Time, bool), Error> {
+        let hour = self.number(2, 23, "hour")? as i8;
+        let extended = self.first() == Some(b':');
+        let mut minute = 0;
+        let mut second = 0;
+        let mut nanos = 0;
+        if self.more(extended) {
+            minute = self.number(2, 59, "minute")? as i8;
+            if self.more(extended) {
+                // Jiff smears an input leap second onto the preceding second.
+                second = self.number(2, 60, "second")?.min(59) as i8;
+                nanos = self.fraction()?.unwrap_or(0) as i32;
+            }
+        }
+        Ok((Time::new(hour, minute, second, nanos)?, extended))
+    }
+
+    pub(super) fn offset(&mut self, syntax: OffsetSyntax) -> Result<Option<ParsedOffset>, Error> {
+        if matches!(syntax, OffsetSyntax::DateTime) && (self.take(b'Z') || self.take(b'z')) {
+            return Ok(Some(ParsedOffset::Zulu));
+        }
+        let Some(negative) = self.sign() else {
+            return Ok(None);
+        };
+        let mut seconds = self.number(2, 25, "offset hour")? * 3600;
+        let mut has_seconds = false;
+        let mut fraction = 0;
+        let extended = self.first() == Some(b':');
+        if self.more(extended) {
+            seconds += self.number(2, 59, "offset minute")? * 60;
+            if !matches!(syntax, OffsetSyntax::Annotation) && self.more(extended) {
+                has_seconds = true;
+                seconds += self.number(2, 59, "offset second")?;
+                if matches!(syntax, OffsetSyntax::DateTime) {
+                    fraction = self.fraction()?.unwrap_or(0);
+                }
+            }
+        }
+        let total = seconds as i128 * SECOND + fraction as i128;
+        Ok(Some(ParsedOffset::Numeric {
+            negative,
+            has_seconds,
+            nanos: if negative { -total } else { total },
+        }))
+    }
+}

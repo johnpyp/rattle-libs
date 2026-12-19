@@ -1,0 +1,218 @@
+#![dialect(Rust)]
+
+//! Retain the most recent frame, independently of Wayland ownership.
+//! Never write a shared file again until wl_buffer.release arrives.
+
+use std::os::linux;
+use rattle_pixels::{contains, rgba_len};
+use rune_host::Damage;
+use crate::wayland::{Arg, Connection, Fd, Proxy};
+
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_BUFFERS: usize = 3;
+
+pub(super) fn byte_count(width: u32, height: u32) -> Result<usize, String> {
+    rgba_len(width, height, (MAX_BYTES / 4) as u64)
+        .filter(|&n| n > 0 && n <= MAX_BYTES)
+        .ok_or_else(|| format!("unsupported Wayland frame size {width} × {height}"))
+}
+
+#[derive(Default)]
+pub(super) struct Buffers {
+    slots: Vec<Slot>,
+    shadow: Vec<u8>,
+    size: (u32, u32),
+}
+
+struct Slot {
+    size: (u32, u32),
+    file: Fd,
+    buffer: Proxy,
+    busy: bool,
+}
+
+impl Slot {
+    fn new(wire: &mut Connection, shm: Proxy, w: u32, h: u32) -> Result<Self, String> {
+        let bytes = byte_count(w, h)?;
+        let raw = linux::memfd_create(b"rune-layer\0", 3); // CLOEXEC | ALLOW_SEALING
+        if raw < 0 {
+            return Err("could not allocate Wayland shared memory".into());
+        }
+        let file = Fd(raw as i32);
+        if linux::ftruncate(raw as u32, bytes) < 0
+            || linux::fcntl_add_seals(raw as u32, 1033, 7) < 0
+        {
+            return Err("could not size and seal Wayland shared memory".into());
+        }
+        let pool = wire.create(
+            shm,
+            0,
+            "wl_shm_pool",
+            1,
+            &[Arg::NIL, Arg::i(file.0), Arg::u(bytes as u32)],
+        )?;
+        // WL_SHM_FORMAT_ARGB8888, offset zero. The buffer retains the pool.
+        let buffer = wire.create(
+            pool,
+            0,
+            "wl_buffer",
+            1,
+            &[
+                Arg::NIL,
+                Arg::u(0),
+                Arg::u(w),
+                Arg::u(h),
+                Arg::u(w * 4),
+                Arg::u(0),
+            ],
+        );
+        wire.destroy(pool, Some(1));
+        Ok(Self {
+            size: (w, h),
+            file,
+            buffer: buffer?,
+            busy: false,
+        })
+    }
+
+    fn upload(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            let count = linux::pwrite64(self.file.0 as u32, &bytes[cursor..], cursor);
+            if count == -4 {
+                continue;
+            }
+            if count <= 0 {
+                return Err("Wayland shared memory write failed".into());
+            }
+            cursor += count as usize;
+        }
+        self.busy = true;
+        Ok(())
+    }
+}
+
+impl Buffers {
+    pub fn release(&mut self, buffer: Proxy) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.buffer == buffer) {
+            slot.busy = false;
+        }
+    }
+
+    pub fn matches(&self, size: (u32, u32)) -> bool {
+        self.size == size
+    }
+
+    pub fn ready(&self) -> bool {
+        self.slots.len() < MAX_BUFFERS || self.slots.iter().any(|s| !s.busy)
+    }
+
+    /// Return actual physical damage. A resize or first frame requires a full upload.
+    pub fn update(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        damage: Option<Damage>,
+    ) -> Result<Option<Damage>, String> {
+        let n = byte_count(w, h)?;
+        if rgba.len() != n {
+            return Err(format!("expected {n} RGBA bytes, received {}",rgba.len()));
+        }
+        if let Some((x, y, width, height)) = damage {
+            if !contains(
+                w as usize,
+                h as usize,
+                x as usize,
+                y as usize,
+                width as usize,
+                height as usize,
+            ) {
+                return Err("damage outside the Wayland frame".into());
+            }
+        }
+        let area = if self.size != (w, h) {
+            self.shadow.resize(n, 0);
+            self.size = (w, h);
+            Some((0, 0, w, h))
+        } else {
+            damage
+        };
+        let Some((x, y, width, height)) = area else {
+            return Ok(None)
+        };
+        for row in y..y + height {
+            let start = ((row * w + x) * 4) as usize;
+            let end = start + (width as usize) * 4;
+            let dest = self.shadow[start..end].chunks_exact_mut(4);
+            for (pixel, out) in rgba[start..end].chunks_exact(4).zip(dest) {
+                let a = u32::from(pixel[3]);
+                let premul = |v: u8| (u32::from(v) * a + 127) / 255;
+                let argb = (a << 24)
+                    | (premul(pixel[0]) << 16)
+                    | (premul(pixel[1]) << 8)
+                    | premul(pixel[2]);
+                out.copy_from_slice(&argb.to_ne_bytes());
+            }
+        }
+        Ok(area)
+    }
+
+    pub fn attach(
+        &mut self,
+        wire: &mut Connection,
+        shm: Proxy,
+        surface: Proxy,
+        damage: Damage,
+    ) -> Result<(), String> {
+        let (w, h) = self.size;
+        // A buffer's stride and dimensions are immutable even if its byte count matches.
+        self.slots.retain(|slot| {
+            if !slot.busy && slot.size != self.size {
+                wire.destroy(slot.buffer, Some(0));
+                false
+            } else {
+                true
+            }
+        });
+        let index = if let Some(i) = self.slots.iter().position(|s| !s.busy) {
+            i
+        } else {
+            if self.slots.len() >= MAX_BUFFERS {
+                return Err("Wayland has not released any buffers".into());
+            }
+            self.slots.push(Slot::new(wire, shm, w, h)?);
+            self.slots.len() - 1
+        };
+        let slot = &mut self.slots[index];
+        slot.upload(&self.shadow)?;
+        surface.send(1, &[slot.buffer.arg(), Arg::i(0), Arg::i(0)]);
+        if surface.version() >= 4 {
+            let (x, y, width, height) = damage;
+            surface.send(9, &[Arg::u(x), Arg::u(y), Arg::u(width), Arg::u(height)]);
+        } else {
+            surface.send(
+                2,
+                &[Arg::i(0), Arg::i(0), Arg::i(i32::MAX), Arg::i(i32::MAX)],
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn damage_applies_only_changed_pixels_in_native_premultiplied_argb() {
+    let mut b = Buffers::default();
+    let input = [255, 63, 11, 128, 255, 255, 255, 0];
+    assert_eq!(b.update(2,1,&input, None).unwrap(), Some((0,0,2,1)));
+    assert_eq!(&b.shadow[0..4],&0x80802006u32.to_ne_bytes());
+    assert_eq!(&b.shadow[4..8],&[0u8;4]);
+    b.update(2, 1, &[255; 8], Some((1, 0, 1, 1))).unwrap();
+    assert_eq!(&b.shadow[0..4],&0x80802006u32.to_ne_bytes());
+    assert_eq!(&b.shadow[4..8],&[255;4]);
+    assert!(b.update(2,1,&input, Some((u32::MAX,0,1,1))).is_err());
+    assert!(byte_count(0,1).is_err());
+    assert!(byte_count(u32::MAX,1).is_err());
+    assert!(b.update(1,1,&input, None).is_err());
+    assert_eq!(b.update(1,2,&input, None).unwrap(), Some((0,0,1,2)));
+}

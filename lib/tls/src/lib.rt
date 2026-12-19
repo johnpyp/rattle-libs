@@ -1,0 +1,269 @@
+#![dialect(Rust)]
+
+//! TLS over an already connected TCP socket. The caller supplies the
+//! intended identity independently of the address used to reach the server.
+
+mod config;
+mod openssl;
+
+pub use config::{ClientConfig, ServerConfig};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+use openssl::{Connection, Step};
+
+#[repr(C)]
+struct Descriptor {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    fn poll(fds: *mut Descriptor, count: usize, timeout: i32) -> i32;
+    fn __errno_location() -> *mut i32;
+}
+
+const POLLIN: i16 = 1;
+const POLLOUT: i16 = 4;
+const RECORD_BYTES: usize = 16 * 1024;
+
+fn left(start: Instant, timeout: Option<Duration>) -> io::Result<Option<Duration>> {
+    let remaining = timeout.map(|time| time.saturating_sub(start.elapsed()));
+    if remaining.is_some_and(|time| time.is_zero()) {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "TLS operation timed out. Check the connection and retry.",
+        ));
+    }
+    Ok(remaining)
+}
+
+fn interrupted() -> io::Error {
+    io::Error::new(
+        ErrorKind::ConnectionAborted,
+        "TLS connection cancelled. Retry when ready.",
+    )
+}
+
+fn drive(
+    tcp: &TcpStream,
+    start: Instant,
+    timeout: Option<Duration>,
+    cancel: Option<&dyn Fn() -> bool>,
+    mut operation: impl FnMut() -> io::Result<Step>,
+) -> io::Result<usize> {
+    loop {
+        if cancel.is_some_and(|check| check()) {
+            return Err(interrupted());
+        }
+        left(start, timeout)?;
+        let events = match operation()? {
+            Step::Done(count) => return Ok(count),
+            Step::Readable => POLLIN,
+            Step::Writable => POLLOUT,
+        };
+        let remaining = left(start, timeout)?;
+        let wait = if cancel.is_some() {
+            let interval = Duration::from_millis(25);
+            Some(remaining.map_or(interval, |left| left.min(interval)))
+        } else {
+            remaining
+        };
+        let ms = wait.map_or(-1, |d| d.as_millis().clamp(1, i32::MAX as u128) as i32);
+        let mut descriptor = Descriptor {
+            fd: tcp.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        if unsafe { poll(&mut descriptor, 1, ms) } < 0 {
+            let error = io::Error::from_raw_os_error(unsafe { *__errno_location() });
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+pub struct Stream {
+    session: Connection,
+    socket: TcpStream,
+    pending: Vec<u8>,
+    failed: bool,
+}
+
+fn handshake(
+    socket: TcpStream,
+    timeout: Duration,
+    cancel: &dyn Fn() -> bool,
+    alpn: &config::Alpn,
+    create: impl FnOnce(i32) -> io::Result<Connection>,
+) -> io::Result<Stream> {
+    let start = Instant::now();
+    if cancel() {
+        return Err(interrupted());
+    }
+    socket.set_nonblocking(true)?;
+    let mut session = create(socket.as_raw_fd())?;
+    drive(
+        &socket,
+        start,
+        Some(timeout),
+        Some(cancel),
+        || session.handshake(),
+    )?;
+    if cancel() {
+        return Err(interrupted());
+    }
+    if let Err(error) = alpn.check(session.negotiated_alpn()) {
+        session.close();
+        return Err(error);
+    }
+    Ok(Stream {
+        session,
+        socket,
+        pending: Vec::new(),
+        failed: false,
+    })
+}
+
+impl ClientConfig {
+    /// Perform a verified handshake on a connected socket. The host is the
+    /// intended DNS name or IP address, independent of the socket's peer.
+    pub fn connect(
+        &self,
+        socket: TcpStream,
+        host: &str,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+    ) -> io::Result<Stream> {
+        handshake(
+            socket,
+            timeout,
+            cancel,
+            &self.alpn,
+            |fd| Connection::new(fd, host, self),
+        )
+    }
+}
+
+impl ServerConfig {
+    /// Perform a server handshake on an accepted TCP socket. A successful
+    /// handshake does not authenticate the client.
+    pub fn accept(
+        &self,
+        socket: TcpStream,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+    ) -> io::Result<Stream> {
+        handshake(
+            socket,
+            timeout,
+            cancel,
+            &self.alpn,
+            |fd| Connection::server(fd, self),
+        )
+    }
+}
+
+impl Stream {
+    /// The exact protocol ID selected by the peer, or None without ALPN.
+    pub fn negotiated_alpn(&self) -> Option<&[u8]> {
+        self.session.negotiated_alpn()
+    }
+
+    /// Set the timeout on this socket for each subsequent Read or Write.
+    /// The descriptor must remain nonblocking and owned by this TLS stream.
+    pub fn tcp(&self) -> &TcpStream {
+        &self.socket
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.failed {
+            Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "TLS connection ended. Open a new connection.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finish(&mut self, result: io::Result<usize>) -> io::Result<usize> {
+        if let Err(e) = &result {
+            self.failed = e.kind() != ErrorKind::TimedOut;
+        }
+        result
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.flush()?;
+        let timeout = self.socket.read_timeout()?;
+        let result = drive(
+            &self.socket,
+            Instant::now(),
+            timeout,
+            None,
+            || self.session.read(out),
+        );
+        self.finish(result)
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        // After WANT_READ or WANT_WRITE OpenSSL must receive the same
+        // buffer and length, including across the caller's timeout retry.
+        let chunk = &data[..data.len().min(RECORD_BYTES)];
+        if self.pending.is_empty() {
+            self.pending.extend_from_slice(chunk);
+        } else if self.pending.as_slice() != chunk {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "TLS write is incomplete. Retry the same data or reconnect.",
+            ));
+        }
+        let timeout = self.socket.write_timeout()?;
+        let result = drive(
+            &self.socket,
+            Instant::now(),
+            timeout,
+            None,
+            || self.session.write(&self.pending),
+        );
+        if result.is_ok() {
+            self.pending.clear();
+        }
+        self.finish(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check()?;
+        if !self.pending.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "TLS write is incomplete. Retry the same data before reading.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if !self.failed && self.pending.is_empty() {
+            self.session.close();
+        }
+    }
+}

@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+
+use super::{Error, ImageFilter, Rect, Transform};
+
+mod mips;
+
+pub use mips::mip_chain_bytes;
+use rattle_png::{Limits, Options};
+use std::sync::Arc;
+
+// Reject oversized dimensions before calculating row strides or inflating.
+pub(crate) fn area(width: u32, height: u32) -> Result<usize, Error> {
+    if !(1..=32768).contains(&width)
+        || !(1..=32768).contains(&height)
+        || u64::from(width) * u64::from(height) > 16_777_216
+    {
+        return Err(Error::Dimensions)
+    }
+    Ok(width as usize * height as usize)
+}
+
+/// A self-contained frame. `rgba` is straight-alpha sRGB, row major.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameRgba {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl FrameRgba {
+    /// Validate dimensions before allocating a CPU or GPU frame.
+    pub fn byte_len(width: u32, height: u32) -> Result<usize, Error> {
+        Ok(area(width, height)? * 4)
+    }
+
+    /// Convert top-down premultiplied sRGB readback into the public pixel format.
+    pub fn from_premultiplied(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, Error> {
+        let mut frame = Self::new(width, height, rgba)?;
+        for pixel in frame.rgba.chunks_exact_mut(4) {
+            let a = pixel[3];
+            if a != 255 && a != 0 {
+                for v in &mut pixel[..3] {
+                    *v = straight(*v, a);
+                }
+            }
+        }
+        Ok(frame)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        if self.rgba.len() != Self::byte_len(self.width, self.height)? {
+            return Err(Error::PixelLength)
+        }
+        Ok(())
+    }
+
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, Error> {
+        let frame = Self {
+            width,
+            height,
+            rgba,
+        };
+        frame.validate()?;
+        Ok(frame)
+    }
+
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None
+        }
+        let i = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        self.rgba.get(i..i.checked_add(4)?)?.try_into().ok()
+    }
+
+    pub fn png(&self) -> Result<Vec<u8>, Error> {
+        area(self.width, self.height)?;
+        rattle_png::encode_rgba(
+            self.width,
+            self.height,
+            &self.rgba,
+            &Options::default(),
+            &Limits::default(),
+        )
+        .map_err(Error::Png)
+    }
+
+    pub fn from_png(bytes: &[u8]) -> Result<Self, Error> {
+        let limits = Limits {
+            max_pixels: 16_777_216,
+            ..Limits::default()
+        };
+        let info = rattle_png::probe(bytes, &limits).map_err(Error::Png)?;
+        area(info.width, info.height)?;
+        let pixels = rattle_png::decode(bytes, &limits).map_err(Error::Png)?;
+        Self::new(info.width, info.height, pixels.into_rgba())
+    }
+}
+
+/// Cheap clones share immutable pixels across commands and frames. Each
+/// level can be retained independently by a device texture cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image(Arc<Vec<Arc<FrameRgba>>>);
+
+impl Image {
+    /// Wrap raw pixels without filtering, suitable for frequently updated
+    /// frames. Use from_frame for offline construction of all mip levels.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, Error> {
+        Self::from_levels(vec![FrameRgba::new(width,height,rgba)?])
+    }
+
+    pub fn from_png(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_frame(FrameRgba::from_png(bytes)?)
+    }
+
+    /// Eagerly construct the mip chain here, never in a draw command.
+    pub fn from_frame(frame: FrameRgba) -> Result<Self, Error> {
+        frame.validate()?;
+        let mut chain = vec![Arc::new(frame)];
+        loop {
+            let level = &chain[chain.len() - 1];
+            if level.width == 1 && level.height == 1 {
+                break
+            }
+            let next = level.downsample((level.width / 2).max(1), (level.height / 2).max(1))?;
+            chain.push(Arc::new(next));
+        }
+        Ok(Self(Arc::new(chain)))
+    }
+
+    /// Accept one frame or an externally supplied mip chain, largest first.
+    /// Reject missing base levels and inconsistent dimensions before painting.
+    pub fn from_levels(levels: Vec<FrameRgba>) -> Result<Self, Error> {
+        let Some(first) = levels.first() else {
+            return Err(Error::Dimensions)
+        };
+        let mut expected = Some((first.width, first.height));
+        for level in &levels {
+            level.validate()?;
+            let (w, h) = (level.width, level.height);
+            if expected != Some((w, h)) {
+                return Err(Error::Dimensions)
+            }
+            expected = if w == 1 && h == 1 {
+                None
+            } else {
+                Some(((w / 2).max(1), (h / 2).max(1)))
+            };
+        }
+        Ok(Self(Arc::new(levels.into_iter().map(Arc::new).collect())))
+    }
+
+    /// Test identity of the complete immutable mip chain without comparing pixels.
+    pub fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.0[0].width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.0[0].height
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        [self.width(), self.height()]
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.0[0].rgba
+    }
+
+    pub fn frame_rgba(&self) -> &FrameRgba {
+        &self.0[0]
+    }
+
+    pub fn png(&self) -> Result<Vec<u8>, Error> {
+        self.0[0].png()
+    }
+
+    pub fn mip_count(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn mip(&self, level: usize) -> Option<&FrameRgba> {
+        self.0.get(level).map(|m| m.as_ref())
+    }
+
+    pub fn decoded_bytes(&self) -> usize {
+        self.0.iter().map(|frame| frame.rgba.len()).sum()
+    }
+
+    /// Coarsest available level with at least one texel per device pixel
+    /// along both local axes. Nearest-neighbor sampling always uses level 0.
+    pub fn mip_index(&self, drawn: [f32; 2], filter: ImageFilter) -> usize {
+        if filter == ImageFilter::Nearest {
+            return 0
+        }
+        let w = drawn[0].max(1.0).min(self.width() as f32);
+        let h = drawn[1].max(1.0).min(self.height() as f32);
+        self.0
+            .iter()
+            .rposition(|f| f.width as f32 >= w && f.height as f32 >= h)
+            .unwrap_or(0)
+    }
+
+    /// Use the full image footprint, including the part outside a cover crop.
+    pub fn sample_frame(
+        &self,
+        dest: Rect,
+        crop: [f32; 4],
+        world: Transform,
+        filter: ImageFilter,
+    ) -> &Arc<FrameRgba> {
+        let w = dest.w * (world.a * world.a + world.b * world.b).sqrt() / (crop[2] - crop[0]);
+        let h = dest.h * (world.c * world.c + world.d * world.d).sqrt() / (crop[3] - crop[1]);
+        &self.0[self.mip_index([w, h], filter)]
+    }
+}
+
+#[inline]
+pub(crate) fn straight(v: u8, a: u8) -> u8 {
+    ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
+}
+
+#[test]
+fn device_readback_checks_size_and_converts_partial_alpha() {
+    assert_eq!(FrameRgba::byte_len(32768, 32768), Err(Error::Dimensions));
+    assert_eq!(FrameRgba::from_premultiplied(1, 1, vec![0; 3]), Err(Error::PixelLength));
+    let frame = FrameRgba::from_premultiplied(
+        3,
+        1,
+        vec![0, 0, 0, 0, 100, 50, 25, 128, 12, 34, 56, 255],
+    ).unwrap();
+    assert_eq!(frame.pixel(0, 0), Some([0; 4]));
+    assert_eq!(frame.pixel(1, 0), Some([199, 100, 50, 128]));
+    assert_eq!(frame.pixel(2, 0), Some([12, 34, 56, 255]));
+}
+
+#[cfg(test)]
+mod tests;

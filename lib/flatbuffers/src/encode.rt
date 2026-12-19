@@ -1,0 +1,533 @@
+#![dialect(Rust)]
+
+//! Serde writes scalar vectors directly into their final storage. Offset
+//! vectors collect child handles until all variable-size children are ready.
+
+use crate::build::Value;
+use crate::schema::{fits_unsigned, signed_bits, Kind, Mode, Plan, Record, Schema};
+use crate::{Budget, Builder, Error, ErrorKind, Field, Limits, Offset, Options, Result};
+use rattle_serde::{
+    Error as DataError, Map, Result as DataResult, Sequence, Serialize, Serializer,
+};
+use std::collections::BTreeMap;
+
+pub(crate) fn append<T: Serialize>(
+    schema: &Schema,
+    options: Options,
+    limits: Limits,
+    value: &T,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut state = State {
+        builder: Builder::with_limit(limits.max_bytes),
+        budget: Budget(limits),
+        failure: None,
+    };
+    let encoder = Encoder {
+        state: &mut state,
+        schema,
+        plan: Plan::single(Kind::Table(0)),
+        depth: 0,
+    };
+    match value.serialize(encoder) {
+        Ok(Encoded {
+            value: Value::Reference(root),
+            tag: None,
+        }) => state.builder.finish_into(root, options, out),
+        Ok(_) => Err(Error::new(ErrorKind::Encode, "Expected a table root.")),
+        Err(e) => {
+            if let Some(mut error) = state.failure {
+                error.path = e.pointer();
+                Err(error)
+            } else {
+                Err(Error::typed(ErrorKind::Encode, e))
+            }
+        }
+    }
+}
+
+fn mismatch() -> DataError {
+    DataError::custom("Serialized value disagrees with its FlatBuffers schema.")
+}
+fn overflow() -> DataError {
+    DataError::custom("Number outside the declared FlatBuffers range.")
+}
+
+struct State {
+    builder: Builder,
+    budget: Budget,
+    failure: Option<Error>,
+}
+
+impl State {
+    fn check<T>(
+        &mut self,
+        op: impl FnOnce(&mut Builder, &mut Budget) -> Result<T>,
+    ) -> DataResult<T> {
+        op(&mut self.builder, &mut self.budget).map_err(|e| {
+            let error = DataError::custom(e.message.clone());
+            self.failure = Some(e);
+            error
+        })
+    }
+
+    fn write<T>(&mut self, op: impl FnOnce(&mut Builder) -> Result<T>) -> DataResult<T> {
+        self.check(|b, _| op(b))
+    }
+}
+
+struct Encoder<'a> {
+    schema: &'a Schema,
+    state: &'a mut State,
+    plan: Plan,
+    depth: usize,
+}
+
+struct Encoded {
+    value: Value,
+    tag: Option<u8>,
+}
+
+impl Encoded {
+    fn single(value: Value) -> Self {
+        Self { value, tag: None }
+    }
+    fn reference(offset: Offset) -> Self {
+        Self::single(Value::Reference(offset))
+    }
+    fn word(bits: u64, width: usize) -> Self {
+        Self::single(Value::Word(bits, width))
+    }
+}
+
+struct Fields<'a> {
+    encoder: Encoder<'a>,
+    record: &'a Record,
+    seen: Vec<bool>,
+    fields: Vec<Field>,
+    bytes: Vec<u8>,
+    entries: BTreeMap<String, Offset>,
+}
+
+struct Entry<'a, T> {
+    key: &'a str,
+    value: &'a T,
+}
+
+impl<T: Serialize> Serialize for Entry<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> DataResult<S::Output> {
+        serializer.map(|fields| {
+            fields.entry("key", &self.key)?;
+            fields.entry("value", self.value)
+        })
+    }
+}
+
+impl Map for Fields<'_> {
+    fn entry<T: Serialize>(&mut self, name: &str, value: &T) -> DataResult<()> {
+        self.member(name, None, value).map_err(|e| e.field(name))
+    }
+
+    fn field<T: Serialize>(
+        &mut self,
+        name: &'static str,
+        id: Option<u32>,
+        value: &T,
+    ) -> DataResult<()> {
+        self.member(name, id, value).map_err(|e| e.field(name))
+    }
+}
+
+impl Fields<'_> {
+    fn member<T: Serialize>(&mut self, name: &str, id: Option<u32>, item: &T) -> DataResult<()> {
+        if self.encoder.plan.mode == Mode::Map {
+            if self.entries.contains_key(name) {
+                return Err(DataError::custom("Duplicate map key."));
+            }
+            let parent = &mut self.encoder;
+            parent.state.check(|_, budget| budget.values(1))?;
+            let entry = Entry {
+                key: name,
+                value: item,
+            };
+            let child = entry.serialize(Encoder {
+                schema: parent.schema,
+                state: parent.state,
+                depth: parent.depth,
+                plan: Plan::single(parent.plan.kind),
+            })?;
+            let Value::Reference(offset) = child.value else {
+                return Err(mismatch());
+            };
+            self.entries.insert(name.to_owned(), offset);
+            return Ok(());
+        }
+        let plans = &self.record.fields;
+        let i = if let Some(id) = id {
+            plans
+                .binary_search_by_key(&(id as usize), |p| p.slot + 1)
+                .map_err(|_| mismatch())?
+        } else {
+            plans
+                .iter()
+                .position(|f| f.name == name)
+                .ok_or_else(mismatch)?
+        };
+        let plan = plans[i];
+        if plan.name != name || self.seen[i] {
+            return Err(mismatch());
+        }
+        let parent = &mut self.encoder;
+        let Encoded { value, tag } = item.serialize(Encoder {
+            schema: parent.schema,
+            state: parent.state,
+            plan,
+            depth: parent.depth,
+        })?;
+        self.seen[i] = true;
+        if self.record.inline {
+            let offset = plan.offset;
+            let end = offset + value.size();
+            value.write(&mut self.bytes[offset..end], 0);
+        } else {
+            if let Some(tag) = tag {
+                self.fields.push(Field::scalar(plan.slot - 1, tag));
+            }
+            if let Value::Word(bits, _) = &value {
+                if Some(*bits) == plan.default {
+                    return Ok(());
+                }
+            }
+            self.fields.push(Field {
+                slot: plan.slot,
+                value,
+            });
+        }
+        Ok(())
+    }
+}
+
+enum Storage {
+    Vector(Offset),
+    References(Vec<Offset>),
+    Array(Vec<u8>, usize),
+}
+
+struct Items<'a> {
+    encoder: Encoder<'a>,
+    storage: Storage,
+    len: usize,
+    index: usize,
+}
+
+impl Sequence for Items<'_> {
+    fn element<T: Serialize>(&mut self, item: &T) -> DataResult<()> {
+        let index = self.index;
+        if index >= self.len {
+            return Err(mismatch().index(index));
+        }
+        let parent = &mut self.encoder;
+        let encoded = item
+            .serialize(Encoder {
+                schema: parent.schema,
+                state: parent.state,
+                depth: parent.depth,
+                plan: Plan::single(parent.plan.kind),
+            })
+            .map_err(|e| e.index(index))?;
+        match &mut self.storage {
+            Storage::Vector(offset) => {
+                parent
+                    .state
+                    .builder
+                    .write_item(*offset, index, &encoded.value)
+            }
+            Storage::References(offsets) => {
+                let Value::Reference(child) = encoded.value else {
+                    return Err(mismatch().index(index));
+                };
+                offsets.push(child);
+            }
+            Storage::Array(bytes, _) => {
+                let width = encoded.value.size();
+                encoded
+                    .value
+                    .write(&mut bytes[index * width..(index + 1) * width], 0);
+            }
+        }
+        self.index += 1;
+        Ok(())
+    }
+}
+
+impl Encoder<'_> {
+    fn kind(&self) -> DataResult<Kind> {
+        if self.plan.mode != Mode::Single {
+            return Err(mismatch());
+        }
+        Ok(self.plan.kind)
+    }
+}
+
+impl<'a> Serializer for Encoder<'a> {
+    type Output = Encoded;
+    type Sequence = Items<'a>;
+    type Map = Fields<'a>;
+
+    fn null(self) -> DataResult<Encoded> {
+        Err(DataError::custom(
+            "FlatBuffers cannot distinguish explicit null from an absent field.",
+        ))
+    }
+
+    fn boolean(self, value: bool) -> DataResult<Encoded> {
+        if self.kind()? != Kind::Bool {
+            return Err(mismatch());
+        }
+        Ok(Encoded::word(value as u64, 1))
+    }
+
+    fn number(self, text: &str) -> DataResult<Encoded> {
+        match self.kind()? {
+            Kind::Signed(_) => self.signed(text.parse().map_err(|_| overflow())?, 64),
+            Kind::Unsigned(_) => self.unsigned(text.parse().map_err(|_| overflow())?, 64),
+            Kind::Float(width) => {
+                // Parse at the target precision. A finite decimal that rounds
+                // to infinity is an overflow, distinct from an explicit inf.
+                let value = if width == 4 {
+                    text.parse::<f32>().map_err(|_| overflow())? as f64
+                } else {
+                    text.parse::<f64>().map_err(|_| overflow())?
+                };
+                if value.is_infinite() && !matches!(text, "inf" | "+inf" | "-inf") {
+                    return Err(overflow());
+                }
+                self.float(value, (width * 8) as u8)
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn signed(self, value: i128, _bits: u8) -> DataResult<Encoded> {
+        let Kind::Signed(n) = self.kind()? else {
+            return Err(mismatch());
+        };
+        Ok(Encoded::word(
+            signed_bits(value, n).ok_or_else(overflow)?,
+            n,
+        ))
+    }
+
+    fn unsigned(self, value: u128, _bits: u8) -> DataResult<Encoded> {
+        let Kind::Unsigned(n) = self.kind()? else {
+            return Err(mismatch());
+        };
+        if !fits_unsigned(value, n) {
+            return Err(overflow());
+        }
+        Ok(Encoded::word(value as u64, n))
+    }
+
+    fn float(self, value: f64, _bits: u8) -> DataResult<Encoded> {
+        match self.kind()? {
+            Kind::Float(4) => {
+                let narrowed = value as f32;
+                if value.is_finite() && narrowed.is_infinite() {
+                    return Err(overflow());
+                }
+                Ok(Encoded::word(narrowed.to_bits() as u64, 4))
+            }
+            Kind::Float(8) => Ok(Encoded::word(value.to_bits(), 8)),
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn string(self, text: &str) -> DataResult<Encoded> {
+        if self.kind()? != Kind::String {
+            return Err(mismatch());
+        }
+        self.state
+            .check(|b, budget| {
+                budget.bytes(text.len())?;
+                b.string(text)
+            })
+            .map(Encoded::reference)
+    }
+
+    fn bytes(self, bytes: &[u8]) -> DataResult<Encoded> {
+        if self.kind()? != Kind::Bytes {
+            return Err(mismatch());
+        }
+        self.state
+            .check(|b, budget| {
+                budget.bytes(bytes.len())?;
+                b.bytes(bytes)
+            })
+            .map(Encoded::reference)
+    }
+
+    fn unit_variant(
+        self,
+        _name: &'static str,
+        tag: &'static str,
+        id: Option<u32>,
+    ) -> DataResult<Encoded> {
+        let Kind::Enum(index, width) = self.kind()? else {
+            return Err(mismatch());
+        };
+        let code = id.ok_or_else(mismatch)?;
+        if self.schema.enums[index].names.get(&code) != Some(&tag) {
+            return Err(mismatch());
+        }
+        Ok(Encoded::word(code as u64, width))
+    }
+
+    fn newtype_variant<T: Serialize>(
+        self,
+        _name: &'static str,
+        tag: &'static str,
+        id: Option<u32>,
+        value: &T,
+    ) -> DataResult<Encoded> {
+        match self.kind()? {
+            Kind::Union(i) => {
+                let code = id
+                    .and_then(|id| u8::try_from(id).ok())
+                    .ok_or_else(mismatch)?;
+                let &(name, table) = self.schema.unions[i].tags.get(&code).ok_or_else(mismatch)?;
+                if name != tag {
+                    return Err(mismatch());
+                }
+                let plan = Plan::single(Kind::Table(table));
+                let out = value
+                    .serialize(Self { plan, ..self })
+                    .map_err(|e| e.field(tag))?;
+                Ok(Encoded {
+                    tag: Some(code),
+                    ..out
+                })
+            }
+            Kind::Enum(i, width) => {
+                let desc = &self.schema.enums[i];
+                if desc.unknown != Some(tag) || id.is_some() {
+                    return Err(mismatch());
+                }
+                let plan = Plan::single(Kind::Unsigned(width));
+                let out = value
+                    .serialize(Self { plan, ..self })
+                    .map_err(|e| e.field(tag))?;
+                if let Value::Word(bits, _) = &out.value {
+                    if desc.names.contains_key(&(*bits as u32)) {
+                        return Err(DataError::custom(
+                            "Use the declared enum variant for a known ID.",
+                        )
+                        .field(tag));
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn sequence(
+        self,
+        len: usize,
+        write: impl FnOnce(&mut Items<'a>) -> DataResult<()>,
+    ) -> DataResult<Encoded> {
+        let (width, align) = self.plan.kind.layout(self.schema);
+        let fixed = match self.plan.mode {
+            Mode::Vector(n) => n,
+            Mode::Array(n) => Some(n),
+            Mode::Single | Mode::Map => return Err(mismatch()),
+        };
+        if fixed.is_some_and(|n| len != n) {
+            return Err(mismatch());
+        }
+        self.state.check(|_, budget| {
+            budget.values(len)?;
+            if len > budget.0.max_bytes.min(crate::MAX_BUFFER_SIZE) / width {
+                return Err(Error::limit());
+            }
+            Ok(())
+        })?;
+        let storage = if matches!(self.plan.mode, Mode::Array(_)) {
+            Storage::Array(vec![0; len * width], align)
+        } else if self.plan.kind.reference() {
+            Storage::References(Vec::with_capacity(len))
+        } else {
+            Storage::Vector(self.state.write(|b| b.reserve_vector(len, width, align))?)
+        };
+        let mut items = Items {
+            encoder: self,
+            len,
+            index: 0,
+            storage,
+        };
+        write(&mut items)?;
+        if items.index != len {
+            return Err(mismatch());
+        }
+        match items.storage {
+            Storage::Vector(offset) => Ok(Encoded::reference(offset)),
+            Storage::References(offsets) => items
+                .encoder
+                .state
+                .write(|b| b.offsets(&offsets))
+                .map(Encoded::reference),
+            Storage::Array(bytes, align) => Ok(Encoded::single(Value::Inline(bytes, align))),
+        }
+    }
+
+    fn map(mut self, write: impl FnOnce(&mut Fields<'a>) -> DataResult<()>) -> DataResult<Encoded> {
+        let index = match (self.plan.mode, self.plan.kind) {
+            (Mode::Single, Kind::Table(i) | Kind::Struct(i)) | (Mode::Map, Kind::Table(i)) => i,
+            _ => return Err(mismatch()),
+        };
+        let record = &self.schema.records[index];
+        let map = self.plan.mode == Mode::Map;
+        if !map {
+            self.depth += 1;
+            let depth = self.depth;
+            let slots = record.slots.last().map_or(0, |n| n + 1);
+            self.state
+                .check(|_, budget| budget.record(depth, record.inline, slots))?;
+        }
+        let mut fields = Fields {
+            encoder: self,
+            record,
+            seen: vec![false; record.fields.len()],
+            fields: Vec::new(),
+            bytes: vec![0; record.layout.0],
+            entries: BTreeMap::new(),
+        };
+        write(&mut fields)?;
+        if map {
+            let offsets: Vec<_> = fields.entries.into_values().collect();
+            return fields
+                .encoder
+                .state
+                .write(|b| b.offsets(&offsets))
+                .map(Encoded::reference);
+        }
+        for (seen, plan) in fields.seen.iter().zip(&record.fields) {
+            if !seen && !plan.optional {
+                return Err(
+                    DataError::custom("Missing required FlatBuffers field.").field(plan.name)
+                );
+            }
+        }
+        if record.inline {
+            Ok(Encoded::single(Value::Inline(
+                fields.bytes,
+                record.layout.1,
+            )))
+        } else {
+            fields
+                .encoder
+                .state
+                .write(|b| b.table(&fields.fields))
+                .map(Encoded::reference)
+        }
+    }
+}

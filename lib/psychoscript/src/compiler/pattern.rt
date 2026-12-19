@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+//! One lowering for declarations, parameters, catch bindings, loop heads
+//! and destructuring assignments. Each consumes exactly one source value.
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Initialize,
+    Assign,
+}
+
+impl Compiler<'_> {
+    /// Discover names without evaluating computed keys or default values.
+    /// Return source order so duplicates are diagnosed at the second name.
+    pub(super) fn names(&self, target: Expr) -> Compile<Vec<(String, usize)>> {
+        let mut names = Vec::new();
+        let mut pending = vec![target];
+        while let Some(id) = pending.pop() {
+            let node = self.tree.expr(id);
+            match &node.kind {
+                Expression::Name(name) => {
+                    if self.frame.function.strict
+                        && matches!(name.as_str(), "eval" | "arguments" | "yield")
+                    {
+                        return Err(self.error(
+                            node.start,
+                            format!("Binding '{name}' in strict mode"),
+                        ))
+                    }
+                    names.push((name.clone(), node.start));
+                }
+                Expression::Assign(None, target, _) | Expression::Spread(target) => pending.push(
+                    *target,
+                ),
+                Expression::Array(items) => {
+                    for id in items.iter().rev().flatten() {
+                        pending.push(*id);
+                    }
+                }
+                Expression::Object(fields) => {
+                    for field in fields.iter().rev() {
+                        match field {
+                            Property::Data(_, id)
+                            | Property::Default(_, id)
+                            | Property::Spread(id) => pending.push(*id),
+                            Property::Method(_, _, _) => return Err(self.error(
+                                node.start,
+                                "Object pattern cannot contain methods",
+                            )),
+                        }
+                    }
+                }
+                _ => return Err(self.error(node.start, "Invalid binding pattern")),
+            }
+        }
+        Ok(names)
+    }
+
+    pub(super) fn pattern(&mut self, target: Expr, mode: Mode) -> Compile<()> {
+        let tree = self.tree;
+        let node = tree.expr(target);
+        let at = self.at;
+        self.at = node.start;
+        self.enter()?;
+        match &node.kind {
+            Expression::Name(name) if mode == Mode::Initialize => {
+                self.emit(Op::Initialize(name.clone()))?;
+            }
+            Expression::Name(_) | Expression::Member { .. } | Expression::Group(_)
+                if mode == Mode::Assign => {
+                self.store_pattern_value(target)?;
+            }
+            Expression::Assign(None, target, fallback) => {
+                self.emit(Op::Dup)?;
+                let defined = self.emit(Op::JumpIfNotUndefined(0))?;
+                self.emit(Op::Pop)?;
+                let name = match &tree.expr(*target).kind {
+                    Expression::Name(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                self.named_expression(*fallback, name)?;
+                self.patch(defined);
+                self.pattern(*target, mode)?;
+            }
+            Expression::Array(items) => self.array_pattern(items, mode)?,
+            Expression::Object(fields) => self.object_pattern(fields, mode)?,
+            _ => return Err(self.error(node.start, "Invalid destructuring assignment target")),
+        }
+        self.depth -= 1;
+        self.at = at;
+        Ok(())
+    }
+
+    fn array_pattern(&mut self, items: &[Option<Expr>], mode: Mode) -> Compile<()> {
+        self.emit(Op::PatternIterator)?;
+        let handler = self.emit(Op::Try(None, None, 0))?;
+        self.frame.handlers += 1;
+        for (index, item) in items.iter().enumerate() {
+            if let Some(id) = item
+                && let Expression::Spread(target) = self.tree.expr(*id).kind
+            {
+                if index + 1 != items.len()
+                    || matches!(self.tree.expr(target).kind, Expression::Assign(_, _, _))
+                {
+                    return Err(self.error(self.tree.expr(*id).start, "Invalid rest element"))
+                }
+                // Rest consumes the working cursor. The saved cursor
+                // remains live for abrupt completions in the nested pattern.
+                self.emit(Op::Dup)?;
+                self.emit(Op::IterRest)?;
+                self.pattern(target, mode)?;
+                break
+            }
+            self.emit(Op::IterValue)?;
+            if let Some(target) = item {
+                self.pattern(*target, mode)?;
+            } else {
+                self.emit(Op::Pop)?;
+            }
+        }
+        self.emit(Op::EndTry)?;
+        let finally = self.here();
+        self.emit(Op::IterClose)?;
+        self.emit(Op::EndFinally)?;
+        self.frame.handlers -= 1;
+        self.frame.function.ops[handler] = Op::Try(None, Some(finally), self.here());
+        Ok(())
+    }
+
+    fn object_pattern(&mut self, fields: &[Property], mode: Mode) -> Compile<()> {
+        self.emit(Op::RequireCoercible)?;
+        let rest = matches!(fields.last(), Some(Property::Spread(_)));
+        for (index, field) in fields.iter().enumerate() {
+            let (key, target) = match field {
+                Property::Data(key, target) => (key, *target),
+                Property::Default(name, target) => {
+                    self.pattern_property(&Key::Name(name.clone()), index, rest)?;
+                    self.pattern(*target, mode)?;
+                    continue
+                }
+                Property::Spread(target) => {
+                    if index + 1 != fields.len()
+                        || !matches!(self.tree.expr(*target).kind, Expression::Name(_) | Expression::Member { .. })
+                    {
+                        return Err(self.error(
+                            self.tree.expr(*target).start,
+                            "Invalid object rest property",
+                        ))
+                    }
+                    self.emit(Op::ObjectRest(index))?;
+                    return self.pattern(*target, mode)
+                }
+                Property::Method(_, _, _) => return Err(self.error(
+                    self.at,
+                    "Object pattern cannot contain methods",
+                )),
+            };
+            self.pattern_property(key, index, rest)?;
+            self.pattern(target, mode)?;
+        }
+        self.emit(Op::Pop)?;
+        Ok(())
+    }
+
+    fn pattern_property(&mut self, key: &Key, index: usize, rest: bool) -> Compile<()> {
+        if rest {
+            // Leave normalized keys beside the object for ObjectRest. Read
+            // through copies, so an effectful key is evaluated exactly once.
+            self.key(key)?;
+            self.emit(Op::Pick(index + 1))?;
+            self.emit(Op::Pick(1))?;
+            self.emit(Op::GetElem)?;
+        } else {
+            self.emit(Op::Dup)?;
+            self.get_property(key)?;
+        }
+        Ok(())
+    }
+}

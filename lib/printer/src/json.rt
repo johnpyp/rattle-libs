@@ -1,0 +1,223 @@
+#![dialect(Rust)]
+
+//! Newline-delimited search records. Every byte-bearing field independently
+//! chooses UTF-8 or Base64. Keep offsets in the original record, never the
+//! expanded replacement bytes.
+
+use super::{Counts, Duration, File, Location, Record, Stats, Write, io};
+use rattle_json::{Json, json, s};
+use rattle_encoding::base64;
+use rattle_search::Match;
+
+fn data(out: &mut Vec<u8>, bytes: &[u8]) {
+    let value = match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            out.extend_from_slice(b"{\"text\":");
+            s(text)
+        },
+        Err(_) => {
+            out.extend_from_slice(b"{\"bytes\":");
+            Json::String(base64::encode(bytes))
+        }
+    };
+    value.write_to(out).unwrap();
+    out.push(b'}');
+}
+
+fn path(out: &mut Vec<u8>, location: Option<&Location>) {
+    if let Some(p) = location {
+        data(out, &p.raw)
+    } else {
+        out.extend_from_slice(b"null")
+    }
+}
+
+fn duration(time: Duration) -> Json {
+    json!({"secs":time.as_secs(), "nanos":time.subsec_nanos(),"human":format!("{:.6}s",time.as_secs_f64())})
+}
+
+fn stats_json(stats: &Stats) -> Json {
+    json!({"elapsed":duration(stats.elapsed), "searches":stats.searches, "searches_with_match":stats.searches_with_match,
+           "bytes_searched":stats.bytes_searched, "bytes_printed":stats.bytes_printed, "matched_lines":stats.matched_lines, "matches":stats.matches})
+}
+
+pub(super) fn summary(writer: &mut impl Write, stats: &Stats, total: Duration) -> io::Result<()> {
+    let value =
+        json!({"type":"summary","data":{"elapsed_total":duration(total),"stats":stats_json(stats)}});
+    value.write_to(writer)?;
+    writer.write_all(b"\n")
+}
+
+impl<W: Write> File<'_, W> {
+    pub(super) fn json_begin(&mut self) {
+        self.staging
+            .extend_from_slice(b"{\"type\":\"begin\",\"data\":{\"path\":");
+        path(&mut self.staging, self.location.as_ref());
+        self.staging.extend_from_slice(b"}}\n");
+    }
+
+    pub(super) fn json(&mut self, record: Record<'_>) -> Result<(), String> {
+        if self.bytes_printed == 0 {
+            self.json_begin();
+        }
+        if !record.matched() {
+            return self.json_lines(
+                record,
+                record.matches,
+                record.line_number,
+                0,
+                record.bytes.len(),
+            );
+        }
+        // Adjacent matching lines may share a search event. Split only at
+        // boundaries that no match crosses.
+        let mut line_number = record.line_number;
+        let mut start = 0;
+        let mut first = 0;
+        let mut count = 0;
+        let mut end = 0;
+        let terminator = self.search.terminator;
+        for (index, line) in record
+            .bytes
+            .split_inclusive(|b| *b == terminator)
+            .enumerate()
+        {
+            end += line.len();
+            while count < record.matches.len() && record.matches[count].start < end {
+                count += 1;
+            }
+            if count > first && record.matches[count - 1].end > end {
+                continue
+            }
+            self.json_lines(
+                record,
+                &record.matches[first..count],
+                line_number,
+                start,
+                end,
+            )?;
+            first = count;
+            start = end;
+            line_number = record.line_number + index as u64 + 1;
+        }
+        Ok(())
+    }
+
+    fn json_lines(
+        &mut self,
+        record: Record<'_>,
+        hits: &[Match],
+        line: u64,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        let out = self.staging.bytes();
+        let kind = if record.matched() { "match" } else { "context" };
+        write!(out,"{{\"type\":\"{kind}\",\"data\":{{\"path\":").unwrap();
+        path(out, self.location.as_ref());
+        out.extend_from_slice(b",\"lines\":");
+        data(out, &record.bytes[start..end]);
+        out.extend_from_slice(b",\"line_number\":");
+        if self.printer.options.line_number && record.line_number > 0 {
+            write!(out,"{line}").unwrap();
+        } else {
+            out.extend_from_slice(b"null");
+        }
+        write!(out,",\"absolute_offset\":{},\"submatches\":[",record.offset+start as u64).unwrap();
+        let mut replacement = Vec::new();
+        for (index, hit) in hits.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"match\":");
+            data(out, &record.bytes[hit.start..hit.end]);
+            if let Some(template) = &self.template {
+                replacement.clear();
+                template.expand(record.bytes, hit, &mut replacement)?;
+                out.extend_from_slice(b",\"replacement\":");
+                data(out, &replacement);
+            }
+            write!(out,",\"start\":{},\"end\":{}}}",hit.start-start,hit.end-start).unwrap();
+        }
+        out.extend_from_slice(b"]}}\n");
+        Ok(())
+    }
+
+    pub(super) fn json_end(&mut self, counts: &Counts, stats: &Stats) {
+        let out = self.staging.bytes();
+        out.extend_from_slice(b"{\"type\":\"end\",\"data\":{\"path\":");
+        path(out, self.location.as_ref());
+        out.extend_from_slice(b",\"binary_offset\":");
+        if let Some(number) = counts.binary_offset {
+            write!(out,"{number}").unwrap();
+        } else {
+            out.extend_from_slice(b"null");
+        }
+        out.extend_from_slice(b",\"stats\":");
+        // Preserve the stable field order of the event protocol. The global
+        // summary is a sorted JSON object, but each end event is a record.
+        let d = stats.elapsed;
+        write!(out,"{{\"elapsed\":{{\"secs\":{},\"nanos\":{},\"human\":\"{:.6}s\"}}",d.as_secs(),d.subsec_nanos(),d.as_secs_f64()).unwrap();
+        write!(out,",\"searches\":{},\"searches_with_match\":{}",stats.searches,stats.searches_with_match).unwrap();
+        write!(out,",\"bytes_searched\":{},\"bytes_printed\":{}",stats.bytes_searched,stats.bytes_printed).unwrap();
+        write!(out,",\"matched_lines\":{},\"matches\":{}}}",stats.matched_lines,stats.matches).unwrap();
+        out.extend_from_slice(b"}}\n");
+    }
+}
+
+/// Insert whitespace into our compact event stream without changing the
+/// field order or decoding arbitrary payloads a second time.
+pub(super) fn pretty(bytes: &[u8]) -> Vec<u8> {
+    fn indent(out:&mut Vec<u8>,depth:usize){
+        out.push(b'\n');
+        out.resize(out.len()+depth*2,b' ');
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut depth = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        i += 1;
+        if quoted {
+            out.push(ch);
+            if escaped {
+                escaped = false
+            } else if ch == b'\\' {
+                escaped = true
+            } else if ch == b'"' {
+                quoted = false
+            }
+            continue
+        }
+        match ch {
+            b'"' => {
+                out.push(ch);
+                quoted = true;
+            }
+            b'{' | b'[' => {
+                out.push(ch);
+                if bytes.get(i) == Some(&b']') || bytes.get(i) == Some(&b'}') {
+                    out.push(bytes[i]);
+                    i += 1;
+                } else {
+                    depth += 1;
+                    indent(&mut out, depth);
+                }
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                indent(&mut out, depth);
+                out.push(ch);
+            }
+            b',' => {
+                out.push(ch);
+                indent(&mut out, depth);
+            }
+            b':' => out.extend_from_slice(b": "),
+            _ => out.push(ch),
+        }
+    }
+    out
+}

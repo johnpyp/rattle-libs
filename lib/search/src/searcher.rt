@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! Reuse input buffers across searches without retaining results from a
+//! previous input. Each search has its own cursor, counts and pending context.
+
+use super::{
+    Binary, ConfigError, LineTerminator, Matcher, Options, Record, SearchError, Sink, Stats,
+    reader::Buffers, scan::Scan, sinks::Records,
+};
+use std::fs::File;
+use std::io::{Read, Take};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearcherBuilder(Options);
+
+macro_rules! options {
+    ($($name:ident($value:ty) => $field:ident;)*) => {
+        $(
+            pub fn $name(&mut self, value: $value) -> &mut Self {
+                self.0.$field = value;
+                self
+            }
+        )*
+    };
+}
+
+impl SearcherBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn build(&self) -> Searcher {
+        Searcher::with_options(self.0)
+    }
+
+    pub fn line_terminator(&mut self, term: LineTerminator) -> &mut Self {
+        self.0.terminator = term.as_byte();
+        self.0.crlf = term.is_crlf();
+        self
+    }
+
+    pub fn context(&mut self, n: usize) -> &mut Self {
+        self.before_context(n).after_context(n)
+    }
+
+    options! {
+        line_number(bool) => line_number;
+        multi_line(bool) => multiline;
+        invert_match(bool) => invert;
+        before_context(usize) => before;
+        after_context(usize) => after;
+        passthru(bool) => passthru;
+        stop_on_nonmatch(bool) => stop_on_nonmatch;
+        max_matches(Option<u64>) => max_count;
+        max_bytes(Option<u64>) => max_bytes;
+        binary_detection(Binary) => binary;
+        collect_matches(bool) => collect_matches;
+        heap_limit(Option<usize>) => heap_limit;
+    }
+}
+
+#[derive(Default)]
+pub struct Searcher {
+    opts: Options,
+    scratch: Buffers,
+}
+
+impl Clone for Searcher {
+    fn clone(&self) -> Self {
+        Self::with_options(self.opts)
+    }
+}
+
+impl Searcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_options(opts: Options) -> Self {
+        Self {
+            opts,
+            scratch: Buffers::default(),
+        }
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.opts
+    }
+
+    pub fn options_mut(&mut self) -> &mut Options {
+        &mut self.opts
+    }
+
+    pub fn set_binary_detection(&mut self, detection: Binary) {
+        self.opts.binary = detection
+    }
+
+    /// Release retained storage after an unusually large input.
+    pub fn release_buffers(&mut self) {
+        self.scratch = Buffers::default()
+    }
+
+    pub fn search_path<S: Sink>(
+        &mut self,
+        matcher: &dyn Matcher,
+        path: impl AsRef<Path>,
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        self.search_file(matcher, &File::open(path.as_ref())?, sink)
+    }
+
+    /// Search from this file's current cursor. The reader can fetch ahead.
+    pub fn search_file<S: Sink>(
+        &mut self,
+        matcher: &dyn Matcher,
+        file: &File,
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        self.search_reader(matcher, file, sink)
+    }
+
+    pub fn search_slice<S: Sink>(
+        &mut self,
+        matcher: &dyn Matcher,
+        input: &[u8],
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        self.run(matcher, sink, true, |scan, scratch| {
+            scan.slice(input, scratch)
+        })
+    }
+
+    pub fn search_reader<S: Sink>(
+        &mut self,
+        matcher: &dyn Matcher,
+        input: impl Read,
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        self.search_transformed(matcher, input, |raw| raw, sink)
+    }
+
+    /// Limit the original input bytes before applying a streaming transform,
+    /// such as a text decoder. Report positions in the transformed stream.
+    pub fn search_transformed<S: Sink, R: Read, T: Read>(
+        &mut self,
+        matcher: &dyn Matcher,
+        input: R,
+        transform: impl FnOnce(Take<R>) -> T,
+        sink: &mut S,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        let limit = self.opts.max_bytes.unwrap_or(u64::MAX);
+        self.run(matcher, sink, false, |scan, scratch| {
+            let mut bytes = transform(input.take(limit));
+            scan.reader(&mut bytes, scratch)
+        })
+    }
+
+    fn run<S: Sink>(
+        &mut self,
+        matcher: &dyn Matcher,
+        sink: &mut S,
+        borrowed: bool,
+        consume: impl FnOnce(&mut Scan<'_, S>, &mut Buffers) -> Result<(), SearchError<S::Error>>,
+    ) -> Result<Stats, SearchError<S::Error>> {
+        let mut opts = self.opts;
+        if matcher
+            .line_terminator()
+            .is_some_and(|term| term != opts.line_terminator())
+        {
+            return Err(ConfigError::TerminatorMismatch.into());
+        }
+        if opts.multiline && matcher.line_independent(opts.terminator, opts.crlf) {
+            opts.multiline = false;
+        }
+        let mut scan = Scan::new(matcher, &opts, sink, borrowed || opts.multiline);
+        if !scan.sink.begin(&opts).map_err(SearchError::Sink)? || opts.max_count == Some(0) {
+            scan.stop();
+        } else {
+            consume(&mut scan, &mut self.scratch)?;
+        }
+        scan.sink.finish(&scan.stats).map_err(SearchError::Sink)?;
+        Ok(scan.stats)
+    }
+}
+
+/// Search a slice without changing its bytes. Binary detection checks the
+/// first 64 KiB and each record being delivered. Use search_reader to detect
+/// a marker in every chunk, including stretches without any matches.
+pub fn search_slice(
+    matcher: &dyn Matcher,
+    input: &[u8],
+    opts: &Options,
+    visit: impl FnMut(Record<'_>) -> Result<bool, String>,
+) -> Result<Stats, SearchError> {
+    Searcher::with_options(*opts).search_slice(matcher, input, &mut Records(visit))
+}
+
+/// Search any reader. A visitor returning Ok(false) stops before another
+/// read. Multiline mode needs the entire input for cross-record assertions.
+pub fn search_reader(
+    matcher: &dyn Matcher,
+    input: impl Read,
+    opts: &Options,
+    visit: impl FnMut(Record<'_>) -> Result<bool, String>,
+) -> Result<Stats, SearchError> {
+    Searcher::with_options(*opts).search_reader(matcher, input, &mut Records(visit))
+}

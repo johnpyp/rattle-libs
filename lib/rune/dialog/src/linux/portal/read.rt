@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+use super::{Message, abi};
+use crate::FileDialogError::{self as Error, InvalidResponse, NonLocalPath};
+use crate::{FileDialogOutcome, FileDialogResult};
+use std::ffi::{CStr, OsString, c_char};
+use std::path::PathBuf;
+use std::ptr;
+
+struct Reader<'a> {
+    iter: abi::Iter,
+    message: &'a Message,
+}
+
+impl<'a> Reader<'a> {
+    fn new(message: &'a Message) -> Result<Self, Error> {
+        let mut iter = abi::Iter::default();
+        if unsafe { abi::dbus_message_iter_init(message.0, &mut iter) } == 0 {
+            return Err(InvalidResponse)
+        }
+        Ok(Self { iter, message })
+    }
+
+    fn tag(&mut self) -> u8 {
+        unsafe { abi::dbus_message_iter_get_arg_type(&mut self.iter) as u8 }
+    }
+
+    fn next(&mut self) -> bool {
+        unsafe { abi::dbus_message_iter_next(&mut self.iter) != 0 }
+    }
+
+    fn inner(&mut self, expected: u8) -> Result<Self, Error> {
+        if self.tag() != expected {
+            return Err(InvalidResponse)
+        }
+        let mut iter = abi::Iter::default();
+        unsafe {
+            abi::dbus_message_iter_recurse(&mut self.iter, &mut iter);
+        }
+        Ok(Self {
+            iter,
+            message: self.message,
+        })
+    }
+
+    fn string(&mut self, tag: u8) -> Result<&'a str, Error> {
+        if self.tag() != tag || !matches!(tag,b's'|b'o') {
+            return Err(InvalidResponse)
+        }
+        let mut value: *const c_char = ptr::null();
+        unsafe {
+            abi::dbus_message_iter_get_basic(&mut self.iter, ptr::from_mut(&mut value).cast());
+        }
+        if value.is_null() {
+            return Err(InvalidResponse)
+        }
+        // libdbus owns this NUL-terminated field until the message is released.
+        unsafe { CStr::from_ptr(value) }
+            .to_str()
+            .map_err(|_| InvalidResponse)
+    }
+
+    fn status(&mut self) -> Result<u32, Error> {
+        if self.tag() != b'u' {
+            return Err(InvalidResponse)
+        }
+        let mut value = 0u32;
+        unsafe {
+            abi::dbus_message_iter_get_basic(&mut self.iter, ptr::from_mut(&mut value).cast());
+        }
+        Ok(value)
+    }
+
+    fn paths(&mut self, multiple: bool) -> Result<Vec<PathBuf>, Error> {
+        if self.tag() != b'a'
+            || unsafe { abi::dbus_message_iter_get_element_type(&mut self.iter) } != b's' as i32
+        {
+            return Err(InvalidResponse)
+        }
+        let mut array = self.inner(b'a')?;
+        let mut paths = Vec::new();
+        while array.tag() != 0 {
+            if !multiple && !paths.is_empty() {
+                return Err(InvalidResponse)
+            }
+            paths.push(path(array.string(b's')?)?);
+            if !array.next() {
+                break
+            }
+        }
+        if paths.is_empty() {
+            return Err(InvalidResponse)
+        }
+        Ok(paths)
+    }
+}
+
+impl Message {
+    pub(super) fn request_path(&self) -> Result<String, Error> {
+        if self.signature() != "o" {
+            return Err(InvalidResponse)
+        }
+        let handle = Reader::new(self)?.string(b'o')?;
+        if !handle.starts_with("/org/freedesktop/portal/desktop/request/") {
+            return Err(InvalidResponse)
+        }
+        Ok(handle.to_owned())
+    }
+
+    pub(super) fn lost_owner(&self, owner: &str) -> bool {
+        if self.signature() != "sss" {
+            return false
+        }
+        let Ok(mut fields) = Reader::new(self) else {
+            return false
+        };
+        fields.string(b's') == Ok(super::SERVICE)
+            && fields.next()
+            && fields.string(b's') == Ok(owner)
+    }
+
+    pub(super) fn response(&self, multiple: bool) -> FileDialogResult {
+        if self.signature() != "ua{sv}" {
+            return Err(InvalidResponse)
+        }
+        let mut args = Reader::new(self)?;
+        match args.status()? {
+            0 => {},
+            1 | 2 => return Ok(FileDialogOutcome::Cancelled),
+            _ => return Err(InvalidResponse),
+        }
+        if !args.next() {
+            return Err(InvalidResponse)
+        }
+        let mut entries = args.inner(b'a')?;
+        let mut selected = None;
+        while entries.tag() != 0 {
+            let mut pair = entries.inner(b'e')?;
+            if pair.string(b's')? == "uris" {
+                if selected.is_some() || !pair.next() {
+                    return Err(InvalidResponse)
+                }
+                selected = Some(pair.inner(b'v')?.paths(multiple)?);
+            }
+            if !entries.next() {
+                break
+            }
+        }
+        Ok(FileDialogOutcome::Selected(selected.ok_or(InvalidResponse)?))
+    }
+}
+
+/// File URIs represent Unix path bytes. Never interpret '+' as space or
+/// replace non-UTF-8 bytes with U+FFFD. Reject the whole response if one
+/// member would name a different host.
+fn path(uri: &str) -> Result<PathBuf, Error> {
+    let path = uri.strip_prefix("file://").ok_or(NonLocalPath)?;
+    let path = path.strip_prefix("localhost").unwrap_or(path);
+    if !path.starts_with('/') || path.contains(['#', '?']) {
+        return Err(NonLocalPath)
+    }
+    let mut input = path.bytes();
+    let mut bytes = Vec::with_capacity(path.len());
+    while let Some(b) = input.next() {
+        if b == b'%' {
+            let hi = hex(input.next().ok_or(InvalidResponse)?)?;
+            let lo = hex(input.next().ok_or(InvalidResponse)?)?;
+            let decoded = hi * 16 + lo;
+            if decoded == 0 || decoded == b'/' {
+                return Err(InvalidResponse)
+            }
+            bytes.push(decoded);
+        } else if b.is_ascii_control() {
+            return Err(InvalidResponse)
+        } else {
+            bytes.push(b);
+        }
+    }
+    Ok(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+fn hex(b: u8) -> Result<u8, Error> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(InvalidResponse),
+    }
+}
+
+#[test]
+fn uri_paths_are_absolute_local_and_lossless() {
+    let decoded = path("file:///tmp/a%20b+c%23%FF").unwrap();
+    assert_eq!(decoded.as_os_str().as_encoded_bytes(),b"/tmp/a b+c#\xff");
+    assert_eq!(path("file://localhost/tmp/x").unwrap(),PathBuf::from("/tmp/x"));
+    for invalid in [
+        "https://example.invalid/",
+        "file://host/tmp/x",
+        "file://localhostx/a",
+        "file:///a%2fb",
+        "file:///a?b",
+        "file:///a#b",
+        "file:///a%00b",
+        "file:///a%gg",
+        "file:///a%",
+    ] {
+        assert!(path(invalid).is_err(),"{invalid}");
+    }
+}
+
+impl Message {
+    pub(super) fn owner(&self) -> Result<String, Error> {
+        if self.signature() != "s" || self.sender() != super::BUS {
+            return Err(InvalidResponse)
+        }
+        let owner = Reader::new(self)?.string(b's')?;
+        if !owner.starts_with(':') {
+            return Err(InvalidResponse)
+        }
+        Ok(owner.to_owned())
+    }
+}

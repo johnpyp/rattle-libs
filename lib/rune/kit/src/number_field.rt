@@ -1,0 +1,250 @@
+#![dialect(Rust)]
+
+//! Adapted from Anomaly Rune under its MIT license in lib/rune/LICENSE.
+//! Headless numeric spinbutton primitive ([`NumberField`]), state container
+//! ([`NumberFieldState`]), parsing/formatting/stepping rules ([`NumberFieldSpec`]), draft state
+//! machine ([`DraftState`]), and sideways pointer-scrub state machine ([`ScrubState`]).
+
+mod codec;
+mod grip;
+mod decimal;
+mod draft;
+mod grouping;
+mod integers;
+mod scrub;
+mod spec;
+mod view;
+
+pub use view::NumberField;
+use rune_runtime::TextEdit;
+pub use self::codec::{
+    CodecCommitOutcome, CodecDraft, NumberFieldCodec, apply_codec_input_change, apply_codec_scrub,
+    commit_codec, restore_codec_scrub, set_codec_numeric, step_codec_by,
+};
+pub use self::decimal::{FixedDecimalCodec, FixedDecimalError};
+pub use rune_runtime::DecimalSymbols;
+pub use self::draft::{DraftEffect, DraftEvent, DraftState, step as step_draft};
+pub use self::integers::{Int64Codec, Uint64Codec};
+pub use self::scrub::{
+    CodecScrubContext, CodecScrubEffect, CodecScrubState, DEFAULT_SCRUB_RATE, SCRUB_DEAD_ZONE,
+    ScrubContext, ScrubEffect, ScrubEvent, ScrubPhase, ScrubState, normalize_scrub_rate,
+    step as step_scrub, step_codec as step_codec_scrub,
+};
+pub use self::spec::{
+    CommitOutcome, Draft, NumberFieldSpec, format_number, normalize_zero, parse_commit_number,
+    parse_draft, round_to_decimals,
+};
+
+/// State for an editable [`NumberField`]: owns the [`TextEdit`] buffer alongside the last
+/// accepted typed numeric value (`Option<f64>`, where `None` is an empty optional field,
+/// distinct from `Some(0.0)`) and its authoritative committed canonical text (`committed_text()`).
+///
+/// In codec mode ([`NumberField::codec`]), [`Self::committed_text`] is the authoritative exact
+/// value (distinct from live [`Self::text`] while editing), and [`Self::value`] holds an optional
+/// lossy `f64` projection used for accessibility `range_value`.
+#[derive(Clone, Debug, Default)]
+pub struct NumberFieldState {
+    pub(super) edit: TextEdit,
+    pub(super) value: Option<f64>,
+    pub(super) committed_text: Option<String>,
+    pub(super) draft: DraftState,
+    pub(super) scrub: ScrubState,
+    pub(super) codec_scrub: CodecScrubState,
+    focused: bool,
+}
+
+impl NumberFieldState {
+    /// Creates state initialized to `value`. Non-finite values are treated as empty (`None`),
+    /// and `-0.0` is normalized to `0.0`.
+    pub fn new(value: Option<f64>) -> NumberFieldState {
+        let value = value.filter(|v| v.is_finite()).map(normalize_zero);
+        let text = value
+            .map(|v| format_number(v, None, false))
+            .unwrap_or_default();
+        let committed_text = value.map(|_| text.clone());
+        NumberFieldState {
+            edit: TextEdit::from(text.as_str()),
+            value,
+            committed_text,
+            draft: DraftState::Synced,
+            scrub: ScrubState::Idle,
+            codec_scrub: CodecScrubState::Idle,
+            focused: false,
+        }
+    }
+
+    /// Creates state initialized from exact canonical text for codec mode (`""` yields an empty
+    /// state). [`Self::value`] starts as `None` and is projected via
+    /// [`NumberFieldCodec::to_f64`] when wired or edited; use [`Self::with_codec`] to canonicalize
+    /// and project immediately.
+    pub fn from_text(text: impl Into<String>) -> NumberFieldState {
+        let text = text.into();
+        let committed_text = (!text.is_empty()).then_some(text.clone());
+        NumberFieldState {
+            edit: TextEdit::from(text.as_str()),
+            value: None,
+            committed_text,
+            draft: DraftState::Synced,
+            scrub: ScrubState::Idle,
+            codec_scrub: CodecScrubState::Idle,
+            focused: false,
+        }
+    }
+
+    /// Creates state canonicalized through `codec` with its optional lossy `f64` projection
+    /// populated immediately.
+    pub fn with_codec(text: Option<&str>, codec: &dyn NumberFieldCodec) -> NumberFieldState {
+        let mut s = NumberFieldState::empty();
+        s.set_with_codec(text, codec);
+        s
+    }
+
+    /// Creates an empty state (`value() == None`, distinct from `Some(0.0)`).
+    pub fn empty() -> NumberFieldState {
+        NumberFieldState::default()
+    }
+
+    /// The last accepted typed numeric value (`None` when empty, distinct from `Some(0.0)`).
+    ///
+    /// In codec mode, this is an optional lossy `f64` projection used for accessibility
+    /// `range_value`; decode exact values from [`Self::committed_text`].
+    pub fn value(&self) -> Option<f64> {
+        self.value
+    }
+
+    /// Convenience accessor for integer fields: rounds [`Self::value`] to `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        self.value.map(|v| v.round() as i64)
+    }
+
+    /// The authoritative last accepted/committed canonical text (`None` when empty, distinct from
+    /// `Some("0")` and distinct from the live uncommitted [`Self::text`] buffer while typing).
+    pub fn committed_text(&self) -> Option<&str> {
+        self.committed_text.as_deref()
+    }
+
+    /// The live text inside the editor, including editable intermediate text such as `-` or `1.`.
+    pub fn text(&self) -> &str {
+        self.edit.text()
+    }
+
+    /// The underlying [`TextEdit`] buffer.
+    pub fn edit(&self) -> &TextEdit {
+        &self.edit
+    }
+
+    /// Mutable access to the underlying [`TextEdit`] buffer (for focus, selection, or caret
+    /// control).
+    pub fn edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.edit
+    }
+
+    /// Whether the accepted value is empty (`None`), distinct from `Some(0.0)`.
+    pub fn is_empty(&self) -> bool {
+        self.committed_text.is_none() && self.value.is_none()
+    }
+
+    /// Whether the inner editor currently has keyboard focus.
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Whether a sideways pointer-scrub gesture is currently pending or active.
+    pub fn is_scrubbing(&self) -> bool {
+        !matches!(self.scrub, ScrubState::Idle)
+            || !matches!(self.codec_scrub, CodecScrubState::Idle)
+    }
+
+    /// Whether the current draft text is unparseable, exceeds configured decimal places, or lies
+    /// outside configured bounds before commit.
+    pub fn is_invalid(&self) -> bool {
+        self.draft.is_invalid()
+    }
+
+    /// Whether `self.value` is authoritative and `self.edit.text()` has not been edited since
+    /// construction or the last settled value (so locale switches never misparse stale ASCII
+    /// `"1.5"` under a dot-grouped locale like `de-DE`).
+    pub(super) fn is_pristine(&self) -> bool {
+        matches!(self.draft, DraftState::Synced)
+            && self.value.is_some()
+            && self.committed_text.as_deref() == Some(self.edit.text())
+    }
+
+    /// Programmatically sets the value and updates the editor text to match, clearing any draft
+    /// validation error.
+    pub fn set_value(&mut self, value: Option<f64>) {
+        let value = value.filter(|v| v.is_finite()).map(normalize_zero);
+        let text = value
+            .map(|v| format_number(v, None, false))
+            .unwrap_or_default();
+        self.set_value_formatted(value, text);
+    }
+
+    /// Programmatically sets the value alongside explicit formatted display text.
+    pub fn set_value_formatted(&mut self, value: Option<f64>, text: impl Into<String>) {
+        self.set_value_formatted_string(value, text.into());
+    }
+
+    /// Non-generic body of [`NumberFieldState::set_value_formatted`]: clones `text` only when
+    /// the editor also needs its own copy.
+    fn set_value_formatted_string(&mut self, value: Option<f64>, text: String) {
+        self.value = value.filter(|v| v.is_finite()).map(normalize_zero);
+        let keep = self.value.is_some() || !text.is_empty();
+        if self.edit.text() != text {
+            self.committed_text = keep.then(|| text.clone());
+            self.edit.set_text(text);
+        } else {
+            self.committed_text = keep.then_some(text);
+        }
+        draft::step(&mut self.draft, DraftEvent::Settled);
+    }
+
+    /// Programmatically sets the authoritative committed canonical text (`None` clears the field)
+    /// alongside an optional lossy `f64` projection, updates the editor text, and clears any
+    /// draft validation error.
+    pub fn set_committed_text(&mut self, text: Option<&str>, approx_value: Option<f64>) {
+        let display = text.unwrap_or("");
+        if self.edit.text() != display {
+            self.edit.set_text(display.to_owned());
+        }
+        self.value = if text.is_some() {
+            approx_value.filter(|v| v.is_finite()).map(normalize_zero)
+        } else {
+            None
+        };
+        self.committed_text = text.map(str::to_owned);
+        draft::step(&mut self.draft, DraftEvent::Settled);
+    }
+
+    /// Programmatically canonicalizes `text` through `codec`, updates both
+    /// [`Self::committed_text`] and the lossy [`Self::value`] projection, replaces the editor
+    /// text, and clears any draft validation error.
+    pub fn set_with_codec(&mut self, text: Option<&str>, codec: &dyn NumberFieldCodec) {
+        let canonical = text.and_then(|t| codec.commit(t, None));
+        let approx = codec::project_f64(codec, canonical.as_deref());
+        self.set_committed_text(canonical.as_deref(), approx);
+    }
+
+    /// Like [`Self::set_with_codec`], but keeps invalid, disallowed-empty, out-of-bounds,
+    /// excess-precision, or non-committable drafts untouched with [`DraftState::Invalid`] without
+    /// altering [`Self::committed_text`] or [`Self::value`]. Returns `true` when accepted.
+    pub fn set_with_codec_preserving_invalid(
+        &mut self,
+        text: Option<&str>,
+        codec: &dyn NumberFieldCodec,
+    ) -> bool {
+        let display = text.unwrap_or("");
+        if self.edit.text() != display {
+            self.edit.set_text(display.to_owned());
+        }
+        draft::step(&mut self.draft, DraftEvent::Edited { invalid: false });
+        codec::commit_codec_with_options(codec, self, true, true)
+            .committed_text
+            .is_some()
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests;
+#[cfg(test)]
+mod codec_tests;

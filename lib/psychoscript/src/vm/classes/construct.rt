@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+//! Each step either completes with a guest value or schedules a single
+//! guest call and records the remaining work as an ordinary task frame.
+
+use super::*;
+
+const UNBOUND: &str =
+    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
+const REBOUND: &str = "Super constructor may only be called once";
+
+impl Vm<'_> {
+    pub(crate) fn this_value(&self, receiver: &Value) -> Result<Value> {
+        if let Ok(object) = self.record(receiver)
+            && let Kind::ThisCell(cell) = &object.kind
+        {
+            if cell.value == Value::Hole {
+                return Err(Fault::reference(UNBOUND))
+            }
+            return Ok(cell.value.clone())
+        }
+        Ok(receiver.clone())
+    }
+
+    pub(crate) fn class_call(&mut self, call: Invoke) -> Result<Value> {
+        let class = call.callee;
+        let info = self.class_info(&class)?;
+        if !call.construct {
+            return Err(Fault::type_error(
+                format!("Class constructor {} cannot be invoked without 'new'", info.name),
+            ))
+        }
+        let constructor = info.constructor.clone();
+        let derived = info.derived;
+        let target = if call.new_target == Value::Undefined {
+            class.clone()
+        } else {
+            call.new_target
+        };
+        if derived {
+            let cell = self.allocate(
+                "Receiver",
+                Value::Null,
+                Kind::ThisCell(Receiver {
+                    class,
+                    value: Value::Hole,
+                    target: target.clone(),
+                }),
+            )?;
+            if constructor == Value::Undefined {
+                return self.invoke_base(cell, call.args)
+            }
+            let mut body = Invoke::new(constructor, cell, call.args);
+            body.new_target = target;
+            return self.invoke_constructor(body)
+        }
+        let prototype = self.get(&target, "prototype")?;
+        let receiver = self.create(prototype)?;
+        let body = if constructor == Value::Undefined {
+            None
+        } else {
+            let mut invoke = Invoke::new(constructor, receiver.clone(), call.args);
+            invoke.new_target = target;
+            Some(invoke)
+        };
+        self.initialize_fields(Initialization {
+            class,
+            receiver,
+            index: 0,
+            statics: false,
+            body,
+        })
+    }
+
+    fn invoke_constructor(&mut self, body: Invoke) -> Result<Value> {
+        let next = Continuation::Constructor(body.receiver.clone());
+        self.defer(Action::Call(body), vec![Frame::Class(next)])
+    }
+
+    pub(super) fn super_call(&mut self, frame: &Script, args: Vec<Value>) -> Result<Value> {
+        let function = self
+            .programs
+            .get(frame.program)
+            .and_then(|program| program.program.functions.get(frame.function));
+        if function.is_some_and(|body| body.arrow) {
+            return Err(Fault::syntax(
+                "super() inside an arrow function is not supported. Call super() directly in the constructor.",
+            ))
+        }
+        self.invoke_base(frame.receiver.clone(), args)
+    }
+
+    fn receiver_cell(&self, receiver: &Value) -> Result<&Receiver> {
+        let Kind::ThisCell(cell) = &self.record(receiver)?.kind else {
+            return Err(Fault::reference("Super constructor called outside a derived constructor."))
+        };
+        Ok(cell)
+    }
+
+    fn invoke_base(&mut self, receiver: Value, args: Vec<Value>) -> Result<Value> {
+        let cell = self.receiver_cell(&receiver)?;
+        if cell.value != Value::Hole {
+            return Err(Fault::reference(REBOUND))
+        }
+        let info = self.class_info(&cell.class)?;
+        self.heritage(&info.base)?;
+        let call = Invoke {
+            callee: info.base.clone(),
+            receiver: Value::Undefined,
+            args,
+            construct: true,
+            new_target: cell.target.clone(),
+        };
+        self.defer(
+            Action::Call(call),
+            vec![Frame::Class(Continuation::Super(receiver))],
+        )
+    }
+
+    fn finish_base(&mut self, receiver: Value, instance: Value) -> Result<Value> {
+        let cell = self.receiver_cell(&receiver)?;
+        if cell.value != Value::Hole {
+            return Err(Fault::reference(REBOUND))
+        }
+        let class = cell.class.clone();
+        let base = &self.class_info(&class)?.base;
+        // Native Error constructors create the correct internal slots, but
+        // the most-derived constructor determines the visible prototype.
+        if self
+            .native_name(base)
+            .is_some_and(|name| ERRORS.contains(&name))
+        {
+            let target = cell.target.clone();
+            let prototype = self.get(&target, "prototype")?;
+            self.record_mut(&instance)?.prototype = prototype;
+        }
+        let Kind::ThisCell(cell) = &mut self.record_mut(&receiver)?.kind else {
+            return Err(Fault::reference(UNBOUND))
+        };
+        cell.value = instance.clone();
+        self.initialize_fields(Initialization {
+            class,
+            receiver: instance,
+            index: 0,
+            statics: false,
+            body: None,
+        })
+    }
+
+    fn field(&self, state: &Initialization) -> Result<Option<&Field>> {
+        let info = self.class_info(&state.class)?;
+        let fields = if state.statics {
+            &info.static_fields
+        } else {
+            &info.fields
+        };
+        Ok(fields.get(state.index))
+    }
+
+    pub(super) fn initialize_fields(&mut self, state: Initialization) -> Result<Value> {
+        if let Some(field) = self.field(&state)? {
+            let call = Invoke::new(
+                field.initializer.clone(),
+                state.receiver.clone(),
+                Vec::new(),
+            );
+            return self.defer(
+                Action::Call(call),
+                vec![Frame::Class(Continuation::Field(state))],
+            )
+        }
+        if state.statics
+            && let Kind::Class(class) = &mut self.record_mut(&state.class)?.kind
+        {
+            class.static_fields = Vec::new();
+        }
+        if let Some(body) = state.body {
+            self.invoke_constructor(body)
+        } else {
+            Ok(state.receiver)
+        }
+    }
+
+    pub(crate) fn class_resume(
+        &mut self,
+        next: Continuation,
+        outcome: std::result::Result<Value, Value>,
+    ) -> Result<Value> {
+        let value = outcome.map_err(Fault::Throw)?;
+        match next {
+            Continuation::Constructor(receiver) => {
+                if matches!(value, Value::Object(_)) {
+                    return Ok(value)
+                }
+                if value != Value::Undefined && self.receiver_cell(&receiver).is_ok() {
+                    return Err(Fault::type_error(
+                        "Derived constructors may only return object or undefined",
+                    ))
+                }
+                self.this_value(&receiver)
+            }
+            Continuation::Super(receiver) => self.finish_base(receiver, value),
+            Continuation::Error(step) => step.resume(self, value),
+            Continuation::Field(mut state) => {
+                let field = self
+                    .field(&state)?
+                    .ok_or_else(|| Fault::type_error("Invalid field continuation."))?;
+                let key = field.key.clone();
+                self.define(&state.receiver, &key, Descriptor::data(value))
+                    .map_err(|fault| match fault {
+                        Fault::Error("TypeError", _) => Fault::type_error(
+                            format!("Cannot define property {key}."),
+                        ),
+                        _ => fault,
+                    })?;
+                state.index += 1;
+                self.initialize_fields(state)
+            }
+        }
+    }
+}

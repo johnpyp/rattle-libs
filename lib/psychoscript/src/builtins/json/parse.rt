@@ -1,0 +1,330 @@
+#![dialect(Rust)]
+
+use crate::builtins::validate::{Check, Checked, require};
+use crate::builtins::{Continuation, length, object};
+use crate::error::{Fault, Result};
+use crate::strings;
+use crate::value::Value;
+use crate::vm::{Vm, keys::string_key};
+use rattle_json::{DuplicateKeys, Limits, OrderedJson};
+use rattle_serde::Serde;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// JSON.parse accepts every UTF-16 code unit. Translate only actual
+/// surrogate escapes inside quoted tokens before using the Unicode JSON
+/// reader. The untouched input remains available as reviver context.
+fn preserve_units(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut start = 0;
+    let mut at = 0;
+    let bytes = text.as_bytes();
+    while at < bytes.len() {
+        if bytes[at] == b'"' {
+            quoted = !quoted;
+        }
+        if quoted && bytes[at] == b'\\' {
+            if bytes.get(at + 1) == Some(&b'u')
+                && let Some(hex) = text.get(at + 2..at + 6)
+                && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && let Ok(unit @ 0xd800..=0xdfff) = u16::from_str_radix(hex, 16)
+            {
+                strings::append(&mut out, &text[start..at]);
+                strings::push_unit(&mut out, unit);
+                at += 6;
+                start = at;
+                continue;
+            }
+            at += 1;
+        }
+        at += 1;
+    }
+    if start == 0 {
+        return Cow::Borrowed(text);
+    }
+    strings::append(&mut out, &text[start..]);
+    Cow::Owned(out)
+}
+
+pub(super) fn parse(vm: &mut Vm, input: &Value, reviver: &Value) -> Result<Value> {
+    // A PsychoScript convenience: passing already parsed data preserves
+    // identity and does not run the reviver again.
+    if vm.is_array(input)
+        || (matches!(input, Value::Object(_))
+            && matches!(vm.class_name(input),"Object"|"Math"|"JSON"))
+    {
+        return Ok(input.clone());
+    }
+    let text = vm.string(input)?;
+    vm.charge(text.len())?;
+    let limits = Limits {
+        max_bytes: vm.limits().max_string_bytes,
+        max_depth: vm.limits().max_value_depth,
+        max_values: vm.limits().max_heap_bytes / 32,
+    };
+    let reviving = vm.is_callable(reviver);
+    if reviving {
+        vm.validate_callback("JSON.parse", reviver)?;
+    }
+    let duplicates = if reviving {
+        DuplicateKeys::KeepAll
+    } else {
+        DuplicateKeys::LastWins
+    };
+    let prepared = preserve_units(&text);
+    vm.check_string_length(prepared.len())?;
+    let doc = limits
+        .parse_ordered(&prepared, duplicates)
+        .map_err(|error| super::diagnostic::parse(&prepared, error))?;
+    let mut original = Original {
+        remaining: &text,
+        record: reviving,
+        source: BTreeMap::new(),
+    };
+    if !reviving {
+        return original.build(vm, doc, &Value::Undefined, "");
+    }
+    let holder = vm.object(vec![])?;
+    let root = original.build(vm, doc, &holder, "")?;
+    object::property(vm, &holder, "", root)?;
+    let mut state = Revive {
+        callback: reviver.clone(),
+        source: original.source,
+        stack: vec![],
+    };
+    state.enter(vm, holder, String::new(), true)?;
+    state.advance(vm)
+}
+
+#[derive(Clone, Debug, Serde)]
+struct Token {
+    parsed: Value,
+    raw: Option<String>,
+}
+
+fn identity(holder: &Value, key: &str) -> String {
+    let id = match holder {
+        Value::Object(id) => *id,
+        _ => 0
+    };
+    format!("{id}:{key}")
+}
+
+struct Original<'a> {
+    remaining: &'a str,
+    record: bool,
+    source: BTreeMap<String, Token>,
+}
+
+impl Original<'_> {
+    /// rattle_json has validated the text. Scan only token boundaries in its
+    /// original member order, including duplicate keys and untouched escapes.
+    fn token(&mut self) -> String {
+        let text = self.remaining.trim_start_matches(|c: char| c.is_ascii_whitespace()
+            || matches!(c, '{' | '}' | '[' | ']' | ':' | ','));
+        let mut end = 0;
+        if text.starts_with('"') {
+            end = 1;
+            while end < text.len() {
+                let byte = text.as_bytes()[end];
+                end += 1;
+                if byte == b'"' {
+                    break;
+                }
+                if byte == b'\\' {
+                    end += 1;
+                }
+            }
+        } else {
+            while end < text.len() {
+                let byte = text.as_bytes()[end];
+                if byte.is_ascii_whitespace() || matches!(byte, b',' | b']' | b'}') {
+                    break;
+                }
+                end += 1;
+            }
+        }
+        self.remaining = &text[end..];
+        text[..end].to_string()
+    }
+
+    fn build(
+        &mut self,
+        vm: &mut Vm,
+        node: OrderedJson,
+        holder: &Value,
+        key: &str,
+    ) -> Result<Value> {
+        vm.charge(1)?;
+        let value = match node {
+            OrderedJson::Null => Value::Null,
+            OrderedJson::Bool(b) => Value::Bool(b),
+            OrderedJson::String(s) => Value::String(strings::normalize(s)),
+            OrderedJson::Number(n) => Value::Number(
+                n.as_str()
+                    .parse::<f64>()
+                    .map_err(|_| Fault::syntax("Invalid JSON number."))?,
+            ),
+            OrderedJson::Array(items) => {
+                vm.check_array_length(items.len())?;
+                let array = vm.array(vec![])?;
+                for (i, item) in items.into_iter().enumerate() {
+                    let key = i.to_string();
+                    let value = self.build(vm, item, &array, &key)?;
+                    vm.set(&array, &key, value)?;
+                }
+                array
+            }
+            OrderedJson::Object(entries) => {
+                let target = vm.object(vec![])?;
+                for (key, item) in entries {
+                    if self.record {
+                        self.token();
+                    }
+                    let key = string_key(&strings::normalize(key));
+                    let value = self.build(vm, item, &target, &key)?;
+                    object::property(vm, &target, &key, value)?;
+                }
+                target
+            }
+        };
+        if self.record {
+            let raw = if matches!(value, Value::Object(_)) {
+                None
+            } else {
+                Some(self.token())
+            };
+            vm.reserve(96 + key.len() + value.bytes() + raw.as_ref().map_or(0, String::len))?;
+            self.source.insert(
+                identity(holder, key),
+                Token {
+                    parsed: value.clone(),
+                    raw,
+                },
+            );
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Clone, Debug, Serde)]
+struct Frame {
+    holder: Value,
+    key: String,
+    value: Value,
+    children: Vec<String>,
+    original: bool,
+    token: Option<String>,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Revive {
+    callback: Value,
+    source: BTreeMap<String, Token>,
+    stack: Vec<Frame>,
+}
+
+impl Revive {
+    fn enter(&mut self, vm: &mut Vm, holder: Value, key: String, original: bool) -> Result<()> {
+        if self.stack.len() > vm.limits().max_value_depth {
+            return Err(Fault::range("JSON.parse reviver exceeds the maximum depth."));
+        }
+        let value = vm.get(&holder, &key)?;
+        let source = self.source.remove(&identity(&holder, &key));
+        let original = original
+            && source
+                .as_ref()
+                .is_some_and(|token| object::same(&value, &token.parsed));
+        let token = if original {
+            source.and_then(|token| token.raw)
+        } else {
+            None
+        };
+        let mut children = if vm.is_array(&value) {
+            let count = length(vm, &value)?;
+            vm.reserve(count.saturating_mul(32))?;
+            (0..count).map(|i| i.to_string()).collect()
+        } else if matches!(value, Value::Object(_)) {
+            vm.keys(&value)?
+        } else {
+            vec![]
+        };
+        children.reverse();
+        self.stack.push(Frame {
+            holder,
+            key,
+            value,
+            children,
+            original,
+            token,
+        });
+        Ok(())
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        while let Some(frame) = self.stack.last_mut() {
+            vm.charge(1)?;
+            if let Some(key) = frame.children.pop() {
+                let holder = frame.value.clone();
+                let original = frame.original;
+                self.enter(vm, holder, key, original)?;
+                continue;
+            }
+            let fields = match frame.token.take() {
+                Some(text) => vec![("source".to_string(), Value::String(text))],
+                None => vec![],
+            };
+            let context = vm.object(fields)?;
+            let args = vec![vm.key_value(&frame.key), frame.value.clone(), context];
+            return vm.invoke(
+                self.callback.clone(),
+                frame.holder.clone(),
+                args,
+                Continuation::Revive(self),
+            );
+        }
+        Err(Fault::type_error("Invalid JSON.parse reviver cursor."))
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        let frame = self
+            .stack
+            .pop()
+            .ok_or_else(|| Fault::type_error("Missing JSON.parse holder."))?;
+        if self.stack.is_empty() {
+            return Ok(value);
+        }
+        if matches!(value, Value::Undefined) {
+            vm.delete(&frame.holder, &frame.key)?;
+        } else {
+            object::property(vm, &frame.holder, &frame.key, value)?;
+        }
+        self.advance(vm)
+    }
+}
+
+impl Revive {
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.callback)?;
+        require(
+            !self.stack.is_empty() && self.stack.len() <= check.limits().max_value_depth + 1,
+            "reviver stack",
+        )?;
+        for frame in &self.stack {
+            check.object(&frame.holder)?;
+            check.value(&frame.value)?;
+        }
+        for token in self.source.values() {
+            check.value(&token.parsed)?;
+            require(
+                token
+                    .raw
+                    .as_ref()
+                    .is_none_or(|s| s.len() <= check.limits().max_string_bytes),
+                "JSON source token",
+            )?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,579 @@
+#![dialect(Rust)]
+
+//! Concrete builders keep the edit lens and its commands out of read-only
+//! views. Gutter and text options are declared once for their consumers.
+
+use super::{Document, InputPress, Kind, MultiCaretClick, Pane};
+use crate::editor::{
+    CodeEditorState, CodeLayoutHandle, FoldRange, FoldLabel, GutterMarker, GutterLineFill,
+    MarkerEvent, GutterEvent, IndentStyle, layout::finite,
+};
+use crate::{
+    Kit,
+    selection::{CaretStyle, LineFill, SelectionStyle, TextDecoration, TextHighlight},
+    syntax::{Highlighter, Highlight, SyntaxTheme},
+};
+use rune_runtime::{Color, Cx, El, KeyEvent, Span, TextEdit, TextStyle, Tx};
+use std::{hash::{Hash, Hasher, DefaultHasher}, rc::Rc, sync::Arc};
+
+/// A multiline source editor with a model, selection and history owned by the application.
+pub struct CodeEditor<S>(Pane<S>);
+/// A read-only source. Supply a handle to query its selection, geometry or scroll offset.
+pub struct CodeView<S>(Pane<S>);
+/// Standalone line numbers and controls, for a neighboring custom document renderer.
+pub struct LineNumberGutter<S>(Pane<S>);
+
+macro_rules! gutter_methods {
+    () => {
+        pub fn key(mut self, key: impl Into<String>) -> Self {
+            self.0.surface.key = key.into();
+            self
+        }
+
+        pub fn label(mut self, label: impl Into<String>) -> Self {
+            self.0.surface.label = Some(label.into());
+            self
+        }
+
+        pub fn description(mut self, text: impl Into<String>) -> Self {
+            self.0.surface.description = Some(text.into());
+            self
+        }
+
+        pub fn style(mut self, style: TextStyle) -> Self {
+            self.0.surface.style.font = Some(style);
+            self
+        }
+
+        pub fn first_line(mut self, line: usize) -> Self {
+            self.0.surface.style.first = line.max(1);
+            self
+        }
+
+        /// Hint for the first layout pass, before the mounted width is known.
+        pub fn wrap_width(mut self, width: Option<f32>) -> Self {
+            self.0.surface.style.wrap_width = width.filter(|n| finite(*n) > 0.);
+            self
+        }
+
+        pub fn wrap_anywhere(mut self, on: bool) -> Self {
+            self.0.surface.style.anywhere = on;
+            self.0.surface.style.wrap |= on;
+            self
+        }
+
+        pub fn pad_y(mut self, y: f32) -> Self {
+            self.0.surface.style.pad[1] = finite(y).max(0.);
+            self
+        }
+
+        pub fn gutter_line_fill(mut self, fill: GutterLineFill) -> Self {
+            self.0.surface.gutter.fills.push(fill);
+            self
+        }
+
+        pub fn gutter_line_fills(mut self, fills: impl IntoIterator<Item = GutterLineFill>) -> Self {
+            self.0.surface.gutter.fills.extend(fills);
+            self
+        }
+
+        pub fn folds(mut self, folds: &[FoldRange]) -> Self {
+            self.0.surface.folds.extend_from_slice(folds);
+            self
+        }
+
+        pub fn fold(mut self, fold: FoldRange) -> Self {
+            self.0.surface.folds.push(fold);
+            self
+        }
+
+        pub fn fold_labels(mut self, f: impl Fn(FoldLabel) -> Option<String> + 'static) -> Self {
+            self.0.surface.fold_labels = Some(Box::new(f));
+            self
+        }
+
+        pub fn markers(mut self, markers: impl IntoIterator<Item = GutterMarker>) -> Self {
+            self.0.surface.gutter.extend(markers);
+            self
+        }
+
+        pub fn gutter_marker_lanes(mut self, lanes: usize) -> Self {
+            self.0.surface.gutter.lanes = self.0.surface.gutter.lanes.max(lanes.min(256));
+            self
+        }
+
+        pub fn on_marker_press(mut self, f: impl Fn(&mut S, MarkerEvent, &mut Tx) + 'static) -> Self {
+            self.0.handlers.marker = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_fold_toggle(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
+            self.0.handlers.fold = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_gutter_press(
+            mut self,
+            f: impl Fn(&mut S, GutterEvent, &mut Tx) -> bool + 'static,
+        ) -> Self {
+            self.0.handlers.gutter = Some(Box::new(f));
+            self
+        }
+
+        /// Retain in app state for direct geometry, scrolling and selection queries.
+        pub fn layout_handle(mut self, handle: &CodeLayoutHandle) -> Self {
+            self.0.surface.handle = handle.clone();
+            self.0.surface.local = false;
+            self
+        }
+
+        pub fn build(self, k: &Kit) -> El<S> {
+            self.0.build(k, None)
+        }
+
+        /// Use the window clock for caret and scrollbar animations.
+        pub fn build_with(self, k: &Kit, cx: &mut Cx<S>) -> El<S> {
+            self.0.build(k, Some(cx))
+        }
+    };
+}
+
+macro_rules! source_methods {
+    () => {
+        pub fn line_starts(mut self, starts: &[usize]) -> Self {
+            self.0.surface.starts = Some(Arc::from(starts));
+            self
+        }
+
+        pub fn active_line(mut self, line: Option<usize>) -> Self {
+            self.0.surface.style.active = line;
+            self
+        }
+    };
+}
+
+macro_rules! text_methods {
+    () => {
+        pub fn language(mut self, language: impl Into<String>) -> Self {
+            self.0.syntax.language = Some(language.into());
+            self
+        }
+
+        pub fn language_opt(mut self, language: Option<String>) -> Self {
+            self.0.syntax.language = language;
+            self
+        }
+
+        pub fn highlighter(mut self, h: Highlighter) -> Self {
+            self.0.syntax.highlighter = Some(h);
+            self.0.syntax.callback = None;
+            self
+        }
+
+        pub fn highlight_with(
+            self,
+            f: impl Fn(Option<&str>, &str) -> Vec<Highlight> + 'static,
+        ) -> Self {
+            self.highlighter(Highlighter::new(f))
+        }
+
+        pub fn highlight_spans(mut self, f: impl Fn(&str) -> Vec<Span> + 'static) -> Self {
+            self.0.syntax.callback = Some(Box::new(f));
+            self.0.syntax.highlighter = None;
+            self
+        }
+
+        /// Version all external inputs to a custom highlighter to opt into caching.
+        pub fn highlight_key(mut self, key: impl Hash) -> Self {
+            let mut state = DefaultHasher::new();
+            key.hash(&mut state);
+            self.0.syntax.version = Some(state.finish());
+            self
+        }
+
+        pub fn syntax_theme(mut self, theme: SyntaxTheme) -> Self {
+            self.0.syntax.theme = Some(theme);
+            self
+        }
+
+        pub fn spans(mut self, spans: impl Into<Vec<Span>>) -> Self {
+            self.0.syntax.spans.extend(spans.into());
+            self
+        }
+
+        pub fn line_numbers(mut self, on: bool) -> Self {
+            self.0.surface.style.numbers = on;
+            self
+        }
+
+        pub fn gutter_digits(mut self, digits: usize) -> Self {
+            self.0.surface.gutter.min_digits = Some(digits.max(1));
+            self
+        }
+
+        pub fn gutter_width(mut self, width: f32) -> Self {
+            self.0.surface.gutter.width = Some(width);
+            self
+        }
+
+        pub fn wrap(mut self, on: bool) -> Self {
+            self.0.surface.style.wrap = on;
+            self
+        }
+
+        pub fn width(mut self, width: Option<f32>) -> Self {
+            self.0.surface.style.width = width.filter(|w| finite(*w) > 0.);
+            self
+        }
+
+        pub fn rows(mut self, rows: usize) -> Self {
+            self.0.surface.style.rows = Some(rows.max(1));
+            self
+        }
+
+        pub fn height(mut self, h: f32) -> Self {
+            self.0.surface.style.height = Some(finite(h).max(1.));
+            self
+        }
+
+        pub fn max_height(mut self, h: f32) -> Self {
+            self.0.surface.style.max_height = Some(finite(h).max(1.));
+            self
+        }
+
+        pub fn plain(mut self) -> Self {
+            self.0.surface.style.plain = true;
+            self
+        }
+
+        pub fn internal_scroll(mut self, on: bool) -> Self {
+            self.0.surface.style.internal = on;
+            self
+        }
+
+        pub fn padding(mut self, x: f32, y: f32) -> Self {
+            self.0.surface.style.pad = [finite(x).max(0.), finite(y).max(0.)];
+            self
+        }
+
+        pub fn scroll_bar(mut self, on: bool) -> Self {
+            self.0.surface.style.bar = on;
+            self
+        }
+
+        pub fn scroll_bar_styled(mut self, style: crate::ScrollBarStyle) -> Self {
+            self.0.surface.style.bar = true;
+            self.0.surface.style.scroll_style = Some(style);
+            self
+        }
+
+        pub fn text_highlight(mut self, highlight: TextHighlight) -> Self {
+            self.0.surface.marks.highlights.push(highlight);
+            self
+        }
+
+        pub fn text_highlights(mut self, highlights: impl IntoIterator<Item = TextHighlight>) -> Self {
+            self.0.surface.marks.highlights.extend(highlights);
+            self
+        }
+
+        pub fn text_decoration(mut self, d: TextDecoration) -> Self {
+            self.0.surface.marks.decorations.push(d);
+            self
+        }
+
+        pub fn text_decorations(
+            mut self,
+            decorations: impl IntoIterator<Item = TextDecoration>,
+        ) -> Self {
+            self.0.surface.marks.decorations.extend(decorations);
+            self
+        }
+
+        pub fn line_fill(mut self, fill: LineFill) -> Self {
+            self.0.surface.marks.fills.push(fill);
+            self
+        }
+
+        pub fn line_fills(mut self, fills: impl IntoIterator<Item = LineFill>) -> Self {
+            self.0.surface.marks.fills.extend(fills);
+            self
+        }
+
+        pub fn line_fills_include_gutter(mut self, on: bool) -> Self {
+            self.0.surface.marks.extend_gutter = on;
+            self
+        }
+
+        pub fn selection_color(self, color: Color) -> Self {
+            self.selection_style(SelectionStyle::new(color))
+        }
+
+        pub fn selection_style(mut self, style: SelectionStyle) -> Self {
+            self.0.surface.style.selection = Some(style);
+            self
+        }
+
+        pub fn on_hover_offset(mut self, f: impl Fn(&mut S, Option<usize>, &mut Tx) + 'static) -> Self {
+            self.0.handlers.hover = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_input_selection(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+            self.0.handlers.selection = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_input_press(
+            mut self,
+            f: impl Fn(&mut S, &InputPress, &mut Tx) -> bool + 'static,
+        ) -> Self {
+            self.0.handlers.press = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_secondary_press(mut self, f: impl Fn(&mut S, InputPress, &mut Tx) + 'static) -> Self {
+            self.0.handlers.secondary = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_input_copy(
+            mut self,
+            f: impl Fn(&mut S, bool, &mut Tx) -> Option<String> + 'static,
+        ) -> Self {
+            self.0.handlers.copy = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_key(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+            self.0.handlers.key = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_focus_change(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+            self.0.handlers.focus = Some(Box::new(f));
+            self
+        }
+
+        pub fn on_blur(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+            self.0.handlers.blur = Some(Box::new(f));
+            self
+        }
+
+        pub fn disabled(mut self, on: bool) -> Self {
+            self.0.surface.behavior.disabled = on;
+            self
+        }
+    };
+}
+
+impl<S: 'static> CodeEditor<S> {
+    pub fn new(
+        key: impl Into<String>,
+        editor: &CodeEditorState,
+        access: impl Fn(&mut S) -> &mut CodeEditorState + 'static,
+    ) -> Self {
+        Self::from_edit(
+            key,
+            &editor.edit,
+            &editor.layout,
+            move |state| &mut access(state).edit,
+        )
+    }
+
+    /// Use an existing TextEdit. Enable multiline on the model when creating it.
+    pub fn from_edit(
+        key: impl Into<String>,
+        edit: &TextEdit,
+        layout: &CodeLayoutHandle,
+        access: impl Fn(&mut S) -> &mut TextEdit + 'static,
+    ) -> Self {
+        let mut pane = Pane::new(Document::from_edit(edit, layout));
+        pane.surface.key = key.into();
+        pane.surface.handle = layout.clone();
+        pane.surface.behavior.read_only = edit.is_read_only();
+        pane.handlers.edit = Some(Rc::new(access));
+        Self(pane)
+    }
+    gutter_methods!();
+    text_methods!();
+
+    pub fn gutter_line_selection(mut self, on: bool) -> Self {
+        self.0.surface.behavior.gutter_select = on;
+        self
+    }
+
+    pub fn highlight_active_line(mut self, on: bool) -> Self {
+        self.0.surface.style.highlight_active = on;
+        self
+    }
+
+    pub fn highlight_matching_brackets(mut self, on: bool) -> Self {
+        self.0.surface.style.match_brackets = on;
+        self
+    }
+
+    pub fn indent(mut self, style: IndentStyle) -> Self {
+        self.0.surface.behavior.indent = style;
+        self
+    }
+
+    pub fn tab_width(self, n: usize) -> Self {
+        self.indent(IndentStyle::Spaces(n.max(1)))
+    }
+
+    pub fn use_tabs(self, tabs: bool) -> Self {
+        let width = self.0.surface.behavior.indent.width();
+        self.indent(if tabs {
+            IndentStyle::Tabs
+        } else {
+            IndentStyle::Spaces(width)
+        })
+    }
+
+    pub fn indent_with_tab(mut self, on: bool) -> Self {
+        self.0.surface.behavior.indent_tab = on;
+        self
+    }
+
+    pub fn handle_enter(mut self, on: bool) -> Self {
+        self.0.surface.behavior.enter = on;
+        self
+    }
+
+    pub fn auto_indent(mut self, on: bool) -> Self {
+        self.0.surface.behavior.auto_indent = on;
+        self
+    }
+
+    pub fn auto_close_pairs(mut self, on: bool) -> Self {
+        self.0.surface.behavior.auto_close = on;
+        self
+    }
+
+    pub fn line_home_end(mut self, on: bool) -> Self {
+        self.0.surface.behavior.line_edges = on;
+        self
+    }
+
+    pub fn reveal_caret_on_focus(mut self, on: bool) -> Self {
+        self.0.surface.behavior.reveal_on_focus = on;
+        self
+    }
+
+    pub fn drag_selection(mut self, on: bool) -> Self {
+        self.0.surface.behavior.drag = on;
+        self
+    }
+
+    pub fn accepts_text_drop(mut self, on: bool) -> Self {
+        self.0.surface.behavior.drop_text = on;
+        self
+    }
+
+    pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
+        self.0.surface.behavior.trailing_space = on;
+        self
+    }
+
+    pub fn multi_caret_click(mut self, mode: impl Into<MultiCaretClick>) -> Self {
+        self.0.surface.behavior.multiple = mode.into();
+        self
+    }
+
+    pub fn placeholder(mut self, text: impl Into<String>) -> Self {
+        self.0.surface.style.placeholder = text.into();
+        self
+    }
+
+    pub fn invalid(mut self, on: bool) -> Self {
+        self.0.surface.style.invalid = on;
+        self
+    }
+
+    pub fn read_only(mut self, on: bool) -> Self {
+        self.0.surface.behavior.read_only |= on;
+        self
+    }
+
+    pub fn caret_color(mut self, color: Color) -> Self {
+        self.0.surface.style.caret_color = Some(color);
+        self
+    }
+
+    pub fn caret_style(mut self, style: CaretStyle) -> Self {
+        self.0.surface.style.caret_style = style.sanitized();
+        self
+    }
+
+    pub fn caret_blink(mut self, on: bool) -> Self {
+        self.0.surface.style.blink = on;
+        self
+    }
+
+    pub fn on_submit(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.0.handlers.submit = Some(Box::new(f));
+        self
+    }
+
+    pub fn on_change(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.0.handlers.change = Some(Box::new(f));
+        self
+    }
+
+    pub fn on_input_paste(mut self, f: impl Fn(&mut S, &str, &mut Tx) -> bool + 'static) -> Self {
+        self.0.handlers.paste = Some(Box::new(f));
+        self
+    }
+}
+
+impl<S: 'static> CodeView<S> {
+    pub fn new(source: &str) -> Self {
+        Self::shared(Arc::<str>::from(source))
+    }
+
+    pub fn shared(source: impl Into<Arc<str>>) -> Self {
+        Self(Pane::new(Document::reader(source.into(), Kind::View)))
+    }
+
+    pub fn from_static(source: &'static str) -> Self {
+        Self::new(source)
+    }
+    gutter_methods!();
+    text_methods!();
+    source_methods!();
+
+    pub fn selectable(mut self, on: bool) -> Self {
+        self.0.surface.behavior.selectable = on;
+        self
+    }
+
+    /// Reuse measured wrap breaks on identical lines when source changes.
+    pub fn by_line(mut self, on: bool) -> Self {
+        self.0.surface.behavior.by_line = on;
+        self
+    }
+}
+
+impl<S: 'static> LineNumberGutter<S> {
+    pub fn new(source: &str) -> Self {
+        Self(Pane::new(Document::reader(Arc::from(source), Kind::Gutter)))
+    }
+    gutter_methods!();
+    source_methods!();
+
+    pub fn width(mut self, w: f32) -> Self {
+        self.0.surface.gutter.width = Some(w);
+        self
+    }
+
+    pub fn digits(mut self, digits: usize) -> Self {
+        self.0.surface.gutter.min_digits = Some(digits.max(1));
+        self
+    }
+
+    pub fn min_inner_height(mut self, h: f32) -> Self {
+        self.0.surface.style.min_inner_height = finite(h).max(0.);
+        self
+    }
+}

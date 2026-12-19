@@ -1,0 +1,282 @@
+#![dialect(Rust)]
+
+//! Binary memory in one realm. The index hooks expose ordinary properties
+//! to the VM. Array methods reuse its callback and iterator machinery.
+
+mod codec;
+mod element;
+mod methods;
+mod node;
+mod options;
+
+pub(crate) use options::OptionRead;
+
+mod storage;
+mod typed;
+mod validate;
+mod web;
+
+use super::{
+    arg, incompatible, index_value, methods as register_methods, relative, statics, unknown,
+};
+use crate::error::{Fault, Result};
+use crate::object::Descriptor;
+use crate::value::Value;
+use crate::vm::{Vm, convert::number_string};
+use element::Kind;
+use storage::{MAX_BYTES, data, view};
+pub(crate) use storage::{Data, as_text, copy, view_bytes};
+pub(crate) use typed::{Continuation, allocate_like, from_like};
+
+pub(crate) fn valid_bytes(name: &str, length: usize) -> bool {
+    length <= MAX_BYTES
+        && (name == "ArrayBuffer"
+            || Kind::parse(name).is_some_and(|kind| length % kind.size() == 0))
+}
+
+pub(crate) fn from_bytes(vm: &mut Vm, name: &str, bytes: Vec<u8>) -> Result<Value> {
+    if !valid_bytes(name, bytes.len()) {
+        return Err(storage::invalid());
+    }
+    vm.charge(bytes.len())?;
+    if name == "ArrayBuffer" {
+        return storage::storage(vm, bytes);
+    }
+    let kind = Kind::parse(name).ok_or_else(storage::invalid)?;
+    storage::owned(vm, kind, bytes)
+}
+
+pub(crate) fn handles(class: &str) -> bool {
+    matches!(class, "ArrayBuffer" | "TextEncoder" | "TextDecoder" | "atob" | "btoa")
+        || Kind::parse(class).is_some()
+}
+
+/// Let the VM evaluate user-defined conversions in argument order.
+/// Slot zero is the receiver. Source buffers and options stay objects.
+pub(crate) fn hint(name: &str, slot: usize) -> Option<&'static str> {
+    if slot == 0 {
+        return None;
+    }
+    let (class, method) = name.split_once('.').unwrap_or((name, ""));
+    let op = method.strip_prefix("prototype.").unwrap_or(method);
+    let numeric = match class {
+        "TextEncoder" if matches!(op, "encode" | "encodeInto") && slot == 1 => return Some(
+            "string",
+        ),
+        "TextDecoder" | "atob" | "btoa" if op.is_empty() && slot == 1 => return Some("string"),
+        "ArrayBuffer" => op.is_empty() && slot == 1 || op == "slice" && slot <= 2,
+        "DataView" => op.is_empty() && matches!(slot, 2 | 3)
+            || op.starts_with("get") && slot == 1
+            || op.starts_with("set") && slot <= 2,
+        _ if Kind::parse(class).is_some() => match op {
+            "" => matches!(slot, 2 | 3),
+            "at" => slot == 1,
+            "slice" | "subarray" | "with" => slot <= 2,
+            "set" | "includes" | "indexOf" | "lastIndexOf" => slot == 2,
+            "fill" if class != "Buffer" => slot <= 3,
+            "copyWithin" => slot <= 3,
+            "join" if slot == 1 => return Some("string"),
+            _ => false,
+        },
+        _ => false,
+    };
+    numeric.then_some("number")
+}
+
+pub(crate) fn install(vm: &mut Vm) -> Result<()> {
+    vm.register("ArrayBuffer", 1)?;
+    vm.static_method("ArrayBuffer", "isView", 1)?;
+    for property in ["byteLength", "maxByteLength", "resizable", "detached"] {
+        vm.getter("ArrayBuffer", property)?;
+    }
+    vm.method("ArrayBuffer", "slice", 2)?;
+    vm.register("DataView", 1)?;
+    for property in ["buffer", "byteLength", "byteOffset"] {
+        vm.getter("DataView", property)?;
+    }
+    for &kind in Kind::ARRAYS {
+        if kind != Kind::Uint8ClampedArray {
+            let suffix = kind.name().trim_end_matches("Array");
+            vm.method("DataView", &format!("get{suffix}"), 1)?;
+            vm.method("DataView", &format!("set{suffix}"), 2)?;
+        }
+        let name = kind.name();
+        vm.register(name, 3)?;
+        statics(vm, name, &[("from", 1), ("of", 0)])?;
+        if kind == Kind::Uint8Array {
+            statics(vm, name, &[("fromBase64", 1), ("fromHex", 1)])?;
+        }
+        let constructor = vm.global(name)?;
+        let prototype = vm.class_prototype(name)?;
+        for object in [constructor, prototype] {
+            vm.define(
+                &object,
+                "BYTES_PER_ELEMENT",
+                Descriptor {
+                    value: index_value(kind.size()),
+                    ..Descriptor::default()
+                },
+            )?;
+        }
+        for property in ["buffer", "length", "byteLength", "byteOffset"] {
+            vm.getter(name, property)?;
+        }
+        register_methods(vm, name, methods::ELEMENTS)?;
+        if kind == Kind::Uint8Array {
+            register_methods(
+                vm,
+                name,
+                &[
+                    ("toBase64", 0),
+                    ("toHex", 0),
+                    ("setFromBase64", 1),
+                    ("setFromHex", 1),
+                ],
+            )?;
+        }
+        register_methods(vm, name, methods::ITERATION)?;
+        vm.alias(name, "@@iterator", "values")?;
+    }
+    vm.function("atob", 1)?;
+    vm.function("btoa", 1)?;
+    web::install(vm)?;
+    node::install(vm)
+}
+
+pub(crate) fn call(
+    vm: &mut Vm,
+    name: &str,
+    this: Value,
+    args: Vec<Value>,
+    construct: bool,
+) -> Result<Value> {
+    let (class, method) = name.split_once('.').unwrap_or((name, ""));
+    if matches!(class, "atob" | "btoa") {
+        return codec::web(vm, class, &args);
+    }
+    if class == "Buffer" {
+        return node::call(vm, method, this, &args);
+    }
+    if method.is_empty() && !construct {
+        return Err(Fault::type_error(format!("Constructor {class} requires 'new'.")));
+    }
+    if matches!(class, "TextEncoder" | "TextDecoder") {
+        return web::call(vm, name, this, &args);
+    }
+    if class == "ArrayBuffer" {
+        return array_buffer(vm, method, this, &args);
+    }
+    let kind = Kind::parse(class).ok_or_else(|| unknown(name))?;
+    match method {
+        "" => return typed::construct(vm, kind, &args),
+        "of" => return typed::values(vm, kind, &args),
+        "fromHex" | "fromBase64" => return codec::decode(vm, name, None, &args),
+        "from" => return typed::collect(
+            vm,
+            kind,
+            arg(&args, 0),
+            None,
+            0,
+            args.get(1..).unwrap_or_default(),
+        ),
+        _ => {}
+    }
+    let op = method
+        .strip_prefix("prototype.")
+        .ok_or_else(|| unknown(name))?;
+    let Some(target) = view(vm, &this)
+        .filter(|v| {
+            if kind == Kind::DataView {
+                v.kind == Kind::DataView
+            } else if kind == Kind::Uint8Array {
+                v.kind.bytes()
+            } else {
+                v.kind.typed()
+            }
+        })
+        .cloned()
+    else {
+        if kind != Kind::Uint8Array && methods::shared(op) {
+            return Err(incompatible(vm, &format!("%TypedArray%.prototype.{op}"), &this));
+        }
+        return Err(incompatible(vm, name, &this));
+    };
+    match op {
+        "buffer" => Ok(target.buffer),
+        "setFromHex" | "setFromBase64" => codec::decode(vm, name, Some(this), &args),
+        "toHex" => codec::hex_string(vm, &target),
+        "toBase64" => codec::Base64::Encode(this).start(vm, arg(&args, 0)),
+        "length" => Ok(index_value(target.len())),
+        "byteLength" => Ok(index_value(target.size)),
+        "byteOffset" => Ok(index_value(target.offset)),
+        _ if kind == Kind::DataView => data_view(vm, &target, op, &args),
+        _ => methods::call(vm, op, this, target, args),
+    }
+}
+
+fn array_buffer(vm: &mut Vm, method: &str, this: Value, args: &[Value]) -> Result<Value> {
+    let first = arg(args, 0);
+    if method.is_empty() {
+        let size = typed::integer(vm, first)?;
+        if size < 0.0 || size > 9_007_199_254_740_991.0 {
+            return Err(Fault::range(
+                format!("Invalid array buffer length: {}", number_string(size)),
+            ));
+        }
+        if let Some(options @ Value::Object(_)) = args.get(1) {
+            if vm.get(options, "maxByteLength")? != Value::Undefined {
+                return Err(Fault::type_error(
+                    "Resizable ArrayBuffers (maxByteLength) are not supported.",
+                ));
+            }
+        }
+        if size > MAX_BYTES as f64 {
+            return Err(Fault::range("Array buffer allocation failed"));
+        }
+        return storage::new_storage(vm, size as usize);
+    }
+    if method == "isView" {
+        return Ok(Value::Bool(view(vm, first).is_some()));
+    }
+    let Some(Data::Storage(bytes)) = data(vm, &this) else {
+        return Err(incompatible(vm, &format!("ArrayBuffer.{method}"), &this));
+    };
+    let size = bytes.0.len();
+    match method {
+        "prototype.byteLength" | "prototype.maxByteLength" => Ok(index_value(size)),
+        "prototype.resizable" | "prototype.detached" => Ok(Value::Bool(false)),
+        "prototype.slice" => {
+            let start = relative(vm, first, size, 0)?;
+            let end = relative(vm, arg(args, 1), size, size)?.max(start);
+            vm.charge(1 + (end - start) / 64)?;
+            let source = view_bytes(vm, &this)?.ok_or_else(storage::invalid)?;
+            let bytes = source[start..end].to_vec();
+            storage::storage(vm, bytes)
+        }
+        _ => Err(unknown(method)),
+    }
+}
+
+fn data_view(vm: &mut Vm, target: &storage::View, method: &str, args: &[Value]) -> Result<Value> {
+    let suffix = method.get(3..).ok_or_else(|| unknown(method))?;
+    let kind = Kind::parse(&format!("{suffix}Array")).ok_or_else(|| unknown(method))?;
+    let outside = || Fault::range("Offset is outside the bounds of the DataView");
+    let index = typed::integer(vm, arg(args, 0))?;
+    if index < 0.0 || index > 9_007_199_254_740_991.0 {
+        return Err(outside());
+    }
+    let index = index as usize;
+    let range = index..index.saturating_add(kind.size());
+    if method.starts_with("set") {
+        let bits = kind.encode(vm, arg(args, 1))?;
+        let dest = target.bytes_mut(vm)?.get_mut(range).ok_or_else(outside)?;
+        element::write(dest, bits, arg(args, 2).truthy());
+        Ok(Value::Undefined)
+    } else {
+        let source = target.bytes(vm)?.get(range).ok_or_else(outside)?;
+        Ok(kind.decode(source, arg(args, 1).truthy()))
+    }
+}
+
+#[cfg(test)]
+mod tests;

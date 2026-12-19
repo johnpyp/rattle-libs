@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+use crate::{Error, Result};
+use rattle_encoding::base64::{STANDARD, STANDARD_NO_PAD};
+use rattle_http2::{Error as H2Error, Headers};
+use std::fmt;
+
+/// An ordered multimap. Binary values are stored as the original bytes.
+/// Transport fields and the grpc- prefix are reserved for the protocol.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Metadata(Vec<(String, Vec<u8>)>);
+
+impl fmt::Debug for Metadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Applications often put credentials in metadata.
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
+    }
+}
+
+fn custom(name: &str) -> bool {
+    !name.is_empty()
+        && name != "-bin"
+        && !name.starts_with("grpc-")
+        && !matches!(
+            name,
+            "connection" | "content-type" | "content-length" | "content-encoding" |
+            "host" | "keep-alive" | "proxy-connection" | "te" | "trailer" |
+            "transfer-encoding" | "upgrade" | "user-agent"
+        )
+        && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'.' | b'_' | b'-'))
+}
+
+fn printable(value: &[u8]) -> bool {
+    !value.starts_with(b" ")
+        && !value.ends_with(b" ")
+        && value.iter().all(|b| (32..=126).contains(b))
+}
+
+pub(crate) fn decode_binary(value: &[u8]) -> Result<Vec<u8>> {
+    let codec = if value.ends_with(b"=") {
+        STANDARD
+    } else {
+        STANDARD_NO_PAD
+    };
+    codec.decode(value).map_err(|_| Error::InvalidMetadata)
+}
+
+impl Metadata {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn append(&mut self, name: &str, value: &str) -> Result<()> {
+        if !custom(name) || name.ends_with("-bin") || !printable(value.as_bytes()) {
+            return Err(Error::InvalidMetadata);
+        }
+        self.0.push((name.to_owned(), value.as_bytes().to_vec()));
+        Ok(())
+    }
+
+    pub fn append_bin(&mut self, name: &str, value: &[u8]) -> Result<()> {
+        if !custom(name) || !name.ends_with("-bin") {
+            return Err(Error::InvalidMetadata);
+        }
+        self.0.push((name.to_owned(), value.to_vec()));
+        Ok(())
+    }
+
+    /// First matching text value, or None for a binary key.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        if name.ends_with("-bin") {
+            return None;
+        }
+        std::str::from_utf8(self.values(name).next()?).ok()
+    }
+
+    pub fn get_bin(&self, name: &str) -> Option<&[u8]> {
+        if !name.ends_with("-bin") {
+            return None;
+        }
+        self.values(name).next()
+    }
+
+    /// Text is ASCII. Binary values have already been decoded.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.0
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
+    }
+
+    pub fn values<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a [u8]> {
+        self.iter()
+            .filter_map(move |(key, value)| (key == name).then_some(value))
+    }
+
+    /// Remove every occurrence.
+    pub fn remove(&mut self, name: &str) {
+        self.0.retain(|(key, _)| key != name);
+    }
+
+    pub(crate) fn write(&self, headers: &mut Headers) {
+        for (key, value) in self.iter() {
+            if key.ends_with("-bin") {
+                headers.append(key, &STANDARD_NO_PAD.encode(value));
+            } else {
+                headers.append_bytes(key, value);
+            }
+        }
+    }
+
+    pub(crate) fn read(headers: &Headers, limit: u32) -> Result<Self> {
+        let mut metadata = Self::new();
+        let mut size = headers.size();
+        for (key, value) in headers.iter() {
+            if !custom(key) {
+                continue;
+            }
+            if key.ends_with("-bin") {
+                let value = std::str::from_utf8(value).map_err(|_| Error::InvalidMetadata)?;
+                for (index, segment) in value.split(',').enumerate() {
+                    // A proxy may coalesce any number of binary values.
+                    // Charge the repeated name before copying it: one comma
+                    // becomes a new field (32 bytes of overhead plus key).
+                    if index > 0 {
+                        size = size.saturating_add(31 + key.len());
+                        if size > limit as usize {
+                            return Err(H2Error::HeaderListTooLarge.into());
+                        }
+                    }
+                    metadata.0.push((
+                        key.to_owned(),
+                        decode_binary(segment.trim_matches([' ', '\t']).as_bytes())?,
+                    ));
+                }
+            } else if printable(value) {
+                // HTTP permits values outside gRPC's printable ASCII subset.
+                // Ignore them so a received Metadata remains safe to echo.
+                metadata.0.push((key.to_owned(), value.to_vec()));
+            }
+        }
+        Ok(metadata)
+    }
+}
+
+/// Protocol fields must not be repeated, even with identical values.
+pub(crate) fn unique<'a>(headers: &'a Headers, key: &str) -> Result<Option<&'a [u8]>> {
+    headers
+        .unique_bytes(key)
+        .map_err(|_| Error::InvalidMetadata)
+}
+
+pub(crate) fn unique_str<'a>(headers: &'a Headers, key: &str) -> Result<Option<&'a str>> {
+    unique(headers, key)?
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|_| Error::InvalidMetadata)
+}

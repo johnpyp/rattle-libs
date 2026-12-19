@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+use super::{Result, configure, report};
+use meter_api::example::v1::{MeterMethods, Sample};
+use rattle_grpc_services::{Call, Client, Code, Encoding, Kind};
+use rattle_grpc_services::health::{HealthMethods, HealthCheckRequest, ServingStatus};
+use rattle_grpc_services::reflection::{Reflection, v1alpha};
+use v1alpha::server_reflection_request::MessageRequest;
+use v1alpha::server_reflection_response::MessageResponse;
+use rattle_serde::Bytes;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+struct Peer {
+    client: Client,
+    socket: TcpStream,
+}
+
+impl Peer {
+    fn flush(&mut self) -> Result<()> {
+        loop {
+            self.client.receive(&mut &[][..])?;
+            let bytes = self.client.take_output();
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.socket.write_all(&bytes)?;
+        }
+    }
+
+    fn read(&mut self) -> Result<()> {
+        let mut input = [0; 16 * 1024];
+        let n = self.socket.read(&mut input)?;
+        if n == 0 {
+            return Err("unexpected EOF".into());
+        }
+        self.client.receive(&mut &input[..n])?;
+        Ok(())
+    }
+
+    fn wait<I, O>(&mut self, call: &Call<I, O>) -> Result<()> {
+        loop {
+            self.flush()?;
+            if call.status(&self.client).is_some() {
+                return Ok(());
+            }
+            self.read()?;
+        }
+    }
+
+    fn next<I, O: rattle_serde::Deserialize>(&mut self, call: &Call<I, O>) -> Result<Option<O>> {
+        loop {
+            self.flush()?;
+            if let Some(item) = call.next(&mut self.client)? {
+                return Ok(Some(item));
+            }
+            if let Some(status) = call.status(&self.client) {
+                if status.is_ok() {
+                    return Ok(None);
+                }
+                return Err(status.clone().into());
+            }
+            self.read()?;
+        }
+    }
+}
+
+fn sample(value: u32) -> Sample {
+    Sample {
+        value,
+        ..Sample::default()
+    }
+}
+
+pub(super) fn run(address: &str) -> Result<()> {
+    let mut peer = Peer {
+        client: Client::new(address),
+        socket: TcpStream::connect(address)?,
+    };
+    configure(&peer.socket)?;
+    let methods = MeterMethods::new()?;
+    let mut request = peer
+        .client
+        .prepare(&methods.echo)
+        .encoding(Encoding::Gzip)
+        .timeout(Duration::from_secs(8));
+    request.metadata.append_bin("test-bin", &[0, 255])?;
+    let input = Sample {
+        value: 3,
+        payload: Bytes(vec![0xab; 190_000]),
+        label: Some(String::new()),
+    };
+    let call = peer.client.request_with(&methods.echo, &input, request)?;
+    let fail = methods.echo(&mut peer.client, &sample(13))?;
+    let sum = methods.sum(&mut peer.client)?;
+    for n in 0..30 {
+        sum.send(&mut peer.client, &sample(n))?;
+    }
+    sum.half_close(&mut peer.client)?;
+    peer.wait(&call)?;
+    let reply = call.response(&mut peer.client)?.unwrap();
+    assert_eq!(reply.message, report(input));
+    assert_eq!(reply.metadata.get("peer"), Some("python"));
+    assert_eq!(reply.trailers.get_bin("receipt-bin"), Some(&[255, 0][..]));
+    peer.wait(&sum)?;
+    assert_eq!(sum.response(&mut peer.client)?.unwrap().message.total, 435);
+    peer.wait(&fail)?;
+    let status = fail.status(&peer.client).unwrap();
+    assert_eq!(status.code, Code::InvalidArgument);
+    assert_eq!(status.message, "unlucky 🌧");
+
+    let stream = methods.count(&mut peer.client, &sample(12))?;
+    for n in 0..12 {
+        assert_eq!(peer.next(&stream)?.unwrap().total, n);
+    }
+    assert_eq!(peer.next(&stream)?, None);
+
+    // Reading each response before sending the next catches a buffered
+    // implementation that waits for the entire request stream to close.
+    let chat = methods.chat(&mut peer.client)?;
+    for n in 0..20 {
+        chat.send(&mut peer.client, &sample(n))?;
+        assert_eq!(peer.next(&chat)?, Some(report(sample(n))));
+    }
+    chat.half_close(&mut peer.client)?;
+    assert_eq!(peer.next(&chat)?, None);
+    discover(&mut peer)
+}
+
+fn discover(peer: &mut Peer) -> Result<()> {
+    let health = HealthMethods::new()?;
+    let request = HealthCheckRequest {
+        service: "example.v1.Meter".to_owned(),
+    };
+    let check = health.check(&mut peer.client, &request)?;
+    peer.wait(&check)?;
+    let response = check.response(&mut peer.client)?.unwrap();
+    assert_eq!(response.message.status, ServingStatus::Serving);
+
+    let methods = v1alpha::ServerReflectionMethods::new()?;
+    let stream = methods.server_reflection_info(&mut peer.client)?;
+    let query = v1alpha::ServerReflectionRequest {
+        host: String::new(),
+        message_request: Some(MessageRequest::FileContainingSymbol(request.service)),
+    };
+    stream.send(&mut peer.client, &query)?;
+    stream.half_close(&mut peer.client)?;
+    let answer = peer.next(&stream)?.unwrap();
+    let Some(MessageResponse::FileDescriptorResponse(files)) = answer.message_response else {
+        return Err("expected a reflected schema".into());
+    };
+    let mut index = Reflection::new();
+    index.add_files(&files.file_descriptor_proto)?;
+    assert_eq!(index.methods().count(), 4);
+    assert_eq!(index.method("/example.v1.Meter/Chat").unwrap().kind, Kind::Bidi);
+    assert_eq!(peer.next(&stream)?, None);
+    Ok(())
+}

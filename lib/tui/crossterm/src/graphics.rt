@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+//! Protocol selection belongs to the terminal session. Encoders accept only
+//! checked pixels and numeric geometry. Finish encoding before erasing text.
+
+mod sixel;
+mod upload;
+
+use crate::draw::draw;
+use rattle_crossterm::QueueableCommand;
+use rattle_crossterm::cursor::MoveTo;
+use rattle_crossterm::style::Colored;
+use rattle_crossterm::terminal;
+use rattle_media_codec::Pixels;
+use rattle_tui::buffer::Cell;
+use rattle_tui::layout::{Rect, Size};
+use rattle_tui::style::Color;
+use std::env;
+use std::io::{self, Write};
+
+const MAX_DIMENSION: u32 = 8192;
+const MAX_PIXELS: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum GraphicsProtocol {
+    Kitty,
+    Iterm2,
+    Sixel,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub(crate) struct Display {
+    pub protocol: GraphicsProtocol,
+    fixed: Option<Size>,
+}
+
+impl Display {
+    pub(crate) fn fixed(protocol: GraphicsProtocol, cell: Size) -> Option<Self> {
+        (cell.area() > 0).then_some(Self {
+            protocol,
+            fixed: Some(cell),
+        })
+    }
+
+    pub(crate) fn detect(sixel: bool) -> Option<Self> {
+        if Colored::ansi_color_disabled_memoized()
+            || ["TMUX", "STY", "ZELLIJ"]
+                .iter()
+                .any(|name| env::var_os(name).is_some())
+        {
+            return None
+        }
+        let term = env::var("TERM").unwrap_or_default();
+        let program = env::var("TERM_PROGRAM").unwrap_or_default();
+        let protocol = protocol(&term, &program, sixel)?;
+        Some(Self {
+            protocol,
+            fixed: None,
+        })
+    }
+
+    pub(crate) fn cell(self) -> Option<Size> {
+        if let Some(cell) = self.fixed {
+            return Some(cell)
+        }
+        let window = terminal::window_size().ok()?;
+        let cell = Size::new(
+            window.width.checked_div(window.columns)?,
+            window.height.checked_div(window.rows)?,
+        );
+        if cell.area() > 0 {
+            Some(cell)
+        } else if self.protocol == GraphicsProtocol::Sixel {
+            // Sixel has no terminal-side scale-to-cells command.
+            None
+        } else {
+            Some(Size::new(8, 16))
+        }
+    }
+
+    pub(crate) fn draw(
+        self,
+        writer: &mut impl Write,
+        id: u32,
+        area: Rect,
+        pixels: &Pixels,
+        background: Color,
+    ) -> io::Result<bool> {
+        if id == 0
+            || area.is_empty()
+            || area.area() > 32768
+            || pixels.width() > MAX_DIMENSION
+            || pixels.height() > MAX_DIMENSION
+            || u64::from(pixels.width()) * u64::from(pixels.height()) > MAX_PIXELS
+        {
+            return Ok(false)
+        }
+        if self.fixed.is_none() {
+            let Ok((columns, rows)) = terminal::size() else {
+                return Ok(false)
+            };
+            // Only Kitty can explicitly disable cursor movement. Keep a spare
+            // line for protocols which may advance at the bottom margin.
+            if area.right() > columns
+                || area.bottom() > rows
+                || area.bottom() == rows && self.protocol != GraphicsProtocol::Kitty
+            {
+                return Ok(false)
+            }
+        }
+        let data = match self.protocol {
+            GraphicsProtocol::Sixel => {
+                let Some(cell) = self.cell() else {
+                    return Ok(false)
+                };
+                if pixels.width() != u32::from(cell.width) * u32::from(area.width)
+                    || pixels.height() != u32::from(cell.height) * u32::from(area.height)
+                {
+                    return Ok(false)
+                }
+                sixel::encode(pixels, background)
+            },
+            GraphicsProtocol::Kitty => upload::kitty(id, area, pixels),
+            GraphicsProtocol::Iterm2 => upload::iterm(area, pixels),
+        };
+        let Some(data) = data else { return Ok(false) };
+
+        // Transparent pixels must reveal the cell background, not the fallback
+        // glyphs. Keep that text in the logical Buffer for copies and repaint.
+        let mut blank = Cell::EMPTY;
+        blank.set_bg(background);
+        let mut batch = b"\x1b7".to_vec();
+        draw(
+            &mut batch,
+            area.positions().map(|pos| (pos.x, pos.y, &blank)),
+        )?;
+        batch.queue(MoveTo(area.x, area.y))?;
+        batch.extend_from_slice(&data);
+        batch.extend_from_slice(b"\x1b8");
+        if let Err(error) = writer.write_all(&batch) {
+            // A short write may leave an OSC, DCS or APC open.
+            let _ = writer.write_all(b"\x1b\\\x1b8");
+            if self.protocol == GraphicsProtocol::Kitty {
+                let _ = delete(writer, id);
+            }
+            return Err(error)
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn remove(self, writer: &mut impl Write, id: u32, area: Rect) -> io::Result<()> {
+        // The ordinary buffer diff restores every occupied cell. Custom
+        // writers may also retire a placement without drawing another frame.
+        if id == 0 || area.is_empty() {
+            return Ok(())
+        }
+        if self.protocol == GraphicsProtocol::Kitty {
+            delete(writer, id)
+        } else if self.fixed.is_some() {
+            let mut clear = b"\x1b7".to_vec();
+            for y in area.top()..area.bottom() {
+                clear.queue(MoveTo(area.x, y))?;
+                write!(clear, "\x1b[{}X", area.width)?;
+            }
+            clear.extend_from_slice(b"\x1b8");
+            writer.write_all(&clear)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn protocol(term: &str, program: &str, sixel: bool) -> Option<GraphicsProtocol> {
+    if matches!(term, "" | "dumb" | "linux")
+        || term.starts_with("screen")
+        || term.starts_with("tmux")
+        || matches!(program, "tmux" | "screen")
+    {
+        return None
+    }
+    if matches!(term, "xterm-kitty" | "xterm-ghostty") || matches!(program, "kitty" | "ghostty") {
+        Some(GraphicsProtocol::Kitty)
+    } else if matches!(program, "iTerm.app" | "WezTerm") {
+        Some(GraphicsProtocol::Iterm2)
+    } else {
+        sixel.then_some(GraphicsProtocol::Sixel)
+    }
+}
+
+/// Capital I frees both the application-owned placement and its image data.
+pub(crate) fn delete(writer: &mut impl Write, id: u32) -> io::Result<()> {
+    write!(writer, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
+}

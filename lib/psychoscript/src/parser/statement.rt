@@ -1,0 +1,445 @@
+#![dialect(Rust)]
+
+use super::*;
+
+impl Parser<'_> {
+    pub(super) fn list(&mut self, top: bool, mut directives: bool) -> Parse<Vec<Stmt>> {
+        let mut body = Vec::new();
+        let mut legacy = None;
+        while !self.eof() && !self.at("}") {
+            let literal = directives && matches!(self.current.kind, Kind::String(_));
+            let literal_end = self.current.end;
+            let escaped = self.current.legacy;
+            let Some(id) = self.statement(top)? else {
+                continue
+            };
+            if directives {
+                let statement = self.tree.stmt(id);
+                // A directive must consist of a bare string. An erased
+                // expression suffix such as `as string` makes it ordinary.
+                let bare = literal
+                    && (literal_end == statement.end
+                        || {
+                            let next = lexer::token(self.source, literal_end)?;
+                            next.end == statement.end && &self.source[next.start..next.end] == ";"
+                        });
+                if !bare {
+                    directives = false;
+                } else if escaped {
+                    legacy.get_or_insert(statement.start);
+                } else if matches!(&self.source[statement.start..literal_end], "\"use strict\"" | "'use strict'")
+                {
+                    if let Some(at) = legacy {
+                        return Err(syntax(
+                            self.source,
+                            at,
+                            "Octal escapes are not allowed in strict mode",
+                        ));
+                    }
+                    self.context.strict = true;
+                }
+            }
+            body.push(id);
+        }
+        Ok(body)
+    }
+
+    fn statement(&mut self, top: bool) -> Parse<Option<Stmt>> {
+        self.enter()?;
+        let start = self.start();
+        let kind = self.statement_inner(top)?;
+        self.depth -= 1;
+        Ok(kind.map(|kind| self.statement_node(start, kind)))
+    }
+
+    fn single(&mut self) -> Parse<Stmt> {
+        if matches!(self.raw(), "class" | "const") || self.at("let") && self.declaration_start()? {
+            return Err(self.error(
+                "Lexical declaration cannot appear in a single-statement context",
+            ))
+        }
+        self.statement(false)?.ok_or_else(|| self.unexpected())
+    }
+
+    fn block(&mut self) -> Parse<Stmt> {
+        if !self.at("{") {
+            return Err(self.unexpected())
+        }
+        self.single()
+    }
+
+    fn condition(&mut self) -> Parse<Expr> {
+        self.expect("(")?;
+        let value = self.expression(true)?;
+        self.expect(")")?;
+        Ok(value)
+    }
+
+    fn using_start(&self) -> Parse<bool> {
+        let after = if self.at("await") && self.context.is_async && self.next_is("using")? {
+            let using = self.look()?;
+            if using.newline {
+                return Ok(false)
+            }
+            lexer::token(self.source, using.end)?
+        } else if self.at("using") {
+            self.look()?
+        } else {
+            return Ok(false)
+        };
+        Ok(!after.newline && matches!(after.kind, Kind::Word(_)))
+    }
+
+    fn declaration_start(&self) -> Parse<bool> {
+        if self.at("let") {
+            let token = self.look()?;
+            return Ok(
+                matches!(token.kind, Kind::Word(_))
+                    || matches!(&self.source[token.start..token.end], "[" | "{"),
+            )
+        }
+        Ok(matches!(self.raw(), "const" | "var") || self.using_start()?)
+    }
+
+    fn statement_inner(&mut self, top: bool) -> Parse<Option<Statement>> {
+        let start = self.start();
+        if self.typescript && self.type_statement(top)? {
+            return Ok(None)
+        }
+        let kind = match self.raw() {
+            ";" => {
+                self.bump()?;
+                Statement::Empty
+            }
+            "{" => {
+                self.bump()?;
+                let body = self.list(false, false)?;
+                self.expect("}")?;
+                Statement::Block(body)
+            }
+            "let" | "var" | "const" | "using" | "await" if self.declaration_start()? => {
+                if top && self.using_start()? {
+                    return Err(self.error(
+                        "Using declaration cannot appear in the top level of a script",
+                    ))
+                }
+                let (kind, list) = self.variables(false)?;
+                self.semicolon()?;
+                Statement::Variables(kind, list)
+            }
+            "function" | "async"
+                if self.at("function") || self.next_is("function")? && !self.look()?.newline => {
+                let is_async = self.eat("async")?;
+                let Some(id) = self.function(start, is_async, true)? else {
+                    return Ok(None)
+                };
+                Statement::Function(self.tree.functions[id].name.clone().unwrap(), id)
+            }
+            "class" => {
+                let id = self.class(start, true)?;
+                Statement::Class(self.tree.classes[id].name.clone().unwrap(), id)
+            }
+            "if" => {
+                self.bump()?;
+                let test = self.condition()?;
+                let yes = self.single()?;
+                let no = if self.eat("else")? {
+                    Some(self.single()?)
+                } else {
+                    None
+                };
+                Statement::If(test, yes, no)
+            }
+            "while" => {
+                self.bump()?;
+                Statement::While(self.condition()?, self.single()?)
+            }
+            "do" => {
+                self.bump()?;
+                let body = self.single()?;
+                self.expect("while")?;
+                let test = self.condition()?;
+                self.eat(";")?;
+                Statement::DoWhile(body, test)
+            }
+            "for" => self.for_statement()?,
+            "switch" => self.switch()?,
+            "try" => self.try_statement()?,
+            "throw" => {
+                self.bump()?;
+                if self.newline() {
+                    return Err(syntax(self.source, self.end, "Illegal newline after throw"))
+                }
+                let value = self.expression(true)?;
+                self.semicolon()?;
+                Statement::Throw(value)
+            }
+            "return" => {
+                if self.context.top && matches!(self.goal, Goal::Eval(_)) {
+                    return Err(self.error("Illegal return statement"))
+                }
+                self.bump()?;
+                let value = if self.terminator() {
+                    None
+                } else {
+                    Some(self.expression(true)?)
+                };
+                self.semicolon()?;
+                Statement::Return(value)
+            }
+            "break" | "continue" => {
+                let skip = self.at("continue");
+                self.bump()?;
+                let label = if self.terminator() {
+                    None
+                } else {
+                    Some(self.identifier()?)
+                };
+                self.semicolon()?;
+                if skip {
+                    Statement::Continue(label)
+                } else {
+                    Statement::Break(label)
+                }
+            }
+            "debugger" => {
+                self.bump()?;
+                self.semicolon()?;
+                Statement::Unsupported("DebuggerStatement")
+            }
+            "with" => {
+                if self.context.strict {
+                    return Err(self.error("'with' in strict mode"))
+                }
+                self.bump()?;
+                self.condition()?;
+                self.single()?;
+                Statement::Unsupported("WithStatement")
+            }
+            "import" if !self.next_is("(")? && !self.next_is(".")? => {
+                if self.goal != Goal::Cell {
+                    return Err(self.error("Cannot use import statement outside a module"))
+                }
+                if self.typescript && !top {
+                    return Err(self.error("'import' and 'export' may only appear at the top level"))
+                }
+                let Some(import) = self.import_declaration()? else {
+                    return Ok(None)
+                };
+                if top {
+                    import
+                } else if self.context.top {
+                    Statement::Empty
+                } else {
+                    Statement::Unsupported("ImportDeclaration")
+                }
+            }
+            "export" => return Err(Diagnostic::parse(
+                self.source,
+                start,
+                "SyntaxError: Exports aren't available. Return the result instead.",
+            )),
+            _ if self.word() && self.next_is(":")? => {
+                let name = self.identifier()?;
+                self.expect(":")?;
+                Statement::Label(name, self.single()?)
+            }
+            _ => {
+                let expr = self.expression(true)?;
+                self.semicolon()?;
+                Statement::Expr(expr)
+            }
+        };
+        Ok(Some(kind))
+    }
+
+    fn binding(&mut self) -> Parse<Expr> {
+        match self.raw() {
+            "[" => self.array(),
+            "{" => self.object(),
+            _ => {
+                let start = self.start();
+                let name = self.identifier()?;
+                Ok(self.expression_node(start, Expression::Name(name)))
+            }
+        }
+    }
+
+    fn variables(&mut self, for_head: bool) -> Parse<(VarKind, Vec<Declarator>)> {
+        self.eat("await")?;
+        let kind = match self.raw() {
+            "let" => VarKind::Let,
+            "const" | "using" => VarKind::Const,
+            _ => VarKind::Var,
+        };
+        self.bump()?;
+        let mut list = Vec::new();
+        loop {
+            let target = self.binding()?;
+            if self.typescript {
+                let definite = !self.newline() && self.eat("!")?;
+                if definite || self.at(":") {
+                    self.expect(":")?;
+                    self.ty()?;
+                }
+            }
+            let value = if self.eat("=")? {
+                Some(self.assignment(!for_head)?)
+            } else {
+                if !(for_head && matches!(self.raw(), "of" | "in"))
+                    && (kind == VarKind::Const
+                        || !matches!(self.tree.expr(target).kind, Expression::Name(_)))
+                {
+                    if self.at(":") {
+                        return Err(self.unexpected());
+                    }
+                    return Err(self.error("Missing initializer in declaration"))
+                }
+                None
+            };
+            list.push(Declarator { target, value });
+            if !self.eat(",")? {
+                break
+            }
+        }
+        Ok((kind, list))
+    }
+
+    fn for_statement(&mut self) -> Parse<Statement> {
+        self.expect("for")?;
+        let asynchronous = self.context.is_async && self.eat("await")?;
+        self.expect("(")?;
+        let at = self.start();
+        let init = if self.at(";") {
+            None
+        } else if self.declaration_start()? {
+            let (kind, list) = self.variables(true)?;
+            Some(Statement::Variables(kind, list))
+        } else {
+            Some(Statement::Expr(self.expression(false)?))
+        };
+        if matches!(self.raw(), "of" | "in") {
+            let (declaration, target) = match init {
+                Some(Statement::Variables(kind, list))
+                    if list.len() == 1 && list[0].value.is_none() => (Some(kind), list[0].target),
+                Some(Statement::Expr(value)) => (None, value),
+                _ => return Err(self.error("Invalid left-hand side in for-loop")),
+            };
+            let kind = if self.eat("in")? {
+                if asynchronous {
+                    return Err(self.unexpected())
+                }
+                Iteration::Keys
+            } else {
+                self.expect("of")?;
+                if asynchronous {
+                    Iteration::Async
+                } else {
+                    Iteration::Values
+                }
+            };
+            let iterable = if kind == Iteration::Keys {
+                self.expression(true)?
+            } else {
+                self.assignment(true)?
+            };
+            self.expect(")")?;
+            return Ok(Statement::Each {
+                kind,
+                declaration,
+                target,
+                iterable,
+                body: self.single()?,
+            })
+        }
+        if asynchronous {
+            return Err(self.unexpected())
+        }
+        let init = init.map(|kind| self.statement_node(at, kind));
+        self.expect(";")?;
+        let test = if self.at(";") {
+            None
+        } else {
+            Some(self.expression(true)?)
+        };
+        self.expect(";")?;
+        let update = if self.at(")") {
+            None
+        } else {
+            Some(self.expression(true)?)
+        };
+        self.expect(")")?;
+        Ok(Statement::For {
+            init,
+            test,
+            update,
+            body: self.single()?,
+        })
+    }
+
+    fn switch(&mut self) -> Parse<Statement> {
+        self.expect("switch")?;
+        let value = self.condition()?;
+        self.expect("{")?;
+        let mut cases = Vec::new();
+        let mut fallback = false;
+        while !self.eat("}")? {
+            let test = if self.eat("case")? {
+                Some(self.expression(true)?)
+            } else {
+                if fallback {
+                    return Err(self.error("Multiple default clauses"))
+                }
+                self.expect("default")?;
+                fallback = true;
+                None
+            };
+            self.expect(":")?;
+            let mut body = Vec::new();
+            while !matches!(self.raw(), "case" | "default" | "}") {
+                if let Some(stmt) = self.statement(false)? {
+                    body.push(stmt)
+                }
+            }
+            cases.push(Case { test, body });
+        }
+        Ok(Statement::Switch(value, cases))
+    }
+
+    fn try_statement(&mut self) -> Parse<Statement> {
+        let start = self.start();
+        self.expect("try")?;
+        let body = self.block()?;
+        let handler = if self.eat("catch")? {
+            let param = if self.eat("(")? {
+                let target = self.binding()?;
+                if self.typescript && self.eat(":")? {
+                    self.ty()?
+                }
+                self.expect(")")?;
+                Some(target)
+            } else {
+                None
+            };
+            Some(Catch {
+                param,
+                body: self.block()?,
+            })
+        } else {
+            None
+        };
+        let finalizer = if self.eat("finally")? {
+            Some(self.block()?)
+        } else {
+            None
+        };
+        if handler.is_none() && finalizer.is_none() {
+            return Err(syntax(self.source, start, "Missing catch or finally clause"))
+        }
+        Ok(Statement::Try {
+            body,
+            handler,
+            finalizer,
+        })
+    }
+}

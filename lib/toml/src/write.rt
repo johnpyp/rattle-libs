@@ -1,0 +1,211 @@
+#![dialect(Rust)]
+
+use crate::{Error, ErrorKind, Options, Result, Table, Value, scalar};
+use rattle_serde::Serialize;
+use std::io::Write;
+
+pub fn to_string<T: Serialize>(value: &T) -> Result<String> {
+    Options::default().to_string(value)
+}
+
+/// Use multiline arrays. Both writers emit the syntax shared by TOML 1.0 and 1.1.
+pub fn to_string_pretty<T: Serialize>(value: &T) -> Result<String> {
+    Options::default().to_string_pretty(value)
+}
+
+/// Validate the complete document, then write it without flushing.
+pub fn to_writer<T: Serialize>(writer: impl Write, value: &T) -> Result<()> {
+    Options::default().to_writer(writer, value)
+}
+
+impl Options {
+    pub fn to_string<T: Serialize>(&self, value: &T) -> Result<String> {
+        self.render(value, false)
+    }
+
+    pub fn to_string_pretty<T: Serialize>(&self, value: &T) -> Result<String> {
+        self.render(value, true)
+    }
+
+    /// Encode failures leave the writer untouched. I/O failures may write a prefix.
+    pub fn to_writer<T: Serialize>(&self, mut writer: impl Write, value: &T) -> Result<()> {
+        let text = self.to_string(value)?;
+        writer.write_all(text.as_bytes()).map_err(|err| Error::new(
+            ErrorKind::Write(err.kind()),
+            "Cannot write TOML output",
+        ))
+    }
+
+    fn render<T: Serialize>(&self, value: &T, pretty: bool) -> Result<String> {
+        let Value::Table(fields) = self.to_value(value)? else {
+            return Err(Error::new(
+                ErrorKind::Encode,
+                "A TOML document must be a table or record.",
+            ));
+        };
+        let mut writer = Writer {
+            out: String::new(),
+            pretty,
+            remaining: self.max_bytes,
+        };
+        writer.table(&fields, &mut Vec::new())?;
+        Ok(writer.out)
+    }
+}
+
+fn section(value: &Value) -> bool {
+    match value {
+        Value::Table(_) => true,
+        Value::Array(items) => {
+            !items.is_empty() && items.iter().all(|item| matches!(item, Value::Table(_)))
+        }
+        _ => false,
+    }
+}
+
+struct Writer {
+    out: String,
+    pretty: bool,
+    remaining: usize,
+}
+
+impl Writer {
+    fn put(&mut self, text: &str) -> Result<()> {
+        self.remaining = self.remaining.checked_sub(text.len()).ok_or_else(|| Error::new(
+            ErrorKind::Limit,
+            "TOML output exceeds the byte limit.",
+        ))?;
+        self.out.push_str(text);
+        Ok(())
+    }
+
+    fn quote(&mut self, text: &str) -> Result<()> {
+        self.put("\"")?;
+        let mut start = 0;
+        for (i, c) in text.char_indices() {
+            let escape = match c {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                '\u{08}' => "\\b",
+                '\t' => "\\t",
+                '\n' => "\\n",
+                '\u{0c}' => "\\f",
+                '\r' => "\\r",
+                '\0'..='\u{1f}' | '\u{7f}' => "",
+                _ => continue,
+            };
+            self.put(&text[start..i])?;
+            if escape.is_empty() {
+                self.put(&format!("\\u{:04X}", c as u32))?;
+            } else {
+                self.put(escape)?;
+            }
+            start = i + c.len_utf8();
+        }
+        self.put(&text[start..])?;
+        self.put("\"")
+    }
+
+    fn key(&mut self, key: &str) -> Result<()> {
+        if !key.is_empty() && key.bytes().all(scalar::bare) {
+            self.put(key)
+        } else {
+            self.quote(key)
+        }
+    }
+
+    fn header(&mut self, path: &[&str], array: bool) -> Result<()> {
+        if !self.out.is_empty() {
+            self.put("\n")?
+        }
+        self.put(if array { "[[" } else { "[" })?;
+        for (i, part) in path.iter().enumerate() {
+            if i != 0 {
+                self.put(".")?
+            }
+            self.key(part)?;
+        }
+        self.put(if array { "]]\n" } else { "]\n" })
+    }
+
+    fn table<'a>(&mut self, fields: &'a Table, path: &mut Vec<&'a str>) -> Result<()> {
+        // TOML has no way to return to a parent after starting a child header.
+        for (name, value) in fields {
+            if !section(value) {
+                self.key(name)?;
+                self.put(" = ")?;
+                self.literal(value, 0, self.pretty)?;
+                self.put("\n")?;
+            }
+        }
+        for (name, value) in fields {
+            if !section(value) {
+                continue;
+            }
+            path.push(name);
+            match value {
+                Value::Table(table) => {
+                    self.header(path, false)?;
+                    self.table(table, path)?;
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        let Value::Table(table) = item else {
+                            unreachable!()
+                        };
+                        self.header(path, true)?;
+                        self.table(table, path)?;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            path.pop();
+        }
+        Ok(())
+    }
+
+    fn literal(&mut self, value: &Value, depth: usize, pretty: bool) -> Result<()> {
+        match value {
+            Value::String(s) => self.quote(s),
+            Value::Integer(n) => self.put(&n.to_string()),
+            Value::Float(n) if n.is_nan() => {
+                self.put(if n.is_sign_negative() { "-nan" } else { "nan" })
+            }
+            Value::Float(n) => self.put(&format!("{n:?}")),
+            Value::Boolean(b) => self.put(if *b { "true" } else { "false" }),
+            Value::Datetime(dt) => self.put(dt.as_str()),
+            Value::Table(fields) => {
+                self.put("{ ")?;
+                for (i, (key, value)) in fields.iter().enumerate() {
+                    if i != 0 {
+                        self.put(", ")?
+                    }
+                    self.key(key)?;
+                    self.put(" = ")?;
+                    self.literal(value, depth + 1, false)?;
+                }
+                self.put(" }")
+            }
+            Value::Array(items) => {
+                self.put("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if pretty {
+                        self.put("\n")?;
+                        self.put(&"    ".repeat(depth + 1))?;
+                    } else if i != 0 {
+                        self.put(", ")?;
+                    }
+                    self.literal(item, depth + 1, pretty)?;
+                    if pretty {
+                        self.put(",")?
+                    }
+                }
+                if pretty && !items.is_empty() {
+                    self.put("\n")?;
+                    self.put(&"    ".repeat(depth))?;
+                }
+                self.put("]")
+            }
+        }
+    }
+}

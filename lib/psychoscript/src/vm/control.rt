@@ -1,0 +1,188 @@
+#![dialect(Rust)]
+
+//! A handler saves an operand depth and lexical scope. A finally block
+//! keeps the abrupt completion it interrupted until EndFinally; another
+//! return or throw from that block supersedes it.
+
+use super::{Vm, engine::Turn, stack::invalid};
+use crate::builtins;
+use crate::error::{Fault, Result};
+use crate::promise::Outcome;
+use crate::task::{Action, Control, Finish, Frame, Script, Task, Transfer};
+use crate::value::Value;
+
+impl Vm<'_> {
+    pub(super) fn receive(
+        &mut self,
+        id: usize,
+        task: &mut Task,
+        result: std::result::Result<Value, Value>,
+    ) -> Result<Turn> {
+        if task.frames.is_empty() {
+            return Ok(Turn::Complete(match result {
+                Ok(v) => Outcome::Fulfilled(v),
+                Err(e) => Outcome::Rejected(e),
+            }));
+        }
+        if let Some(Frame::Script(frame)) = task.frames.last_mut() {
+            return match result {
+                Ok(v) => {
+                    self.push(frame, v)?;
+                    Ok(Turn::Continue)
+                }
+                Err(reason) => self.control(task, Control::Throw(reason)),
+            };
+        }
+        let value = match self.drop_frame(task)? {
+            Frame::Script(_) => return Err(invalid()),
+            Frame::Export(export) => return export.resume(
+                self,
+                id,
+                task,
+                result.map_err(Fault::Throw)?,
+            ),
+            Frame::Generator(index) => self.generator_finished(index, result)?,
+            Frame::Yield => return self.yield_value(task, result.map_err(Fault::Throw)?),
+            Frame::Iteration(next) => return self.continue_iteration(task, next, result),
+            Frame::Builtin(next) => builtins::resume(self, next, result)?,
+            Frame::Apply(state) => state.resume(self, result.map_err(Fault::Throw)?)?,
+            Frame::Bind(state) => state.resume(self, result.map_err(Fault::Throw)?)?,
+            Frame::Copy(state) => return state.resume(self, task, result.map_err(Fault::Throw)?),
+            Frame::Coerce(index) => {
+                let Some(Frame::Script(script)) = task.frames.last_mut() else {
+                    return Err(invalid());
+                };
+                self.converted(script, index, result.map_err(Fault::Throw)?)?;
+                return Ok(Turn::Continue);
+            }
+            Frame::Set(value) => {
+                result.map_err(Fault::Throw)?;
+                value
+            }
+            Frame::Group(kind) => match result {
+                Ok(source) => self.group(kind, &source)?,
+                Err(reason) => {
+                    let promise = self.new_promise()?;
+                    self.settle(promise, Outcome::Rejected(reason))?;
+                    Value::Object(promise)
+                }
+            }
+            Frame::Try(promise) => {
+                self.settle(
+                    promise,
+                    match result {
+                        Ok(value) => Outcome::Fulfilled(value),
+                        Err(error) => Outcome::Rejected(error),
+                    },
+                )?;
+                Value::Object(promise)
+            }
+            Frame::ThenGetter(state) => self.then_getter(state.promise, state.receiver, result)?,
+            Frame::GeneratorReturn(index) => return self.return_to_generator(task, index, result),
+            Frame::GeneratorDone => self.iter_result(result.map_err(Fault::Throw)?, true)?,
+            Frame::Executor(promise) => {
+                if let Err(reason) = result {
+                    self.settle(promise, Outcome::Rejected(reason))?;
+                }
+                Value::Object(promise)
+            }
+            Frame::Class(next) => self.class_resume(next, result)?,
+        };
+        task.action = Action::Return(value);
+        Ok(Turn::Continue)
+    }
+
+    fn unwind_to(&mut self, script: &mut Script, scope: usize) -> Result<()> {
+        while script.scope != scope {
+            if script.scope == script.root {
+                return Err(invalid());
+            }
+            script.scope = self.leave(script.scope)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn transfer(
+        &self,
+        script: &Script,
+        target: usize,
+        scopes: usize,
+        handlers: usize,
+    ) -> Result<Control> {
+        let mut scope = script.scope;
+        for _ in 0..scopes {
+            scope = self.state.scopes[scope].parent.ok_or_else(invalid)?;
+        }
+        let depth = script
+            .handlers
+            .len()
+            .checked_sub(handlers)
+            .ok_or_else(invalid)?;
+        Ok(Control::Break(Transfer {
+            target,
+            scope,
+            depth,
+        }))
+    }
+
+    pub(super) fn control(&mut self, task: &mut Task, flow: Control) -> Result<Turn> {
+        let top = matches!(task.finish, Finish::Top) && task.frames.len() == 1;
+        let Some(Frame::Script(script)) = task.frames.last_mut() else {
+            return Err(invalid());
+        };
+        let keep = match &flow {
+            Control::Break(transfer) => transfer.depth,
+            Control::Normal => script.handlers.len().checked_sub(1).ok_or_else(invalid)?,
+            _ => 0,
+        };
+        while script.handlers.len() > keep {
+            let mut handler = script.handlers.pop().ok_or_else(invalid)?;
+            if handler.pending.is_some() {
+                continue;
+            }
+            self.truncate(script, handler.depth)?;
+            self.unwind_to(script, handler.scope)?;
+            if let Control::Throw(reason) = &flow {
+                if let Some(catch) = handler.catch.take() {
+                    self.push(script, reason.clone())?;
+                    script.pc = catch;
+                    script.handlers.push(handler);
+                    return Ok(Turn::Continue);
+                }
+            }
+            if let Some(finally) = handler.finally.take() {
+                handler.pending = Some(flow);
+                handler.catch = None;
+                script.pc = finally;
+                script.handlers.push(handler);
+                return Ok(Turn::Continue);
+            }
+            if matches!(flow, Control::Normal) {
+                script.pc = handler.end;
+                return Ok(Turn::Continue);
+            }
+        }
+        if let Control::Break(transfer) = flow {
+            self.unwind_to(script, transfer.scope)?;
+            script.pc = transfer.target;
+            return Ok(Turn::Continue);
+        }
+        if top
+            && let Control::Throw(reason) = flow
+        {
+            return Err(Fault::Stop(self.script_diagnostic(Fault::Throw(reason), Some(task))));
+        }
+        self.truncate(script, 0)?;
+        self.unwind_to(script, script.root)?;
+        if script.root != self.state.cell {
+            self.leave(script.root)?;
+        }
+        self.drop_frame(task)?;
+        task.action = match flow {
+            Control::Return(value) => Action::Return(value),
+            Control::Throw(reason) => Action::Throw(reason),
+            _ => return Err(invalid()),
+        };
+        Ok(Turn::Continue)
+    }
+}

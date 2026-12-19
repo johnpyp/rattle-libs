@@ -1,0 +1,279 @@
+#![dialect(Rust)]
+
+//! A match stores offsets, never a copy of the source for each capture.
+//! Offsets exposed to script are UTF-16 indices. Internal slices use bytes.
+
+use super::{Pattern, syntax};
+use crate::builtins::{index_value, object};
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+use crate::strings;
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, Debug, Serde)]
+pub(crate) struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub first: usize,
+    pub last: usize,
+}
+
+impl Span {
+    pub(crate) fn text<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        segment(input, self.start, self.end)
+    }
+
+    fn indices(&self, vm: &mut Vm) -> Result<Value> {
+        vm.array(vec![index_value(self.first), index_value(self.last)])
+    }
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Hit {
+    pub whole: Span,
+    pub captures: Vec<Option<Span>>,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Matches {
+    pub hits: Vec<Hit>,
+    pub names: Vec<Option<String>>,
+}
+
+impl Hit {
+    pub(crate) fn arguments(&self, vm: &mut Vm, input: &str) -> Result<Vec<Value>> {
+        let mut values = vec![Value::String(self.whole.text(input).into_owned())];
+        for capture in &self.captures {
+            let value = if let Some(span) = capture {
+                let text = span.text(input);
+                vm.charge(text.len())?;
+                Value::String(text.into_owned())
+            } else {
+                Value::Undefined
+            };
+            values.push(value);
+        }
+        Ok(values)
+    }
+
+    pub(super) fn value(
+        &self,
+        vm: &mut Vm,
+        input: &str,
+        names: &[Option<String>],
+        indices: bool,
+    ) -> Result<Value> {
+        let values = self.arguments(vm, input)?;
+        let groups = groups(vm, names, &values)?;
+        let result = vm.array(values)?;
+        object::property(vm, &result, "index", index_value(self.whole.first))?;
+        vm.charge(input.len())?;
+        object::property(vm, &result, "input", Value::String(input.to_owned()))?;
+        object::property(vm, &result, "groups", groups)?;
+        if indices {
+            let mut ranges = vec![self.whole.indices(vm)?];
+            for group in &self.captures {
+                ranges.push(match group {
+                    Some(span) => span.indices(vm)?,
+                    None => Value::Undefined,
+                });
+            }
+            let groups = self::groups(vm, names, &ranges)?;
+            let ranges = vm.array(ranges)?;
+            object::property(vm, &ranges, "groups", groups)?;
+            object::property(vm, &result, "indices", ranges)?;
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) fn groups(vm: &mut Vm, names: &[Option<String>], values: &[Value]) -> Result<Value> {
+    if !names.iter().any(Option::is_some) {
+        return Ok(Value::Undefined);
+    }
+    let object = vm.create(Value::Null)?;
+    for (index, name) in names.iter().enumerate() {
+        if let Some(name) = name {
+            let value = values.get(index + 1).cloned().unwrap_or(Value::Undefined);
+            // Equal names in distinct alternatives share the one participating capture.
+            if !matches!(value,Value::Undefined) || !vm.has_own(&object, name)? {
+                object::property(vm, &object, name, value)?;
+            }
+        }
+    }
+    Ok(object)
+}
+
+// A boundary between the UTF-16 halves of a scalar is represented by
+// the midpoint of its four-byte UTF-8 encoding. Complete spans borrow
+// directly, including spans that contain whole supplementary characters.
+pub(crate) fn boundary(text: &str, byte: usize) -> bool {
+    text.is_char_boundary(byte)
+        || byte >= 2
+            && byte < text.len()
+            && text.is_char_boundary(byte - 2)
+            && text.as_bytes()[byte - 2] >= 0xf0
+}
+
+pub(crate) fn segment(text: &str, start: usize, end: usize) -> Cow<'_, str> {
+    if let Some(part) = text.get(start..end) {
+        return Cow::Borrowed(part)
+    }
+    if start >= end || !boundary(text, start) || !boundary(text, end) {
+        return Cow::Borrowed("");
+    }
+    let left = !text.is_char_boundary(start);
+    let right = !text.is_char_boundary(end);
+    let mut from = start;
+    let to = if right { end - 2 } else { end };
+    let mut out = String::new();
+    if left {
+        if let Some(point) = strings::code_point_at(text, start - 2) {
+            from = start - 2 + point.len();
+            if let Some(low) = strings::code_unit(point, 1) {
+                strings::push_unit(&mut out, low);
+            }
+        }
+    }
+    if let Some(part) = text.get(from..to) {
+        strings::append(&mut out, part);
+    }
+    if right
+        && let Some(point) = strings::code_point_at(text, to)
+        && let Some(high) = strings::code_unit(point, 0)
+    {
+        strings::push_unit(&mut out, high);
+    }
+    Cow::Owned(out)
+}
+
+fn byte_offset(text: &str, index: usize) -> Option<usize> {
+    if index == 0 {
+        return Some(0);
+    }
+    if index > text.len() {
+        return None;
+    }
+    let mut unit = 0;
+    for (byte, c) in text.char_indices() {
+        if unit >= index {
+            return Some(byte);
+        }
+        unit += c.len_utf16();
+    }
+    if unit == index {
+        Some(text.len())
+    } else {
+        None
+    }
+}
+
+impl Pattern {
+    pub(super) fn find(
+        &self,
+        vm: &mut Vm,
+        input: &str,
+        from: usize,
+        all: bool,
+        sticky: bool,
+        capture: bool,
+    ) -> Result<Matches> {
+        vm.charge(1 + self.source.len() + input.len() / 64)?;
+        let fallback = |vm: &mut Vm| super::extended::find(
+            vm, self, input, from, all, sticky, capture,
+        );
+        if super::extended::required(self, input, from, capture) {
+            return fallback(vm);
+        }
+        let Ok(regex) = syntax::compile(&self.source, &self.flags) else {
+            // ECMAScript-valid constructs such as duplicate names in
+            // disjoint alternatives need the JS matcher as well.
+            return fallback(vm);
+        };
+        let names = regex
+            .capture_names()
+            .skip(1)
+            .map(|name| name.map(str::to_owned))
+            .collect();
+        let mut matches = Matches {
+            hits: vec![],
+            names,
+        };
+        let Some(mut cursor) = byte_offset(input, from) else {
+            return Ok(matches);
+        };
+        let mut offset = from;
+        while cursor <= input.len() {
+            vm.charge(1)?;
+            let mut stop = None;
+            let found = regex.find_at_cancellable(input, cursor, || {
+                if let Err(error) = vm.charge(8) {
+                    stop = Some(error);
+                    return true;
+                }
+                false
+            });
+            let Some(found) = found.map_err(|_| stop.unwrap_or_else(|| Fault::error(
+                "Search stopped.",
+            )))?
+            else {
+                break;
+            };
+            if sticky && found.start() != cursor {
+                break;
+            }
+            let start = found.start();
+            let end = found.end();
+            let first = offset + input[cursor..start].encode_utf16().count();
+            let last = first + input[start..end].encode_utf16().count();
+            vm.check_array_length(matches.hits.len() + 1)?;
+            vm.reserve(64)?;
+            let mut captures = Vec::new();
+            if capture && regex.captures_len() > 1 {
+                let count = regex.captures_len().saturating_sub(1);
+                vm.check_array_length(count + 1)?;
+                vm.reserve(count.saturating_mul(40))?;
+                vm.charge(count.saturating_mul(1 + end - start))?;
+                let groups = regex
+                    .captures_in(input, start..end)
+                    .ok_or_else(|| Fault::error("Regular expression capture mismatch."))?;
+                for group in groups.iter().skip(1) {
+                    captures.push(group.map(|m| {
+                        let begin = first + input[start..m.start()].encode_utf16().count();
+                        let finish = begin + input[m.start()..m.end()].encode_utf16().count();
+                        Span {
+                            start: m.start(),
+                            end: m.end(),
+                            first: begin,
+                            last: finish,
+                        }
+                    }));
+                }
+            }
+            matches.hits.push(Hit {
+                whole: Span {
+                    start,
+                    end,
+                    first,
+                    last,
+                },
+                captures,
+            });
+            if !all {
+                break;
+            }
+            cursor = end;
+            offset = last;
+            if start == end {
+                let Some(c) = input[end..].chars().next() else {
+                    break;
+                };
+                cursor += c.len_utf8();
+                offset += c.len_utf16();
+            }
+        }
+        Ok(matches)
+    }
+}

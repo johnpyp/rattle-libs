@@ -1,0 +1,313 @@
+#![dialect(Rust)]
+
+//! URL and name/value APIs are data operations. A URL and its searchParams
+//! share an explicit pair of arena references, never a borrowed native URL.
+
+use super::{Continuation, Data, Outcome, arg, incompatible, methods, statics, unknown};
+use super::validate::{Check, Checked, require};
+use crate::error::{Fault, Result};
+use crate::object::{Descriptor, Kind};
+use crate::strings::to_unicode_lossy;
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+mod address;
+mod build;
+mod encoding;
+mod host;
+mod list;
+#[cfg(test)]
+mod tests;
+
+use address::Address;
+pub(crate) use list::List;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Location {
+    address: Box<Address>,
+    params: Value,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum Step {
+    Build(build::Reader),
+    Visit(list::Visit),
+}
+
+impl Step {
+    pub(super) fn resume(self, vm: &mut Vm, outcome: Outcome) -> Result<Value> {
+        match self {
+            Self::Build(state) => state.resume(vm, outcome),
+            Self::Visit(state) => {
+                outcome.map_err(Fault::Throw)?;
+                state.advance(vm)
+            }
+        }
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        match self {
+            Self::Build(state) => state.validate(check),
+            Self::Visit(state) => state.validate(check),
+        }
+    }
+}
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    vm.register("URL", 1)?;
+    let prototype = vm.class_prototype("URL")?;
+    for name in [
+        "href",
+        "origin",
+        "protocol",
+        "username",
+        "password",
+        "host",
+        "hostname",
+        "port",
+        "pathname",
+        "search",
+        "hash",
+        "searchParams",
+    ] {
+        let get = vm.native(&format!("URL.prototype.{name}"), 0)?;
+        let set = if matches!(name,"origin"|"searchParams") {
+            None
+        } else {
+            Some(vm.native(&format!("URL.prototype.set.{name}"), 1)?)
+        };
+        vm.define(
+            &prototype,
+            name,
+            Descriptor {
+                get: Some(get),
+                set,
+                configurable: true,
+                ..Descriptor::default()
+            },
+        )?;
+    }
+    statics(vm, "URL", &[("canParse", 1), ("parse", 1)])?;
+    methods(vm, "URL", &[("toString", 0), ("toJSON", 0)])?;
+    vm.register("URLSearchParams", 0)?;
+    vm.getter("URLSearchParams", "size")?;
+    methods(
+        vm,
+        "URLSearchParams",
+        &[
+            ("append", 2),
+            ("delete", 1),
+            ("get", 1),
+            ("getAll", 1),
+            ("has", 1),
+            ("set", 2),
+            ("sort", 0),
+            ("keys", 0),
+            ("values", 0),
+            ("entries", 0),
+            ("toString", 0),
+            ("forEach", 1),
+        ],
+    )?;
+    vm.alias("URLSearchParams", "@@iterator", "entries")?;
+    vm.register("Headers", 0)?;
+    methods(
+        vm,
+        "Headers",
+        &[
+            ("append", 2),
+            ("delete", 1),
+            ("get", 1),
+            ("getSetCookie", 0),
+            ("has", 1),
+            ("set", 2),
+            ("keys", 0),
+            ("values", 0),
+            ("entries", 0),
+            ("forEach", 1),
+        ],
+    )?;
+    vm.alias("Headers", "@@iterator", "entries")
+}
+
+pub(super) fn string_argument(name: &str, slot: usize) -> bool {
+    if slot == 0 {
+        return false;
+    }
+    if matches!(name,"URL"|"URL.parse"|"URL.canParse") {
+        return slot <= 2;
+    }
+    if name.starts_with("URL.prototype.set.") {
+        return slot == 1;
+    }
+    let Some(op) = name
+        .strip_prefix("URLSearchParams.prototype.")
+        .or_else(|| name.strip_prefix("Headers.prototype."))
+    else {
+        return false;
+    };
+    match op {
+        "append" | "set" => slot <= 2,
+        "delete" | "has" => slot == 1 || slot == 2 && name.starts_with("URL"),
+        "get" | "getAll" => slot == 1,
+        _ => false,
+    }
+}
+
+pub(super) fn call(
+    vm: &mut Vm,
+    name: &str,
+    this: Value,
+    args: Vec<Value>,
+    construct: bool,
+) -> Result<Value> {
+    if matches!(name,"URL"|"URLSearchParams"|"Headers") && !construct {
+        return Err(Fault::type_error(format!("Constructor {name} requires 'new'.")));
+    }
+    match name {
+        "URL" | "URL.canParse" | "URL.parse" => create(vm, name, &args),
+        "Headers" | "URLSearchParams" => build::start(vm, name == "Headers", arg(&args, 0).clone()),
+        _ if name.starts_with("URL.") => {
+            let Some(Data::Url(location)) = vm.data(&this) else {
+                return Err(incompatible(vm, name, &this));
+            };
+            let op = name.trim_start_matches("URL.prototype.");
+            if op == "searchParams" {
+                return Ok(location.params.clone());
+            }
+            if let Some(field) = op.strip_prefix("set.") {
+                let value = vm.string(arg(&args, 0))?;
+                return change(vm, &this, field, &to_unicode_lossy(&value));
+            }
+            let text = location.address.get(op).ok_or_else(|| unknown(name))?;
+            vm.check_string_length(text.len())?;
+            vm.charge(text.len())?;
+            Ok(Value::String(text))
+        }
+        _ => list::call(vm, name, this, &args),
+    }
+}
+
+fn create(vm: &mut Vm, name: &str, args: &[Value]) -> Result<Value> {
+    if args.is_empty() {
+        return Err(Fault::type_error(if name == "URL" {
+            "new URL(...) requires a URL string and an optional base URL.".to_string()
+        } else {
+            format!("{name} requires a URL argument.")
+        }));
+    }
+    let text = vm.string(&args[0])?;
+    vm.charge(text.len())?;
+    let text = to_unicode_lossy(&text);
+    let base = arg(args, 1);
+    let has_base = !matches!(base,Value::Undefined);
+    let parsed = if has_base {
+        let base = vm.string(base)?;
+        vm.charge(base.len())?;
+        Address::parse(&to_unicode_lossy(&base), None).and_then(|base| Address::parse(
+            &text,
+            Some(&base),
+        ))
+    } else {
+        Address::parse(&text, None)
+    };
+    if name == "URL.canParse" {
+        return Ok(Value::Bool(parsed.is_some()));
+    }
+    let Some(address) = parsed else {
+        if name == "URL.parse" {
+            return Ok(Value::Null);
+        }
+        let suffix = if has_base { " or base URL" } else { "" };
+        return Err(Fault::type_error(format!("new URL(...) received an invalid URL{suffix}.")));
+    };
+    let size = address.href().len();
+    vm.check_string_length(size)?;
+    vm.reserve(size + std::mem::size_of::<Address>())?;
+    let query = List::query(vm, address.query.as_deref().unwrap_or(""))?;
+    let params = vm.builtin("URLSearchParams", Data::List(query))?;
+    let url = vm.builtin(
+        "URL",
+        Data::Url(Location {
+            address: Box::new(address),
+            params: params.clone(),
+        }),
+    )?;
+    if let Some(Data::List(list)) = vm.data_mut(&params) {
+        list.link(url.clone());
+    }
+    Ok(url)
+}
+
+fn change(vm: &mut Vm, this: &Value, field: &str, value: &str) -> Result<Value> {
+    let Some(Data::Url(location)) = vm.data(this) else {
+        return Err(incompatible(vm, "URL", this));
+    };
+    let mut address = location.address.clone();
+    let params = location.params.clone();
+    let previous = address.href().len();
+    vm.charge(previous + value.len())?;
+    if address.set(field, value).is_none() {
+        if field == "href" {
+            return Err(Fault::type_error("URL.href received an invalid value."));
+        }
+        return Ok(Value::Undefined);
+    }
+    let size = address.href().len();
+    vm.check_string_length(size)?;
+    vm.reserve(size.saturating_sub(previous))?;
+    if matches!(field,"search"|"href") {
+        let mut query = List::query(vm, address.query.as_deref().unwrap_or(""))?;
+        query.link(this.clone());
+        if let Some(Data::List(list)) = vm.data_mut(&params) {
+            *list = query;
+        }
+    }
+    if let Some(Data::Url(location)) = vm.data_mut(this) {
+        location.address = address;
+    }
+    Ok(Value::Undefined)
+}
+
+impl Location {
+    pub(super) fn text(&self) -> String {
+        self.address.href()
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        let target = check.object(&self.params)?;
+        let href = self.text();
+        require(
+            matches!(target.kind,Kind::Builtin(Data::List(_)))
+                && target.class == "URLSearchParams"
+                && href.len() <= check.limits().max_string_bytes
+                && href.is_ascii(),
+            "URL record",
+        )
+    }
+}
+
+pub(crate) fn web_json(vm: &mut Vm, value: &Value, boundary: bool) -> Result<Value> {
+    if let Some(Data::List(list)) = vm.data(value) {
+        if list.is_headers() {
+            return list.clone().as_object(vm);
+        }
+        if boundary
+            && let Some(text) = list.text()
+        {
+            vm.check_string_length(text.len())?;
+            vm.charge(text.len())?;
+            return Ok(Value::String(text));
+        }
+    }
+    Ok(value.clone())
+}
+
+pub(crate) fn web_display(data: &Data) -> Option<String> {
+    match data {
+        Data::Url(location) => Some(location.text()),
+        Data::List(list) => Some(list.display()),
+        _ => None,
+    }
+}

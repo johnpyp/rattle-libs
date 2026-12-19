@@ -1,0 +1,435 @@
+#![dialect(Rust)]
+
+//! One frame machine for slices, arbitrary packet boundaries and buffered
+//! readers. Only an incomplete header or block is staged between calls.
+
+mod block;
+mod window;
+mod reader;
+
+pub use reader::Decoder;
+use self::window::History;
+use self::block::Budget;
+use crate::{Dictionary, Error, FrameHeader, Header, Result, BLOCK_SIZE};
+use crate::entropy::Tables;
+use crate::bytes::little;
+use rattle_xxhash::Xxh64;
+use std::io::BufRead;
+
+#[derive(Clone, Debug)]
+pub struct DecodeOptions<'a> {
+    max_bytes: usize,
+    window: usize,
+    frames: usize,
+    blocks: usize,
+    skippable: usize,
+    dictionary: Option<Dictionary<'a>>,
+}
+
+impl<'a> DecodeOptions<'a> {
+    /// Set a total output budget across every frame in a stream. No
+    /// allocation is made from an advertised size or from this budget.
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            window: 128 << 20,
+            frames: 1 << 20,
+            blocks: 1 << 20,
+            skippable: 64 << 20,
+            dictionary: None,
+        }
+    }
+
+    /// Bound the advertised window independently of actual output.
+    pub fn max_window(mut self, bytes: usize) -> Self {
+        self.window = bytes;
+        self
+    }
+
+    /// Count both standard frames and skippable metadata frames.
+    pub fn max_frames(mut self, n: usize) -> Self {
+        self.frames = n;
+        self
+    }
+
+    /// Include empty blocks, across all frames.
+    pub fn max_blocks(mut self, n: usize) -> Self {
+        self.blocks = n;
+        self
+    }
+
+    /// Total metadata payload bytes across skippable frames.
+    pub fn max_skippable_bytes(mut self, n: usize) -> Self {
+        self.skippable = n;
+        self
+    }
+
+    pub fn dictionary(mut self, dictionary: Dictionary<'a>) -> Self {
+        self.dictionary = Some(dictionary);
+        self
+    }
+
+    /// Concatenate standard frames and skip bounded metadata under one budget.
+    pub fn decompress(self, wire: &[u8]) -> Result<Vec<u8>> {
+        self.decoder(wire).collect()
+    }
+
+    /// Exactly one standard frame, without trailing bytes or skippable metadata.
+    pub fn decompress_single(self, wire: &[u8]) -> Result<Vec<u8>> {
+        self.single_decoder(wire).collect_exact()
+    }
+
+    /// Exactly one standard frame. The entire byte budget must be used.
+    pub fn decompress_exact(self, wire: &[u8]) -> Result<Vec<u8>> {
+        let expected = self.max_bytes;
+        let out = self.decompress_single(wire)?;
+        if out.len() != expected {
+            return Err(Error::SizeMismatch)
+        }
+        Ok(out)
+    }
+
+    pub fn decoder<R: BufRead>(self, input: R) -> Decoder<'a, R> {
+        Decoder::new(input, self.incremental())
+    }
+
+    /// Decode the first standard frame and leave following bytes unread.
+    pub fn single_decoder<R: BufRead>(self, input: R) -> Decoder<'a, R> {
+        Decoder::new(input, self.single_incremental())
+    }
+
+    pub fn incremental(self) -> IncrementalDecoder<'a> {
+        IncrementalDecoder::start(self, false)
+    }
+
+    /// Stop at the end of the first standard frame, leaving the suffix
+    /// in the caller's current input fragment.
+    pub fn single_incremental(self) -> IncrementalDecoder<'a> {
+        IncrementalDecoder::start(self, true)
+    }
+}
+
+/// Concatenate standard frames and skip bounded metadata.
+pub fn decompress(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    DecodeOptions::new(max_bytes).decompress(input)
+}
+
+/// Decompress one standard frame, rejecting trailing bytes.
+pub fn decompress_single(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    DecodeOptions::new(max_bytes).decompress_single(input)
+}
+
+/// Require one standard frame with exactly this many output bytes.
+pub fn decompress_exact(input: &[u8], expected_bytes: usize) -> Result<Vec<u8>> {
+    DecodeOptions::new(expected_bytes).decompress_exact(input)
+}
+
+/// Read a stream of concatenated and skippable frames.
+pub fn decoder<R: BufRead>(source: R, max_bytes: usize) -> Decoder<'static, R> {
+    DecodeOptions::new(max_bytes).decoder(source)
+}
+
+/// Read one standard frame. Recover the source and its suffix with finish.
+pub fn single_decoder<R: BufRead>(source: R, max_bytes: usize) -> Decoder<'static, R> {
+    DecodeOptions::new(max_bytes).single_decoder(source)
+}
+
+/// Accept a stream of concatenated and skippable frames in fragments.
+pub fn incremental(max_bytes: usize) -> IncrementalDecoder<'static> {
+    DecodeOptions::new(max_bytes).incremental()
+}
+
+/// Stop after one standard frame, preserving any suffix in the input slice.
+pub fn single_incremental(max_bytes: usize) -> IncrementalDecoder<'static> {
+    DecodeOptions::new(max_bytes).single_incremental()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Prefix,
+    Header(usize),
+    Skip(usize),
+    BlockHeader,
+    Block { kind: u8, size: usize, last: bool },
+    Checksum,
+    Done,
+    Failed,
+}
+
+impl Phase {
+    fn length(self) -> usize {
+        match self {
+            Self::Prefix => 5,
+            Self::Header(n) => n,
+            Self::BlockHeader => 3,
+            Self::Block { kind: 1, .. } => 1,
+            Self::Block { size, .. } => size,
+            Self::Checksum => 4,
+            _ => 0,
+        }
+    }
+}
+
+/// Supply fragments without buffering the whole stream. Drain each fragment
+/// with next_chunk, then call finish at the end of the input.
+pub struct IncrementalDecoder<'a> {
+    budget: DecodeOptions<'a>,
+    single: bool,
+    phase: Phase,
+    pending: Vec<u8>,
+    saw_frame: bool,
+    content: Option<u64>,
+    hash: Option<Xxh64>,
+    tables: Tables,
+    history: History,
+    literals: Vec<u8>,
+    output: Vec<u8>,
+}
+
+impl<'a> IncrementalDecoder<'a> {
+    /// Accept concatenated and skippable frames under one budget.
+    pub fn new(max_bytes: usize) -> Self {
+        DecodeOptions::new(max_bytes).incremental()
+    }
+
+    fn start(budget: DecodeOptions<'a>, single: bool) -> Self {
+        Self {
+            budget,
+            single,
+            phase: Phase::Prefix,
+            pending: Vec::new(),
+            saw_frame: false,
+            content: None,
+            hash: None,
+            tables: Tables::default(),
+            history: History::default(),
+            literals: Vec::new(),
+            output: Vec::new(),
+        }
+    }
+
+    /// Consume a prefix of the fragment. Continue calling until None,
+    /// including when the previous call consumed the final input byte.
+    pub fn next_chunk(&mut self, input: &mut &[u8]) -> Result<Option<&[u8]>> {
+        if self.step(input)? {
+            Ok(Some(&self.output))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// True at a validated frame boundary. For concatenated decoding,
+    /// more frames can still be supplied.
+    pub fn at_frame_boundary(&self) -> bool {
+        self.complete().is_ok()
+    }
+
+    pub fn finish(self) -> Result<()> {
+        self.complete()
+    }
+
+    fn complete(&self) -> Result<()> {
+        match self.phase {
+            Phase::Done => Ok(()),
+            Phase::Prefix if self.saw_frame && self.pending.is_empty() => Ok(()),
+            Phase::Failed => Err(Error::Failed),
+            _ => Err(Error::Truncated),
+        }
+    }
+
+    fn step(&mut self, input: &mut &[u8]) -> Result<bool> {
+        self.output.clear();
+        if let Err(e) = self.advance(input) {
+            self.phase = Phase::Failed;
+            self.output.clear();
+            return Err(e)
+        }
+        Ok(!self.output.is_empty())
+    }
+
+    fn advance(&mut self, input: &mut &[u8]) -> Result<()> {
+        while self.output.is_empty() {
+            match self.phase {
+                Phase::Done => break,
+                Phase::Failed => return Err(Error::Failed),
+                Phase::Skip(n) => {
+                    let skip = n.min(input.len());
+                    *input = &input[skip..];
+                    if skip < n {
+                        self.phase = Phase::Skip(n - skip);
+                        break
+                    }
+                    self.end_frame();
+                    continue
+                }
+                _ => {}
+            }
+            let length = self.phase.length();
+            if self.pending.is_empty() && input.len() >= length && self.phase != Phase::Prefix {
+                let (part, tail) = input.split_at(length);
+                *input = tail;
+                self.process(part)?;
+                continue
+            }
+            let take = (length - self.pending.len()).min(input.len());
+            self.pending.extend_from_slice(&input[..take]);
+            *input = &input[take..];
+            if self.pending.len() < length {
+                break
+            }
+            if self.phase == Phase::Prefix {
+                self.phase = Phase::Header(Header::length(&self.pending)?);
+                continue
+            }
+            let mut part = std::mem::take(&mut self.pending);
+            self.process(&part)?;
+            part.clear();
+            self.pending = part;
+        }
+        Ok(())
+    }
+
+    fn process(&mut self, bytes: &[u8]) -> Result<()> {
+        match self.phase {
+            Phase::Header(_) => {
+                self.budget.frames = self
+                    .budget
+                    .frames
+                    .checked_sub(1)
+                    .ok_or(Error::FrameLimitExceeded)?;
+                match Header::parse(bytes)?.0 {
+                    Header::Skippable { size, .. } => {
+                        if self.single {
+                            return Err(Error::InvalidHeader)
+                        }
+                        self.budget.skippable = self
+                            .budget
+                            .skippable
+                            .checked_sub(size as usize)
+                            .ok_or(Error::SkipLimitExceeded)?;
+                        self.phase = Phase::Skip(size as usize);
+                    }
+                    Header::Standard(header) => self.start_frame(header)?,
+                }
+            }
+            Phase::BlockHeader => {
+                let header = little(bytes) as usize;
+                let kind = ((header >> 1) & 3) as u8;
+                let size = header >> 3;
+                self.budget.blocks = self
+                    .budget
+                    .blocks
+                    .checked_sub(1)
+                    .ok_or(Error::BlockLimitExceeded)?;
+                let budget = self.block_budget();
+                if kind == 3 || size > budget.block {
+                    return Err(Error::InvalidBlock)
+                }
+                if kind < 2 {
+                    budget.check(size)?;
+                }
+                self.phase = Phase::Block {
+                    kind,
+                    size,
+                    last: header & 1 != 0,
+                };
+            }
+            Phase::Block { kind, size, last } => {
+                match kind {
+                    0 => self.output.extend_from_slice(bytes),
+                    1 => self.output.resize(size, bytes[0]),
+                    _ => {
+                        let dict = self
+                            .budget
+                            .dictionary
+                            .as_ref()
+                            .map_or(&[][..], Dictionary::content);
+                        block::decode(
+                            bytes,
+                            self.block_budget(),
+                            &self.history,
+                            dict,
+                            &mut self.tables,
+                            &mut self.literals,
+                            &mut self.output,
+                        )?;
+                    }
+                }
+                self.budget.max_bytes -= self.output.len();
+                if let Some(n) = &mut self.content {
+                    *n -= self.output.len() as u64;
+                }
+                if let Some(hash) = &mut self.hash {
+                    hash.update(&self.output);
+                }
+                if last {
+                    if self.content.is_some_and(|n| n != 0) {
+                        return Err(Error::SizeMismatch)
+                    }
+                    if self.hash.is_some() {
+                        self.phase = Phase::Checksum;
+                    } else {
+                        self.end_frame();
+                    }
+                } else {
+                    self.history.push(&self.output);
+                    self.phase = Phase::BlockHeader;
+                }
+            }
+            Phase::Checksum => {
+                let hash = self.hash.take().unwrap();
+                if little(bytes) as u32 != hash.digest64() as u32 {
+                    return Err(Error::ChecksumMismatch)
+                }
+                self.end_frame();
+            }
+            _ => return Err(Error::InvalidBlock),
+        }
+        Ok(())
+    }
+
+    fn block_budget(&self) -> Budget {
+        Budget {
+            block: self.history.window.min(BLOCK_SIZE),
+            remaining: self.budget.max_bytes,
+            frame: self.content,
+        }
+    }
+
+    fn start_frame(&mut self, header: FrameHeader) -> Result<()> {
+        if header.window_size > self.budget.window as u64 {
+            return Err(Error::WindowLimitExceeded)
+        }
+        if header
+            .content_size
+            .is_some_and(|n| n > self.budget.max_bytes as u64)
+        {
+            return Err(Error::LimitExceeded)
+        }
+        self.history.reset(header.window_size as usize);
+        self.content = header.content_size;
+        self.hash = header.checksum.then(Xxh64::new);
+        self.tables = if let Some(dict) = &self.budget.dictionary {
+            if header.dictionary_id != 0 && header.dictionary_id != dict.id() {
+                return Err(Error::DictionaryMismatch)
+            }
+            dict.tables.clone()
+        } else {
+            if header.dictionary_id != 0 {
+                return Err(Error::DictionaryRequired(header.dictionary_id))
+            }
+            Tables::default()
+        };
+        self.phase = Phase::BlockHeader;
+        Ok(())
+    }
+
+    fn end_frame(&mut self) {
+        self.saw_frame = true;
+        self.phase = if self.single {
+            Phase::Done
+        } else {
+            Phase::Prefix
+        };
+    }
+}

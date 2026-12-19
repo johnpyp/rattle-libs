@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::Server;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+const REQUEST: &[u8] =
+    b"GET /chat HTTP/1.1\r\nHost: local\r\nConnection: keep-alive, Upgrade\r\nUpgrade: echo/1, echo/2\r\n\r\n";
+const RESPONSE: &[u8] =
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo/1\r\n\r\n";
+
+#[test]
+fn normal_codec_still_rejects_switches() {
+    let limits = Limits::default();
+    assert_eq!(codec::read_request(&mut REQUEST, &limits).unwrap_err(), Error::ProtocolSwitch);
+    assert_eq!(codec::read_response(&mut RESPONSE, "GET", &limits).unwrap_err(), Error::ProtocolSwitch);
+    let request = read_request(&mut REQUEST, &limits).unwrap();
+    let mut wire = Vec::new();
+    write_request(&mut wire, &request, &limits).unwrap();
+    assert_eq!(read_request(&mut wire.as_slice(), &limits).unwrap().headers, request.headers);
+}
+
+#[test]
+fn invalid_switches_and_ambiguous_lengths_fail_closed() {
+    let limits = Limits::default();
+    for fields in [
+        "Upgrade: echo",
+        "Connection: Upgrade",
+        "Connection: close, Upgrade\r\nUpgrade: echo",
+        "Connection: Upgrade\r\nUpgrade: echo/1/2",
+        "Connection: Upgrade\r\nUpgrade: echo\r\nContent-Length: 1",
+        "Connection: Upgrade\r\nUpgrade: echo\r\nTransfer-Encoding: chunked",
+    ] {
+        let request = format!("GET / HTTP/1.1\r\nHost: local\r\n{fields}\r\n\r\n");
+        assert!(read_request(&mut request.as_bytes(), &limits).is_err());
+        let response = format!("HTTP/1.1 101 Switching Protocols\r\n{fields}\r\n\r\n");
+        assert!(read_response(&mut response.as_bytes(), &limits).is_err());
+    }
+    let mut reply = b"HTTP/1.1 103 Early Hints\r\n\r\n".to_vec();
+    reply.extend_from_slice(RESPONSE);
+    reply.extend_from_slice(b"after");
+    let mut data = reply.as_slice();
+    assert_eq!(read_response(&mut data, &limits).unwrap().status, 101);
+    assert_eq!(data, b"after");
+    assert_eq!(read_response(&mut reply.as_slice(), &Limits { max_informational: 0, ..limits }).unwrap_err(), Error::InformationalLimit);
+}
+
+#[test]
+fn server_hands_off_read_ahead_once_and_retires_stream() {
+    let limits = Limits::default();
+    let server = Server::bind("127.0.0.1:0", limits).unwrap().allow_upgrade();
+    let addr = server.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let worker = thread::spawn(move || {
+        server.serve_with(
+            || flag.load(Ordering::Acquire),
+            |error| Response::new(error.status()),
+            |exchange, head| {
+                assert_eq!(head.path(), "/chat");
+                let mut headers = Headers::new();
+                headers.append("Connection", "Upgrade");
+                headers.append("Upgrade", "unknown");
+                assert!(exchange.upgrade(&headers).is_err());
+                headers.set("Upgrade", "echo/1");
+                let mut stream = exchange.upgrade(&headers)?;
+                let mut bytes = [0u8; 3];
+                stream.read_exact(&mut bytes)?;
+                stream.write_all(&bytes)?;
+                assert!(exchange.upgrade(&headers).is_err());
+                Ok(())
+            },
+        )
+    });
+    let mut socket = TcpStream::connect(addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut bytes = REQUEST.to_vec();
+    bytes.extend_from_slice(b"now");
+    socket.write_all(&bytes).unwrap();
+    let mut input = BufReader::new(socket);
+    let reply = read_response(&mut input, &limits).unwrap();
+    assert_eq!(reply.headers.get("upgrade"), Some("echo/1"));
+    let mut echoed = Vec::new();
+    input.read_to_end(&mut echoed).unwrap();
+    assert_eq!(echoed, b"now");
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn absolute_upgrade_targets_preserve_origin_and_query() {
+    for (target, host, expected) in [
+        ("http://local/chat?x=%2F", "LOCAL:80", "/chat?x=%2F"),
+        ("https://local:443?a=b", "local", "/?a=b"),
+        ("http://[::1]:123", "[::1]:123", "/"),
+    ] {
+        let wire =
+            format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+        let head = read_request(&mut wire.as_bytes(), &Limits::default()).unwrap();
+        assert_eq!(head.target,expected);
+        assert_eq!(head.headers.get("Host"), Some(host));
+    }
+    for target in [
+        "http://other/",
+        "https://local:80/",
+        "http://user@local/",
+        "ws://local/",
+        "http://local/#x",
+    ] {
+        let wire =
+            format!("GET {target} HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+        assert!(read_request(&mut wire.as_bytes(),&Limits::default()).is_err());
+    }
+}
+
+#[test]
+fn declining_a_switch_retires_pipelined_input() {
+    let limits = Limits::default();
+    let server = Server::bind("127.0.0.1:0", limits).unwrap().allow_upgrade();
+    let addr = server.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let worker = thread::spawn(move || {
+        server.serve_with(
+            || flag.load(Ordering::Acquire),
+            |error| Response::new(error.status()),
+            |exchange, _| { exchange.send(Response::text(403, "denied")) },
+        )
+    });
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut wire = REQUEST.to_vec();
+    wire.extend_from_slice(b"GET /next HTTP/1.1\r\nHost: local\r\n\r\n");
+    stream.write_all(&wire).unwrap();
+    let mut input = BufReader::new(stream);
+    let reply = read_response(&mut input, &limits).unwrap();
+    assert_eq!(reply.status,403);
+    assert_eq!(reply.headers.get("connection"),Some("close"));
+    assert_eq!(read_rejection_body(&mut input,"GET",&reply,&limits).unwrap(),b"denied");
+    assert!(input.fill_buf().unwrap().is_empty());
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn error_body_limits_cover_decoded_bytes_and_trailers() {
+    let wire =
+        b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n0\r\nX-Key: test\r\n\r\n";
+    for limit in [3usize, 4] {
+        let limits = Limits {
+            max_body_bytes: limit,
+            ..Limits::default()
+        };
+        let mut input = wire.as_slice();
+        let reply = read_response(&mut input, &limits).unwrap();
+        let result = read_rejection_body(&mut input, "GET", &reply, &limits);
+        if limit == 3 {
+            assert_eq!(result,Err(Error::BodyLimit));
+        } else {
+            assert_eq!(result.unwrap(),b"abcd");
+            assert!(input.is_empty());
+        }
+    }
+}

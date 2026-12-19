@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+use super::{Node, Tree};
+use crate::rows;
+use crate::bindings::Updates;
+use rune_text::TextSystem;
+use crate::{Point, Rect, Size, TextLayout, Wrap};
+use rune_layout::{AvailableSpace, Size as CssSize, ResolveOrZero, compute_leaf_layout};
+
+impl<S> Tree<S> {
+    pub fn solve(
+        &mut self,
+        viewport: Size,
+        time: f64,
+        reduced: bool,
+        updates: &mut Updates,
+    ) -> bool {
+        self.measure(viewport, false);
+        let constrain = updates.disclosures(self);
+        self.grow(time, viewport, true, reduced);
+        if constrain || self.growing {
+            self.measure(viewport, true);
+        }
+        self.place_rows()
+    }
+
+    pub fn advance_rows(&mut self, viewport: Size, time: f64) -> bool {
+        self.grow(time, viewport, false, false);
+        self.measure(viewport, true);
+        self.place_rows()
+    }
+
+    pub(super) fn compute(&mut self, viewport: Size, presented: bool) {
+        let nodes = &mut self.nodes;
+        let store = &mut self.layout;
+        let texts = &mut self.texts;
+        store.begin_commit();
+        for &i in self.paint_order.iter().rev() {
+            let start = store.begin_children();
+            let mut child = i + 1;
+            let mut changed = false;
+            while child < nodes[i].end {
+                let c = &nodes[child];
+                if !c.el.portaled() {
+                    store.push_child(c.slot);
+                    changed |= c.dirty;
+                }
+                child = c.end;
+            }
+            for &j in nodes[i].el.hosted() {
+                let c = &nodes[j];
+                store.push_child(c.slot);
+                changed |= c.dirty;
+            }
+            let n = &mut nodes[i];
+            let measured = (n.el.content.is_some() || n.el.image.is_some()).then_some(n.id);
+            let (slot, dirty) = store.sync_node(
+                n.id,
+                i as u32,
+                n.layout_style(presented),
+                measured,
+                n.dirty,
+                start,
+                changed,
+            );
+            n.slot = slot;
+            n.dirty = dirty;
+        }
+        let mut root = nodes[0].slot;
+        store.end_commit(&mut root, |i, id| nodes[i as usize].slot = id);
+        let available = CssSize::new(
+            AvailableSpace::Definite(viewport.w),
+            AvailableSpace::Definite(viewport.h),
+        );
+        store.compute_layout(root, available, |inputs, index, style| {
+            let parent = inputs.parent_size.width;
+            let mut baseline = None;
+            let mut result = compute_leaf_layout(inputs, style, |known, space| {
+                let Some(i) = index else { return CssSize::ZERO };
+                let n = &mut nodes[i];
+                // Known dimensions include padding and borders. Available
+                // space has already removed them, even on intrinsic probes.
+                let width = match space.width {
+                    AvailableSpace::MaxContent => None,
+                    AvailableSpace::MinContent => Some(0.0),
+                    AvailableSpace::Definite(w) => Some(w.max(0.0)),
+                };
+                let centered = n.el.field.as_ref().is_some_and(|f| !f.multiline);
+                if let Some(layout) = n.shape(texts, width) {
+                    baseline = Some((layout.baseline(), layout.height(), centered));
+                    return CssSize::new(layout.width(), layout.height())
+                }
+                if let Some(image) = n.el.intrinsic_image_size() {
+                    let w = known
+                        .width
+                        .unwrap_or_else(|| known.height.map_or(image.w, |h| h * image.w / image.h));
+                    return CssSize::new(w, known.height.unwrap_or(w * image.h / image.w))
+                }
+                CssSize::ZERO
+            });
+            if let Some((first, h, centered)) = baseline {
+                let pad = style.padding();
+                let border = style.border();
+                let top = pad.top.resolve_or_zero(parent) + border.top.resolve_or_zero(parent);
+                let bottom = pad.bottom.resolve_or_zero(parent)
+                    + border.bottom.resolve_or_zero(parent);
+                let dy = if centered {
+                    ((result.size.height - top - bottom - h) * 0.5).max(0.0)
+                } else {
+                    0.0
+                };
+                result.baselines.first = Some(first + top + dy);
+            }
+            result
+        });
+    }
+
+    fn measure(&mut self, viewport: Size, presented: bool) {
+        self.compute(viewport, presented);
+        if !self.width_rules.is_empty() {
+            self.responsive(viewport, presented);
+        }
+        let store = &self.layout;
+        let texts = &mut self.texts;
+        for n in &mut self.nodes {
+            n.dirty = false;
+            let frame = store.box_layout(n.slot);
+            let local = Rect::new(frame.x, frame.y, frame.w, frame.h);
+            n.snap_layout |= presented && n.local != local;
+            n.local = local;
+            n.inset = frame.inset;
+            n.shape(
+                texts,
+                Some((frame.w - frame.inset[0] - frame.inset[2]).max(0.0)),
+            );
+        }
+    }
+
+    fn place_rows(&mut self) -> bool {
+        let nodes = &mut self.nodes;
+        for n in nodes.iter_mut() {
+            let size = self.layout.content_size(n.slot);
+            let limit = Point::new(
+                (size.width - n.local.w).max(0.0),
+                (size.height - n.local.h).max(0.0),
+            );
+            if n.retained.rows.is_none() {
+                n.update_scroll(limit);
+            } else {
+                n.update_cross_scroll(limit);
+            }
+        }
+        self.restore_anchors();
+        rows::measure(&mut self.nodes)
+    }
+
+    pub fn measured_nodes(&self) -> usize {
+        self.layout.last_computed_nodes()
+    }
+}
+
+impl<S> Node<S> {
+    /// Keep the shaped glyphs and their hit data together between frames.
+    fn shape(&mut self, texts: &mut TextSystem, width: Option<f32>) -> Option<&TextLayout> {
+        let content = self.el.text_content()?;
+        let mut options = self.el.style.text;
+        options.width = if options.wrap == Wrap::None && options.max_lines.is_none() {
+            None
+        } else {
+            width
+        };
+        if self
+            .retained
+            .text
+            .as_ref()
+            .is_none_or(|layout| layout.options() != options)
+        {
+            self.retained.text = Some(if self.el.field.as_ref().is_some_and(|f| f.secure) {
+                TextLayout::rich(content, self.font, &self.el.spans, options)
+            } else {
+                texts.rich(content, self.font, &self.el.spans, options)
+            });
+        }
+        self.retained.text.as_ref()
+    }
+
+    fn update_scroll(&mut self, limit: Point) {
+        let spec = self.el.scroll;
+        let previous = self.retained.limit;
+        let offset = self.retained.offset;
+        let at_end = previous.y - offset.y <= 0.5;
+        self.retained.limit = Point::new(
+            if spec.x { limit.x } else { 0.0 },
+            if spec.y { limit.y } else { 0.0 },
+        );
+        self.scroll_to(Point::new(
+            offset.x,
+            if at_end && spec.stick_bottom {
+                limit.y
+            } else {
+                offset.y
+            },
+        ));
+    }
+
+    pub fn scroll_to(&mut self, target: Point) -> bool {
+        let limit = self.retained.limit;
+        let next = Point::new(
+            target.x.max(0.0).min(limit.x),
+            target.y.max(0.0).min(limit.y),
+        );
+        let changed = self.retained.offset != next;
+        self.retained.offset = next;
+        changed
+    }
+}

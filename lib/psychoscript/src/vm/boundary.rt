@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+
+//! Bounded conversion from owned host data into the realm. Both directions
+//! account for the length of the encoded JSON, including escapes.
+
+use super::Vm;
+use crate::error::{DiagnosticKind, Fault, Result};
+use crate::strings;
+use crate::value::Value;
+use rattle_json::Json;
+use std::mem::size_of;
+
+#[derive(Clone, Debug, rattle_serde::Serde)]
+pub(crate) struct Budget {
+    pub(super) left: usize,
+}
+
+impl Budget {
+    pub fn new(bytes: usize) -> Self {
+        Self { left: bytes }
+    }
+
+    pub(super) fn take(&mut self, bytes: usize) -> Result<()> {
+        self.left = self.left.checked_sub(bytes).ok_or_else(|| {
+            Fault::limit(
+                DiagnosticKind::ResultLimitExceeded,
+                "Host value byte budget exceeded.",
+            )
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn string(&mut self, value: &str) -> Result<()> {
+        self.take(2)?;
+        if value.len() > self.left {
+            return self.take(value.len());
+        }
+        for byte in value.bytes() {
+            self.take(match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+                0..=31 => 6,
+                _ => 1,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sequence(&mut self, length: usize) -> Result<()> {
+        self.take(length.saturating_sub(1).saturating_add(2))
+    }
+}
+
+impl Vm<'_> {
+    pub fn from_json(&mut self, value: &Json) -> Result<Value> {
+        let mut budget = Budget::new(self.limits().max_result_bytes);
+        self.import_value(value, 0, &mut budget)
+    }
+
+    fn import_value(&mut self, value: &Json, depth: usize, budget: &mut Budget) -> Result<Value> {
+        self.charge(1)?;
+        if depth > self.limits().max_value_depth {
+            return Err(Fault::range("Host value is too deeply nested."));
+        }
+        Ok(match value {
+            Json::Null => {
+                budget.take(4)?;
+                Value::Null
+            }
+            Json::Bool(b) => {
+                budget.take(if *b { 4 } else { 5 })?;
+                Value::Bool(*b)
+            }
+            Json::Number(n) => {
+                budget.take(n.as_str().len())?;
+                Value::Number(
+                    n.as_f64()
+                        .ok_or_else(|| Fault::type_error("Host number is out of range."))?,
+                )
+            }
+            Json::String(text) => {
+                self.check_string_length(text.len())?;
+                self.charge(text.len() / 128)?;
+                budget.string(text)?;
+                let guest = strings::external_text(text.clone());
+                self.check_string_length(guest.len())?;
+                Value::String(guest)
+            }
+            Json::Array(items) => {
+                self.check_array_length(items.len())?;
+                budget.sequence(items.len())?;
+                self.check_space(items.len().saturating_mul(size_of::<Value>()))?;
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.import_value(item, depth + 1, budget)?);
+                }
+                self.array(values)?
+            }
+            Json::Object(fields) => {
+                budget.sequence(fields.len())?;
+                self.check_space(fields.len().saturating_mul(size_of::<(String, Value)>()))?;
+                let mut entries = Vec::with_capacity(fields.len());
+                for (name, item) in fields {
+                    self.check_string_length(name.len())?;
+                    budget.string(name)?;
+                    budget.take(1)?;
+                    entries.push((
+                        strings::external_text(name.clone()),
+                        self.import_value(item, depth + 1, budget)?,
+                    ));
+                }
+                self.object(entries)?
+            }
+        })
+    }
+}

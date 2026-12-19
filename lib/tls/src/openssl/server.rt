@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::ServerConfig;
+
+const PEM: i32 = 1;
+const ALPN_OK: i32 = 0;
+const ALPN_FATAL: i32 = 2;
+const NEGOTIATED: i32 = 1;
+
+type Select = extern "C" fn(*mut Ssl, *mut *const u8, *mut u8, *const u8, u32, *mut c_void) -> i32;
+type Password = extern "C" fn(*mut c_char, i32, i32, *mut c_void) -> i32;
+
+unsafe extern "C" {
+    fn TLS_server_method() -> *const Method;
+    fn SSL_CTX_set_default_passwd_cb(ctx: *mut Context, callback: Password);
+    fn SSL_CTX_use_certificate_chain_file(ctx: *mut Context, path: *const c_char) -> i32;
+    fn SSL_CTX_use_PrivateKey_file(ctx: *mut Context, path: *const c_char, format: i32) -> i32;
+    fn SSL_CTX_check_private_key(ctx: *const Context) -> i32;
+    fn SSL_CTX_set_alpn_select_cb(ctx: *mut Context, callback: Select, arg: *mut c_void);
+    fn SSL_select_next_proto(
+        out: *mut *mut u8,
+        len: *mut u8,
+        server: *const u8,
+        server_len: u32,
+        client: *const u8,
+        client_len: u32,
+    ) -> i32;
+}
+
+// A server must never block its accept loop reading a passphrase from stdin.
+extern "C" fn no_password(_: *mut c_char, _: i32, _: i32, _: *mut c_void) -> i32 {
+    0
+}
+
+extern "C" fn select_protocol(
+    _: *mut Ssl,
+    out: *mut *const u8,
+    len: *mut u8,
+    client: *const u8,
+    client_len: u32,
+    context: *mut c_void,
+) -> i32 {
+    // OpenSSL validates the offered list. The server list was validated
+    // by Alpn::new and its allocation lives through SSL_free.
+    if client_len == 0 || client.is_null() || context.is_null() {
+        return ALPN_FATAL;
+    }
+    unsafe {
+        let protocols = &(*(context as *const Alpn)).wire;
+        let mut selected = ptr::null_mut();
+        if SSL_select_next_proto(
+            &mut selected,
+            len,
+            protocols.as_ptr(),
+            protocols.len() as u32,
+            client,
+            client_len,
+        ) != NEGOTIATED
+        {
+            return ALPN_FATAL;
+        }
+        *out = selected;
+    }
+    ALPN_OK
+}
+
+fn identity_error() -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidInput,
+        "Cannot load the server certificate chain and matching unencrypted PEM key.",
+    )
+}
+
+impl ServerConfig {
+    /// Load the current certificate chain and check that its private key
+    /// matches before binding a listener. Each accept still reloads both.
+    pub fn validate(&self) -> io::Result<()> {
+        self.settings().map(drop)
+    }
+
+    fn settings(&self) -> io::Result<Settings> {
+        let cert = CString::new(self.chain.as_os_str().as_bytes()).map_err(|_| identity_error())?;
+        let key = CString::new(self.key.as_os_str().as_bytes()).map_err(|_| identity_error())?;
+        unsafe {
+            ERR_clear_error();
+            let settings = Settings::new(TLS_server_method(), &self.alpn)?;
+            let ctx = settings.0;
+            SSL_CTX_set_default_passwd_cb(ctx, no_password);
+            if SSL_CTX_use_certificate_chain_file(ctx, cert.as_ptr()) != 1
+                || SSL_CTX_use_PrivateKey_file(ctx, key.as_ptr(), PEM) != 1
+                || SSL_CTX_check_private_key(ctx) != 1
+            {
+                return Err(identity_error());
+            }
+            Ok(settings)
+        }
+    }
+}
+
+impl Connection {
+    pub fn server(fd: i32, config: &ServerConfig) -> io::Result<Self> {
+        let settings = config.settings()?;
+        let ctx = settings.0;
+        let alpn = config.alpn.clone();
+        unsafe {
+            if !alpn.wire.is_empty() {
+                let arg = Arc::as_ptr(&alpn) as *mut c_void;
+                SSL_CTX_set_alpn_select_cb(ctx, select_protocol, arg);
+            }
+            let ssl = SSL_new(ctx);
+            if ssl.is_null() {
+                return Err(setup());
+            }
+            let session = Connection(ssl, Role::Server(alpn));
+            if SSL_set_fd(ssl, fd) != 1 {
+                return Err(setup());
+            }
+            Ok(session)
+        }
+    }
+}

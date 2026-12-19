@@ -1,0 +1,301 @@
+#![dialect(Rust)]
+
+//! Document formatting uses UTF-8 ranges and zero-based logical paragraphs.
+//! Inline and paragraph filters apply both to imported fragments and to
+//! interactive formatting. Applications can store plain text independently.
+
+mod blocks;
+mod marks;
+
+pub(crate) use marks::color;
+
+mod pills;
+
+pub use blocks::{Block, ParagraphInfo, MAX_LIST_LEVEL, MAX_HEADING_LEVEL};
+pub use marks::{Mark, MarkRange};
+use super::{Caret, Edit, TextEdit, floor};
+use std::{ops::Range, sync::Arc};
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Styles {
+    pub(crate) marks: Vec<MarkRange>,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) soft: Vec<u32>,
+}
+
+impl Styles {
+    pub(super) fn stored_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut bytes = self.marks.len() * size_of::<MarkRange>()
+            + self.soft.len() * size_of::<u32>()
+            + self.blocks.len() * size_of::<Block>();
+        for m in &self.marks {
+            if let Mark::Color(s) | Mark::Link(s) | Mark::Pill(s) = &m.mark {
+                bytes += s.len();
+            }
+        }
+        bytes
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Allowed {
+    marks: u16,
+    blocks: u16,
+}
+
+impl Default for Allowed {
+    fn default() -> Self {
+        Self {
+            marks: !Mark::Color(String::new()).bit(),
+            blocks: u16::MAX,
+        }
+    }
+}
+
+impl TextEdit {
+    pub fn from_parts(text: impl Into<String>, marks: Vec<MarkRange>, blocks: Vec<Block>) -> Self {
+        let color = marks.iter().any(|m| matches!(m.mark, Mark::Color(_)));
+        let mut edit = Self::from(text.into()).rich().allow_color(color);
+        edit.state.styles = Arc::new(Styles {
+            marks,
+            blocks,
+            soft: Vec::new(),
+        });
+        edit.sync_invariants();
+        edit
+    }
+
+    pub fn rich(mut self) -> Self {
+        self.rich = true;
+        self.multiline = true;
+        self
+    }
+
+    pub fn is_rich(&self) -> bool {
+        self.rich && !self.password
+    }
+
+    pub fn is_plain(&self) -> bool {
+        self.marks().is_empty()
+            && self.typing.is_none()
+            && self.blocks().iter().all(|b| *b == Block::Paragraph)
+    }
+
+    pub fn allow_marks(mut self, marks: impl IntoIterator<Item = Mark>) -> Self {
+        self.allowed.marks = marks
+            .into_iter()
+            .fold(Mark::Pill(String::new()).bit(), |bits, m| bits | m.bit());
+        self.sync_invariants();
+        self
+    }
+
+    pub fn allow_color(mut self, enabled: bool) -> Self {
+        let color = Mark::Color(String::new()).bit();
+        if enabled {
+            self.allowed.marks |= color;
+        } else {
+            self.allowed.marks &= !color;
+        }
+        self.sync_invariants();
+        self
+    }
+
+    pub fn allow_blocks(mut self, blocks: impl IntoIterator<Item = Block>) -> Self {
+        self.allowed.blocks = blocks
+            .into_iter()
+            .fold(Block::Paragraph.bit(), |bits, b| bits | b.bit());
+        self.sync_invariants();
+        self
+    }
+
+    pub fn allows_mark(&self, mark: &Mark) -> bool {
+        self.allowed.marks & mark.bit() != 0
+    }
+
+    pub fn allows_block(&self, block: Block) -> bool {
+        self.allowed.blocks & block.bit() != 0
+    }
+
+    pub fn marks(&self) -> &[MarkRange] {
+        &self.state.styles.marks
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        if self.state.styles.blocks.is_empty() {
+            &[Block::Paragraph]
+        } else {
+            &self.state.styles.blocks
+        }
+    }
+
+    /// Indices of paragraphs continuing the previous line after a soft break.
+    pub fn soft_breaks(&self) -> &[u32] {
+        &self.state.styles.soft
+    }
+
+    pub fn set_marks(&mut self, marks: Vec<MarkRange>) {
+        self.styles().marks = marks;
+        self.sync_invariants();
+    }
+
+    pub fn set_blocks(&mut self, blocks: Vec<Block>) {
+        self.styles().blocks = blocks;
+        self.sync_invariants();
+    }
+
+    pub fn set_soft_breaks(&mut self, lines: Vec<u32>) {
+        self.styles().soft = lines;
+        self.sync_invariants();
+    }
+
+    pub fn with_soft_breaks(mut self, lines: Vec<u32>) -> Self {
+        self.set_soft_breaks(lines);
+        self
+    }
+
+    pub fn clear_typing_style(&mut self) {
+        self.typing = None;
+    }
+
+    pub(super) fn styles(&mut self) -> &mut Styles {
+        Arc::make_mut(&mut self.state.styles)
+    }
+
+    /// Normalize externally supplied ranges, including after a change of
+    /// formatting policy. A secure document always carries plain text only.
+    pub fn sync_invariants(&mut self) {
+        if self.password {
+            self.state.styles = Arc::default();
+            self.state.secondary.clear();
+            self.typing = None;
+            return;
+        }
+        let allowed = self.allowed;
+        let styles = Arc::make_mut(&mut self.state.styles);
+        styles.normalize_blocks(&self.text, allowed);
+        styles.normalize_marks(&self.text, allowed);
+        if let Some(typing) = self.typing.as_mut() {
+            typing.retain(|m| allowed.marks & m.bit() != 0);
+        }
+        self.normalize_carets();
+    }
+
+    pub(super) fn reconcile_paragraphs(&mut self) {
+        if self.marks().is_empty() {
+            return;
+        }
+        let styles = Arc::make_mut(&mut self.state.styles);
+        styles.normalize_marks(&self.text, self.allowed);
+    }
+
+    pub(super) fn init_paragraphs(&mut self) {
+        if self.multiline && !self.password && self.text.contains('\n') {
+            let count = 1 + self.text.matches('\n').count();
+            self.styles().blocks.resize(count, Block::Paragraph);
+        }
+    }
+
+    pub(super) fn format(&mut self, change: impl FnOnce(&mut Self)) {
+        if self.password {
+            return;
+        }
+        let before = self.state.clone();
+        self.history.close();
+        self.typing = None;
+        change(self);
+        self.sync_invariants();
+        if before.styles != self.state.styles {
+            self.history.record(Edit::Other, before, &self.state, []);
+            self.edited = true;
+        }
+    }
+
+    /// Rebase marks and block boundaries while the old text is still
+    /// available. Empty plain fields allocate no style data per keystroke.
+    pub(super) fn rebase_styles(&mut self, range: Range<usize>, inserted: &str, kind: Edit) {
+        let breaks = inserted.matches('\n').count();
+        let removed = self.text[range.clone()].matches('\n').count();
+        if breaks != 0 || removed != 0 {
+            let start = self.line_of_byte(range.start);
+            let at_line_start = range.start == 0 || self.text.as_bytes()[range.start - 1] == b'\n';
+            let following = removed > 0
+                && at_line_start
+                && self.text[range.start..].starts_with('\n')
+                && self.text[..range.end].ends_with('\n');
+            self.styles()
+                .splice_lines(start, removed, breaks, following, kind);
+        }
+        if self.marks().is_empty() && self.typing.is_none() {
+            return;
+        }
+        let mut inherited = if inserted.is_empty() {
+            Vec::new()
+        } else if let Some(pending) = &self.typing {
+            pending.clone()
+        } else if range.is_empty() || matches!(kind, Edit::Newline | Edit::SoftBreak) {
+            self.inherited_at(range.start)
+        } else {
+            self.marks()
+                .iter()
+                .filter(|m| m.range().contains(&range.start) && m.mark.pill_id().is_none())
+                .map(|m| m.mark.clone())
+                .collect()
+        };
+        if inserted == "\n" {
+            inherited.retain(|mark| self
+                .marks()
+                .iter()
+                .any(|m| m.end > range.end && &m.mark == mark));
+        }
+        self.styles().splice_marks(range, inserted.len(), inherited);
+    }
+}
+
+impl TextEdit {
+    /// Use the same insertion transaction for paste and in-app drag/drop.
+    pub(super) fn paste_fragment(&mut self, fragment: &Self) {
+        if !self.multiline && fragment.text.contains('\n') {
+            self.paste(&fragment.text);
+            return;
+        }
+        let range = self.selection();
+        let start = range.start;
+        let line = self.line_of_byte(start);
+        let at_start = self.line_range(line).start == start;
+        let empty = at_start && self.line_range(self.line_of_byte(range.end)).end == range.end;
+        let original = self.block(line);
+        if fragment.blocks() == [Block::Rule] && !empty {
+            self.insert_rule();
+            return;
+        }
+        self.cancel_composition();
+        self.undo_group(|edit| {
+            edit.typing = Some(Vec::new());
+            edit.splice(range, &fragment.text, Edit::Other);
+            edit.format(|e| {
+                let styles = e.styles();
+                if styles.blocks.is_empty() {
+                    styles.blocks.push(Block::Paragraph);
+                }
+                if original == Block::Paragraph
+                    && (empty || at_start && fragment.blocks().len() > 1)
+                {
+                    styles.blocks[line] = fragment.block(0);
+                }
+                for (i, &block) in fragment.blocks().iter().enumerate().skip(1) {
+                    styles.blocks[line + i] = block;
+                }
+                styles
+                    .soft
+                    .extend(fragment.soft_breaks().iter().map(|i| *i + line as u32));
+                styles.marks.extend(
+                    fragment.marks().iter().map(|m| MarkRange::new(
+                        start + m.start..start + m.end,
+                        m.mark.clone(),
+                    )),
+                );
+            });
+        });
+    }
+}

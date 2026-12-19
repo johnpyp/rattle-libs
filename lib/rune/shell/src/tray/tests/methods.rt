@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+use super::{
+    Connection, PrivateBus, Tray, TrayEvent, TrayItem, VarDict, Value, WAIT, mpsc, rows, spec,
+};
+use crate::tray::menu::Layout;
+use crate::tray::protocol::{ITEM, ITEM_PATH, MENU, MENU_PATH};
+use rattle_dbus::{DecodeBody, EncodeBody, MatchRule, SubscriptionId};
+use rattle_process::{Cancel, Command};
+
+#[test]
+fn token_applies_to_one_activation_and_invalid_signatures_have_no_effect() {
+    let daemon = PrivateBus::start();
+    let bus = Connection::connect_address(daemon.address(), WAIT).unwrap();
+    let (emit, events) = mpsc::channel();
+    let tray = Tray::new(spec(&daemon), move |ev| emit.send(ev).unwrap()).unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::HostChanged(false));
+    let dest = Some(tray.bus_name());
+    bus.call::<_, ()>(
+        dest,
+        ITEM_PATH,
+        Some(ITEM),
+        "ProvideXdgActivationToken",
+        &("test",),
+        WAIT,
+    )
+    .unwrap();
+    assert!(bus.call::<_, ()>(dest, ITEM_PATH, Some(ITEM), "Activate", &("invalid",), WAIT).is_err());
+    for method in ["ContextMenu", "SecondaryActivate", "Activate", "Activate"] {
+        bus.call::<_, ()>(dest, ITEM_PATH, Some(ITEM), method, &(2i32, 3i32), WAIT)
+            .unwrap();
+    }
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::Activate { token: Some("test".into()) });
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::Activate { token: None });
+    assert!(events.try_recv().is_err());
+}
+
+struct Panel {
+    bus: Connection,
+    name: String,
+}
+
+impl Panel {
+    fn new(daemon: &PrivateBus, tray: &Tray) -> Self {
+        Self {
+            bus: Connection::connect_address(daemon.address(), WAIT).unwrap(),
+            name: tray.bus_name().to_owned(),
+        }
+    }
+
+    fn watch(&self, api: &str, signal: &str) -> SubscriptionId {
+        let rule = MatchRule::signal()
+            .sender(&self.name)
+            .interface(api)
+            .member(signal);
+        self.bus.subscribe(rule, WAIT).unwrap()
+    }
+
+    fn menu<Args: EncodeBody, T: DecodeBody>(&self, method: &str, args: &Args) -> T {
+        self.bus
+            .call(Some(&self.name), MENU_PATH, Some(MENU), method, args, WAIT)
+            .unwrap()
+    }
+
+    fn item(&self, key: &str) -> Value {
+        self.bus
+            .call(
+                Some(&self.name),
+                ITEM_PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(ITEM, key),
+                WAIT,
+            )
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_reentrant_menu_callback_can_replace_the_layout_before_showing() {
+    let daemon = PrivateBus::start();
+    let (emit, events) = mpsc::channel();
+    let tray = Tray::with_handle(
+        spec(&daemon).menu(Vec::new()).menu_on_primary_click(true),
+        move |handle, event| {
+            if event == TrayEvent::MenuOpened {
+                handle.set_menu(rows());
+            }
+            emit.send(event).unwrap();
+        },
+    )
+    .unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::HostChanged(false));
+    let panel = Panel::new(&daemon, &tray);
+    let layouts = panel.watch(MENU, "LayoutUpdated");
+    let properties = panel.watch("org.freedesktop.DBus.Properties", "PropertiesChanged");
+    assert_eq!(panel.item("ItemIsMenu"), Value::Bool(false));
+    let changed: bool = panel.menu("AboutToShow", &(0i32,));
+    assert!(changed);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::MenuOpened);
+    let update = panel.bus.wait_signal(layouts, Some(WAIT), None).unwrap();
+    assert_eq!(update.decode_body::<(u32, i32)>().unwrap(), (2u32, 0i32));
+    let notification = panel.bus.wait_signal(properties, Some(WAIT), None).unwrap();
+    let (interface, values, invalid): (String, VarDict, Vec<String>) = notification
+        .decode_body()
+        .unwrap();
+    assert_eq!(interface, ITEM);
+    assert!(invalid.is_empty());
+    assert_eq!(values["ItemIsMenu"], Value::Bool(true));
+    let no_keys = Vec::<String>::new();
+    let (revision, (root, _, children)): (u32, Layout) = panel.menu(
+        "GetLayout",
+        &(0i32, -1i32, &no_keys),
+    );
+    assert_eq!((revision, root), (2, 0));
+    assert_eq!(children.len(), 4);
+    let submenu = children[3].as_struct().unwrap();
+    assert_eq!(submenu[0], Value::I32(4));
+    assert_eq!(submenu[2].as_array().unwrap().1.len(), 1);
+    let (_, (_, _, cut)): (u32, Layout) = panel.menu("GetLayout", &(0i32, 1i32, &no_keys));
+    assert!(cut[3].as_struct().unwrap()[2].as_array().unwrap().1.is_empty());
+    let label: Value = panel.menu("GetProperty", &(1i32, "label"));
+    assert_eq!(label, Value::from("Open__file"));
+    let group: Vec<(i32, VarDict)> = panel.menu(
+        "GetGroupProperties",
+        &(Vec::<i32>::new(), vec!["enabled"]),
+    );
+    assert_eq!(group.len(), 5);
+    assert_eq!(group[0].1.len(), 1);
+    assert_eq!(group[4].1["enabled"], Value::Bool(false));
+    let (updates, errors): (Vec<i32>, Vec<i32>) = panel.menu("AboutToShowGroup", &(vec![0i32, 4],));
+    assert!(updates.is_empty() && errors.is_empty());
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::MenuOpened);
+}
+
+#[test]
+fn selection_ignores_stale_disabled_separator_and_non_click_events() {
+    let daemon = PrivateBus::start();
+    let (emit, events) = mpsc::channel();
+    let tray = Tray::new(spec(&daemon), move |event| emit.send(event).unwrap()).unwrap();
+    let panel = Panel::new(&daemon, &tray);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::HostChanged(false));
+    let mut group = Vec::new();
+    for id in [2i32, 4, 5, -1, 9, 3] {
+        group.push((id, "clicked", Value::I32(0), 0u32));
+    }
+    let errors: Vec<i32> = panel.menu("EventGroup", &(group,));
+    assert!(errors.is_empty());
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::Menu("quiet".to_owned()));
+    tray.set_menu([TrayItem::action("save", "Save")]);
+    for (id, action) in [(1i32, "clicked"), (6, "hovered"), (6, "clicked")] {
+        let _: () = panel.menu("Event", &(id, action, Value::I32(0), 0u32));
+    }
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), TrayEvent::Menu("save".to_owned()));
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn changes_publish_the_updated_item_and_multiscale_argb() {
+    let daemon = PrivateBus::start();
+    let tray = Tray::new(spec(&daemon), |_| {}).unwrap();
+    let panel = Panel::new(&daemon, &tray);
+    let title = panel.watch(ITEM, "NewTitle");
+    let tooltip = panel.watch(ITEM, "NewToolTip");
+    let icon = panel.watch(ITEM, "NewIcon");
+    tray.set_title("Project");
+    tray.set_tooltip("Open");
+    tray.set_icon_name("desk-symbolic");
+    for id in [title, tooltip, icon] {
+        panel.bus.wait_signal(id, Some(WAIT), None).unwrap();
+    }
+    assert_eq!(panel.item("Title"), Value::from("Project"));
+    assert_eq!(panel.item("IconName"), Value::from("desk-symbolic"));
+    assert_eq!(panel.item("ToolTip").as_struct().unwrap()[2], Value::from("Open"));
+    let bitmaps = panel.item("IconPixmap");
+    let (signature, images) = bitmaps.as_array().unwrap();
+    assert_eq!(signature.as_str(), "(iiay)");
+    assert_eq!(images.len(), 2);
+    let first = images[0].as_struct().unwrap();
+    assert_eq!(first[2], Value::Bytes(vec![200, 50, 100, 150]));
+    tray.set_icon(super::TrayIcon::empty()).unwrap();
+    panel.bus.wait_signal(icon, Some(WAIT), None).unwrap();
+    assert!(panel.item("IconPixmap").as_array().unwrap().1.is_empty());
+}
+
+#[test]
+fn independent_busctl_client_reads_both_exported_objects() {
+    let daemon = PrivateBus::start();
+    let tray = Tray::new(spec(&daemon), |_| {}).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::builder("/usr/bin/busctl")
+            .env_clear()
+            .arg(format!("--address={}", daemon.address()))
+            .arg("--");
+        for &value in args {
+            command = command.arg(value);
+        }
+        let result = command
+            .timeout_ms(3000)
+            .capture(&Cancel::new(), 16384)
+            .unwrap();
+        assert!(result.exit.success(), "busctl: {}", String::from_utf8_lossy(&result.stderr));
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let name = tray.bus_name();
+    let title = run(&["get-property", name, ITEM_PATH, ITEM, "Title"]);
+    assert_eq!(title.trim(), "s \"Agent\"");
+    let layout = run(&[
+        "call",
+        name,
+        MENU_PATH,
+        MENU,
+        "GetLayout",
+        "iias",
+        "0",
+        "-1",
+        "0",
+    ]);
+    assert!(layout.starts_with("u(ia{sv}av) 1 0 "), "{layout}");
+    assert!(layout.contains("\"Open__file\"") && layout.contains("\"Focus\""), "{layout}");
+}

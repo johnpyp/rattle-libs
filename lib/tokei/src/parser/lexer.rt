@@ -1,0 +1,321 @@
+#![dialect(Rust)]
+
+use super::embedding::{Embedding, Region};
+use crate::{LanguageType, language::{Delimiters, Syntax}};
+
+#[derive(Clone, Copy)]
+enum Quote {
+    String(&'static str),
+    Doc(&'static str),
+    Raw(usize),
+}
+
+impl Quote {
+    fn closing(self, text: &[u8]) -> Option<usize> {
+        match self {
+            Self::String(end) | Self::Doc(end) => text
+                .starts_with(end.as_bytes())
+                .then_some(end.len()),
+            Self::Raw(hashes) => {
+                if text[0] == b'"'
+                    && text.len() > hashes
+                    && text[1..1 + hashes].iter().all(|&c| c == b'#')
+                {
+                    Some(1 + hashes)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Only one of a quote and a stack of block comments can be active.
+pub(super) struct Lexer {
+    kind: LanguageType,
+    rules: &'static Syntax,
+    trigger: [bool; 256],
+    doc_comments: bool,
+    verbatim: bool,
+    quote: Option<Quote>,
+    stack: Vec<&'static str>,
+    started_in_comment: bool,
+    mask: bool,
+    visible: Vec<u8>,
+}
+
+fn opener(text: &[u8], pairs: Delimiters) -> Option<(&'static str, &'static str)> {
+    pairs
+        .iter()
+        .copied()
+        .find(|&(prefix, _)| text.starts_with(prefix.as_bytes()))
+}
+
+impl Lexer {
+    pub fn new(kind: LanguageType, doc_comments: bool, mask: bool) -> Self {
+        let rules = kind.syntax();
+        // Most characters can never change the state. Check one byte
+        // before comparing the variable-length delimiters.
+        let mut trigger = [false; 256];
+        for pairs in [
+            rules.quotes,
+            rules.doc_quotes,
+            rules.verbatim_quotes,
+            rules.multi_line_comments,
+            rules.nested_comments,
+        ] {
+            for &(begin, end) in pairs {
+                trigger[begin.as_bytes()[0] as usize] = true;
+                trigger[end.as_bytes()[0] as usize] = true;
+            }
+        }
+        for &token in rules.line_comment.iter().chain(rules.important_syntax) {
+            trigger[token.as_bytes()[0] as usize] = true;
+        }
+        trigger[b'\\' as usize] = true;
+        if kind == LanguageType::Rattle {
+            trigger[b'r' as usize] = true;
+            trigger[b'\'' as usize] = true;
+        }
+        Self {
+            kind,
+            rules,
+            trigger,
+            doc_comments,
+            verbatim: false,
+            quote: None,
+            stack: Vec::new(),
+            started_in_comment: false,
+            mask,
+            visible: Vec::new(),
+        }
+    }
+
+    pub fn plain(&self) -> bool {
+        self.stack.is_empty() && self.quote.is_none()
+    }
+
+    fn in_doc(&self) -> bool {
+        self.doc_comments && matches!(self.quote, Some(Quote::Doc(_)))
+    }
+
+    fn line_comment(&self, text: &[u8]) -> bool {
+        self.rules
+            .line_comment
+            .iter()
+            .any(|s| text.starts_with(s.as_bytes()))
+    }
+
+    /// Tokei attributes a line that starts inside a block to the comment.
+    /// An ordinary quoted string that spans the line takes precedence.
+    pub fn comment(&self, line: &[u8]) -> bool {
+        if self.rules.literate {
+            return true;
+        }
+        if self.quote.is_some() {
+            return self.in_doc();
+        }
+        if self.started_in_comment {
+            return true;
+        }
+
+        // Fortran's fast path tests column one without stripping indentation.
+        if matches!(self.kind, LanguageType::FortranLegacy | LanguageType::FortranModern)
+            && !line.contains(&b'"')
+            && !line.contains(&b'\'')
+        {
+            return self.line_comment(line);
+        }
+        let text = line.trim_ascii();
+        self.line_comment(text)
+            || self
+                .rules
+                .multi_line_comments
+                .iter()
+                .chain(self.rules.nested_comments)
+                .any(|&(start, end)| text.starts_with(start.as_bytes())
+                    && (text.ends_with(end.as_bytes()) || self.stack.last() == Some(&end)))
+    }
+
+    // Tokei searches trimmed lines for ordinary quote, block or embedding
+    // markers before recognizing a verbatim delimiter or scanning escapes.
+    fn significant(&self, text: &[u8]) -> bool {
+        for (i, &byte) in text.iter().enumerate() {
+            if !self.trigger[byte as usize] {
+                continue;
+            }
+            let rest = &text[i..];
+            if opener(rest, self.rules.quotes).is_some()
+                || opener(rest, self.rules.doc_quotes).is_some()
+                || opener(rest, self.rules.multi_line_comments).is_some()
+                || opener(rest, self.rules.nested_comments).is_some()
+                || self
+                    .rules
+                    .important_syntax
+                    .iter()
+                    .any(|s| rest.starts_with(s.as_bytes()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn open_quote(&mut self, text: &[u8]) -> Option<usize> {
+        if self.kind == LanguageType::Rattle {
+            // r"...", br#"..."# and cr##"..."## all reach the final r.
+            if text[0] == b'r' {
+                let end = 1 + text[1..].iter().take_while(|&&c| c == b'#').count();
+                if text.get(end) == Some(&b'"') {
+                    self.quote = Some(Quote::Raw(end - 1));
+                    return Some(end + 1);
+                }
+            }
+            // A character may contain a double quote. A lifetime has no
+            // closing apostrophe and must leave the rest of the line visible.
+            if text[0] == b'\'' && (text.get(1) == Some(&b'\\') || text.get(2) == Some(&b'\'')) {
+                self.quote = Some(Quote::String("'"));
+                return Some(1);
+            }
+        }
+        let (length, quote, verbatim) = if let Some((begin, end)) = opener(
+            text,
+            self.rules.doc_quotes,
+        ) {
+            (begin.len(), Quote::Doc(end), false)
+        } else if let Some((begin, end)) = opener(text, self.rules.verbatim_quotes) {
+            (begin.len(), Quote::String(end), true)
+        } else {
+            let (begin, end) = opener(text, self.rules.quotes)?;
+            (begin.len(), Quote::String(end), false)
+        };
+        self.quote = Some(quote);
+        self.verbatim = verbatim;
+        Some(length)
+    }
+
+    fn open_block(&mut self, text: &[u8]) -> Option<usize> {
+        let (begin, end) = opener(text, self.rules.multi_line_comments).or_else(|| opener(
+            text,
+            self.rules.nested_comments,
+        ))?;
+        if self.stack.is_empty()
+            || self.rules.nested
+            || self.rules.nested_comments.contains(&(begin, end))
+        {
+            self.stack.push(end);
+        }
+        Some(begin.len())
+    }
+
+    fn escape(&self, text: &[u8]) -> bool {
+        !self.verbatim
+            && !matches!(self.quote, Some(Quote::Raw(_)))
+            && (text.starts_with(b"\\\\")
+                || opener(&text[1..], self.rules.quotes).is_some()
+                || self.kind == LanguageType::Rattle && text.get(1) == Some(&b'\''))
+    }
+
+    pub fn visible<'a>(&'a self, line: &'a [u8]) -> &'a [u8] {
+        if self.visible.is_empty() {
+            line
+        } else {
+            &self.visible
+        }
+    }
+
+    // Copy only lines that actually contain a hidden range. Keep a literal
+    // placeholder for an expression, and whitespace for a comment.
+    fn hide(&mut self, line: &[u8], start: usize, end: usize, literal: bool) {
+        if !self.mask || start >= end {
+            return;
+        }
+        if self.visible.is_empty() {
+            self.visible.extend_from_slice(line);
+        }
+        self.visible[start..end].fill(b' ');
+        if literal {
+            self.visible[start] = b'_';
+        }
+    }
+
+    pub fn scan<'a>(
+        &mut self,
+        input: &'a [u8],
+        width: usize,
+        embedding: &mut Embedding,
+    ) -> Option<Region<'a>> {
+        self.started_in_comment = !self.stack.is_empty() || self.in_doc();
+        self.visible.clear();
+        let line = &input[..width];
+        if self.plain() && !self.significant(line.trim_ascii()) {
+            if self.mask
+                && let Some(i) = line.iter().enumerate().find_map(|(i, &byte)| {
+                    (self.trigger[byte as usize] && self.line_comment(&line[i..])).then_some(i)
+                })
+            {
+                self.hide(line, i, width, false);
+            }
+            return None;
+        }
+        let mut hidden = 0;
+        let mut literal = false;
+        let mut i = 0;
+        while i < width {
+            let text = &input[i..width];
+            let byte = text[0];
+            if !self.trigger[byte as usize] {
+                i += 1;
+                continue;
+            }
+
+            if let Some(n) = self.quote.and_then(|q| q.closing(text)) {
+                self.hide(line, hidden, i + n, literal);
+                literal = false;
+                self.quote = None;
+                i += n;
+                continue;
+            }
+            if byte == b'\\' && self.escape(text) {
+                i += 2;
+                continue;
+            }
+            if self.quote.is_some() {
+                i += 1;
+                continue;
+            }
+            if let Some(&end) = self.stack.last() {
+                if text.starts_with(end.as_bytes()) {
+                    self.stack.pop();
+                    if self.stack.is_empty() {
+                        self.hide(line, hidden, i + end.len(), false);
+                    }
+                    i += end.len();
+                    continue;
+                }
+            } else {
+                if let Some(region) = embedding.open(input, i, width) {
+                    return Some(region);
+                }
+                hidden = i;
+                if let Some(n) = self.open_quote(text) {
+                    literal = true;
+                    i += n;
+                    continue;
+                }
+            }
+            if let Some(n) = self.open_block(text) {
+                i += n;
+            } else if self.stack.is_empty() && self.line_comment(text) {
+                self.hide(line, i, width, false);
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        if !self.plain() {
+            self.hide(line, hidden, width, literal);
+        }
+        None
+    }
+}

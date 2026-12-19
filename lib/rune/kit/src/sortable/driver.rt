@@ -1,0 +1,299 @@
+#![dialect(Rust)]
+
+//! Resolve effects against live application state. Publish the next
+//! interaction state before invoking a user callback, which may replace
+//! or remove the list entirely.
+
+mod keyboard;
+mod pointer;
+mod render;
+
+use super::{
+    SortablePhase,
+    SortableState,
+    SortableMove,
+    SortableMultiMove,
+    SortableDropOnto,
+    SortableTarget,
+    SortableKeyboardMode,
+    layout::Layout,
+    item::Item,
+    list::Options,
+    state::{Position, Focus, Gesture},
+};
+use rune_runtime::{Point, Tx};
+use std::rc::Rc;
+
+pub(super) struct Driver<S> {
+    pub(super) options: Options<S>,
+    pub(super) layout: Layout<S>,
+}
+
+enum Outcome<S> {
+    Ignored,
+    Handled,
+    Start,
+    Press(Rc<Item<S>>, bool),
+    Move(SortableMove),
+    Multi(SortableMultiMove),
+    Onto(SortableDropOnto),
+}
+
+impl<S: 'static> Driver<S> {
+    fn update(
+        &self,
+        s: &mut S,
+        tx: &mut Tx,
+        step: impl FnOnce(&S, &mut SortableState, &mut Tx) -> Outcome<S>,
+    ) -> bool {
+        let o = &self.options;
+        let Some(access) = &o.access else {
+            return false
+        };
+        let mut state = access(s).clone();
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|a| a.revision != self.layout.revision)
+        {
+            state.cancel();
+            *access(s) = state;
+            return true
+        }
+        let outcome = step(s, &mut state, tx);
+        *access(s) = state;
+        match outcome {
+            Outcome::Ignored => return false,
+            Outcome::Handled => {},
+            Outcome::Start => if let Some(start) = &o.start {
+                start(s, tx);
+            },
+            Outcome::Press(item, double) => {
+                if let Some(f) = &item.press {
+                    f(s, tx);
+                }
+                if double
+                    && let Some(f) = &item.double
+                {
+                    f(s, tx);
+                }
+            }
+            Outcome::Move(m) => if let Some(f) = &o.single {
+                f(s, m, tx);
+            },
+            Outcome::Multi(m) => if let Some(f) = &o.multi {
+                f(s, m, tx);
+            },
+            Outcome::Onto(m) => if let Some(f) = &o.onto {
+                f(s, m, tx);
+            },
+        }
+        true
+    }
+
+    fn item(&self, s: &S, p: Position) -> Option<Rc<Item<S>>> {
+        self.layout.item(s, p, &self.options)
+    }
+
+    fn permits(&self, s: &S, a: &Gesture, to: usize) -> bool {
+        self.layout
+            .permits(a.source.position.group, to, self.options.cross_group)
+            && self
+                .options
+                .permit
+                .as_ref()
+                .is_none_or(|f| f(s, &a.ids, self.layout.groups[to].id.as_deref()))
+    }
+
+    fn nests(&self, s: &S, a: &Gesture, item: &Item<S>) -> bool {
+        let o = &self.options;
+        o.onto.is_some()
+            && item.onto.unwrap_or(o.allow_onto || o.nesting.is_some())
+            && !a.ids.contains(&item.id)
+            && o.nesting.as_ref().is_none_or(|f| f(s, &a.ids, &item.id))
+    }
+
+    fn can_reorder(&self) -> bool {
+        self.options.single.is_some() || self.options.multi.is_some()
+    }
+
+    fn focus(&self, state: &mut SortableState, p: Position, item: &Item<S>) {
+        state.focus = Some(Focus {
+            position: p,
+            id: item.id.clone(),
+            label: item.label.clone(),
+        });
+    }
+
+    fn reveal(&self, p: Position, tx: &mut Tx) {
+        if self.layout.indexed.is_some() {
+            tx.reveal_row(&self.options.key, p.index);
+            return
+        }
+        if !self.options.scrollable {
+            return
+        }
+        let g = &self.layout.groups[p.group];
+        let (top, height) = if g.visible() {
+            g.rect(p.index.min(g.count - 1))
+        } else {
+            (g.top, g.bottom() - g.top)
+        };
+        let offset = tx.scroll_offset().y;
+        if top < offset {
+            tx.scroll_to(&self.options.key, 0., top);
+        } else if top + height > offset + tx.rect.h {
+            tx.scroll_to(&self.options.key, 0., top + height - tx.rect.h);
+        }
+    }
+
+    fn begin(&self, item: &Item<S>, position: Position, phase: SortablePhase, tx: &Tx) -> Gesture {
+        let group = &self.layout.groups[position.group];
+        let (top, height) = group.rect(position.index);
+        let pointer = tx.local();
+        let draggable = item.draggable
+            && self.layout.valid
+            && (self.can_reorder() || self.options.onto.is_some());
+        Gesture {
+            phase,
+            revision: self.layout.revision.clone(),
+            source: Focus {
+                position,
+                id: item.id.clone(),
+                label: item.label.clone(),
+            },
+            ids: Rc::new(vec![item.id.clone()]),
+            positions: Rc::new(vec![position]),
+            start: pointer,
+            pointer,
+            grab: pointer.y + tx.scroll_offset().y - top,
+            height,
+            width: tx.rect.w,
+            viewport: tx.rect.h,
+            time: tx.time,
+            target: Some(SortableTarget {
+                group: group.id.clone(),
+                index: position.index,
+                gap: position.index,
+                on_header: false,
+            }),
+            onto: None,
+            draggable,
+        }
+    }
+
+    fn unchanged(&self, s: &S, a: &Gesture) -> bool {
+        // Revalidate the original source even if its row has scrolled away.
+        // Other offscreen members use their key and eligibility predicates.
+        let source = a.source.position;
+        if a.revision != self.layout.revision
+            || self
+                .item(s, source)
+                .is_none_or(|item| item.id != a.source.id || !item.draggable)
+        {
+            return false
+        }
+        a.positions.iter().zip(a.ids.iter()).all(|(&p, id)| {
+            self.layout
+                .permits(source.group, p.group, self.options.cross_group)
+                && self.layout.matches_source(s, &self.options, p, id)
+        })
+    }
+
+    fn where_to(&self, pos: Position, a: &Gesture) -> String {
+        let group = &self.layout.groups[pos.group];
+        let in_group = if group.label.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", group.label)
+        };
+        let count = group.count - a.count(pos.group) + a.ids.len();
+        format!("position {} of {count}{in_group}", pos.index+1)
+    }
+
+    fn describe(a: &Gesture) -> String {
+        if a.ids.len() > 1 {
+            format!("{} items", a.ids.len())
+        } else {
+            a.source.label.clone()
+        }
+    }
+
+    fn commit(&self, s: &S, state: &mut SortableState, a: Gesture) -> Outcome<S> {
+        let label = Self::describe(&a);
+        state.announcement = Some(format!("Cancelled move of {label}."));
+        if !a.draggable
+            || !self.unchanged(s, &a)
+            || (a.phase == SortablePhase::KeyboardLifted
+                && self.options.keyboard == SortableKeyboardMode::Disabled)
+        {
+            return Outcome::Handled
+        }
+        let Some(target) = &a.target else {
+            return Outcome::Handled
+        };
+        let Some(group) = self.layout.group_for(target.group.as_deref()) else {
+            return Outcome::Handled
+        };
+        if !self.permits(s, &a, group) {
+            return Outcome::Handled
+        }
+        let to = Position {
+            group,
+            index: target.index,
+        };
+        if let Some(id) = &a.onto {
+            let Some(dest) = self.item(s, to) else {
+                return Outcome::Handled
+            };
+            if dest.id != *id || !self.nests(s, &a, &dest) {
+                return Outcome::Handled
+            }
+            state.announcement = Some(format!("Dropped {label} onto {}.", dest.label));
+            return Outcome::Onto(SortableDropOnto {
+                item_ids: a.ids.as_ref().clone(),
+                target_id: id.clone(),
+                target_group: target.group.clone(),
+            })
+        }
+        if !self.can_reorder()
+            || (a.ids.len() > 1 && self.options.multi.is_none())
+            || to.index > self.layout.groups[group].count - a.count(group)
+        {
+            return Outcome::Handled
+        }
+        if a.noop(to) {
+            state.announcement = Some(format!("Kept {label} at {}.", self.where_to(to, &a)));
+            return Outcome::Handled
+        }
+        state.announcement = Some(format!("Moved {label} to {}.", self.where_to(to, &a)));
+        let from = a.source.position;
+        let relative = a
+            .positions
+            .iter()
+            .position(|&p| p == from)
+            .unwrap_or_default();
+        state.focus = Some(Focus {
+            position: Position {
+                group,
+                index: to.index + relative,
+            },
+            ..a.source.clone()
+        });
+        if self.options.multi.is_some() {
+            Outcome::Multi(SortableMultiMove {
+                item_ids: a.ids.as_ref().clone(),
+                to_group: target.group.clone(),
+                to_index: to.index,
+            })
+        } else {
+            Outcome::Move(SortableMove {
+                item_id: a.source.id,
+                from_group: self.layout.groups[from.group].id.clone(),
+                from_index: from.index,
+                to_group: target.group.clone(),
+                to_index: to.index,
+            })
+        }
+    }
+}

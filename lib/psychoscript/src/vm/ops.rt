@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+
+use super::{Vm, convert::to_int32};
+use crate::bigint;
+use crate::bytecode::{Binary, Unary};
+use crate::error::{Fault, Result};
+use crate::object::{Callable, Kind};
+use crate::strings;
+use crate::value::Value;
+use std::cmp::Ordering;
+
+impl Vm<'_> {
+    pub(crate) fn unary(&mut self, op: Unary, value: Value) -> Result<Value> {
+        use Unary::*;
+        Ok(match op {
+            Typeof => Value::String(self.typeof_value(&value).into()),
+            Void => Value::Undefined,
+            Not => Value::Bool(!value.truthy()),
+            ToString => Value::String(self.string(&value)?),
+            ToKey if matches!(value, Value::Symbol(_)) => value,
+            ToKey => Value::String(self.string(&value)?),
+            ToNumeric if matches!(value, Value::BigInt(_)) => value,
+            _ if matches!(value, Value::BigInt(_)) => return bigint::unary(self, op, &value),
+            Plus | ToNumeric => Value::Number(self.number(&value)?),
+            Neg => Value::Number(-self.number(&value)?),
+            BitNot => Value::Number((!to_int32(self.number(&value)?)) as f64),
+            Inc => Value::Number(self.number(&value)? + 1.0),
+            Dec => Value::Number(self.number(&value)? - 1.0),
+        })
+    }
+
+    pub(crate) fn binary(&mut self, op: Binary, left: Value, right: Value) -> Result<Value> {
+        use Binary::*;
+        match op {
+            StrictEq => return Ok(Value::Bool(left.strict_eq(&right))),
+            StrictNe => return Ok(Value::Bool(!left.strict_eq(&right))),
+            Eq | Ne => return Ok(Value::Bool(self.equal(left, right)? == (op == Eq))),
+            In => {
+                if !matches!(right, Value::Object(_)) {
+                    return Err(Fault::type_error(
+                        "The 'in' operator requires a data object on the right-hand side.",
+                    ));
+                }
+                let key = self.key(&left)?;
+                let present = if self.is_array(&right) && super::keys::index(&key).is_some() {
+                    self.has_own(&right, &key)?
+                } else {
+                    self.has(&right, &key)?
+                };
+                return Ok(Value::Bool(present));
+            }
+            InstanceOf => return Ok(Value::Bool(self.instance_of(&left, &right)?)),
+            _ => (),
+        }
+        let a = self.primitive(&left)?;
+        let b = self.primitive(&right)?;
+        if op == Add && (matches!(a, Value::String(_)) || matches!(b, Value::String(_))) {
+            if matches!(a, Value::Symbol(_)) || matches!(b, Value::Symbol(_)) {
+                return Err(Fault::type_error("Cannot convert a symbol to a string"));
+            }
+            let mut first = self.string(&a)?;
+            let last = self.string(&b)?;
+            let bytes = first.len().saturating_add(last.len());
+            self.check_string_length(bytes)?;
+            self.charge(1 + bytes / 128)?;
+            strings::append(&mut first, &last);
+            return Ok(Value::String(first));
+        }
+        if matches!(a, Value::Symbol(_)) || matches!(b, Value::Symbol(_)) {
+            return Err(Fault::type_error("Cannot convert a symbol to a number"));
+        }
+        if matches!(a, Value::BigInt(_)) || matches!(b, Value::BigInt(_)) {
+            return bigint::binary(self, op, &a, &b);
+        }
+        if matches!(op, Lt | Le | Gt | Ge) {
+            let ordering = match (&a, &b) {
+                (Value::String(x), Value::String(y)) => Some(strings::units(x).cmp(strings::units(
+                    y,
+                ))),
+                _ => self.number(&a)?.partial_cmp(&self.number(&b)?),
+            };
+            return Ok(Value::Bool(match op {
+                Lt => ordering == Some(Ordering::Less),
+                Gt => ordering == Some(Ordering::Greater),
+                Le => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
+                _ => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
+            }));
+        }
+        let x = self.number(&a)?;
+        let y = self.number(&b)?;
+        Ok(Value::Number(match op {
+            Add => x + y,
+            Sub => x - y,
+            Mul => x * y,
+            Div => x / y,
+            Mod => x % y,
+            Pow => power(x, y),
+            BitOr => (to_int32(x) | to_int32(y)) as f64,
+            BitXor => (to_int32(x) ^ to_int32(y)) as f64,
+            BitAnd => (to_int32(x) & to_int32(y)) as f64,
+            Shl => (to_int32(x) << (to_int32(y) & 31)) as f64,
+            Shr => (to_int32(x) >> (to_int32(y) & 31)) as f64,
+            UShr => ((to_int32(x) as u32) >> (to_int32(y) & 31)) as f64,
+            _ => return Err(Fault::type_error("Invalid arithmetic operation.")),
+        }))
+    }
+
+    fn equal(&mut self, mut left: Value, mut right: Value) -> Result<bool> {
+        if left.is_nullish() || right.is_nullish() {
+            return Ok(left.is_nullish() && right.is_nullish());
+        }
+        if matches!((&left, &right), (Value::Object(_), Value::Object(_))) {
+            return Ok(left.strict_eq(&right));
+        }
+        left = self.primitive(&left)?;
+        right = self.primitive(&right)?;
+        if matches!(left, Value::Symbol(_)) || matches!(right, Value::Symbol(_)) {
+            return Ok(left.strict_eq(&right));
+        }
+        if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+            return Ok(bigint::binary(self, Binary::Eq, &left, &right)?.truthy());
+        }
+        if matches!((&left, &right), (Value::String(_), Value::String(_))) {
+            return Ok(left == right);
+        }
+        Ok(self.number(&left)? == self.number(&right)?)
+    }
+
+    pub(crate) fn instance_of(&mut self, value: &Value, constructor: &Value) -> Result<bool> {
+        let mut constructor = constructor.clone();
+        for _ in 0..=self.limits().max_call_depth {
+            if !self.is_callable(&constructor) || self.namespace_path(&constructor).is_some() {
+                return Err(Fault::type_error(
+                    "The right-hand side of 'instanceof' is not callable.",
+                ));
+            }
+            if let Kind::Function(Callable::Bound(bound)) = &self.record(&constructor)?.kind {
+                constructor = bound.callee.clone();
+                continue;
+            }
+            if !matches!(value, Value::Object(_)) || self.namespace_path(value).is_some() {
+                return Ok(false);
+            }
+            let target = self.get(&constructor, "prototype")?;
+            if !matches!(target, Value::Object(_)) {
+                return Err(Fault::type_error(
+                    "The right-hand side of 'instanceof' has no 'prototype' object.",
+                ));
+            }
+            let mut current = self.prototype(value)?;
+            for _ in 0..=self.limits().max_value_depth {
+                if current == Value::Null {
+                    return Ok(false);
+                }
+                if current == target {
+                    return Ok(true);
+                }
+                current = self.prototype(&current)?;
+            }
+            break;
+        }
+        Err(Fault::range("Too much nesting in instanceof."))
+    }
+}
+
+/// Number exponentiation shared by ** and Math.pow. Preserve the order
+/// of rounded products used by PsychoScript for small integral exponents.
+pub(crate) fn power(base: f64, exponent: f64) -> f64 {
+    if exponent.is_nan() || exponent.is_infinite() && base.abs() == 1.0 {
+        return f64::NAN;
+    }
+    if exponent.abs() == 0.5 {
+        // sqrt(-0) preserves its sign, but raising -0 to 0.5 gives +0.
+        let root = if base == 0.0 || base.is_infinite() {
+            base.abs()
+        } else {
+            base.sqrt()
+        };
+        return if exponent > 0.0 { root } else { 1.0 / root };
+    }
+    if !(0.0..=1000.0).contains(&exponent) || exponent.fract() != 0.0 {
+        return base.powf(exponent);
+    }
+    let mut power = exponent as u32;
+    let mut factor = base;
+    let mut value = 1.0;
+    while power != 0 {
+        if power & 1 != 0 {
+            value *= factor;
+        }
+        power >>= 1;
+        if power != 0 {
+            factor *= factor;
+        }
+    }
+    value
+}

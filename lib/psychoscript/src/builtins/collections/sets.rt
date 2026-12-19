@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+
+//! The argument of a set operation is a set-like object. Its keys() and
+//! has() may be ordinary program functions, including on a real Map or Set.
+
+use crate::builtins::validate::{Check, Checked, require, values};
+use super::{Step, identity, insert, new, table, table_mut};
+use crate::builtins::{Continuation, consume};
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Algebra {
+    target: Value,
+    other: Value,
+    op: String,
+    result: Value,
+    has: Value,
+    index: usize,
+    pending: Value,
+}
+
+// GetSetRecord reads size (including numeric conversion), has, then
+// keys. Capture each result even when the next getter changes the object.
+#[derive(Clone,Copy,Debug,Serde)]
+enum Phase { Size, Number, Has, Keys }
+
+#[derive(Clone,Debug,Serde)]
+pub(crate) struct Operand {
+    target:Value,
+    other:Value,
+    op:String,
+    phase:Phase,
+    size:usize,
+    has:Value,
+}
+
+impl Operand {
+    pub(super) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        let key = match self.phase {
+            Phase::Size if matches!(value, Value::Object(_)) => {
+                self.phase = Phase::Number;
+                return crate::builtins::to_primitive(
+                    vm,
+                    value,
+                    "number",
+                    crate::task::Frame::Builtin(Continuation::Collection(Step::Operand(self))),
+                );
+            }
+            Phase::Size | Phase::Number => {
+                let size = vm.number(&value)?.trunc();
+                if size.is_nan() {
+                    return Err(Fault::type_error(
+                        format!("Set.{} received a Set-like object with an invalid size.",self.op),
+                    ));
+                }
+                if size < 0.0 {
+                    return Err(Fault::range(
+                        format!("Set.{} received a Set-like object with a negative size.",self.op),
+                    ));
+                }
+                self.size = size as usize;
+                self.phase = Phase::Has;
+                "has"
+            }
+            Phase::Has | Phase::Keys if !vm.is_callable(&value) => {
+                return Err(Fault::type_error(
+                    format!("Set.{} expects callable 'has' and 'keys' methods.",self.op),
+                ));
+            }
+            Phase::Has => {
+                self.has = value;
+                self.phase = Phase::Keys;
+                "keys"
+            }
+            Phase::Keys => return Algebra::begin(vm, self, value),
+        };
+        vm.get_async(
+            &self.other.clone(),
+            key,
+            Continuation::Collection(Step::Operand(self)),
+        )
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.target)?;
+        check.object(&self.other)?;
+        check.value(&self.has)?;
+        require(valid_operation(&self.op), "set operand")
+    }
+}
+
+fn valid_operation(op: &str) -> bool {
+    matches!(op,"union"|"difference"|"intersection"|"symmetricDifference"|"isSubsetOf"|"isSupersetOf"|"isDisjointFrom")
+}
+
+impl Algebra {
+    pub(super) fn start(vm: &mut Vm, target: Value, op: &str, other: Value) -> Result<Value> {
+        if vm.is_promise(&other) {
+            return Err(crate::vm::unawaited());
+        }
+        if !matches!(other,Value::Object(_)) || vm.namespace_path(&other).is_some() {
+            return Err(Fault::type_error(format!("Set.{op} expects a Set-like object.")));
+        }
+        let reader = Operand {
+            target,
+            other: other.clone(),
+            op: op.into(),
+            phase: Phase::Size,
+            size: 0,
+            has: Value::Undefined,
+        };
+        vm.get_async(
+            &other,
+            "size",
+            Continuation::Collection(Step::Operand(reader)),
+        )
+    }
+
+    fn begin(vm: &mut Vm, operand: Operand, keys: Value) -> Result<Value> {
+        let Operand {
+            target,
+            other,
+            op,
+            size,
+            has,
+            ..
+        } = operand;
+        let op = op.as_str();
+        let own = table(vm, &target)?.index.len();
+        if (op == "isSubsetOf" && own > size) || (op == "isSupersetOf" && own < size) {
+            return Ok(Value::Bool(false));
+        }
+        let result = if op.starts_with("is") {
+            Value::Bool(true)
+        } else {
+            let result = new(vm, "Set")?;
+            if op != "intersection" {
+                let mut index = 0;
+                while let Some((key, _)) = table(vm, &target)?.pair(&mut index) {
+                    vm.charge(1)?;
+                    insert(vm, &result, key, Value::Undefined)?;
+                }
+            }
+            result
+        };
+        let asks = op == "isSubsetOf"
+            || (matches!(op, "intersection" | "difference" | "isDisjointFrom") && own <= size);
+        let state = Self {
+            target,
+            other: other.clone(),
+            op: op.to_string(),
+            result,
+            has: if asks { has } else { Value::Undefined },
+            index: 0,
+            pending: Value::Undefined,
+        };
+        if asks {
+            return state.ask(vm);
+        }
+        vm.invoke(
+            keys,
+            other,
+            vec![],
+            Continuation::Collection(Step::Set(state)),
+        )
+    }
+
+    fn ask(mut self, vm: &mut Vm) -> Result<Value> {
+        let source = if self.op == "difference" {
+            &self.result
+        } else {
+            &self.target
+        };
+        let before = self.index;
+        let entry = table(vm, source)?.pair(&mut self.index);
+        vm.charge(self.index - before)?;
+        let Some((key, _)) = entry else {
+            return Ok(self.result);
+        };
+        self.pending = key.clone();
+        vm.invoke(
+            self.has.clone(),
+            self.other.clone(),
+            vec![key],
+            Continuation::Collection(Step::Set(self)),
+        )
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        if matches!(self.has, Value::Undefined) {
+            if !matches!(value, Value::Object(_)) {
+                return Err(Fault::type_error(
+                    format!("Set.{} expects 'keys' to return an iterator object.", self.op),
+                ));
+            }
+            return consume::set_keys(vm, value, self);
+        }
+        let item = std::mem::take(&mut self.pending);
+        if self.accept(vm, item, value.truthy())? {
+            self.ask(vm)
+        } else {
+            Ok(Value::Bool(false))
+        }
+    }
+
+    pub(crate) fn accept_key(&self, vm: &mut Vm, item: Value) -> Result<bool> {
+        let found = table(vm, &self.target)?
+            .index
+            .contains_key(&identity(&item));
+        self.accept(vm, item, found)
+    }
+
+    fn accept(&self, vm: &mut Vm, item: Value, found: bool) -> Result<bool> {
+        match self.op.as_str() {
+            "union" => insert(vm, &self.result, item, Value::Undefined)?,
+            "intersection" if found => insert(vm, &self.result, item, Value::Undefined)?,
+            "difference" if found => {
+                table_mut(vm, &self.result)?.remove(&item);
+            }
+            "symmetricDifference" => {
+                if found {
+                    table_mut(vm, &self.result)?.remove(&item);
+                } else {
+                    insert(vm, &self.result, item, Value::Undefined)?;
+                }
+            }
+            "isSubsetOf" | "isSupersetOf" => return Ok(found),
+            "isDisjointFrom" => return Ok(!found),
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn finish(self) -> Value {
+        self.result
+    }
+}
+
+impl Algebra {
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.object(&self.target)?;
+        check.object(&self.other)?;
+        values(check, &[&self.result, &self.has, &self.pending])?;
+        require(
+            self.index <= check.limits().max_heap_bytes / 128 && valid_operation(&self.op),
+            "set operation",
+        )
+    }
+}

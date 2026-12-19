@@ -1,0 +1,150 @@
+#![dialect(Rust)]
+
+use super::{Call, Client, Inbox, Response};
+use crate::error::codec_status;
+use crate::{CallId, Code, Error, Metadata, Method, Result, Status};
+use rattle_serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Instant;
+
+impl<I, O> Call<I, O> {
+    pub fn id(&self) -> CallId {
+        self.id
+    }
+
+    pub fn method(&self) -> &Method<I, O> {
+        &self.method
+    }
+
+    fn state<'a>(&self, client: &'a Client) -> Option<&'a Inbox> {
+        client
+            .calls
+            .get(&self.id)
+            .filter(|s| Arc::ptr_eq(&s.token, &self.token))
+    }
+
+    fn state_mut<'a>(&self, client: &'a mut Client) -> Result<&'a mut Inbox> {
+        client
+            .calls
+            .get_mut(&self.id)
+            .filter(|s| Arc::ptr_eq(&s.token, &self.token))
+            .ok_or(Error::WrongCall)
+    }
+
+    pub fn metadata<'a>(&self, client: &'a Client) -> Option<&'a Metadata> {
+        self.state(client)?.metadata.as_ref()
+    }
+
+    pub fn status<'a>(&self, client: &'a Client) -> Option<&'a Status> {
+        self.state(client)?.status.as_ref()
+    }
+
+    pub fn deadline(&self, client: &Client) -> Option<Instant> {
+        self.state(client)?;
+        client.connection.deadline(self.id)
+    }
+
+    pub fn can_send(&self, client: &Client) -> bool {
+        self.method.kind().client_streaming()
+            && self.state(client).is_some_and(|s| s.status.is_none())
+            && client.connection.can_send(self.id)
+    }
+
+    fn check_sender(&self, client: &Client) -> Result<()> {
+        if !self.method.kind().client_streaming() {
+            return Err(Error::WrongKind);
+        }
+        if self.state(client).ok_or(Error::WrongCall)?.status.is_some() {
+            return Err(rattle_grpc::Error::Closed.into());
+        }
+        Ok(())
+    }
+
+    pub fn send(&self, client: &mut Client, input: &I) -> Result<()>
+    where
+        I: Serialize,
+    {
+        self.check_sender(client)?;
+        let data = self.method.request_codec().encode(input)?;
+        Ok(client.connection.send(self.id, data)?)
+    }
+
+    pub fn half_close(&self, client: &mut Client) -> Result<()> {
+        self.check_sender(client)?;
+        Ok(client.connection.half_close(self.id)?)
+    }
+
+    pub fn cancel(&self, client: &mut Client) -> Result<()> {
+        if self.state(client).ok_or(Error::WrongCall)?.status.is_none() {
+            client.connection.cancel(self.id)?;
+            let state = self.state_mut(client)?;
+            state.data = None;
+            state.status = Some(Status::new(Code::Cancelled, "Cancelled by client"));
+        }
+        Ok(())
+    }
+
+    /// Poll for a completed single response. Pending returns None. Once
+    /// retrieved, a second attempt returns AlreadyRead.
+    pub fn response(&self, client: &mut Client) -> Result<Option<Response<O>>>
+    where
+        O: Deserialize,
+    {
+        if self.method.kind().server_streaming() {
+            return Err(Error::WrongKind);
+        }
+        let state = self.state_mut(client)?;
+        if state.read {
+            return Err(Error::AlreadyRead);
+        }
+        let Some(status) = &state.status else {
+            return Ok(None);
+        };
+        state.read = true;
+        if !status.is_ok() {
+            return Err(Error::Status(status.clone()));
+        }
+        let data = state.data.take().ok_or(Error::AlreadyRead)?;
+        let message = match self.method.response_codec().decode(&data) {
+            Ok(message) => message,
+            Err(error) => {
+                state.status = Some(codec_status(error.clone()));
+                return Err(Error::Codec(error));
+            }
+        };
+        Ok(Some(Response {
+            message,
+            metadata: state.metadata.clone().unwrap_or_default(),
+            trailers: status.metadata.clone(),
+        }))
+    }
+
+    /// Take one streaming response and release this stream's receive window.
+    /// None means no message is buffered. Check status() for completion.
+    pub fn next(&self, client: &mut Client) -> Result<Option<O>>
+    where
+        O: Deserialize,
+    {
+        if !self.method.kind().server_streaming() {
+            return Err(Error::WrongKind);
+        }
+        let Some(data) = self.state_mut(client)?.data.take() else {
+            return Ok(None);
+        };
+        match self.method.response_codec().decode(&data) {
+            Ok(value) => {
+                if client.connection.is_open(self.id) {
+                    client.connection.resume(self.id)?;
+                }
+                Ok(Some(value))
+            }
+            Err(error) => {
+                if client.connection.is_open(self.id) {
+                    client.connection.cancel(self.id)?;
+                }
+                self.state_mut(client)?.status = Some(codec_status(error.clone()));
+                Err(Error::Codec(error))
+            }
+        }
+    }
+}

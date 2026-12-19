@@ -1,0 +1,195 @@
+#![dialect(Rust)]
+
+//! Typed arrays, DataView and Buffer use one set of conversions between
+//! JavaScript values and bits. Endianness belongs to the access, not storage.
+
+use crate::builtins::math::f16_round;
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::{Vm, convert::to_int32};
+use rattle_serde::Serde;
+
+macro_rules! kinds {
+    ($($kind:ident: $bytes:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serde)]
+        pub(crate) enum Kind {
+            DataView,
+            Buffer,
+            $($kind,)*
+        }
+
+        impl Kind {
+            pub const ARRAYS: &[Self] = &[$(Self::$kind,)*];
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    Self::DataView => "DataView",
+                    Self::Buffer => "Buffer",
+                    $(Self::$kind => stringify!($kind),)*
+                }
+            }
+
+            pub fn parse(name: &str) -> Option<Self> {
+                Some(match name {
+                    "DataView" => Self::DataView,
+                    "Buffer" => Self::Buffer,
+                    $(stringify!($kind) => Self::$kind,)*
+                    _ => return None,
+                })
+            }
+
+            pub fn size(self) -> usize {
+                match self {
+                    Self::DataView | Self::Buffer => 1,
+                    $(Self::$kind => $bytes,)*
+                }
+            }
+        }
+    };
+}
+
+kinds! {
+    Int8Array: 1,
+    Uint8Array: 1,
+    Uint8ClampedArray: 1,
+    Int16Array: 2,
+    Uint16Array: 2,
+    Int32Array: 4,
+    Uint32Array: 4,
+    Float16Array: 2,
+    Float32Array: 4,
+    Float64Array: 8,
+    BigInt64Array: 8,
+    BigUint64Array: 8,
+}
+
+impl Kind {
+    pub fn bigint(self) -> bool {
+        matches!(self, Self::BigInt64Array | Self::BigUint64Array)
+    }
+
+    pub fn bytes(self) -> bool {
+        matches!(self, Self::Buffer | Self::Uint8Array)
+    }
+
+    pub fn typed(self) -> bool {
+        self != Self::DataView
+    }
+
+    pub fn array(self) -> Self {
+        if self == Self::Buffer {
+            Self::Uint8Array
+        } else {
+            self
+        }
+    }
+
+    pub fn decode(self, bytes: &[u8], little: bool) -> Value {
+        use Kind::*;
+        let bits = read(bytes, little);
+        let number = match self {
+            Int8Array => bits as i8 as f64,
+            Int16Array => bits as i16 as f64,
+            Int32Array => bits as i32 as f64,
+            Float16Array => widen(bits as u16),
+            Float32Array => f32::from_bits(bits as u32) as f64,
+            Float64Array => f64::from_bits(bits),
+            BigInt64Array => return Value::BigInt((bits as i64).to_string()),
+            BigUint64Array => return Value::BigInt(bits.to_string()),
+            _ => bits as f64,
+        };
+        Value::Number(number)
+    }
+
+    pub fn encode(self, vm: &mut Vm, value: &Value) -> Result<u64> {
+        use Kind::*;
+        if self.bigint() {
+            let decimal = vm.bigint(value)?;
+            vm.charge(1 + decimal.len() / 32)?;
+            return Ok(low_word(&decimal));
+        }
+        let n = vm.number(value)?;
+        Ok(match self {
+            Uint8ClampedArray => n.clamp(0.0, 255.0).round_ties_even() as u64,
+            Float16Array => narrow(n) as u64,
+            Float32Array => (n as f32).to_bits() as u64,
+            Float64Array => n.to_bits(),
+            DataView => return Err(Fault::type_error("DataView has no indexed elements.")),
+            _ => to_int32(n) as u64,
+        })
+    }
+}
+
+/// Compute the low 64 bits of a canonical BigInt directly. No temporary
+/// integer of the source's full magnitude is needed to wrap a typed write.
+fn low_word(text: &str) -> u64 {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let value = digits.bytes().fold(0u64, |n, digit| {
+        n.wrapping_mul(10).wrapping_add((digit - b'0') as u64)
+    });
+    if text.starts_with('-') {
+        value.wrapping_neg()
+    } else {
+        value
+    }
+}
+
+pub(super) fn read(bytes: &[u8], little: bool) -> u64 {
+    let mut word = [0u8; 8];
+    if little {
+        word[..bytes.len()].copy_from_slice(bytes);
+        u64::from_le_bytes(word)
+    } else {
+        word[8 - bytes.len()..].copy_from_slice(bytes);
+        u64::from_be_bytes(word)
+    }
+}
+
+pub(super) fn write(bytes: &mut [u8], bits: u64, little: bool) {
+    if little {
+        bytes.copy_from_slice(&bits.to_le_bytes()[..bytes.len()]);
+    } else {
+        bytes.copy_from_slice(&bits.to_be_bytes()[8 - bytes.len()..]);
+    }
+}
+
+fn narrow(value: f64) -> u16 {
+    let n = f16_round(value);
+    let sign = (n.to_bits() >> 48) as u16 & 0x8000;
+    if n.is_nan() {
+        return sign | 0x7e00;
+    }
+    if n.is_infinite() {
+        return sign | 0x7c00;
+    }
+    let bits = n.abs().to_bits();
+    let exponent = (bits >> 52) as u16;
+    if exponent < 1009 {
+        return sign | (n.abs() * 16777216.0) as u16;
+    }
+    sign | ((exponent - 1008) << 10) | (bits >> 42) as u16 & 0x3ff
+}
+
+fn widen(bits: u16) -> f64 {
+    let exponent = (bits >> 10) & 31;
+    let fraction = (bits & 0x3ff) as u64;
+    let n = match exponent {
+        0 => fraction as f64 / 16777216.0,
+        31 => f64::from_bits((0x7ff << 52) | (fraction << 42)),
+        _ => f64::from_bits(((exponent as u64 + 1008) << 52) | (fraction << 42)),
+    };
+    if bits & 0x8000 != 0 { -n } else { n }
+}
+
+#[test]
+fn binary16_roundtrips_all_finite_values_including_signed_zero() {
+    for bits in 0..=u16::MAX {
+        let n = widen(bits);
+        if !n.is_nan() {
+            assert_eq!(narrow(n), bits);
+        }
+    }
+    assert_eq!(narrow(65520.0), 0x7c00);
+    assert_eq!(narrow(1.00048828125), 0x3c00);
+    assert_eq!(narrow(1.0004882812500002), 0x3c01);
+}

@@ -1,0 +1,220 @@
+#![dialect(Rust)]
+
+//! Focused physical-key capture. The host owns any actual key registration.
+
+mod state;
+
+pub use state::*;
+use crate::{Access, Keybind, Kit};
+use rune_runtime::{El, Shortcut, ShortcutError, Tx, col, row, text};
+use std::rc::Rc;
+
+type Notify<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
+type Validate<S> = Box<dyn Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutRejection>>;
+
+pub struct ShortcutRecorder<'a, S> {
+    key: String,
+    state: &'a ShortcutRecorderState,
+    access: Access<S, ShortcutRecorderState>,
+    label: Option<String>,
+    width: f32,
+    disabled: bool,
+    unmodified: bool,
+    begin: Option<Notify<S>>,
+    cancel: Option<Notify<S>>,
+    validate: Option<Validate<S>>,
+    message: Box<dyn Fn(&ShortcutError, Option<&Shortcut>) -> String>,
+}
+
+impl<'a, S: 'static> ShortcutRecorder<'a, S> {
+    pub fn new(
+        key: impl Into<String>,
+        state: &'a ShortcutRecorderState,
+        access: impl Fn(&mut S) -> &mut ShortcutRecorderState + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            state,
+            access: Rc::new(access),
+            width: 240.0,
+            label: None,
+            disabled: false,
+            unmodified: false,
+            begin: None,
+            cancel: None,
+            validate: None,
+            message: Box::new(shortcut_error_message),
+        }
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn width(mut self, points: f32) -> Self {
+        if points.is_finite() {
+            self.width = points.max(1.0);
+        }
+        self
+    }
+
+    pub fn disabled(mut self, value: bool) -> Self {
+        self.disabled = value;
+        self
+    }
+
+    pub fn allow_unmodified(mut self) -> Self {
+        self.unmodified = true;
+        self
+    }
+
+    pub fn on_begin(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.begin = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_cancel(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.cancel = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_change(
+        self,
+        f: impl Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutError> + 'static,
+    ) -> Self {
+        self.on_validate(move |s, value, tx| f(s, value, tx).map_err(ShortcutRejection::from))
+    }
+
+    /// Accept or reject the proposed binding. Returning an error retains the old binding.
+    pub fn on_validate(
+        mut self,
+        f: impl Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutRejection> + 'static,
+    ) -> Self {
+        self.validate = Some(Box::new(f));
+        self
+    }
+
+    pub fn error_message(
+        mut self,
+        f: impl Fn(&ShortcutError, Option<&Shortcut>) -> String + 'static,
+    ) -> Self {
+        self.message = Box::new(f);
+        self
+    }
+
+    pub fn build(self, k: &Kit) -> El<S> {
+        let state = self.state;
+        let caps = state.keycaps();
+        let recording = state.is_recording();
+        let placeholder = if recording {
+            "Press shortcut"
+        } else {
+            "Record shortcut"
+        };
+        let value = if caps.is_empty() {
+            placeholder.into()
+        } else {
+            caps.join(" + ")
+        };
+        let error = state.rejection().map(|reason| match reason {
+            ShortcutRejection::Error(e) => (self.message)(e, state.refused()),
+            _ => shortcut_rejection_message(reason, state.refused()),
+        });
+        let border = if error.is_some() {
+            k.c.danger.border
+        } else if recording {
+            k.c.border_focus
+        } else {
+            k.c.border_base
+        };
+        let begin = self.access.clone();
+        let blur = self.access.clone();
+        let cancel = self.cancel.clone();
+        let field = row()
+            .key(&self.key)
+            .role("button")
+            .label(self.label.unwrap_or_else(|| "Record shortcut".into()))
+            .value(value)
+            .when(
+                recording,
+                |e| e.description("Press a shortcut. Escape cancels. Backspace clears."),
+            )
+            .h(34.0)
+            .w_full()
+            .pad_x(8.0)
+            .gap(4.0)
+            .center_y()
+            .clip(true)
+            .radius(k.radius.md)
+            .fill(k.c.bg_base)
+            .border(1.0, border)
+            .when(
+                caps.is_empty(),
+                |e| e.child(
+                    text(placeholder)
+                        .color(k.c.text_muted)
+                        .font(k.ty.ui)
+                        .aria_hidden(true),
+                ),
+            )
+            .children(
+                caps.into_iter()
+                    .map(|cap| Keybind::new(cap).build(k).aria_hidden(true)),
+            )
+            .on_press_tx(move |s, tx| {
+                if !begin(s).is_recording() {
+                    begin(s).begin();
+                    if let Some(f) = &self.begin {
+                        f(s, tx);
+                    }
+                }
+            })
+            .on_focus(move |s, active, tx| {
+                if !active
+                    && blur(s).blur()
+                    && let Some(f) = &cancel
+                {
+                    f(s, tx);
+                }
+            })
+            .on_event(move |s, tx, event| {
+                match (self.access)(s).step(event, self.unmodified) {
+                    ShortcutStep::Pass => return false,
+                    ShortcutStep::Consumed => {}
+                    ShortcutStep::Cancelled => {
+                        if let Some(f) = &self.cancel {
+                            f(s, tx);
+                        }
+                    }
+                    ShortcutStep::Propose(value) => {
+                        let result = self
+                            .validate
+                            .as_ref()
+                            .map_or(Ok(()), |f| f(s, value.as_ref(), tx));
+                        (self.access)(s).finish_validation(value, result);
+                    }
+                }
+                true
+            });
+        col()
+            .key(format!("{}-field", self.key))
+            .w(self.width)
+            .gap(4.0)
+            .child(k.pressable(field, self.disabled))
+            .when_some(
+                error,
+                |e, reason| e.child(
+                    text(reason)
+                        .role("alert")
+                        .font(k.ty.small_medium)
+                        .color(k.c.danger.fg)
+                        .wrap_text(true)
+                        .w_full(),
+                ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests;

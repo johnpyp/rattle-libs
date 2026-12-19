@@ -1,0 +1,474 @@
+#![dialect(Rust)]
+
+//! Map, Set and weak variants. Each live cursor is a position in insertion
+//! order. Removing an entry leaves a tombstone, so deleting and reinserting
+//! the same key during iteration visits it again at the end.
+
+use crate::builtins::validate::{Check, Checked, require, values};
+use super::{
+    Continuation, Data, arg, callback, consume, incompatible, index_value, iterators, methods,
+    unknown,
+};
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+use std::collections::BTreeMap;
+
+mod sets;
+
+pub(super) use sets::Algebra;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serde)]
+enum Family {
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+}
+
+impl Family {
+    fn parse(name: &str) -> Result<Self> {
+        match name {
+            "Map" => Ok(Self::Map),
+            "Set" => Ok(Self::Set),
+            "WeakMap" => Ok(Self::WeakMap),
+            "WeakSet" => Ok(Self::WeakSet),
+            _ => Err(unknown(name)),
+        }
+    }
+
+    fn pairs(self) -> bool {
+        matches!(self, Self::Map | Self::WeakMap)
+    }
+
+    fn weak(self) -> bool {
+        matches!(self, Self::WeakMap | Self::WeakSet)
+    }
+
+    fn check_key(self, vm: &Vm, key: &Value) -> Result<()> {
+        if self.weak() && !matches!(key, Value::Object(_)) {
+            let label = if self.pairs() {
+                "as weak map key"
+            } else {
+                "in weak set"
+            };
+            return Err(Fault::type_error(
+                format!("Invalid value used {label}: {} cannot be held weakly.",super::describe(vm,key)),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serde)]
+struct Entry {
+    key: Value,
+    value: Value,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Table {
+    family: Family,
+    entries: Vec<Entry>,
+    index: BTreeMap<String, usize>,
+}
+
+/// SameValueZero, including all NaNs and both signs of zero. Type tags
+/// distinguish numeric keys from their text and object references from IDs.
+fn identity(key: &Value) -> String {
+    match key {
+        Value::Number(n) => {
+            let number = if n.is_nan() {
+                f64::NAN
+            } else if *n == 0.0 {
+                0.0
+            } else {
+                *n
+            };
+            format!("n{}", number.to_bits())
+        }
+        Value::BigInt(text) => format!("i{text}"),
+        Value::String(text) => format!("s{text}"),
+        Value::Object(id) => format!("o{id}"),
+        Value::Symbol(id) => format!("y{id}"),
+        Value::Bool(b) => format!("b{b}"),
+        Value::Null => String::from("null"),
+        Value::Undefined => String::from("undefined"),
+        Value::Hole => String::from("hole"),
+    }
+}
+
+fn normalize(key: Value) -> Value {
+    match key {
+        Value::Number(n) if n == 0.0 => Value::Number(0.0),
+        value => value,
+    }
+}
+
+impl Table {
+    pub(super) fn map_entries(&self) -> Option<Vec<(Value, Value)>> {
+        if self.family != Family::Map {
+            return None;
+        }
+        let mut at = 0;
+        Some(std::iter::from_fn(|| self.pair(&mut at)).collect())
+    }
+
+    pub(super) fn set_values(&self) -> Option<Vec<Value>> {
+        if self.family != Family::Set {
+            return None;
+        }
+        Some(
+            self.entries
+                .iter()
+                .filter(|e| !matches!(e.key, Value::Hole))
+                .map(|e| e.key.clone())
+                .collect(),
+        )
+    }
+
+    fn get(&self, key: &Value) -> Option<Value> {
+        let i = *self.index.get(&identity(key))?;
+        self.entries.get(i).map(|entry| entry.value.clone())
+    }
+
+    fn remove(&mut self, key: &Value) -> bool {
+        let Some(i) = self.index.remove(&identity(key)) else {
+            return false;
+        };
+        self.entries[i] = Entry {
+            key: Value::Hole,
+            value: Value::Undefined,
+        };
+        true
+    }
+
+    pub(super) fn pair(&self, at: &mut usize) -> Option<(Value, Value)> {
+        while let Some(entry) = self.entries.get(*at) {
+            *at += 1;
+            if !matches!(entry.key, Value::Hole) {
+                let value = if self.family.pairs() {
+                    &entry.value
+                } else {
+                    &entry.key
+                };
+                return Some((entry.key.clone(), value.clone()));
+            }
+        }
+        None
+    }
+}
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    for class in ["Map", "Set", "WeakMap", "WeakSet"] {
+        vm.register(class, 0)?;
+        let family = Family::parse(class)?;
+        if !family.weak() {
+            vm.getter(class, "size")?;
+        }
+        if family.pairs() {
+            vm.method(class, "get", 1)?;
+        }
+        vm.method(class, "has", 1)?;
+        if family.weak() {
+            vm.method(class, "delete", 1)?;
+        }
+        if family.pairs() {
+            methods(
+                vm,
+                class,
+                &[("set", 2), ("getOrInsert", 2), ("getOrInsertComputed", 2)],
+            )?;
+        } else {
+            vm.method(class, "add", 1)?;
+        }
+        if family.weak() {
+            continue;
+        }
+        methods(vm, class, &[("delete", 1), ("clear", 0)])?;
+        if family.pairs() {
+            vm.method(class, "keys", 0)?;
+        }
+        methods(vm, class, &[("values", 0), ("entries", 0)])?;
+        if !family.pairs() {
+            vm.alias(class, "keys", "values")?;
+        }
+        vm.method(class, "forEach", 1)?;
+        vm.alias(
+            class,
+            "@@iterator",
+            if family.pairs() { "entries" } else { "values" },
+        )?;
+    }
+    vm.static_method("Map", "groupBy", 2)?;
+    methods(
+        vm,
+        "Set",
+        &[
+            ("union", 1),
+            ("intersection", 1),
+            ("difference", 1),
+            ("symmetricDifference", 1),
+            ("isSubsetOf", 1),
+            ("isSupersetOf", 1),
+            ("isDisjointFrom", 1),
+        ],
+    )
+}
+
+pub(super) fn new(vm: &mut Vm, class: &str) -> Result<Value> {
+    let table = Table {
+        family: Family::parse(class)?,
+        entries: vec![],
+        index: BTreeMap::new(),
+    };
+    vm.builtin(class, Data::Collection(table))
+}
+
+pub(super) fn table<'a>(vm: &'a Vm, target: &Value) -> Result<&'a Table> {
+    match vm.data(target) {
+        Some(Data::Collection(table)) => Ok(table),
+        _ => Err(Fault::type_error("Expected a collection.")),
+    }
+}
+
+fn table_mut<'a>(vm: &'a mut Vm, target: &Value) -> Result<&'a mut Table> {
+    match vm.data_mut(target) {
+        Some(Data::Collection(table)) => Ok(table),
+        _ => Err(Fault::type_error("Expected a collection.")),
+    }
+}
+
+pub(super) fn insert(vm: &mut Vm, target: &Value, key: Value, value: Value) -> Result<()> {
+    let key = normalize(key);
+    let table = table(vm, target)?;
+    table.family.check_key(vm, &key)?;
+    let tag = identity(&key);
+    if let Some(&index) = table.index.get(&tag) {
+        let previous = table.entries[index].value.bytes();
+        vm.reserve(value.bytes().saturating_sub(previous))?;
+        table_mut(vm, target)?.entries[index].value = value;
+        return Ok(());
+    }
+    vm.reserve(128 + tag.len() + key.bytes() + value.bytes())?;
+    let table = table_mut(vm, target)?;
+    table.index.insert(tag, table.entries.len());
+    table.entries.push(Entry { key, value });
+    Ok(())
+}
+
+pub(super) fn group(vm: &mut Vm, target: &Value, key: Value, item: Value) -> Result<()> {
+    let bucket = if let Some(existing) = table(vm, target)?.get(&key) {
+        existing
+    } else {
+        let bucket = vm.array(vec![])?;
+        insert(vm, target, key, bucket.clone())?;
+        bucket
+    };
+    let i = super::length(vm, &bucket)?;
+    vm.set(&bucket, &i.to_string(), item)
+}
+
+pub(super) fn call(
+    vm: &mut Vm,
+    class: &str,
+    name: &str,
+    this: Value,
+    args: Vec<Value>,
+    construct: bool,
+) -> Result<Value> {
+    let key = arg(&args, 0);
+    let value = arg(&args, 1);
+    if name == class {
+        if !construct {
+            return Err(Fault::type_error(format!("Constructor {class} requires 'new'.")));
+        }
+        let target = new(vm, class)?;
+        if key.is_nullish() {
+            return Ok(target);
+        }
+        return consume::collection(vm, key.clone(), target);
+    }
+    if name == "Map.groupBy" {
+        return consume::group_by(vm, &args, true);
+    }
+    let family = Family::parse(class)?;
+    if !matches!(vm.data(&this), Some(Data::Collection(table)) if table.family == family) {
+        return Err(incompatible(vm, name, &this));
+    }
+    let op = name.rsplit('.').next().unwrap_or(name);
+    match op {
+        "size" => Ok(index_value(table(vm, &this)?.index.len())),
+        "get" => Ok(table(vm, &this)?.get(key).unwrap_or(Value::Undefined)),
+        "has" => Ok(Value::Bool(table(vm, &this)?.index.contains_key(&identity(key)))),
+        "set" | "add" => {
+            let v = if family.pairs() {
+                value.clone()
+            } else {
+                Value::Undefined
+            };
+            insert(vm, &this, key.clone(), v)?;
+            Ok(this)
+        }
+        "delete" => Ok(Value::Bool(table_mut(vm, &this)?.remove(key))),
+        "clear" => {
+            vm.charge(table(vm, &this)?.entries.len())?;
+            let table = table_mut(vm, &this)?;
+            for entry in &mut table.entries {
+                *entry = Entry {
+                    key: Value::Hole,
+                    value: Value::Undefined,
+                };
+            }
+            table.index.clear();
+            Ok(Value::Undefined)
+        }
+        "getOrInsert" | "getOrInsertComputed" => {
+            family.check_key(vm, key)?;
+            let computed = op == "getOrInsertComputed";
+            if computed {
+                callback(vm, value, &format!("{class}.{op}"))?;
+            }
+            if let Some(existing) = table(vm, &this)?.get(key) {
+                return Ok(existing);
+            }
+            let key = normalize(key.clone());
+            if computed {
+                let step = Step::Insert(Insert {
+                    target: this,
+                    key: key.clone(),
+                });
+                return vm.invoke(
+                    value.clone(),
+                    Value::Undefined,
+                    vec![key],
+                    Continuation::Collection(step),
+                );
+            }
+            insert(vm, &this, key, value.clone())?;
+            Ok(value.clone())
+        }
+        "entries" | "keys" | "values" => iterators::position(vm, this, op),
+        "forEach" => {
+            callback(vm, key, &format!("{class}.forEach"))?;
+            Visit {
+                target: this,
+                callback: key.clone(),
+                receiver: value.clone(),
+                index: 0,
+            }
+            .advance(vm)
+        }
+        _ if family == Family::Set => Algebra::start(vm, this, op, key.clone()),
+        _ => Err(unknown(name)),
+    }
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Insert {
+    target: Value,
+    key: Value,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Visit {
+    target: Value,
+    callback: Value,
+    receiver: Value,
+    index: usize,
+}
+
+impl Visit {
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        let before = self.index;
+        let item = table(vm, &self.target)?.pair(&mut self.index);
+        vm.charge(self.index - before)?;
+        let Some((key, value)) = item else {
+            return Ok(Value::Undefined);
+        };
+        let args = vec![value, key, self.target.clone()];
+        vm.invoke(
+            self.callback.clone(),
+            self.receiver.clone(),
+            args,
+            Continuation::Collection(Step::Visit(self)),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) enum Step {
+    Insert(Insert),
+    Visit(Visit),
+    Operand(sets::Operand),
+    Set(Algebra),
+}
+
+impl Step {
+    pub(super) fn resume(self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match self {
+            Self::Insert(pending) => {
+                insert(vm, &pending.target, pending.key, value.clone())?;
+                Ok(value)
+            }
+            Self::Visit(pending) => pending.advance(vm),
+            Self::Operand(pending) => pending.resume(vm, value),
+            Self::Set(pending) => pending.resume(vm, value),
+        }
+    }
+}
+
+impl Table {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        require(
+            self.entries.len() <= check.limits().max_heap_bytes / 128,
+            "collection size",
+        )?;
+        let mut live = 0;
+        for (i, entry) in self.entries.iter().enumerate() {
+            values(check, &[&entry.key, &entry.value])?;
+            if matches!(entry.key, Value::Hole) {
+                require(
+                    matches!(entry.value, Value::Undefined),
+                    "deleted collection entry",
+                )?;
+                continue;
+            }
+            if self.family.weak() {
+                check.object(&entry.key)?;
+            }
+            if !self.family.pairs() {
+                require(matches!(entry.value, Value::Undefined), "set value")?;
+            }
+            require(
+                self.index.get(&identity(&entry.key)) == Some(&i),
+                "collection key index",
+            )?;
+            live += 1;
+        }
+        require(live == self.index.len(), "collection index size")
+    }
+}
+
+impl Step {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        match self {
+            Self::Insert(step) => {
+                check.object(&step.target)?;
+                check.value(&step.key)
+            }
+            Self::Visit(step) => {
+                check.object(&step.target)?;
+                check.object(&step.callback)?;
+                check.value(&step.receiver)?;
+                require(
+                    step.index <= check.limits().max_heap_bytes / 128,
+                    "collection cursor",
+                )
+            }
+            Self::Operand(step) => step.validate(check),
+            Self::Set(step) => step.validate(check),
+        }
+    }
+}

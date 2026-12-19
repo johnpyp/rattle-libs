@@ -1,0 +1,342 @@
+#![dialect(Rust)]
+
+use super::*;
+
+mod arrows;
+mod metadata;
+mod table;
+
+use arrows::Arrow;
+use metadata::Metadata;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Reference,
+    Actor,
+    Case,
+    Rectangle,
+    Boundary,
+    Table,
+    Edge,
+}
+
+impl Kind {
+    fn case(self) -> bool {
+        matches!(self, Self::Case | Self::Rectangle)
+    }
+}
+
+// References can precede declarations. In particular an unlabeled endpoint
+// can turn out to be an actor, and metadata can name an edge instead of a box.
+#[derive(Default)]
+struct Cases {
+    kinds: BTreeMap<String, Kind>,
+    metadata: BTreeMap<String, Metadata>,
+    stereotypes: BTreeMap<String, String>,
+    notes: Vec<(String, String, usize)>,
+    style_targets: Vec<(String, usize)>,
+    edge_lines: Vec<usize>,
+    table_bytes: usize,
+}
+
+pub(super) fn parse(m: &mut Model, rows: Rows, rotate: bool) -> Result<(), Error> {
+    let mut cases = Cases::default();
+    for row in rows {
+        let mut t = Tokens::usecase(&row);
+        let inside = m.parent().is_some();
+        if row.text == "end" {
+            m.close(t.number)?;
+        } else if t.exact("systemBoundary") {
+            if inside {
+                return Err(t.error("system boundaries cannot be nested"));
+            }
+            let id = cases.element(m, &mut t, Kind::Boundary)?;
+            t.done()?;
+            let i = m.node(&id);
+            m.open(i, t.number)?;
+        } else if t.exact("note") {
+            if inside || !t.exact("for") {
+                return Err(t.error("expected a top-level 'note for'"));
+            }
+            let target = identifier(&mut t)?;
+            if t.rest.is_empty() || t.rest.starts_with(',') {
+                return Err(t.error("expected a note for one actor or use case"));
+            }
+            cases
+                .notes
+                .push((target.to_string(), display(t.rest, t.number)?, t.number));
+        } else if t.exact("json") {
+            if inside {
+                return Err(t.error("JSON tables belong outside a system boundary"));
+            }
+            let id = identifier(&mut t)?;
+            cases.declare(id, Kind::Table, t.number)?;
+            let text = table::read(&mut t, id)?;
+            cases.table_bytes += text.len();
+            limits::check(
+                t.number,
+                "label bytes",
+                Limits::HARD.max_label_bytes,
+                cases.table_bytes,
+            )?;
+            m.graph.node(id, &text);
+            t.classes(&mut m.styles, id)?;
+            t.done()?;
+        } else if m.directive(&row)? {
+            if inside {
+                return Err(t.error("directives belong outside a system boundary"));
+            }
+            if t.exact("class") || t.exact("style") {
+                loop {
+                    cases
+                        .style_targets
+                        .push((identifier(&mut t)?.to_string(), row.number));
+                    if !t.token(",") {
+                        break
+                    }
+                }
+            }
+        } else {
+            let actor = t.exact("actor");
+            if !actor
+                && matches!(t.rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase().as_str(),
+                "allowmixing" | "newpage" | "package" | "rectangle" | "skinparam")
+            {
+                return Err(t.error("expected a Mermaid use case declaration"));
+            }
+            if !actor && !inside && t.rest.contains("@{") && cases.metadata_statement(t)? {
+                continue;
+            }
+            let kind = if actor { Kind::Actor } else { Kind::Reference };
+            let source = cases.element(m, &mut t, kind)?;
+            if !actor && t.rest.is_empty() {
+                if cases.kinds.get(&source) != Some(&Kind::Rectangle) {
+                    cases.declare(&source, Kind::Case, t.number)?;
+                }
+            } else if actor && t.token(",") {
+                loop {
+                    cases.element(m, &mut t, Kind::Actor)?;
+                    if !t.token(",") {
+                        break;
+                    }
+                }
+            } else if !inside && !t.rest.is_empty() {
+                let arrow = Arrow::read(&mut t)?;
+                if !arrow.id.is_empty() {
+                    cases.declare(&arrow.id, Kind::Edge, t.number)?;
+                }
+                let target = cases.element(m, &mut t, Kind::Reference)?;
+                m.graph.connect(
+                    &source,
+                    &target,
+                    &arrow.text,
+                    arrow.start,
+                    arrow.end,
+                    arrow.stroke,
+                );
+                if let Some(edge) = m.graph.edges.last_mut() {
+                    edge.id = arrow.id;
+                    edge.len = arrow.length;
+                    if edge.stroke == Stroke::Dotted {
+                        edge.ink = if edge.text == "«include»" {
+                            Ink::Accent
+                        } else {
+                            Ink::Warn
+                        };
+                    }
+                }
+                cases.edge_lines.push(t.number);
+            }
+            t.done()?;
+        }
+    }
+    cases.finish(m, rotate)
+}
+
+impl Cases {
+    fn declare(&mut self, id: &str, kind: Kind, line: usize) -> Result<(), Error> {
+        if let Some(&old) = self.kinds.get(id) {
+            let resolves = old == Kind::Reference && !matches!(kind, Kind::Edge | Kind::Boundary);
+            let repeats = old == kind && (kind.case() || kind == Kind::Actor);
+            if !resolves && !repeats {
+                return Err(Error::new(line, "conflicting use case identifiers"));
+            }
+        }
+        self.kinds.insert(id.to_string(), kind);
+        Ok(())
+    }
+
+    fn metadata_statement(&mut self, mut t: Tokens<'_>) -> Result<bool, Error> {
+        let id = name(&mut t)?.0;
+        if !t.token("@{") {
+            return Ok(false);
+        }
+        self.metadata.entry(id).or_default().read(&mut t, true)?;
+        t.done()?;
+        Ok(true)
+    }
+
+    fn element(
+        &mut self,
+        m: &mut Model,
+        t: &mut Tokens<'_>,
+        mut kind: Kind,
+    ) -> Result<String, Error> {
+        let (id, mut title) = name(t)?;
+        if title.is_none() {
+            if t.token("(") {
+                title = Some(display(t.enclosed(")")?, t.number)?);
+                if kind == Kind::Reference {
+                    kind = Kind::Case;
+                }
+            } else if kind != Kind::Actor && t.token("[") {
+                title = Some(display(t.enclosed("]")?, t.number)?);
+                if kind == Kind::Reference {
+                    kind = Kind::Rectangle;
+                }
+            }
+        }
+        if kind == Kind::Reference {
+            if matches!(self.kinds.get(&id), Some(Kind::Edge | Kind::Boundary)) {
+                return Err(t.error("expected an actor, use case or table"));
+            }
+            self.kinds.entry(id.clone()).or_insert(kind);
+        } else {
+            self.declare(&id, kind, t.number)?;
+        }
+        let i = m.node(&id);
+        let parent = m.parent();
+        let node = &mut m.graph.nodes[i];
+        if parent.is_some() && node.parent != parent {
+            return Err(t.error("an element cannot belong to two system boundaries"));
+        }
+        if let Some(title) = title {
+            if id.is_empty() || (node.text != id && node.text != title) {
+                return Err(t.error("empty or conflicting use case labels"));
+            }
+            node.text = title;
+        }
+        if t.token("@{") {
+            self.metadata.entry(id.clone()).or_default().read(t, false)?;
+        }
+        if kind != Kind::Boundary && t.token("<<") {
+            let stereotype = t.enclosed(">>")?;
+            if stereotype.is_empty() {
+                return Err(t.error("empty stereotype"));
+            }
+            if let Some(old) = self.stereotypes.insert(id.clone(), stereotype.to_string()) {
+                if old != stereotype {
+                    return Err(t.error("conflicting use case stereotypes"));
+                }
+            }
+        }
+        t.classes(&mut m.styles, &id)?;
+        Ok(id)
+    }
+
+    fn finish(mut self, m: &mut Model, rotate: bool) -> Result<(), Error> {
+        for kind in self.kinds.values_mut() {
+            if *kind == Kind::Reference {
+                *kind = Kind::Case;
+            }
+        }
+        for (id, line) in self.style_targets {
+            if !self.kinds.contains_key(&id) {
+                return Err(Error::new(line, "unknown style target"));
+            }
+        }
+        for (id, meta) in &self.metadata {
+            meta.validate(self.kinds.get(id).copied())?;
+        }
+        arrows::validate(&m.graph, &self.kinds, &self.edge_lines)?;
+        let defaults = Metadata::default();
+        let mut boundary = 0;
+        let mut actor = 0;
+        let mut case = self.kinds.values().filter(|k| **k == Kind::Actor).count();
+        for node in &mut m.graph.nodes {
+            let kind = self.kinds[&node.id];
+            if let Some(tag) = self.stereotypes.get(&node.id) {
+                node.text = format!("«{tag}»\n{}", node.text);
+            }
+            self.metadata
+                .get(&node.id)
+                .unwrap_or(&defaults)
+                .decorate(kind, &mut node.text);
+            match kind {
+                Kind::Actor => {
+                    node.shape = Shape::Plain;
+                    node.ink = if rotate {
+                        Ink::series(actor)
+                    } else {
+                        Ink::Accent
+                    };
+                    actor += 1;
+                }
+                Kind::Case | Kind::Rectangle => {
+                    if kind == Kind::Case {
+                        node.shape = Shape::Stadium;
+                    }
+                    if rotate {
+                        node.ink = Ink::series(case);
+                        case += 1;
+                    }
+                }
+                Kind::Boundary => {
+                    node.ink = Ink::series(boundary);
+                    boundary += 1;
+                }
+                _ => (),
+            }
+        }
+        for (id, text, line) in self.notes {
+            if !matches!(self.kinds.get(&id), Some(Kind::Actor | Kind::Case | Kind::Rectangle)) {
+                return Err(Error::new(line, "a note must refer to an actor or use case"));
+            }
+            m.note(&text, Some(&id), false);
+        }
+        Ok(())
+    }
+}
+
+fn identifier<'a>(t: &mut Tokens<'a>) -> Result<&'a str, Error> {
+    let n = t
+        .rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(t.rest.len());
+    if n == 0 {
+        return Err(t.error("expected an identifier"));
+    }
+    Ok(t.take(n))
+}
+
+fn name(t: &mut Tokens<'_>) -> Result<(String, Option<String>), Error> {
+    if t.is_quoted() {
+        let title = display(t.quoted()?, t.number)?;
+        let id = title
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        Ok((id, Some(title)))
+    } else {
+        Ok((identifier(t)?.to_string(), None))
+    }
+}
+
+// Backslash escapes are literal in use case labels. A physical line break
+// inside a Markdown string is the notation for a multiline label.
+fn display(raw: &str, line: usize) -> Result<String, Error> {
+    let raw = raw.trim();
+    if raw.starts_with(['"', '\'']) {
+        if raw.contains('\n') && !raw.starts_with("\"`") {
+            return Err(Error::new(line, "multiline use case labels require a Markdown string"));
+        }
+    } else if raw.is_empty()
+        || raw.contains(['(', ')', '[', ']', '{', '}', '"', '\''])
+        || ["--", "..>", ":::", "<<"]
+            .iter()
+            .any(|part| raw.contains(*part))
+    {
+        return Err(Error::new(line, "quote use case labels containing reserved characters"));
+    }
+    Ok(label(&raw.replace('\\', "\\\\")))
+}

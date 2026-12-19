@@ -1,0 +1,269 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_http::http1::{self as http, Limits, Response};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn serve(handle: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/chat?session=abc",listener.local_addr().unwrap());
+    let task = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+        handle(stream);
+    });
+    (url, task)
+}
+
+fn client() -> Client {
+    let time = Duration::from_secs(3);
+    Client::new().limits(Limits {
+        connect_timeout: time,
+        read_timeout: time,
+        write_timeout: time,
+        ..Limits::default()
+    })
+}
+
+#[test]
+fn duplex_tcp_with_auth_ping_and_remote_close() {
+    let (url, task) = serve(|stream| {
+        let server = Server::new().protocol("chat").require_protocol(true);
+        let pending = server.receive(stream).unwrap();
+        assert_eq!(pending.request().path(), "/chat");
+        assert_eq!(pending.request().query(), Some("session=abc"));
+        assert_eq!(pending.request().headers.get("authorization"), Some("Bearer disposable"));
+        let mut ws = pending.accept().unwrap();
+        assert!(ws.headers().get("authorization").is_none());
+        assert_eq!(ws.read().unwrap(), Message::Ping(vec![1,2,3]));
+        assert_eq!(ws.read().unwrap(), Message::Text("Olá!".into()));
+        ws.send_binary(&vec![7;65536]).unwrap();
+        ws.close(Some(Close::new(1000, "done"))).unwrap();
+        assert_eq!(ws.read().unwrap(), Message::Close(Some(Close::new(1000,"done"))));
+        assert!(ws.is_closed());
+    });
+    let mut ws = client()
+        .header("authorization", "Bearer disposable")
+        .protocol("chat")
+        .connect(&url)
+        .unwrap();
+    assert_eq!(ws.protocol(), Some("chat"));
+    ws.send_text_fragment("Ol", false).unwrap();
+    ws.ping(&[1, 2, 3]).unwrap();
+    ws.send_text_fragment("á!", true).unwrap();
+    assert_eq!(ws.read().unwrap(), Message::Pong(vec![1,2,3]));
+    assert_eq!(ws.read().unwrap(), Message::Binary(vec![7;65536]));
+    assert_eq!(ws.read().unwrap(), Message::Close(Some(Close::new(1000,"done"))));
+    assert!(matches!(ws.read(), Err(Error::Closed)));
+    task.join().unwrap();
+}
+
+#[test]
+fn upgrade_on_shared_http_port_and_return_to_regular_requests() {
+    let server = http::Server::bind("127.0.0.1:0", Limits::default())
+        .unwrap()
+        .allow_upgrade();
+    let address = server.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let task = thread::spawn(move || {
+        server.serve_with(
+            || flag.load(Ordering::Acquire),
+            |e| Response::new(e.status()),
+            |exchange, head| {
+                if head.path() == "/status" {
+                    return exchange.send(Response::text(200, "ready"));
+                }
+                let Some(mut ws) = Server::new().upgrade(exchange, &head)? else {
+                    return Ok(());
+                };
+                assert!(!ws.get_ref().stopping());
+                ws.get_mut().set_read_timeout(Duration::from_secs(2));
+                let msg = ws.read().unwrap();
+                ws.send(msg).unwrap();
+                assert_eq!(ws.read().unwrap(), Message::Close(None));
+                Ok(())
+            },
+        )
+    });
+    let url = format!("ws://{address}/socket");
+    let rejected = client()
+        .origin("https://site.test")
+        .connect(&url)
+        .err()
+        .unwrap();
+    assert!(matches!(rejected, Error::Rejected(reply) if reply.status == 403));
+    let mut ws = client().connect(&url).unwrap();
+    ws.send_binary(b"data").unwrap();
+    assert_eq!(ws.read().unwrap(), Message::Binary(b"data".to_vec()));
+    ws.close(None).unwrap();
+    assert_eq!(ws.read().unwrap(), Message::Close(None));
+    let mut http = http::Connection::connect(&address, Limits::default()).unwrap();
+    assert_eq!(http.get("/status").unwrap().body, b"ready");
+    stop.store(true, Ordering::Release);
+    task.join().unwrap().unwrap();
+}
+
+#[test]
+fn rejected_body_is_bounded_and_never_formatted() {
+    for limit in [0usize, 2, 16] {
+        let (url, task) = serve(|stream| {
+            Server::new()
+                .receive(stream)
+                .unwrap()
+                .reject(Response::text(403, "private error").with_header("x-user", "private name"))
+                .unwrap();
+        });
+        let error = client()
+            .rejection_body_limit(limit)
+            .connect(&url)
+            .err()
+            .unwrap();
+        assert!(!format!("{error} {error:?}").contains("private"));
+        let Error::Rejected(rejection) = error else {
+            panic!()
+        };
+        assert_eq!(rejection.status,403);
+        assert_eq!(rejection.headers.get("x-user"), Some("private name"));
+        assert_eq!(rejection.body, (limit >= 13).then(|| b"private error".to_vec()));
+        task.join().unwrap();
+    }
+}
+
+#[test]
+fn reading_response_keeps_first_message_and_informational_prefix() {
+    let (url, task) = serve(|stream| {
+        let mut input = BufReader::new(stream);
+        let limits = Limits::default();
+        let offer = http::upgrade::read_request(&mut input, &limits).unwrap();
+        let (fields, _) = Server::new().negotiate(&offer).unwrap();
+        let mut bytes = b"HTTP/1.1 103 Early Hints\r\n\r\n".to_vec();
+        http::upgrade::write_response(&mut bytes, &fields, &limits).unwrap();
+        bytes.extend_from_slice(b"\x81\x04next");
+        input.get_mut().write_all(&bytes).unwrap();
+    });
+    let ws = client().connect(&url).unwrap();
+    let (stream, connection, buffer) = ws.into_parts();
+    let mut restored = WebSocket::from_parts(stream, connection, buffer);
+    assert_eq!(restored.read().unwrap(), Message::Text("next".to_owned()));
+    assert!(matches!(restored.read(), Err(Error::UnexpectedEof)));
+    task.join().unwrap();
+}
+
+struct ShortStream {
+    step: u8,
+    sent: Vec<u8>,
+}
+
+impl Read for ShortStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.step += 1;
+        let bytes = match self.step {
+            1 => return Err(ErrorKind::Interrupted.into()),
+            2 => &b"\x81\x04te"[..],
+            3 => return Err(ErrorKind::TimedOut.into()),
+            4 => &b"st\x89\x03now"[..],
+            _ => &b"\xff\x00"[..],
+        };
+        out[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+}
+
+impl Write for ShortStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(1);
+        self.sent.extend_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn resumable_timeout_after_fragment_and_short_control_writes() {
+    let stream = ShortStream {
+        step: 0,
+        sent: Vec::new(),
+    };
+    let mut ws = WebSocket::from_parts(stream, connection(Role::Client), Vec::new());
+    assert!(ws.read().unwrap_err().is_timeout());
+    assert_eq!(ws.read().unwrap(), Message::Text("test".into()));
+    assert_eq!(ws.read().unwrap(), Message::Ping(b"now".to_vec()));
+    assert!(ws.read().is_err());
+    assert!(ws.is_closed());
+    let mut peer = connection(Role::Server);
+    assert_eq!(receive(&mut peer,&ws.get_ref().sent), [
+        Message::Pong(b"now".to_vec()), Message::Close(Some(Close::new(1002,"")))
+    ]);
+}
+
+#[test]
+fn transport_failure_never_replays_a_partial_frame() {
+    struct Partial(Vec<u8>);
+    impl Write for Partial {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                self.0.push(bytes[0]);
+                return Ok(1);
+            }
+            Err(ErrorKind::TimedOut.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut ws = WebSocket::from_parts(Partial(Vec::new()), connection(Role::Server), Vec::new());
+    let error = ws.send_binary(b"once").unwrap_err();
+    assert!(matches!(error, Error::Write(_)));
+    assert!(!error.is_timeout());
+    assert_eq!(ws.state(), State::Failed);
+    assert!(matches!(ws.send_binary(b"again"), Err(Error::Closed)));
+    let (stream, state, _) = ws.into_parts();
+    assert_eq!(stream.0, [0x82]);
+    assert_eq!(state.pending_output(), 0);
+}
+
+#[test]
+fn cancellation_and_timeout_interrupt_opening_handshake() {
+    for cancel in [false, true] {
+        let received = Arc::new(AtomicBool::new(false));
+        let flag = received.clone();
+        let (url, task) = serve(move |stream| {
+            let mut input = BufReader::new(stream);
+            http::upgrade::read_request(&mut input, &Limits::default()).unwrap();
+            flag.store(true, Ordering::Release);
+            // An aborted exchange must close without writing protocol bytes.
+            assert_eq!(input.read(&mut [0u8; 8]).unwrap(), 0);
+        });
+        let limits = Limits {
+            connect_timeout: if cancel {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(250)
+            },
+            ..Limits::default()
+        };
+        let error = Client::new()
+            .limits(limits)
+            .connect_with(&url, &|| cancel && received.load(Ordering::Acquire))
+            .err()
+            .unwrap();
+        assert_eq!(error.is_timeout(), !cancel);
+        if cancel {
+            assert!(matches!(error, Error::Http(http::Error::Io(ErrorKind::ConnectionAborted))));
+        }
+        task.join().unwrap();
+    }
+}

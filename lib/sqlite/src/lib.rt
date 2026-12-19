@@ -1,0 +1,462 @@
+#![dialect(Rust)]
+
+//! Strict SQLite bindings. Each operation prepares and finalizes a single statement.
+
+mod open;
+
+use std::ffi::{CStr, c_char, c_void};
+use std::{ptr, slice};
+pub use open::{JournalMode, OpenMode, OpenOptions, Synchronous};
+pub use rattle_sql::{Bind, DbResult, Query, sql};
+
+rattle_sql::bind_queries!(Db, Row, rattle_sql::Dialect::Sqlite);
+
+const ROW: i32 = 100;
+const DONE: i32 = 101;
+const INTEGER: i32 = 1;
+const FLOAT: i32 = 2;
+const TEXT: i32 = 3;
+const BLOB: i32 = 4;
+const NULL: i32 = 5;
+
+/// One connection. It can move between threads, with one owner at a time.
+pub struct Db {
+    handle: *mut Connection,
+    read_only: bool,
+}
+
+/// A view of the current row. Column indices start at zero and getters return owned data.
+pub struct Row(*mut Statement);
+
+enum Output {
+    Changes,
+    Rows,
+}
+
+// Only thread-safe SQLite builds are accepted. The connection may move but cannot be shared.
+unsafe impl Send for Db {}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_close_v2(self.handle);
+        }
+    }
+}
+
+impl Drop for Row {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_finalize(self.0);
+        }
+    }
+}
+
+struct Transaction<'a> {
+    db: &'a Db,
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if unsafe { sqlite3_get_autocommit(self.db.handle) } == 0 {
+            let _ = self.db.exec("ROLLBACK", &[]);
+        }
+    }
+}
+
+fn failure(code: i32) -> String {
+    let advice = match code & 255 {
+        5 | 6 => "Database is busy. Wait for other writers and retry.",
+        8 => "Cannot write the database. Check the open mode and file permissions.",
+        14 => "Cannot open the database. Check the filename and directory permissions.",
+        10 | 13 => "Database write failed. Check disk space and filesystem health.",
+        11 | 26 => "Cannot read the database. Check its format or restore a backup.",
+        18 => "Database value is too large. Reduce the input and retry.",
+        19 => "Database constraint failed. Check the values and referenced rows.",
+        _ => "Database operation failed. Check the SQL and schema version.",
+    };
+    format!("{advice} (SQLite {code})")
+}
+
+fn check(code: i32) -> DbResult<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(failure(code))
+    }
+}
+
+fn length(len: usize) -> DbResult<i32> {
+    i32::try_from(len).map_err(|_| failure(18))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TransactionMode {
+    Deferred,
+    Immediate,
+    Exclusive,
+}
+
+impl Db {
+    /// Whether the main file was opened read-only, independently of PRAGMA query_only.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Reserve the writer immediately on writable connections. On read-only
+    /// connections start a deferred transaction for a consistent snapshot.
+    pub fn transaction<T, E: From<String>>(
+        &self,
+        run: impl FnOnce(&Db) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mode = if self.read_only {
+            TransactionMode::Deferred
+        } else {
+            TransactionMode::Immediate
+        };
+        self.transaction_with(mode, run)
+    }
+
+    /// Any error, including a rejected commit, rolls back the transaction.
+    /// Leave transaction control to this method.
+    pub fn transaction_with<T, E: From<String>>(
+        &self,
+        mode: TransactionMode,
+        run: impl FnOnce(&Db) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let begin = match mode {
+            TransactionMode::Deferred => "BEGIN DEFERRED",
+            TransactionMode::Immediate => "BEGIN IMMEDIATE",
+            TransactionMode::Exclusive => "BEGIN EXCLUSIVE",
+        };
+        self.exec(begin, &[])?;
+        let _rollback = Transaction { db: self };
+        let result = run(self)?;
+        self.exec("COMMIT", &[])?;
+        Ok(result)
+    }
+
+    /// Runs one statement without result columns. Returns the direct row count for
+    /// INSERT, UPDATE and DELETE, excluding triggers and foreign key actions.
+    pub fn exec(&self, sql: &str, params: &[Bind<'_>]) -> DbResult<u64> {
+        self.statement(sql, params, Output::Changes, |row| {
+            // SQLite leaves changes64 at the previous DML count after DDL and COMMIT.
+            let before = unsafe { sqlite3_total_changes64(self.handle) };
+            row.step()?;
+            if unsafe { sqlite3_total_changes64(self.handle) } == before {
+                return Ok(0);
+            }
+            Ok(unsafe { sqlite3_changes64(self.handle) } as u64)
+        })
+    }
+
+    /// Scan a read-only statement without collecting rows. Return false to stop
+    /// immediately. Dropping the statement releases the cursor on every path.
+    pub fn visit(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        visit: impl FnMut(&Row) -> DbResult<bool>,
+    ) -> DbResult<()> {
+        self.try_visit(sql, params, visit)
+    }
+
+    /// Like visit, with the caller's error type. A domain error aborts a
+    /// scan without losing whether it came from SQLite or the callback.
+    pub fn try_visit<E: From<String>>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        mut visit: impl FnMut(&Row) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        self.statement(sql, params, Output::Rows, |row| {
+            if unsafe { sqlite3_stmt_readonly(row.0) } == 0 {
+                return Err(
+                    "visit requires a read-only statement. Use query for writes that return rows.".into(),
+                );
+            }
+            while row.step()? {
+                match visit(row) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
+            Ok(Ok(()))
+        })?
+    }
+
+    /// Maps every result row. Use LIMIT and a stable ORDER BY for large tables.
+    pub fn query<T>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        mut read: impl FnMut(&Row) -> DbResult<T>,
+    ) -> DbResult<Vec<T>> {
+        self.statement(sql, params, Output::Rows, |row| {
+            let mut rows = Vec::new();
+            while row.step()? {
+                rows.push(read(row)?);
+            }
+            Ok(rows)
+        })
+    }
+
+    /// Returns None for zero rows and rejects a second row.
+    pub fn query_one<T>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        read: impl FnOnce(&Row) -> DbResult<T>,
+    ) -> DbResult<Option<T>> {
+        self.statement(sql, params, Output::Rows, |row| {
+            if !row.step()? {
+                return Ok(None);
+            }
+            let value = read(row)?;
+            if row.step()? {
+                return Err(
+                    "Query returned multiple rows. Check its unique key or use query.".into(),
+                );
+            }
+            Ok(Some(value))
+        })
+    }
+
+    fn statement<T>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        expected: Output,
+        run: impl FnOnce(&mut Row) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let sql = sql.trim_end();
+        if sql.is_empty() || sql.as_bytes().contains(&0) {
+            return Err("Invalid statement. Supply nonempty SQL without NUL bytes.".into());
+        }
+        let start = sql.as_ptr() as *const c_char;
+        let mut stmt = ptr::null_mut();
+        let mut tail = ptr::null();
+        check(unsafe {
+            sqlite3_prepare_v2(self.handle, start, length(sql.len())?, &mut stmt, &mut tail)
+        })?;
+        let mut row = Row(stmt);
+        if stmt.is_null() || tail != start.wrapping_add(sql.len()) {
+            return Err("Invalid statement. Supply exactly one SQL command.".into());
+        }
+        let returns_rows = unsafe { sqlite3_column_count(stmt) } != 0;
+        match (expected, returns_rows) {
+            (Output::Changes, true) => return Err(
+                "Statement returns rows. Use query to read them.".into(),
+            ),
+            (Output::Rows, false) => return Err(
+                "Statement has no result columns. Use exec.".into(),
+            ),
+            _ => {}
+        }
+        if unsafe { sqlite3_bind_parameter_count(stmt) } as usize != params.len() {
+            return Err("SQL parameter count mismatch. Check the bound values.".into());
+        }
+        // None is SQLITE_STATIC. No statement escapes this scope, so the bindings outlive it.
+        for (index, param) in params.iter().enumerate() {
+            let i = index as i32 + 1;
+            check(unsafe {
+                match param {
+                    Bind::Text(t) => sqlite3_bind_text(
+                        stmt,
+                        i,
+                        t.as_ptr().cast(),
+                        length(t.len())?,
+                        None,
+                    ),
+                    Bind::Blob(b) => sqlite3_bind_blob(
+                        stmt,
+                        i,
+                        b.as_ptr().cast(),
+                        length(b.len())?,
+                        None,
+                    ),
+                    Bind::Int(v) => sqlite3_bind_int64(stmt, i, *v),
+                    Bind::Bool(v) => sqlite3_bind_int64(stmt, i, *v as i64),
+                    Bind::Float(v) => {
+                        if v.is_nan() {
+                            return Err(
+                                "SQLite converts NaN to NULL. Bind Null explicitly or use a number.".into(),
+                            );
+                        }
+                        sqlite3_bind_double(stmt, i, *v)
+                    }
+                    Bind::Null => sqlite3_bind_null(stmt, i),
+                }
+            })?;
+        }
+        run(&mut row)
+    }
+}
+
+fn invalid_column() -> String {
+    "Unexpected database column. Check its index, SQL type and encoding.".into()
+}
+
+impl Row {
+    fn step(&mut self) -> DbResult<bool> {
+        match unsafe { sqlite3_step(self.0) } {
+            ROW => Ok(true),
+            DONE => Ok(false),
+            code => Err(failure(code)),
+        }
+    }
+
+    pub fn column_count(&self) -> usize {
+        unsafe { sqlite3_column_count(self.0) as usize }
+    }
+
+    pub fn column_name(&self, index: usize) -> DbResult<String> {
+        if index >= self.column_count() {
+            return Err(invalid_column());
+        }
+        let ptr = unsafe { sqlite3_column_name(self.0, index as i32) };
+        if ptr.is_null() {
+            return Err(invalid_column());
+        }
+        // A later column_name call can invalidate this pointer.
+        let name = unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map_err(|_| invalid_column())?;
+        Ok(name.to_owned())
+    }
+
+    fn kind(&self, i: usize) -> DbResult<i32> {
+        if i >= self.column_count() {
+            return Err(invalid_column());
+        }
+        Ok(unsafe { sqlite3_column_type(self.0, i as i32) })
+    }
+
+    /// Resolve an exact result label. Alias duplicate names in the query.
+    pub fn column_index(&self, name: &str) -> DbResult<usize> {
+        rattle_sql::column_index(name, self.column_count(), |i| self.column_name(i))
+    }
+
+    pub fn is_null(&self, i: usize) -> DbResult<bool> {
+        Ok(self.kind(i)? == NULL)
+    }
+
+    pub fn int(&self, i: usize) -> DbResult<i64> {
+        if self.kind(i)? != INTEGER {
+            return Err(invalid_column());
+        }
+        Ok(unsafe { sqlite3_column_int64(self.0, i as i32) })
+    }
+
+    /// SQLite stores booleans as integers. Only 0 and 1 are valid.
+    pub fn boolean(&self, i: usize) -> DbResult<bool> {
+        match self.int(i)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid_column()),
+        }
+    }
+
+    pub fn float(&self, i: usize) -> DbResult<f64> {
+        if self.kind(i)? != FLOAT {
+            return Err(invalid_column());
+        }
+        Ok(unsafe { sqlite3_column_double(self.0, i as i32) })
+    }
+
+    pub fn text(&self, i: usize) -> DbResult<String> {
+        String::from_utf8(self.bytes(i, TEXT)?).map_err(|_| invalid_column())
+    }
+
+    pub fn blob(&self, i: usize) -> DbResult<Vec<u8>> {
+        self.bytes(i, BLOB)
+    }
+
+    fn bytes(&self, i: usize, kind: i32) -> DbResult<Vec<u8>> {
+        if self.kind(i)? != kind {
+            return Err(invalid_column());
+        }
+        let column = i as i32;
+        let data = unsafe {
+            if kind == TEXT {
+                sqlite3_column_text(self.0, column)
+            } else {
+                sqlite3_column_blob(self.0, column).cast::<u8>()
+            }
+        };
+        let len = unsafe { sqlite3_column_bytes(self.0, column) };
+        if len == 0 && kind == BLOB {
+            return Ok(Vec::new());
+        }
+        if data.is_null() || len < 0 {
+            return Err(invalid_column());
+        }
+        // SQLite owns the buffer until the next step or conversion. Return a copy.
+        Ok(unsafe { slice::from_raw_parts(data, len as usize) }.to_vec())
+    }
+}
+
+// Distinct opaque handles prevent mixing up connections and statements at the ABI.
+#[repr(C)]
+struct Connection([u8; 0]);
+
+#[repr(C)]
+struct Statement([u8; 0]);
+
+type Destructor = Option<extern "C" fn(*mut c_void)>;
+
+unsafe extern "C" {
+    fn sqlite3_threadsafe() -> i32;
+    fn sqlite3_open_v2(
+        path: *const c_char,
+        db: *mut *mut Connection,
+        flags: i32,
+        vfs: *const c_char,
+    ) -> i32;
+    fn sqlite3_db_readonly(db: *mut Connection, name: *const c_char) -> i32;
+    fn sqlite3_close_v2(db: *mut Connection) -> i32;
+    fn sqlite3_busy_timeout(db: *mut Connection, ms: i32) -> i32;
+    fn sqlite3_changes64(db: *mut Connection) -> i64;
+    fn sqlite3_total_changes64(db: *mut Connection) -> i64;
+    fn sqlite3_get_autocommit(db: *mut Connection) -> i32;
+    fn sqlite3_prepare_v2(
+        db: *mut Connection,
+        sql: *const c_char,
+        len: i32,
+        stmt: *mut *mut Statement,
+        tail: *mut *const c_char,
+    ) -> i32;
+    fn sqlite3_finalize(stmt: *mut Statement) -> i32;
+    fn sqlite3_stmt_readonly(stmt: *mut Statement) -> i32;
+    fn sqlite3_bind_parameter_count(stmt: *mut Statement) -> i32;
+    fn sqlite3_bind_text(
+        stmt: *mut Statement,
+        i: i32,
+        p: *const c_char,
+        len: i32,
+        free: Destructor,
+    ) -> i32;
+    fn sqlite3_bind_blob(
+        stmt: *mut Statement,
+        i: i32,
+        p: *const c_void,
+        len: i32,
+        free: Destructor,
+    ) -> i32;
+    fn sqlite3_bind_int64(stmt: *mut Statement, i: i32, value: i64) -> i32;
+    fn sqlite3_bind_double(stmt: *mut Statement, i: i32, value: f64) -> i32;
+    fn sqlite3_bind_null(stmt: *mut Statement, i: i32) -> i32;
+    fn sqlite3_step(stmt: *mut Statement) -> i32;
+    fn sqlite3_column_count(stmt: *mut Statement) -> i32;
+    fn sqlite3_column_name(stmt: *mut Statement, i: i32) -> *const c_char;
+    fn sqlite3_column_double(stmt: *mut Statement, i: i32) -> f64;
+    fn sqlite3_column_type(stmt: *mut Statement, i: i32) -> i32;
+    fn sqlite3_column_text(stmt: *mut Statement, i: i32) -> *const u8;
+    fn sqlite3_column_int64(stmt: *mut Statement, i: i32) -> i64;
+    fn sqlite3_column_blob(stmt: *mut Statement, i: i32) -> *const c_void;
+    fn sqlite3_column_bytes(stmt: *mut Statement, i: i32) -> i32;
+}
+
+#[cfg(test)]
+mod tests;

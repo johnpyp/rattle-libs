@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+use super::{Check, mismatch, require};
+use crate::object::{Callable, Kind};
+use crate::runtime::Host;
+use crate::value::Value;
+use crate::Diagnostic;
+use std::collections::BTreeSet;
+
+impl Check<'_> {
+    pub(super) fn objects(&self) -> Result<(), Diagnostic> {
+        let state = &self.run.state;
+        require(state.scopes.len() + state.heap.objects.len() <= self.limits().max_objects)?;
+        self.scope(state.cell)?;
+        for (index, scope) in state.scopes.iter().enumerate() {
+            require(match scope.parent {
+                Some(parent) => parent < index,
+                None => index == 0
+            })?;
+            for binding in scope.names.values() {
+                self.value(&binding.value)?;
+            }
+        }
+        for symbol in &state.symbols {
+            require(
+                symbol
+                    .description
+                    .as_ref()
+                    .is_none_or(|s| s.len() <= self.limits().max_string_bytes),
+            )?;
+        }
+        for value in state.templates.values() {
+            require(matches!(self.object(value)?.kind, Kind::Array(_)))?;
+        }
+        for id in state
+            .heap
+            .changed
+            .iter()
+            .copied()
+            .chain(state.heap.fixed..state.heap.objects.len())
+        {
+            let object = &state.heap.objects[id];
+            if let Value::Object(parent) = object.prototype {
+                require(parent < id)?;
+            } else {
+                require(object.prototype == Value::Null)?;
+            }
+            require(object.props.len() == object.order.len())?;
+            let mut seen = BTreeSet::new();
+            for key in &object.order {
+                require(seen.insert(key) && crate::strings::canonical(key))?;
+                if let Some(number) = key.strip_prefix("\0:") {
+                    let symbol = number.parse::<usize>().map_err(|_| mismatch())?;
+                    require(symbol < state.symbols.len() && symbol.to_string() == number)?;
+                }
+                let desc = object.props.get(key).ok_or_else(mismatch)?;
+                self.stored_value(&desc.value)?;
+                if let Some(get) = &desc.get {
+                    self.value(get)?;
+                }
+                if let Some(set) = &desc.set {
+                    self.value(set)?;
+                }
+            }
+            match &object.kind {
+                Kind::Array(array) => {
+                    require(
+                        array.items.len() <= array.length
+                            && array.length
+                                <= self.limits().max_array_length.min(u32::MAX as usize),
+                    )?;
+                    for key in object.props.keys() {
+                        require(key != "length")?;
+                        if let Some(index) = crate::vm::keys::index(key) {
+                            require(
+                                index < array.length
+                                    && array.items.get(index).is_none_or(|v| *v == Value::Hole),
+                            )?;
+                        }
+                    }
+                    for value in &array.items {
+                        self.stored_value(value)?;
+                    }
+                }
+                Kind::Function(Callable::Native(_)) if id < state.heap.fixed => (),
+                Kind::Function(callable) => self.callable(callable)?,
+                Kind::Boxed(value) => {
+                    require(!matches!(value, Value::Object(_)))?;
+                    self.value(value)?;
+                }
+                Kind::Promise(promise) => {
+                    if let Some(result) = &promise.outcome {
+                        require(promise.locked && promise.listeners.is_empty())?;
+                        self.outcome(result)?;
+                    }
+                    for listener in &promise.listeners {
+                        self.listener(listener)?;
+                    }
+                }
+                Kind::Class(class) => class.validate(self)?,
+                Kind::ThisCell(cell) => cell.validate(self)?,
+                Kind::Iteration(iter) => iter.validate(self)?,
+                Kind::Builtin(data) => data.validate(self)?,
+                Kind::Namespace(path) => require(matches!(
+                    self.run.profile.globals.get(path.split('.').next().unwrap_or_default()), Some(Host::Namespace)
+                ))?,
+                Kind::Exception(error) => require(
+                    error.trace.len() <= self.limits().max_string_bytes
+                        && matches!(error.kind,
+                    crate::DiagnosticKind::ExecutionFailure | crate::DiagnosticKind::InvalidDataValue
+                    | crate::DiagnosticKind::NotFound | crate::DiagnosticKind::HostFailure
+                ),
+                )?,
+                Kind::Ordinary => (),
+                Kind::Generator(index) => self.generator(*index)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn stored_value(&self, value: &Value) -> Result<(), Diagnostic> {
+        self.value(value)?;
+        if let Value::Object(id) = value
+            && *id >= self.run.state.heap.fixed
+        {
+            require(self.run.state.heap.objects[*id].stored)?;
+        }
+        Ok(())
+    }
+
+    fn callable(&self, callable: &Callable) -> Result<(), Diagnostic> {
+        match callable {
+            Callable::Native(_) => Err(mismatch()),
+            Callable::Host(name) => require(matches!(
+                self.run.profile.globals.get(name), Some(Host::Async(_) | Host::Sync(_))
+            )),
+            Callable::Script(body) => {
+                // Program entries can be active frames but never closures.
+                require(body.function != 0)?;
+                let code = self.function(body.program, body.function)?;
+                if body.function == 1 && matches!(
+                    self.run.programs[body.program].goal, crate::compiler::Goal::Function(_)
+                ) {
+                    require(body.scope == 0)?;
+                }
+                require(body.receiver.is_some() == code.arrow)?;
+                self.scope(body.scope)?;
+                if let Some(this) = &body.receiver {
+                    self.value(this)?;
+                }
+                self.value(&body.new_target)?;
+                self.value(&body.home)
+            }
+            Callable::Bound(bound) => {
+                self.value(&bound.callee)?;
+                self.value(&bound.receiver)?;
+                self.values(&bound.args)
+            }
+            Callable::Resolver(resolver) => self.promise(resolver.promise),
+        }
+    }
+}

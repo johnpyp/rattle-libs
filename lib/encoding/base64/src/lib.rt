@@ -1,0 +1,287 @@
+#![dialect(Rust)]
+
+//! Strict RFC 4648 Base64. Choose the alphabet and padding required by
+//! the protocol. Decoders never skip whitespace or accept nonzero pad bits.
+
+pub use rattle_base64_quantum as quantum;
+use std::fmt;
+
+const INVALID: u8 = 255;
+
+// Generate both lookup tables from the checked functions at compile time.
+// Neither hot loop needs to branch on the alphabet.
+const fn alphabet(url: bool) -> [u8; 64] {
+    let mut table = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        table[i] = match quantum::symbol(i as u8, url) {
+            Some(byte) => byte,
+            None => panic!("Invalid Base64 symbol table"),
+        };
+        i += 1;
+    }
+    table
+}
+
+const fn inverse(url: bool) -> [u8; 256] {
+    let mut table = [INVALID; 256];
+    let mut i = 0;
+    while i < 256 {
+        if let Some(value) = quantum::digit(i as u8, url) {
+            table[i] = value;
+        }
+        i += 1;
+    }
+    table
+}
+
+/// One of the four standard combinations of alphabet and padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Base64 {
+    alphabet: &'static [u8; 64],
+    table: &'static [u8; 256],
+    padded: bool,
+}
+
+/// Standard alphabet (+ and /) with required padding.
+pub const STANDARD: Base64 = Base64 {
+    alphabet: &alphabet(false),
+    table: &inverse(false),
+    padded: true,
+};
+/// Standard alphabet without padding.
+pub const STANDARD_NO_PAD: Base64 = Base64 {
+    padded: false,
+    ..STANDARD
+};
+/// URL-safe alphabet (- and _) with required padding.
+pub const URL_SAFE: Base64 = Base64 {
+    alphabet: &alphabet(true),
+    table: &inverse(true),
+    padded: true,
+};
+/// URL-safe alphabet without padding, as in a JWT.
+pub const URL_SAFE_NO_PAD: Base64 = Base64 {
+    padded: false,
+    ..URL_SAFE
+};
+
+/// Diagnostics never include any part of the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Offset of the offending byte, starting at zero.
+    InvalidByte { index: usize },
+    InvalidLength,
+    InvalidPadding,
+    NonZeroPadBits,
+    /// Total destination length required, in bytes.
+    OutputTooSmall { needed: usize },
+    LengthOverflow,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidByte { index } => write!(out, "Invalid Base64 character at byte {index}."),
+            Self::InvalidLength => out.write_str("Invalid Base64 length."),
+            Self::InvalidPadding => out.write_str("Incorrect Base64 padding."),
+            Self::NonZeroPadBits => out.write_str(
+                "Nonzero unused bits in the final Base64 character.",
+            ),
+            Self::OutputTooSmall { needed } => write!(out, "Base64 output needs {needed} bytes."),
+            Self::LengthOverflow => out.write_str(
+                "The Base64 result exceeds the addressable size.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Base64 {
+    /// Exact encoded size, or None if it would overflow usize.
+    pub const fn encoded_len(self, bytes: usize) -> Option<usize> {
+        quantum::encoded_len(bytes, self.padded)
+    }
+
+    pub fn encode(self, input: &[u8]) -> String {
+        let mut out = String::new();
+        self.append(&mut out, input);
+        out
+    }
+
+    /// Append one complete encoded value, preserving the existing prefix.
+    pub fn append(self, out: &mut String, input: &[u8]) {
+        out.reserve(
+            self.encoded_len(input.len())
+                .expect("Base64 length overflow"),
+        );
+        self.emit(input, |byte| out.push(byte as char));
+    }
+
+    /// Write ASCII into the start of a caller-owned slice. On error no
+    /// bytes are changed. The returned count excludes unused capacity.
+    pub fn encode_into(self, input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        let needed = self.encoded_len(input.len()).ok_or(Error::LengthOverflow)?;
+        if out.len() < needed {
+            return Err(Error::OutputTooSmall { needed });
+        }
+        let mut index = 0;
+        self.emit(input, |byte| {
+            out[index] = byte;
+            index += 1;
+        });
+        Ok(index)
+    }
+
+    fn emit(self, input: &[u8], mut put: impl FnMut(u8)) {
+        let chars = self.alphabet;
+        for group in input.chunks(3) {
+            let (a, b, c, d) = quantum::split(
+                group[0],
+                group.get(1).copied().unwrap_or(0),
+                group.get(2).copied().unwrap_or(0),
+            );
+            put(chars[a as usize]);
+            put(chars[b as usize]);
+            if group.len() > 1 {
+                put(chars[c as usize]);
+            } else if self.padded {
+                put(b'=');
+            }
+            if group.len() == 3 {
+                put(chars[d as usize]);
+            } else if self.padded {
+                put(b'=');
+            }
+        }
+    }
+
+    /// Check the alphabet, padding and unused bits, then report the exact
+    /// decoded length. Accepts either text or untrusted bytes.
+    pub fn decoded_len(self, input: impl AsRef<[u8]>) -> Result<usize, Error> {
+        self.checked(input.as_ref()).map(|(_, size)| size)
+    }
+
+    pub fn decode(self, input: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.decode_append(&mut out, input)?;
+        Ok(out)
+    }
+
+    /// Append decoded bytes only after validating the whole input.
+    pub fn decode_append(self, out: &mut Vec<u8>, input: impl AsRef<[u8]>) -> Result<(), Error> {
+        let (data, needed) = self.checked(input.as_ref())?;
+        out.reserve(needed);
+        self.read(data, |byte| out.push(byte));
+        Ok(())
+    }
+
+    /// Decode into the start of a caller-owned slice without allocating.
+    /// Invalid input or insufficient space leaves the slice unchanged.
+    pub fn decode_into(self, input: impl AsRef<[u8]>, out: &mut [u8]) -> Result<usize, Error> {
+        let (data, needed) = self.checked(input.as_ref())?;
+        if out.len() < needed {
+            return Err(Error::OutputTooSmall { needed });
+        }
+        let mut index = 0;
+        self.read(data, |byte| {
+            out[index] = byte;
+            index += 1;
+        });
+        Ok(index)
+    }
+
+    fn checked(self, input: &[u8]) -> Result<(&[u8], usize), Error> {
+        let data = input
+            .strip_suffix(b"==")
+            .or_else(|| input.strip_suffix(b"="))
+            .unwrap_or(input);
+        let (needed, padding) = quantum::layout(data.len(), self.padded).ok_or(
+            Error::InvalidLength,
+        )?;
+        if input.len() - data.len() != padding {
+            return Err(Error::InvalidPadding);
+        }
+        let mut last = 0;
+        for (index, &byte) in data.iter().enumerate() {
+            last = self.table[byte as usize];
+            if last == INVALID {
+                return Err(if byte == b'=' {
+                    Error::InvalidPadding
+                } else {
+                    Error::InvalidByte { index }
+                });
+            }
+        }
+        if !quantum::canonical(data.len(), last) {
+            return Err(Error::NonZeroPadBits);
+        }
+        Ok((data, needed))
+    }
+
+    fn read(self, data: &[u8], mut put: impl FnMut(u8)) {
+        let digit = |byte: &u8| self.table[*byte as usize];
+        for group in data.chunks(4) {
+            let (x, y, z) = quantum::join(
+                digit(&group[0]),
+                digit(&group[1]),
+                group.get(2).map(digit).unwrap_or(0),
+                group.get(3).map(digit).unwrap_or(0),
+            );
+            put(x);
+            if group.len() > 2 {
+                put(y);
+            }
+            if group.len() == 4 {
+                put(z);
+            }
+        }
+    }
+}
+
+/// The module functions use the standard alphabet with padding.
+pub const fn encoded_len(bytes: usize) -> Option<usize> {
+    STANDARD.encoded_len(bytes)
+}
+
+pub fn encode(input: &[u8]) -> String {
+    STANDARD.encode(input)
+}
+
+pub fn append(out: &mut String, input: &[u8]) {
+    STANDARD.append(out, input)
+}
+
+pub fn encode_into(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    STANDARD.encode_into(input, out)
+}
+
+pub fn decoded_len(input: impl AsRef<[u8]>) -> Result<usize, Error> {
+    STANDARD.decoded_len(input)
+}
+
+pub fn decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
+    STANDARD.decode(input)
+}
+
+pub fn decode_append(out: &mut Vec<u8>, input: impl AsRef<[u8]>) -> Result<(), Error> {
+    STANDARD.decode_append(out, input)
+}
+
+pub fn decode_into(input: impl AsRef<[u8]>, out: &mut [u8]) -> Result<usize, Error> {
+    STANDARD.decode_into(input, out)
+}
+
+/// Encode with the URL-safe alphabet and no padding.
+pub fn url(input: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(input)
+}
+
+/// Decode with the URL-safe alphabet and no padding.
+pub fn unurl(input: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
+    URL_SAFE_NO_PAD.decode(input)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+use crate::{Brush, Color, Gradient, Point, Rect, Transform};
+use super::buffer::{Bounds, Mask, Pixel, byte, center, fade, pack};
+use super::Canvas;
+
+pub(super) fn solid(color: Color) -> Pixel {
+    pack(color.premul_srgb(1.))
+}
+
+pub(super) struct Round {
+    pub rect: Rect,
+    radii: [f32; 4],
+    scale: f32,
+}
+
+impl Round {
+    pub fn new(rect: Rect, radii: [f32; 4], scale: f32) -> Self {
+        let cap = (rect.w.min(rect.h) * 0.5).max(0.);
+        Self {
+            rect,
+            radii: radii.map(|r| r.max(0.).min(cap)),
+            scale,
+        }
+    }
+
+    pub fn expanded(&self, amount: f32) -> Self {
+        let r = self.rect;
+        Self::new(
+            Rect::new(
+                r.x - amount,
+                r.y - amount,
+                r.w + 2. * amount,
+                r.h + 2. * amount,
+            ),
+            self.radii.map(|v| (v + amount).max(0.)),
+            self.scale,
+        )
+    }
+
+    // The signed distance outside a corner reduces to the Euclidean
+    // distance to its centre. Straight edges use exact axis coverage.
+    #[inline]
+    pub fn at(&self, p: Point) -> u8 {
+        let r = self.rect;
+        if r.w <= 0. || r.h <= 0. {
+            return 0
+        }
+        let dx = p.x - r.x;
+        let dy = p.y - r.y;
+        let inset_x = dx.min(r.w - dx);
+        let inset_y = dy.min(r.h - dy);
+        let radius = self.radii[match (dx > r.w * 0.5, dy > r.h * 0.5) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, true) => 3
+        }];
+        let x = radius - inset_x;
+        let y = radius - inset_y;
+        if radius > 0. && x > 0. && y > 0. {
+            byte(0.5 + (radius - (x * x + y * y).sqrt()) * self.scale)
+        } else {
+            let sx = (inset_x * self.scale + 0.5)
+                .min(r.w * self.scale)
+                .clamp(0., 1.);
+            let sy = (inset_y * self.scale + 0.5)
+                .min(r.h * self.scale)
+                .clamp(0., 1.);
+            byte(sx * sy)
+        }
+    }
+
+    pub fn exact(&self, transform: Transform) -> bool {
+        if self.radii != [0.; 4] || transform.c != 0. || transform.b != 0. {
+            return false
+        }
+        let d = transform.bounds(self.rect);
+        [d.x, d.y, d.w, d.h].iter().all(|n| n.fract() == 0.)
+    }
+}
+
+pub(super) enum Shader {
+    Solid(Pixel),
+    Gradient {
+        ramp: Vec<(f32, [f32; 4])>,
+        line: [f32; 3],
+        radial: Option<(Point, f32, f32)>,
+    },
+}
+
+fn ramp(g: &Gradient) -> Vec<(f32, [f32; 4])> {
+    g.stops()
+        .iter()
+        .map(|(t, c)| (*t, c.premul_srgb(1.)))
+        .collect()
+}
+
+impl Shader {
+    pub fn new(brush: &Brush, rect: Rect) -> Self {
+        match brush {
+            Brush::Solid(c) => Self::Solid(solid(*c)),
+            Brush::Linear(g) => {
+                let (sin, cos) = g.angle().sin_cos();
+                let span = (sin.abs() * rect.w + cos.abs() * rect.h).max(0.001);
+                let (x, y) = (sin / span, -cos / span);
+                let c = rect.center();
+                Self::Gradient {
+                    ramp: ramp(g),
+                    line: [x, y, 0.5 - x * c.x - y * c.y],
+                    radial: None,
+                }
+            }
+            Brush::Radial {
+                center,
+                rx,
+                ry,
+                stops,
+            } => Self::Gradient {
+                ramp: ramp(stops),
+                line: [0.; 3],
+                radial: Some((*center, 1. / rx.abs().max(0.001), 1. / ry.abs().max(0.001))),
+            },
+        }
+    }
+
+    pub fn at(&self, p: Point) -> Pixel {
+        match self {
+            Self::Solid(c) => *c,
+            Self::Gradient { ramp, line, radial } => {
+                let t = if let Some((center, sx, sy)) = radial {
+                    let x = (p.x - center.x) * sx;
+                    let y = (p.y - center.y) * sy;
+                    (x * x + y * y).sqrt()
+                } else {
+                    p.x * line[0] + p.y * line[1] + line[2]
+                };
+                let Some(&(first, color)) = ramp.first() else {
+                    return [0; 4]
+                };
+                if t <= first {
+                    return pack(color)
+                }
+                for pair in ramp.windows(2) {
+                    let (from, c0) = pair[0];
+                    let (to, c1) = pair[1];
+                    if t <= to {
+                        if to - from <= 1e-6 {
+                            return pack(c1)
+                        }
+                        let u = (t - from) / (to - from);
+                        return pack(std::array::from_fn(|i| c0[i] + (c1[i] - c0[i]) * u))
+                    }
+                }
+                pack(ramp.last().unwrap().1)
+            }
+        }
+    }
+}
+
+impl Canvas {
+    pub fn rect_mask(&self, rect: Rect, radii: [f32; 4]) -> Mask {
+        let shape = Round::new(rect, radii, self.scale);
+        let bounds = self.region(rect);
+        if shape.exact(self.transform) {
+            return Mask::solid(bounds)
+        }
+        Mask::sampled(bounds, |x, y| shape.at(self.local(x, y)))
+    }
+
+    pub fn rect(&mut self, rect: Rect, radii: [f32; 4], brush: &Brush) {
+        let shape = Round::new(rect, radii, self.scale);
+        let bounds = self.region(rect);
+        let shader = Shader::new(brush, rect);
+        if shape.exact(self.transform)
+            && let Shader::Solid(fill) = shader
+        {
+            self.surface.fill(bounds, &self.clip, fill);
+            return
+        }
+        let inverse = self.inverse;
+        self.surface.paint(bounds, &self.clip, |x, y| {
+            let p = inverse.apply(center(x, y));
+            fade(shader.at(p), shape.at(p))
+        });
+    }
+
+    pub fn border(&mut self, rect: Rect, radii: [f32; 4], width: f32, color: Color) {
+        if width <= 0. {
+            return
+        }
+        let outside = Round::new(rect, radii, self.scale);
+        let inside = outside.expanded(-width);
+        let inverse = self.inverse;
+        let c = solid(color);
+        let bounds = self.region(rect);
+        self.surface.paint(bounds, &self.clip, |x, y| {
+            let p = inverse.apply(center(x, y));
+            fade(c, outside.at(p).saturating_sub(inside.at(p)))
+        });
+    }
+
+    pub fn ellipse(&mut self, rect: Rect, brush: &Brush) {
+        if rect.is_empty() {
+            return
+        }
+        let inverse = self.inverse;
+        let c = rect.center();
+        let sx = 2. / rect.w;
+        let sy = 2. / rect.h;
+        let scale = self.scale;
+        let shader = Shader::new(brush, rect);
+        let bounds = self.region(rect);
+        self.surface.paint(bounds, &self.clip, |x, y| {
+            let p = inverse.apply(center(x, y));
+            let u = (p.x - c.x) * sx;
+            let v = (p.y - c.y) * sy;
+            let norm = (u * u + v * v).sqrt();
+            let slope = ((u * sx).powi(2) + (v * sy).powi(2)).sqrt();
+            let distance = if slope > 1e-8 {
+                (norm - 1.) * norm / slope
+            } else {
+                -rect.w.min(rect.h) * 0.5
+            };
+            fade(shader.at(p), byte(0.5 - distance * scale))
+        });
+    }
+
+    pub fn line(&mut self, from: Point, to: Point, width: f32, color: Color) {
+        if width <= 0. {
+            return
+        }
+        let c = solid(color);
+        let radius = width * 0.5;
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        let extent = Rect::new(
+            from.x.min(to.x) - radius,
+            from.y.min(to.y) - radius,
+            dx.abs() + width,
+            dy.abs() + width,
+        );
+        let inv = self.inverse;
+        let scale = self.scale;
+        let bounds = Bounds::from(self.transform.bounds(extent));
+        let d = (dx * dx + dy * dy).max(1e-14);
+        self.surface.paint(bounds, &self.clip, |x, y| {
+            let p = inv.apply(center(x, y));
+            let (a, b) = (p.x - from.x, p.y - from.y);
+            let t = ((a * dx + b * dy) / d).clamp(0., 1.);
+            let distance = ((a - t * dx).powi(2) + (b - t * dy).powi(2)).sqrt();
+            fade(c, byte(0.5 + (radius - distance) * scale))
+        });
+    }
+}

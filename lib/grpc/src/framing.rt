@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+use crate::{Code, Error, Result, Status};
+use rattle_compression::{self, gzip, zlib};
+
+/// The compression context is always reset at a message boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Encoding {
+    #[default]
+    Identity,
+    Gzip,
+    Deflate,
+}
+
+impl Encoding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+        }
+    }
+
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "identity" => Some(Self::Identity),
+            "gzip" => Some(Self::Gzip),
+            "deflate" => Some(Self::Deflate),
+            _ => None,
+        }
+    }
+
+    fn compress(self, data: Vec<u8>) -> Result<Vec<u8>> {
+        match self {
+            Self::Identity => return Ok(data),
+            Self::Gzip => gzip::compress(&data),
+            Self::Deflate => zlib::compress(&data),
+        }
+        .map_err(|_| Error::Compression)
+    }
+
+    fn decompress(self, data: &[u8], limit: usize) -> std::result::Result<Vec<u8>, Status> {
+        match self {
+            Self::Identity => return Err(Status::internal(
+                "Compressed message without grpc-encoding",
+            )),
+            Self::Gzip => gzip::decompress(data, limit),
+            Self::Deflate => zlib::decompress(data, limit),
+        }
+        .map_err(|error| match error {
+            rattle_compression::Error::LimitExceeded => too_large(),
+            _ => Status::internal("Invalid compressed message"),
+        })
+    }
+}
+
+fn too_large() -> Status {
+    Status::new(
+        Code::ResourceExhausted,
+        "Received message exceeds the configured size limit",
+    )
+}
+
+pub(crate) fn frame(encoding: Encoding, data: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+    let check = |size: usize| {
+        if size > limit {
+            Err(Error::MessageTooLarge { size, limit })
+        } else {
+            Ok(())
+        }
+    };
+    check(data.len())?;
+    let mut out = encoding.compress(data)?;
+    let n = out.len();
+    check(n)?;
+    out.reserve_exact(5);
+    out.resize(n + 5, 0);
+    out.copy_within(..n, 5);
+    out[0] = (encoding != Encoding::Identity) as u8;
+    out[1..5].copy_from_slice(&(n as u32).to_be_bytes());
+    Ok(out)
+}
+
+/// Assemble at most one message, regardless of HTTP/2 DATA boundaries.
+/// Grow storage only when bytes arrive, never on an advertised length alone.
+#[derive(Default)]
+pub(crate) struct Decoder {
+    pub encoding: Encoding,
+    prefix: [u8; 5],
+    used: usize,
+    body: Vec<u8>,
+}
+
+impl Decoder {
+    pub fn incomplete(&self) -> bool {
+        self.used != 0
+    }
+
+    pub fn next(
+        &mut self,
+        input: &mut &[u8],
+        limit: usize,
+    ) -> std::result::Result<Option<Vec<u8>>, Status> {
+        let n = (5 - self.used).min(input.len());
+        self.prefix[self.used..self.used + n].copy_from_slice(&input[..n]);
+        self.used += n;
+        *input = &input[n..];
+        if self.used < 5 {
+            return Ok(None);
+        }
+        let compressed = match self.prefix[0] {
+            0 => false,
+            1 if self.encoding != Encoding::Identity => true,
+            1 => return Err(Status::internal("Compressed message without grpc-encoding")),
+            _ => return Err(Status::internal("Invalid gRPC compression flag")),
+        };
+        let size = u32::from_be_bytes(self.prefix[1..].try_into().unwrap()) as usize;
+        if size > limit {
+            return Err(too_large());
+        }
+        let n = (size - self.body.len()).min(input.len());
+        self.body.extend_from_slice(&input[..n]);
+        *input = &input[n..];
+        if self.body.len() != size {
+            return Ok(None);
+        }
+        self.used = 0;
+        let data = std::mem::take(&mut self.body);
+        if compressed {
+            self.encoding.decompress(&data, limit).map(Some)
+        } else {
+            Ok(Some(data))
+        }
+    }
+}

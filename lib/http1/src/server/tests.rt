@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+
+mod input;
+mod output;
+mod streams;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+use crate::{
+    Admission, Error, Exchange, Headers, Limits, RequestHead, Response, Result, Server, StreamStep,
+    codec, upgrade,
+};
+
+type Client = BufReader<TcpStream>;
+const WAIT: Duration = Duration::from_secs(5);
+
+fn connect(address: SocketAddr, request: &[u8]) -> Client {
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    socket.set_write_timeout(Some(WAIT)).unwrap();
+    socket.write_all(request).unwrap();
+    BufReader::new(socket)
+}
+
+fn ping(address: SocketAddr) {
+    let mut client = connect(address, b"GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+    let response = codec::read_response(&mut client, "GET", &Limits::default()).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"pong");
+}
+
+fn until(condition: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < WAIT, "condition did not become ready");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn server(max_connections: usize) -> Server {
+    Server::bind(
+        "127.0.0.1:0",
+        Limits {
+            max_connections,
+            read_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_millis(500),
+            ..Limits::default()
+        },
+    )
+    .unwrap()
+    .workers(1)
+    .stream_workers(1)
+}
+
+fn run(
+    server: Server,
+    route: impl Fn(&RequestHead) -> Admission<usize> + Send + Sync + 'static,
+    handler: impl Fn(usize, &mut Exchange, RequestHead) -> Result<()> + Send + Sync + 'static,
+    exercise: impl FnOnce(SocketAddr, Arc<AtomicBool>),
+) {
+    let addr = server.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let thread = thread::spawn(move || server.serve_dispatch(
+        || flag.load(Ordering::Acquire),
+        |error| Response::new(error.status()),
+        route,
+        handler,
+    ));
+    exercise(addr, stop.clone());
+    stop.store(true, Ordering::Release);
+    thread.join().unwrap().unwrap();
+}
+
+fn admit(_: &RequestHead) -> Admission<usize> {
+    Admission::Read {
+        limit: 4096,
+        context: 4096,
+    }
+}
+
+fn echo(limit: usize, exchange: &mut Exchange, head: RequestHead) -> Result<()> {
+    let request = exchange.receive(head, limit)?;
+    if request.target == "/ping" {
+        return exchange.send(Response::text(200, "pong"));
+    }
+    let mut reply = Response::new(200).with_body(request.body);
+    reply.trailers = request.trailers;
+    exchange.send(reply)
+}
+
+#[test]
+fn preflight_precedes_continue_and_chunked_pipelines_keep_their_trailers() {
+    run(
+        server(4),
+        |head| {
+            if head.target == "/deny" {
+                Admission::Reject(Response::new(401))
+            } else {
+                Admission::Read {
+                    limit: 4,
+                    context: 4,
+                }
+            }
+        },
+        echo,
+        |address, _| {
+            for (target, expected) in [("/deny", 401), ("/limit", 413)] {
+                let text =
+                    format!("POST {target} HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n");
+                let mut client = connect(address, text.as_bytes());
+                let res = codec::read_response(&mut client, "POST", &Limits::default()).unwrap();
+                assert_eq!(res.status, expected);
+                assert_eq!(res.headers.get("connection"), Some("close"));
+            }
+            let mut client = connect(
+                address,
+                b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n",
+            );
+            assert_eq!(codec::read_response(&mut client, "POST", &Limits::default()).unwrap().status, 100);
+            client
+                .get_mut()
+                .write_all(
+                    b"2;ext=\"a;b\"\r\nab\r\n2\r\ncd\r\n0\r\nX-Count: 4\r\n\r\nGET /ping HTTP/1.1\r\nHost: h\r\n\r\n",
+                )
+                .unwrap();
+            let reply = codec::read_response(&mut client, "POST", &Limits::default()).unwrap();
+            assert_eq!(reply.body, b"abcd");
+            assert_eq!(reply.trailers.get("x-count"), Some("4"));
+            let reply = codec::read_response(&mut client, "GET", &Limits::default()).unwrap();
+            assert_eq!(reply.body, b"pong");
+        },
+    );
+}
+
+#[test]
+fn pending_uploads_do_not_occupy_the_only_request_worker() {
+    run(server(100).buffer_bytes(128), admit, echo, |address, _| {
+        let mut held = Vec::new();
+        for _ in 0..48 {
+            let mut client = connect(
+                address,
+                b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4096\r\nExpect: 100-continue\r\n\r\n",
+            );
+            let interim = codec::read_response(&mut client, "POST", &Limits::default()).unwrap();
+            assert_eq!(interim.status, 100);
+            client.get_mut().write_all(b"a").unwrap();
+            held.push(client);
+        }
+        ping(address);
+        let mut full = connect(
+            address,
+            b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 128\r\n\r\n",
+        );
+        full.get_mut().write_all(&[1; 128]).unwrap();
+        assert_eq!(codec::read_response(&mut full, "POST", &Limits::default()).unwrap().status, 429);
+        drop(held);
+        ping(address);
+    });
+}
+
+#[test]
+fn a_delayed_preflight_cannot_acknowledge_an_expired_request() {
+    let mut server = server(8);
+    server.limits.read_timeout = Duration::from_millis(150);
+    let (entered, pending) = mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    let ready = release.clone();
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let calls = admissions.clone();
+    run(
+        server,
+        move |head| {
+            if head.target == "/upload" {
+                calls.fetch_add(1, Ordering::AcqRel);
+                entered.send(()).unwrap();
+                until(|| ready.load(Ordering::Acquire));
+            }
+            admit(head)
+        },
+        echo,
+        |address, _| {
+            let request =
+                b"POST /upload HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n";
+            let mut first = connect(address, request);
+            pending.recv_timeout(WAIT).unwrap();
+            let mut queued = connect(address, request);
+            for client in [&mut first, &mut queued] {
+                let reply = codec::read_response(client, "POST", &Limits::default()).unwrap();
+                assert_eq!(reply.status, 408);
+                assert_eq!(reply.header("connection"), Some("close"));
+                assert!(client.fill_buf().unwrap().is_empty());
+            }
+            release.store(true, Ordering::Release);
+            ping(address);
+            assert_eq!(admissions.load(Ordering::Acquire), 1);
+        },
+    );
+}
+
+#[test]
+fn failed_response_reservation_cannot_reopen_an_already_consumed_body() {
+    run(
+        server(8).buffer_bytes(4),
+        admit,
+        |limit, exchange, head| {
+            if head.target == "/ping" {
+                return echo(limit, exchange, head);
+            }
+            assert_eq!(exchange.send(Response::text(200, "overflow")), Err(Error::Busy));
+            assert!(matches!(exchange.receive(head, limit), Err(Error::InvalidState)));
+            exchange.send(Response::new(429))
+        },
+        |address, _| {
+            let mut client = connect(
+                address,
+                b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nabGET /ping HTTP/1.1\r\nHost: h\r\n\r\n",
+            );
+            assert_eq!(codec::read_response(&mut client, "POST", &Limits::default()).unwrap().status, 429);
+            assert_eq!(codec::read_response(&mut client, "GET", &Limits::default()).unwrap().body, b"pong");
+        },
+    );
+}
+
+#[test]
+fn a_held_protocol_handoff_has_its_own_limit_and_keeps_read_ahead() {
+    let opening =
+        b"GET /switch HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo\r\n\r\nabc";
+    run(
+        server(8).allow_upgrade().max_upgrades(1),
+        |head| if head.target == "/switch" {
+            Admission::Upgrade(0)
+        } else {
+            admit(head)
+        },
+        |limit, exchange, head| {
+            if head.target != "/switch" {
+                return echo(limit, exchange, head);
+            }
+            let mut headers = Headers::new();
+            headers.set("connection", "upgrade");
+            headers.set("upgrade", "demo");
+            let mut stream = exchange.upgrade(&headers)?;
+            let mut bytes = [0u8; 3];
+            stream.read_exact(&mut bytes)?;
+            stream.write_all(&bytes)?;
+            let _ = stream.read(&mut bytes);
+            Ok(())
+        },
+        |address, _| {
+            let mut peer = connect(address, opening);
+            assert_eq!(upgrade::read_response(&mut peer, &Limits::default()).unwrap().status, 101);
+            let mut bytes = [0u8; 3];
+            peer.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"abc");
+            ping(address);
+            let mut another = connect(address, opening);
+            assert_eq!(upgrade::read_response(&mut another, &Limits::default()).unwrap().status, 429);
+        },
+    );
+}

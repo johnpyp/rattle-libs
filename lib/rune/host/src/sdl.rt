@@ -1,0 +1,516 @@
+#![dialect(Rust)]
+
+mod abi;
+mod drag;
+mod display;
+mod signal;
+mod scale;
+pub use display::Display;
+pub use signal::WindowSender;
+mod gles;
+mod stream;
+mod input;
+mod keys;
+mod video;
+mod x11;
+use x11::X11;
+
+use std::ffi::{CStr, CString};
+use std::ptr;
+use std::rc::Rc;
+use rune_core::{Color, Cursor, DragItem, DragOutcome, Env, Event, Rect};
+use rune_paint::DisplayList;
+use gles::Graphics;
+use stream::Stream;
+use scale::Scale;
+use crate::{Backend, Damage, Surface, WindowOptions, WindowWake};
+use input::{Files, Pending};
+use video::Video;
+
+fn last_error() -> String {
+    unsafe { CStr::from_ptr(abi::SDL_GetError()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn check(n: i32, operation: &str) -> Result<(), String> {
+    if n < 0 {
+        Err(format!("{operation}: {}", last_error()))
+    } else {
+        Ok(())
+    }
+}
+
+fn text(value: &str) -> Result<CString, String> {
+    CString::new(value).map_err(|_| "text contains an embedded NUL".into())
+}
+
+fn logical(width: u32, height: u32) -> Result<(i32, i32), String> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        Err("a window dimension must be between 1 and 16384 points".into())
+    } else {
+        Ok((width as i32, height as i32))
+    }
+}
+
+fn theme_hint() -> bool {
+    ["GTK_THEME", "COLOR_SCHEME"].iter().any(|k| {
+        std::env::var(k)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("dark")
+    })
+}
+
+struct Native(*mut abi::NativeWindow);
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        unsafe { abi::SDL_DestroyWindow(self.0) }
+    }
+}
+
+enum Output {
+    Gpu(Graphics),
+    Cpu(Stream),
+}
+
+/// Open and initialize the device before exposing its window. Drop in the
+/// reverse order. Contexts need a live window and the window needs video.
+pub struct Window {
+    output: Output,
+    scale: Scale,
+    minimum: Option<(i32, i32)>,
+    x11: Option<X11>,
+    native: Native,
+    // Drop after the native window, which may call the hit-test until then.
+    drag: Option<Box<drag::Regions>>,
+    files: Files,
+    inbox: signal::Inbox,
+    video: Rc<Video>,
+    id: u32,
+    cursor: *mut abi::NativeCursor,
+    pointer: Cursor,
+    dark: bool,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.video.remove(self.id);
+        self.clear_cursor();
+    }
+}
+
+impl Window {
+    pub fn open(options: WindowOptions) -> Result<Self, String> {
+        let title = text(&options.title)?;
+        let requested = logical(options.width, options.height)?;
+        let minimum = options.min_size.map(|(w, h)| logical(w, h)).transpose()?;
+        let scale = Scale::resolve(options.ui_scale)?;
+        let video = Video::acquire()?;
+        let (w, h) = display::fit(scale.window_size(requested), display::at(options.position));
+        let mut flags = abi::HIDDEN;
+        if options.resizable {
+            flags |= abi::RESIZABLE;
+        }
+        if !options.decorated {
+            flags |= abi::BORDERLESS;
+        }
+        if options.high_dpi {
+            flags |= abi::ALLOW_HIGHDPI;
+        }
+        let (left, top) = options.position.unwrap_or((abi::CENTERED, abi::CENTERED));
+        let create = |gpu: bool| -> Result<(Native, Output), String> {
+            let flags = if gpu {
+                gles::configure()?;
+                flags | abi::OPENGL
+            } else {
+                flags
+            };
+            let handle = unsafe {
+                abi::SDL_CreateWindow(title.as_ptr(), left, top, w, h, flags)
+            };
+            if handle.is_null() {
+                return Err(format!("create window: {}", last_error()));
+            }
+            let native = Native(handle);
+            let output = if gpu {
+                Output::Gpu(Graphics::open(handle, options.vsync)?)
+            } else {
+                Output::Cpu(Stream::open(handle)?)
+            };
+            Ok((native, output))
+        };
+        let (native, output) = match options.backend {
+            Backend::Auto => create(true).or_else(|_| create(false))?,
+            Backend::Accelerated => create(true)?,
+            Backend::Software => create(false)?,
+        };
+        let id = unsafe { abi::SDL_GetWindowID(native.0) };
+        if id == 0 {
+            return Err(format!("identify window: {}", last_error()));
+        }
+        let x11 = X11::identify(native.0);
+        video.register(id, x11.as_ref().map(|x| x.id));
+        let mut window = Self {
+            output,
+            scale,
+            minimum,
+            x11,
+            native,
+            drag: None,
+            files: Files::default(),
+            inbox: signal::Inbox::new(video.signal.waker()),
+            video,
+            id,
+            cursor: ptr::null_mut(),
+            pointer: Cursor::Default,
+            dark: options.dark.unwrap_or_else(theme_hint),
+        };
+        window.apply_minimum();
+        if options.visible {
+            window.show();
+        }
+        Ok(window)
+    }
+
+    pub fn backend(&self) -> Backend {
+        match &self.output {
+            Output::Gpu(_) => Backend::Accelerated,
+            Output::Cpu(_) => Backend::Software,
+        }
+    }
+
+    pub fn driver(&self) -> String {
+        let driver = unsafe { abi::SDL_GetCurrentVideoDriver() };
+        if driver.is_null() {
+            return String::new()
+        }
+        unsafe { CStr::from_ptr(driver) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        match &self.output {
+            Output::Gpu(device) => device.size(),
+            Output::Cpu(stream) => stream.size(),
+        }
+    }
+
+    fn window_size(&self) -> (u32, u32) {
+        let (mut w, mut h) = (0, 0);
+        unsafe { abi::SDL_GetWindowSize(self.native.0, &mut w, &mut h) }
+        (w.max(0) as u32, h.max(0) as u32)
+    }
+
+    /// Size rounded to whole UI points. Resize events preserve fractional edges.
+    pub fn logical_size(&self) -> (u32, u32) {
+        self.scale.logical_size(self.window_size())
+    }
+
+    pub fn env(&self) -> Env {
+        Env {
+            system_dark: self.dark,
+            scale: self.scale.pixels_per_point(self.size().0, self.window_size().0),
+        }
+    }
+
+    fn resize_event(&self) -> Event {
+        let (w, h) = self.size();
+        let scale = self.scale.pixels_per_point(w, self.window_size().0);
+        Event::Resize {
+            width: w as f32 / scale,
+            height: h as f32 / scale,
+            scale,
+        }
+    }
+
+    fn apply_minimum(&self) {
+        if let Some(minimum) = self.minimum {
+            let display = display::current(self.native.0);
+            let (w, h) = display::fit(self.scale.window_size(minimum), display);
+            unsafe { abi::SDL_SetWindowMinimumSize(self.native.0, w, h) }
+        }
+    }
+
+    pub fn set_size(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let (w, h) = self.scale.window_size(logical(width, height)?);
+        unsafe {
+            abi::SDL_SetWindowSize(self.native.0, w, h);
+        }
+        Ok(())
+    }
+
+    pub fn set_title(&mut self, title: &str) -> Result<(), String> {
+        let title = text(title)?;
+        unsafe { abi::SDL_SetWindowTitle(self.native.0, title.as_ptr()) }
+        Ok(())
+    }
+
+    pub fn show(&mut self) {
+        unsafe { abi::SDL_ShowWindow(self.native.0) }
+    }
+
+    pub fn hide(&mut self) {
+        unsafe { abi::SDL_HideWindow(self.native.0) }
+    }
+
+    pub fn raise(&mut self) {
+        unsafe { abi::SDL_RaiseWindow(self.native.0) }
+    }
+
+    pub fn clipboard(&self) -> Result<String, String> {
+        unsafe {
+            abi::SDL_ClearError();
+            let copy = abi::SDL_GetClipboardText();
+            let item = input::take_string(copy);
+            if item.is_empty() && !last_error().is_empty() {
+                Err(format!("read clipboard: {}", last_error()))
+            } else {
+                Ok(item)
+            }
+        }
+    }
+
+    pub fn copy(&self, value: &str) -> Result<(), String> {
+        let bytes = text(value)?;
+        check(
+            unsafe { abi::SDL_SetClipboardText(bytes.as_ptr()) },
+            "write clipboard",
+        )
+    }
+
+    pub fn text_input_rect(&mut self, rect: Rect) {
+        // SDL2 stores one IME candidate rectangle for the video session.
+        if unsafe { abi::SDL_GetKeyboardFocus() } != self.native.0 {
+            return
+        }
+        let native = self.scale.ime_rect(rect);
+        unsafe { abi::SDL_SetTextInputRect(&native) }
+    }
+
+    fn clear_cursor(&mut self) {
+        if !self.cursor.is_null() {
+            unsafe {
+                if abi::SDL_GetCursor() == self.cursor {
+                    abi::SDL_SetCursor(abi::SDL_GetDefaultCursor());
+                }
+                abi::SDL_FreeCursor(self.cursor);
+            }
+            self.cursor = ptr::null_mut();
+        }
+    }
+
+    fn focus_cursor(&self) {
+        unsafe {
+            if abi::SDL_GetMouseFocus() == self.native.0 {
+                let next = if self.cursor.is_null() {
+                    abi::SDL_GetDefaultCursor()
+                } else {
+                    self.cursor
+                };
+                abi::SDL_SetCursor(next);
+            }
+        }
+    }
+
+    pub fn set_cursor(&mut self, cursor: Cursor) -> Result<(), String> {
+        if cursor != self.pointer {
+            let icon = match cursor {
+                Cursor::Default => 0,
+                Cursor::Pointer | Cursor::Grab => 11,
+                Cursor::Text => 1,
+                Cursor::Crosshair => 3,
+                Cursor::Grabbing | Cursor::Move => 9,
+                Cursor::NotAllowed => 10,
+                Cursor::Wait => 2,
+                Cursor::ResizeHorizontal => 7,
+                Cursor::ResizeVertical => 8,
+            };
+            let next = if icon == 0 {
+                ptr::null_mut()
+            } else {
+                let created = unsafe { abi::SDL_CreateSystemCursor(icon) };
+                if created.is_null() {
+                    return Err(format!("create pointer icon: {}", last_error()))
+                }
+                created
+            };
+            self.clear_cursor();
+            self.pointer = cursor;
+            self.cursor = next;
+            self.focus_cursor();
+        }
+        Ok(())
+    }
+
+    pub fn events(&mut self, timeout_ms: u32) -> Result<Vec<Event>, String> {
+        // A surface outside this loop can also own pending input. Only
+        // this window and its registered peers should prevent a wait.
+        let wait = if self.has_pending_input() { 0 } else { timeout_ms };
+        self.video.pump(wait)?;
+        self.take_events()
+    }
+
+    fn collect_events(&mut self, events: &mut Vec<Event>) -> Result<(), String> {
+        if self.scale.refresh() {
+            self.apply_minimum();
+            events.push(self.resize_event());
+        }
+        let pending = self.video.take(self.id)?;
+        events.reserve(pending.len());
+        for item in pending {
+            match item {
+                Pending::Input(event) => events.push(event),
+                Pending::Client(message) => {
+                    if let Some(origin) = self.origin() && let Some(x) = &mut self.x11 {
+                        x.receive(message, origin, events);
+                    }
+                }
+                Pending::Files(file) => events.extend(self.files.push(file)),
+                Pending::Enter => self.focus_cursor(),
+                Pending::Resize | Pending::Reset => {
+                    if matches!(item, Pending::Reset)
+                        && let Output::Cpu(stream) = &mut self.output
+                    {
+                        stream.clear_texture();
+                    }
+                    events.push(self.resize_event());
+                }
+            }
+        }
+        if let Some(x11) = &mut self.x11 {
+            let active = x11.pump(events, |id| self.video.owns(id));
+            self.video.transferring(self.id, active);
+        }
+        // WindowSender's events already use logical points.
+        self.scale.map_input(events);
+        events.extend(self.inbox.collect());
+        Ok(())
+    }
+
+    pub fn present(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        self.present_region(width, height, rgba, Some((0, 0, width, height)))
+    }
+
+    pub fn present_region(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        damage: Option<Damage>,
+    ) -> Result<(), String> {
+        match &mut self.output {
+            Output::Gpu(device) => device.upload(width, height, rgba, damage),
+            Output::Cpu(stream) => stream.upload(width, height, rgba, damage),
+        }
+    }
+
+    /// Read the most recently presented frame. This can stall a GPU.
+    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        match &self.output {
+            Output::Gpu(device) => device.capture(),
+            Output::Cpu(stream) => stream.capture(),
+        }
+    }
+}
+
+impl Surface for Window {
+    fn size(&self) -> (u32, u32) {
+        Window::size(self)
+    }
+
+    fn env(&self) -> Env {
+        Window::env(self)
+    }
+
+    fn origin(&self) -> Option<[i32; 2]> {
+        self.x11.as_ref()?.origin()
+    }
+
+    fn has_pending_input(&self) -> bool {
+        self.video.pending(self.id) || self.inbox.pending()
+    }
+
+    fn take_events(&mut self) -> Result<Vec<Event>,String> {
+        let mut events=Vec::new();
+        self.collect_events(&mut events)?;
+        Ok(events)
+    }
+
+    fn waker(&self)->Option<WindowWake> { Some(self.video.signal.waker()) }
+
+    fn set_visible(&mut self,visible:bool)->Result<(),String> {
+        if visible { self.show(); } else { self.hide(); }
+        Ok(())
+    }
+
+    fn raise(&mut self)->Result<(),String> {
+        Window::raise(self);
+        Ok(())
+    }
+
+    fn set_size(&mut self,width:u32,height:u32)->Result<(),String> {
+        Window::set_size(self,width,height)
+    }
+
+    fn events(&mut self, ms: u32) -> Result<Vec<Event>, String> {
+        Window::events(self, ms)
+    }
+
+    fn present_list(
+        &mut self,
+        list: &DisplayList,
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+    ) -> Result<bool, String> {
+        match &mut self.output {
+            Output::Gpu(device) => {
+                device.draw(list, width, height, scale, background)?;
+                Ok(true)
+            }
+            Output::Cpu(_) => Ok(false),
+        }
+    }
+
+    fn present_region(
+        &mut self,
+        w: u32,
+        h: u32,
+        bytes: &[u8],
+        damage: Option<Damage>,
+    ) -> Result<(), String> {
+        Window::present_region(self, w, h, bytes, damage)
+    }
+
+    fn drag_out(&mut self, item: DragItem) -> Result<(), DragOutcome> {
+        Window::drag_out(self, item)
+    }
+
+    fn clipboard(&self) -> Result<String, String> {
+        Window::clipboard(self)
+    }
+
+    fn copy(&self, text: &str) -> Result<(), String> {
+        Window::copy(self, text)
+    }
+
+    fn set_title(&mut self, title: &str) -> Result<(), String> {
+        Window::set_title(self, title)
+    }
+
+    fn set_cursor(&mut self, cursor: Cursor) -> Result<(), String> {
+        Window::set_cursor(self, cursor)
+    }
+
+    fn set_drag_regions(&mut self, areas: &[Rect]) -> Result<(), String> {
+        Window::set_drag_regions(self, areas)
+    }
+
+    fn text_input_rect(&mut self, rect: Rect) {
+        Window::text_input_rect(self, rect)
+    }
+}

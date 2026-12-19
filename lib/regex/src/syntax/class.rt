@@ -1,0 +1,354 @@
+#![dialect(Rust)]
+
+//! Each bracket contains a union of elements. Binary set operators join
+//! unions left to right. Case folding precedes both subtraction and complement.
+
+use super::{Atom, Parse, Parser, Nest, nest::Span, INVALID_UTF8, TOO_LARGE};
+use crate::ast::Ranges;
+use crate::unicode;
+
+const UNCLOSED: &str = "unclosed character class";
+
+const COMPACT_AFTER: usize = 2048;
+
+pub(super) fn ascii(name: &str) -> Option<Ranges> {
+    let pairs: &[(u8, u8)] = match name {
+        "alnum" => &[(b'0', b'9'), (b'A', b'Z'), (b'a', b'z')],
+        "alpha" => &[(b'A', b'Z'), (b'a', b'z')],
+        "ascii" => &[(0, 127)],
+        "blank" => &[(b'\t', b'\t'), (b' ', b' ')],
+        "cntrl" => &[(0, 31), (127, 127)],
+        "digit" => &[(b'0', b'9')],
+        "graph" => &[(b'!', b'~')],
+        "lower" => &[(b'a', b'z')],
+        "print" => &[(b' ', b'~')],
+        "punct" => &[(b'!', b'/'), (b':', b'@'), (b'[', b'`'), (b'{', b'~')],
+        "space" => &[(b'\t', b'\r'), (b' ', b' ')],
+        "upper" => &[(b'A', b'Z')],
+        "word" => &[(b'0', b'9'), (b'A', b'Z'), (b'_', b'_'), (b'a', b'z')],
+        "xdigit" => &[(b'0', b'9'), (b'A', b'F'), (b'a', b'f')],
+        _ => return None,
+    };
+    Some(Ranges(
+        pairs
+            .iter()
+            .map(|&(lo, hi)| (lo as u32, hi as u32))
+            .collect(),
+    ))
+}
+
+enum Op {
+    Intersect,
+    Difference,
+    Symmetric,
+}
+
+struct Bracket {
+    start: usize,
+    open_end: usize,
+    negated: bool,
+    left: Option<(Ranges, Nest, Op)>,
+    pairs: Vec<(u32, u32)>,
+    items: usize,
+    depth: Nest,
+    term: Span,
+    expr_start: usize,
+    compact_at: usize,
+}
+
+impl Bracket {
+    fn stored(&self) -> usize {
+        self.pairs.len() + self.left.as_ref().map_or(0, |(set, _, _)| set.0.len())
+    }
+
+    fn add(&mut self, mut set: Ranges, depth: Nest, span: Span) {
+        if self.items == 0 {
+            self.term.0 = span.0;
+            if self.left.is_none() {
+                self.expr_start = span.0;
+            }
+        }
+        self.term.1 = span.1;
+        self.items += 1;
+        self.depth.include(depth);
+        self.pairs.append(&mut set.0);
+        // A few nested classes can expand into thousands of ranges.
+        // Coalesce growing runs before they dominate the parser's memory.
+        if self.pairs.len() >= self.compact_at {
+            self.pairs = Ranges::new(std::mem::take(&mut self.pairs)).0;
+            self.compact_at = self.pairs.len() * 2 + COMPACT_AFTER;
+        }
+    }
+
+    fn reduce(&mut self, p: &Parser<'_>) -> Parse<(Ranges, Nest)> {
+        let mut depth = std::mem::take(&mut self.depth);
+        if self.items > 1 {
+            depth.wrap(self.term.0, self.term.1);
+        }
+        self.items = 0;
+        self.compact_at = COMPACT_AFTER;
+        let rhs = p.fold(Ranges::new(std::mem::take(&mut self.pairs)));
+        let set = if let Some((lhs, mut earlier, op)) = self.left.take() {
+            earlier.include(depth);
+            earlier.wrap(self.expr_start, self.term.1);
+            depth = earlier;
+            match op {
+                Op::Intersect => lhs.intersect(&rhs),
+                Op::Difference => lhs.difference(&rhs),
+                Op::Symmetric => lhs.symmetric_difference(&rhs),
+            }
+        } else {
+            rhs
+        };
+        self.term = (p.pos, p.pos);
+        p.bound_depth(depth.len(), self.start)?;
+        Ok((set, depth))
+    }
+}
+
+impl Parser<'_> {
+    pub(super) fn fold(&self, set: Ranges) -> Ranges {
+        if !self.flags.case_insensitive {
+            return set
+        }
+        if self.flags.unicode {
+            return unicode::fold(&set)
+        }
+        let mut pairs = Vec::new();
+        for &(a, b) in &set.0 {
+            if a <= 90 && b >= 65 {
+                pairs.push((a.max(65) + 32, b.min(90) + 32));
+            }
+            if a <= 122 && b >= 97 {
+                pairs.push((a.max(97) - 32, b.min(122) - 32));
+            }
+        }
+        if pairs.is_empty() {
+            set
+        } else {
+            set.union(&Ranges::new(pairs))
+        }
+    }
+
+    pub(super) fn complete_set(&mut self, start: usize, set: Ranges, negated: bool) -> Ranges {
+        self.complement(start, self.fold(set), negated)
+    }
+
+    fn complement(&mut self, start: usize, set: Ranges, negated: bool) -> Ranges {
+        let unicode = self.flags.unicode;
+        let set = if negated { set.negate(unicode) } else { set };
+        if self.cfg.utf8 && !unicode && !set.ascii() {
+            self.invalid(start, self.pos, INVALID_UTF8);
+        }
+        set
+    }
+
+    /// '[' has already been consumed. The first ']' or leading hyphens
+    /// are literal members, before the usual range and operator grammar.
+    fn open_class(&mut self, start: usize) -> Bracket {
+        self.space();
+        let negated = self.take("^");
+        self.space();
+        let mut bracket = Bracket {
+            start,
+            open_end: self.pos,
+            negated,
+            left: None,
+            pairs: Vec::new(),
+            items: 0,
+            depth: Nest::default(),
+            term: (self.pos, self.pos),
+            expr_start: self.pos,
+            compact_at: COMPACT_AFTER,
+        };
+        while self.take("-") {
+            bracket.items += 1;
+            bracket.term.1 = self.pos;
+            self.space();
+        }
+        if bracket.items > 0 {
+            self.mark('-');
+            bracket.open_end = if self.peek().is_none() {
+                start
+            } else {
+                self.pos
+            };
+            bracket.pairs.push(('-' as u32, '-' as u32));
+        } else if self.take("]") {
+            self.mark(']');
+            bracket.add(
+                Ranges::single(']' as u32),
+                Nest::default(),
+                (self.pos - 1, self.pos),
+            );
+            self.space();
+            bracket.open_end = self.pos;
+        }
+        bracket
+    }
+
+    pub(super) fn class(&mut self, start: usize) -> Parse<(Ranges, Nest)> {
+        let mut stack = Vec::new();
+        let mut suspended = 0usize;
+        let mut group = self.open_class(start);
+        loop {
+            if suspended + group.stored() > self.remaining / 8 {
+                return Err(TOO_LARGE.into())
+            }
+            self.space();
+            let at = self.pos;
+            if self.peek().is_none() {
+                return Err(self.diagnostic(&[(group.start, group.open_end)], UNCLOSED))
+            }
+            if self.take("]") {
+                let (set, mut d) = group.reduce(self)?;
+                let set = self.complement(group.start, set, group.negated);
+                let open = group.start;
+                d.wrap(open, self.pos);
+                self.bound_depth(d.len(), open)?;
+                let Some(parent) = stack.pop() else {
+                    return Ok((set, d))
+                };
+                group = parent;
+                suspended -= group.stored();
+                group.add(set, d, (open, self.pos));
+                continue
+            }
+            if self.take("[") {
+                if let Some(ascii) = self.posix(at) {
+                    group.add(ascii, Nest::default(), (at, self.pos));
+                } else {
+                    self.bound_depth(stack.len() + 2, at)?;
+                    suspended += group.stored();
+                    stack.push(group);
+                    group = self.open_class(at);
+                }
+                continue
+            }
+            let op = if self.take("&&") {
+                Some(Op::Intersect)
+            } else if self.take("--") {
+                Some(Op::Difference)
+            } else if self.take("~~") {
+                Some(Op::Symmetric)
+            } else {
+                None
+            };
+            if let Some(op) = op {
+                let (set, d) = group.reduce(self)?;
+                group.left = Some((set, d, op));
+            } else {
+                let (set, end) = self.item((group.start, group.open_end))?;
+                group.add(set, Nest::default(), (at, end));
+            }
+        }
+    }
+
+    /// Only a recognized POSIX name consumes the entire sequence. Otherwise
+    /// the opening bracket starts a regular nested character class.
+    fn posix(&mut self, at: usize) -> Option<Ranges> {
+        let body = self.rest().strip_prefix(':')?;
+        let negated = body.starts_with('^');
+        let text = body.strip_prefix('^').unwrap_or(body);
+        // "xdigit" is the longest possible POSIX class name. Bound lookahead
+        // so nested literal colons cannot repeatedly rescan the same suffix.
+        let len = text
+            .bytes()
+            .take(7)
+            .take_while(|b| b.is_ascii_lowercase())
+            .count();
+        if !text[len..].starts_with(":]") {
+            return None
+        }
+        let set = ascii(&text[..len])?;
+        self.pos += len + if negated { 4 } else { 3 };
+        Some(self.complete_set(at, set, negated))
+    }
+
+    // Rust's range lookahead checks for a trailing hyphen or '--'
+    // before consuming the range endpoint. Under x it skips whitespace
+    // and one '#' marker in the lookahead. Actual consumption below skips
+    // entire comments, as it does between all class elements.
+    fn has_range(&self) -> bool {
+        let Some(suffix) = self.rest().strip_prefix('-') else {
+            return false
+        };
+        let mut chars = suffix
+            .chars()
+            .filter(|c| !self.flags.verbose || !c.is_whitespace());
+        let mut next = chars.next();
+        if self.flags.verbose && next == Some('#') {
+            next = chars.next();
+        }
+        !matches!(next,Some('-'|']'))
+    }
+
+    fn item(&mut self, opening: Span) -> Parse<(Ranges, usize)> {
+        let at = self.pos;
+        let first = self.member()?;
+        let left_end = self.pos;
+        self.space();
+        if self.peek().is_none() {
+            return Err(self.diagnostic(&[opening], UNCLOSED))
+        }
+        if self.has_range() {
+            self.bump();
+            self.space();
+            if self.peek().is_none() {
+                return Err(self.diagnostic(&[opening], UNCLOSED))
+            }
+            let right = self.pos;
+            let second = self.member()?;
+            let lo = self.endpoint(first, at, left_end)?;
+            let hi = self.endpoint(second, right, self.pos)?;
+            if lo > hi {
+                return Err(self.error(
+                    at,
+                    "invalid character class range, the start must be <= the end",
+                ));
+            }
+            return Ok((Ranges::range(lo, hi), self.pos));
+        }
+        match first {
+            Atom::Set(set) => Ok((set, left_end)),
+            Atom::Assertion(_) => Err(self.diagnostic(
+                &[(at, left_end)],
+                "invalid escape sequence found in character class",
+            )),
+            literal => Ok((
+                Ranges::single(self.endpoint(literal, at, left_end)?),
+                left_end,
+            )),
+        }
+    }
+
+    fn member(&mut self) -> Parse<Atom> {
+        let at = self.pos;
+        match self.bump() {
+            Some('\\') => self.escape(at),
+            Some(c) => Ok(Atom::Literal(c)),
+            None => Err(self.error(at, UNCLOSED)),
+        }
+    }
+
+    fn endpoint(&mut self, atom: Atom, start: usize, end: usize) -> Parse<u32> {
+        match atom {
+            Atom::Byte(b) => {
+                if self.cfg.utf8 {
+                    self.invalid(start, end, INVALID_UTF8);
+                }
+                self.mark(char::from(b));
+                Ok(b as u32)
+            },
+            Atom::Literal(c) if self.flags.unicode || c.is_ascii() => {
+                self.mark(c);
+                Ok(c as u32)
+            },
+            Atom::Literal(c) => {
+                self.invalid(start, end, "Unicode not allowed here");
+                Ok(c as u32)
+            },
+            _ => Err(self.diagnostic(&[(start, end)], "invalid range boundary, must be a literal")),
+        }
+    }
+}

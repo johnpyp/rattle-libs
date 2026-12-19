@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+use super::{AnsiLine, AnsiLog, AnsiPalette, AnsiResolved, Kit, Options, Query};
+use super::input::Session;
+use crate::log::palette::resolve_bold_weight;
+use crate::search::FindHighlightColors;
+use crate::selection::{TextHighlight, SelectionStyle};
+use rune_runtime::{
+    Alignment, Color, Cursor, DisplayList, El, Point, TextLayout, TextStyle, Wrap, rich_text, row,
+    text,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Resolved once for all visible lines. The query retains its normalization buffers.
+pub(super) struct Look {
+    pub style: TextStyle,
+    pub wrap: bool,
+    pub wrapping: Wrap,
+    pub gutter: f32,
+    pub pad_x: f32,
+    pub session: Rc<RefCell<Session>>,
+    pub palette: AnsiPalette,
+    pub bold: f32,
+    pub colors: FindHighlightColors,
+    pub query: RefCell<Option<Query>>,
+    number_color: Color,
+    first: Option<u64>,
+    selection: Option<SelectionStyle>,
+}
+
+impl Look {
+    pub fn new(log: &AnsiLog, opts: &Options, k: &Kit) -> Self {
+        let style = opts.style.unwrap_or(k.ty.mono);
+        let gutter = if opts.line_numbers {
+            let last = opts.first_line.map_or(
+                log.total_lines(),
+                |line| line.saturating_add(log.line_count().saturating_sub(1) as u64),
+            );
+            let digits = last
+                .to_string()
+                .len()
+                .max(opts.gutter_digits.unwrap_or(2))
+                .clamp(2, 20);
+            opts.gutter_width.unwrap_or_else(|| TextLayout::new(&"0".repeat(digits), style, None)
+                .width()
+                .ceil()
+                + 14.0)
+        } else {
+            0.0
+        };
+        let selection = opts.selectable.then(|| opts.selection_style.unwrap_or_else(
+            || SelectionStyle::new(
+                opts.selection_color
+                    .unwrap_or_else(|| k.c.bg_accent.alpha(0.32)),
+            ),
+        ));
+        let query = opts
+            .search_query
+            .as_deref()
+            .and_then(|q| Query::new(q, opts.search_case_sensitive));
+        Self {
+            style,
+            wrap: opts.wrap,
+            wrapping: if !opts.wrap {
+                Wrap::None
+            } else if opts.wrap_anywhere {
+                Wrap::Character
+            } else {
+                Wrap::WordOrCharacter
+            },
+            gutter,
+            pad_x: opts.pad_x,
+            session: Rc::new(RefCell::new(Session::default())),
+            palette: opts.palette.unwrap_or_else(|| AnsiPalette::from_kit(k)),
+            bold: resolve_bold_weight(opts.bold_weight, style.weight),
+            colors: opts
+                .highlight_colors
+                .unwrap_or_else(|| k.find_highlight_colors()),
+            query: RefCell::new(query),
+            number_color: k.c.text_muted,
+            first: opts.first_line,
+            selection,
+        }
+    }
+
+    pub fn highlights(
+        &self,
+        text: &str,
+        active: impl Fn(usize, usize) -> bool,
+        marks: &mut Vec<TextHighlight>,
+    ) {
+        if let Some(plan) = self.query.borrow_mut().as_mut() {
+            for (i, range) in plan.matches(text).iter().enumerate() {
+                marks.push(self.colors.highlight(range.clone(), active(i, range.start)));
+            }
+        }
+    }
+
+    pub fn line<S: 'static>(
+        &self,
+        line: &AnsiLine,
+        index: usize,
+        budget: &mut Option<usize>,
+        marks: Vec<TextHighlight>,
+    ) -> El<S> {
+        let resolved = line.resolve_with_options(&self.palette, self.bold, *budget);
+        if let Some(remaining) = budget {
+            *remaining = remaining.saturating_sub(resolved.entry_count());
+        }
+        let number = self.first.map_or(
+            line.line_number(),
+            |base| base.saturating_add(index as u64),
+        );
+        self.row(index, number, line.text().to_owned(), resolved, marks)
+    }
+
+    pub fn row<S: 'static>(
+        &self,
+        index: usize,
+        number: u64,
+        source: String,
+        mut resolved: AnsiResolved,
+        mut marks: Vec<TextHighlight>,
+    ) -> El<S> {
+        let mut line = row().w_full().pad_x(self.pad_x).min_h(self.style.line_px());
+        if self.gutter > 0.0 {
+            let gutter = text(number.to_string())
+                .font(self.style)
+                .w(self.gutter)
+                .pad_right(10.0)
+                .color(self.number_color)
+                .text_align(Alignment::End)
+                .max_lines(1)
+                .aria_hidden(true);
+            line = line.child(gutter);
+        }
+
+        // Paint the ANSI backgrounds before search and selection, even for
+        // inverse video. Keep the measured foreground styles on the glyphs.
+        let spans = std::mem::take(&mut resolved.spans);
+        let mut background = Vec::new();
+        let spans = spans
+            .into_iter()
+            .map(|mut span| {
+                if let Some(bg) = span.bg.take() {
+                    background.push(TextHighlight::new(span.start as usize..span.end as usize, bg));
+                }
+                span
+            })
+            .collect::<Vec<_>>();
+        if !background.is_empty() {
+            background.append(&mut marks);
+            marks = background;
+        }
+        let selection = self.selection;
+        let session = self.session.clone();
+        let marks = RefCell::new(marks);
+        let mut body = rich_text(source, spans)
+            .key("text")
+            .font(self.style)
+            .color(self.palette.default_fg)
+            .text_wrap(self.wrapping)
+            .min_h(self.style.line_px())
+            .render_text(move |list, layout, origin, color| {
+                let mut marks = marks.borrow_mut();
+                let len = marks.len();
+                if let Some(style) = selection {
+                    let mut state = session.borrow_mut();
+                    let (bg, ink) = style.pick(state.active);
+                    state.geometry.record(index, origin, layout);
+                    if let Some(range) = state.selection.row_range(index, layout.text()) {
+                        let mut mark = TextHighlight::new(range, bg);
+                        mark.fg = ink;
+                        marks.push(mark);
+                    }
+                }
+                TextHighlight::paint(list, layout, origin, color, &marks);
+                marks.truncate(len);
+                decorations(list, &resolved, layout, origin, color);
+            });
+        if self.selection.is_some() {
+            body = body.cursor(Cursor::Text);
+        }
+        if self.wrap {
+            body = body.min_w(0.0).shrink().grow(1.0);
+        }
+        line.child(body)
+    }
+}
+
+fn decorations(
+    list: &mut DisplayList,
+    style: &AnsiResolved,
+    layout: &TextLayout,
+    origin: Point,
+    ink: Color,
+) {
+    for (lines, where_y) in [
+        (&style.strikes, 0.5),
+        (&style.overlines, 0.0),
+        (&style.double_underlines, 1.0),
+    ] {
+        for &(start, end, color) in lines {
+            for rect in layout.selection(start..end) {
+                let y = (origin.y + rect.y + (rect.h - 1.0) * where_y).round() + 0.5;
+                let start = Point::new(origin.x + rect.x, y);
+                list.line(
+                    start,
+                    Point::new(start.x + rect.w, y),
+                    1.0,
+                    color.unwrap_or(ink),
+                );
+            }
+        }
+    }
+}

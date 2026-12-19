@@ -1,0 +1,253 @@
+#![dialect(Rust)]
+
+//! Internal pixels are premultiplied sRGB RGBA8, matching a Rune UNORM
+//! destination. Unpremultiply only at the readback boundary.
+
+use crate::{BlendMode, Error, FrameRgba, Point, Rect, image::straight};
+
+pub(super) type Pixel = [u8; 4];
+
+#[inline]
+pub(super) fn mul(x: u8, y: u8) -> u8 {
+    let p = x as u16 * y as u16 + 128;
+    ((p + (p >> 8)) >> 8) as u8
+}
+
+#[inline]
+pub(super) fn fade(p: Pixel, a: u8) -> Pixel {
+    if a == 255 {
+        p
+    } else {
+        [mul(p[0], a), mul(p[1], a), mul(p[2], a), mul(p[3], a)]
+    }
+}
+
+#[inline]
+pub(super) fn byte(v: f32) -> u8 {
+    (v * 255. + 0.5) as u8
+}
+
+#[inline]
+pub(super) fn pack(v: [f32; 4]) -> Pixel {
+    v.map(byte)
+}
+
+#[inline]
+pub(super) fn unpack(p: Pixel) -> [f32; 4] {
+    p.map(|v| v as f32 * (1. / 255.))
+}
+
+#[inline]
+pub(super) fn mix(a: Pixel, b: Pixel, t: u8) -> Pixel {
+    if t == 255 {
+        return b
+    }
+    if t == 0 {
+        return a
+    }
+    std::array::from_fn(|i| ((a[i] as u32 * (255 - t) as u32 + b[i] as u32 * t as u32 + 127)
+        / 255) as u8)
+}
+
+#[inline]
+pub(super) fn over(dst: &mut Pixel, src: Pixel) {
+    match src[3] {
+        0 => {},
+        255 => *dst = src,
+        a => {
+            let k = 255 - a;
+            for c in 0..4 {
+                dst[c] = src[c].saturating_add(mul(dst[c], k));
+            }
+        }
+    }
+}
+
+pub(super) fn composite(dst: &mut Pixel, src: Pixel, blend: BlendMode, coverage: u8) {
+    if blend.is_normal() {
+        over(dst, fade(src, coverage));
+    } else if coverage > 0 {
+        let result = pack(blend.blend_premul_unorm(unpack(src), unpack(*dst)));
+        *dst = mix(*dst, result, coverage);
+    }
+}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(super) struct Bounds {
+    pub x0:i32, pub y0:i32, pub x1:i32, pub y1:i32,
+}
+
+impl Bounds {
+    pub fn from(rect: Rect) -> Self {
+        if rect.is_empty() {
+            return Self::default()
+        }
+        // Slightly outside the largest possible canvas, including blur
+        // support. No overflowing i32 arithmetic for huge offscreen geometry.
+        let convert = |v: f32| (v as i32).clamp(-131072, 131072);
+        Self {
+            x0: convert(rect.x.floor()),
+            y0: convert(rect.y.floor()),
+            x1: convert(rect.right().ceil()),
+            y1: convert(rect.bottom().ceil()),
+        }
+    }
+
+    pub fn intersect(self, b: Self) -> Self {
+        Self {
+            x0: self.x0.max(b.x0),
+            y0: self.y0.max(b.y0),
+            x1: self.x1.min(b.x1),
+            y1: self.y1.min(b.y1),
+        }
+    }
+
+    pub fn expand(self, d: i32) -> Self {
+        if self.empty() {
+            return Self::default()
+        }
+        Self {
+            x0: self.x0 - d,
+            y0: self.y0 - d,
+            x1: self.x1 + d,
+            y1: self.y1 + d,
+        }
+    }
+
+    pub fn width(self) -> usize {
+        (self.x1 - self.x0).max(0) as usize
+    }
+
+    pub fn height(self) -> usize {
+        (self.y1 - self.y0).max(0) as usize
+    }
+
+    pub fn len(self) -> usize {
+        self.width() * self.height()
+    }
+
+    pub fn empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    pub fn index(self, x: i32, y: i32) -> usize {
+        (y - self.y0) as usize * self.width() + (x - self.x0) as usize
+    }
+}
+
+pub(super) fn center(x: i32, y: i32) -> Point {
+    Point::new(x as f32 + 0.5, y as f32 + 0.5)
+}
+
+pub(super) struct Mask {
+    pub bounds: Bounds,
+    pub alpha: Vec<u8>,
+}
+
+impl Mask {
+    pub fn solid(bounds: Bounds) -> Self {
+        Self {
+            bounds,
+            alpha: Vec::new(),
+        }
+    }
+
+    pub fn sampled(bounds: Bounds, sample: impl Fn(i32, i32) -> u8) -> Self {
+        let mut alpha = Vec::with_capacity(bounds.len());
+        for y in bounds.y0..bounds.y1 {
+            for x in bounds.x0..bounds.x1 {
+                alpha.push(sample(x, y));
+            }
+        }
+        Self { bounds, alpha }
+    }
+    // Callers intersect their drawing bounds before sampling.
+    #[inline]
+    pub fn at(&self, x: i32, y: i32) -> u8 {
+        if self.alpha.is_empty() {
+            255
+        } else {
+            self.alpha[self.bounds.index(x, y)]
+        }
+    }
+
+    pub fn clipped(mut self, parent: &Self) -> Self {
+        if parent.alpha.is_empty() {
+            return self
+        }
+        if self.alpha.is_empty() {
+            return Self::sampled(self.bounds, |x, y| parent.at(x, y))
+        }
+        for y in self.bounds.y0..self.bounds.y1 {
+            for x in self.bounds.x0..self.bounds.x1 {
+                let i = self.bounds.index(x, y);
+                self.alpha[i] = mul(self.alpha[i], parent.at(x, y));
+            }
+        }
+        self
+    }
+}
+
+pub(super) struct Surface {
+    pub bounds: Bounds,
+    pub pixels: Vec<Pixel>,
+}
+
+impl Surface {
+    pub fn new(bounds: Bounds, fill: Pixel) -> Result<Self, Error> {
+        if bounds.len() > 32 * 1024 * 1024 {
+            return Err(Error::Limit)
+        }
+        Ok(Self {
+            bounds,
+            pixels: vec![fill;bounds.len()],
+        })
+    }
+
+    pub fn readback(&self) -> FrameRgba {
+        let mut rgba = Vec::with_capacity(self.pixels.len() * 4);
+        for &[r, g, b, a] in &self.pixels {
+            if a == 255 || a == 0 {
+                rgba.extend_from_slice(&[r, g, b, a]);
+            } else {
+                rgba.extend_from_slice(&[straight(r, a), straight(g, a), straight(b, a), a]);
+            }
+        }
+        FrameRgba {
+            width: self.bounds.width() as u32,
+            height: self.bounds.height() as u32,
+            rgba,
+        }
+    }
+
+    pub fn paint(&mut self, bounds: Bounds, clip: &Mask, source: impl Fn(i32, i32) -> Pixel) {
+        let bounds = self.bounds.intersect(bounds).intersect(clip.bounds);
+        if bounds.empty() {
+            return
+        }
+        for y in bounds.y0..bounds.y1 {
+            let base = self.bounds.index(bounds.x0, y);
+            for (offset, x) in (bounds.x0..bounds.x1).enumerate() {
+                let a = clip.at(x, y);
+                if a > 0 {
+                    over(&mut self.pixels[base + offset], fade(source(x, y), a));
+                }
+            }
+        }
+    }
+
+    pub fn fill(&mut self, bounds: Bounds, clip: &Mask, color: Pixel) {
+        if color[3] != 255 || !clip.alpha.is_empty() {
+            self.paint(bounds, clip, |_, _| color);
+            return
+        }
+        let bounds = bounds.intersect(self.bounds).intersect(clip.bounds);
+        if bounds.empty() {
+            return
+        }
+        for y in bounds.y0..bounds.y1 {
+            let index = self.bounds.index(bounds.x0, y);
+            self.pixels[index..index + bounds.width()].fill(color);
+        }
+    }
+}

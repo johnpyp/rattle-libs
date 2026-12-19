@@ -1,0 +1,276 @@
+#![dialect(Rust)]
+
+use rattle_tls::{ClientConfig, Stream as TlsStream};
+use super::url::{self, Target};
+use super::{Client, Error, Result, cancelled, timed_out, unavailable};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if host == "localhost" {
+        return Ok(vec![
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+        ]);
+    }
+    (host, port)
+        .to_socket_addrs()
+        .map(|a| a.collect::<Vec<_>>())
+        .map_err(|_| unavailable())
+}
+
+// Restrict discovered endpoints to ordinary unicast space. In particular
+// no IPv4-mapped, translated, link-local, multicast or shared addresses.
+// See the IANA IPv4 and IPv6 Special-Purpose Address Registries.
+pub(super) fn public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            a != 0
+                && a < 224
+                && !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 192 && (b == 0 && c == 0 || b == 88 && c == 99))
+                && !(a == 198 && (b == 18 || b == 19))
+        }
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            let second = ip.segments()[1];
+            (0x2000..0x4000).contains(&first)
+                && !(first == 0x2001 && (second < 0x200 || second == 0xdb8))
+                && first != 0x2002
+                && !(first == 0x3fff && second < 0x1000)
+        }
+    }
+}
+
+fn dial(
+    host: &str,
+    port: u16,
+    public_only: bool,
+    timeout: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<TcpStream> {
+    let start = Instant::now();
+    let addresses = addresses(host, port)?;
+    if public_only && addresses.iter().any(|address| !public(address.ip())) {
+        return Err(
+            "The endpoint resolves to a restricted address. Verify the service origin before connecting.".into(),
+        );
+    }
+    // Check the entire resolution before limiting connection attempts.
+    for address in addresses.into_iter().take(16) {
+        let left = timeout.saturating_sub(start.elapsed());
+        if stop() {
+            return Err(cancelled());
+        }
+        if left.is_zero() {
+            return Err(timed_out());
+        }
+        if let Ok(socket) = TcpStream::connect_timeout(&address, left) {
+            socket.set_nodelay(true).map_err(|_| unavailable())?;
+            let interval = Some(Duration::from_millis(50));
+            socket
+                .set_read_timeout(interval)
+                .map_err(|_| unavailable())?;
+            socket
+                .set_write_timeout(interval)
+                .map_err(|_| unavailable())?;
+            return Ok(socket);
+        }
+    }
+    Err(unavailable())
+}
+
+fn connect(
+    target: &Target,
+    public_only: bool,
+    timeout: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<TcpStream> {
+    if target.host == "localhost"
+        || target
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        return dial(&target.host, target.port, public_only, timeout, stop);
+    }
+    // Blocking resolution has no cancellation hook. Bound outstanding jobs
+    // independently of requests, including those abandoned by their callers.
+    static CONNECTING: AtomicUsize = AtomicUsize::new(0);
+    if CONNECTING.fetch_add(1, Ordering::AcqRel) >= 32 {
+        CONNECTING.fetch_sub(1, Ordering::AcqRel);
+        return Err("Too many pending HTTP connections. Wait and try again.".into());
+    }
+    let host = target.host.clone();
+    let port = target.port;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let start = Instant::now();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let abandon = stopped.clone();
+    let worker = thread::Builder::new().spawn(move || {
+        let result = dial(
+            &host,
+            port,
+            public_only,
+            timeout,
+            &|| abandon.load(Ordering::Acquire),
+        );
+        CONNECTING.fetch_sub(1, Ordering::AcqRel);
+        let _ = tx.send(result);
+    });
+    if worker.is_err() {
+        CONNECTING.fetch_sub(1, Ordering::AcqRel);
+        return Err(unavailable());
+    }
+    while !stop() && start.elapsed() < timeout {
+        let left = timeout.saturating_sub(start.elapsed());
+        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(unavailable()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    stopped.store(true, Ordering::Release);
+    Err(if stop() { cancelled() } else { timed_out() })
+}
+
+/// An origin parsed under one client's URL and network policy. Construct
+/// the request from this authority and path before opening a fresh stream.
+pub struct Endpoint<'a> {
+    target: Target,
+    client: &'a Client,
+}
+
+impl Client {
+    /// Use the same verified transport for an independent protocol upgrade.
+    /// No connection is made until Endpoint::connect.
+    pub fn endpoint(&self, url: &str) -> Result<Endpoint<'_>> {
+        let target = url::parse(url, self.plain, self.limits.max_url_bytes)?;
+        Ok(Endpoint {
+            target,
+            client: self,
+        })
+    }
+}
+
+impl Endpoint<'_> {
+    pub fn authority(&self) -> &str {
+        &self.target.authority
+    }
+
+    pub fn path(&self) -> &str {
+        &self.target.path
+    }
+
+    /// A new connection outside the HTTP reuse cache. Initial 50ms I/O
+    /// timeouts suit Deadline. Reset them via Socket::tcp for steady use.
+    pub fn connect(&self, timeout: Duration, stop: &dyn Fn() -> bool) -> Result<Socket> {
+        if self.client.pool.closed() || stop() {
+            return Err(cancelled());
+        }
+        if timeout.is_zero() {
+            return Err(timed_out());
+        }
+        Socket::open(
+            &self.target,
+            self.client.public_only,
+            &self.client.tls,
+            timeout,
+            stop,
+        )
+    }
+}
+
+pub enum Socket {
+    Plain(TcpStream),
+    Secure(TlsStream),
+}
+
+impl Socket {
+    /// Configure socket timeouts here. Keep secure sockets nonblocking and
+    /// perform all application reads and writes through Socket.
+    pub fn tcp(&self) -> &TcpStream {
+        match self {
+            Self::Plain(tcp) => tcp,
+            Self::Secure(tls) => tls.tcp(),
+        }
+    }
+
+    pub(super) fn open(
+        target: &Target,
+        public_only: bool,
+        tls: &ClientConfig,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let start = Instant::now();
+        let tcp = connect(target, public_only, timeout, stop)?;
+        if !target.secure {
+            return Ok(Self::Plain(tcp));
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        let tls = tls
+            .connect(tcp, &target.host, left, stop)
+            .map_err(|error| Error::tls(error.kind()))?;
+        Ok(Self::Secure(tls))
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.read(output),
+            Self::Secure(tls) => tls.read(output),
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.write(bytes),
+            Self::Secure(tls) => tls.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.flush(),
+            Self::Secure(tls) => tls.flush(),
+        }
+    }
+}
+
+impl Socket {
+    /// Check for stale sockets without consuming a byte. Run only on an
+    /// exclusively held idle connection, before queueing the next request.
+    pub(super) fn pending(&self) -> io::Result<bool> {
+        let plain = matches!(self, Self::Plain(_));
+        let socket = self.tcp();
+        if plain {
+            socket.set_nonblocking(true)?;
+        }
+        let result = socket.peek(&mut [0]);
+        if plain {
+            socket.set_nonblocking(false)?;
+        }
+        match result {
+            Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}

@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+
+use rattle_hpack::Header;
+use crate::{Error, Result};
+use crate::stream::{Method, Phase};
+
+/// Ordered HTTP/2 fields. Names must be lowercase. Values are byte strings,
+/// including when they are not UTF-8. Validation occurs at the message boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Headers(pub(crate) Vec<Header>);
+
+impl Headers {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn decoded(mut fields: Vec<Header>) -> Self {
+        for field in &mut fields {
+            if let Ok(name) = std::str::from_utf8(&field.name) {
+                field.sensitive |= sensitive(name);
+            }
+        }
+        Self(fields)
+    }
+
+    pub fn request(method: &str, scheme: &str, authority: &str, path: &str) -> Self {
+        let mut fields = Self::new();
+        fields.append(":method", method);
+        fields.append(":scheme", scheme);
+        if !authority.is_empty() {
+            fields.append(":authority", authority);
+        }
+        fields.append(":path", path);
+        fields
+    }
+
+    pub fn connect(authority: &str) -> Self {
+        let mut fields = Self::new();
+        fields.append(":method", "CONNECT");
+        fields.append(":authority", authority);
+        fields
+    }
+
+    pub fn extended_connect(protocol: &str, scheme: &str, authority: &str, path: &str) -> Self {
+        let mut fields = Self::request("CONNECT", scheme, authority, path);
+        fields.append(":protocol", protocol);
+        fields
+    }
+
+    pub fn response(status: u16) -> Self {
+        let mut fields = Self::new();
+        fields.append(":status", &status.to_string());
+        fields
+    }
+
+    pub fn append(&mut self, name: &str, value: &str) {
+        self.append_bytes(name, value.as_bytes());
+    }
+
+    pub fn append_bytes(&mut self, name: &str, value: &[u8]) {
+        if sensitive(name) {
+            self.append_sensitive(name, value);
+        } else {
+            self.0.push(Header::new(name.as_bytes(), value));
+        }
+    }
+
+    /// Send a literal that intermediaries must keep out of HPACK indexes.
+    pub fn append_sensitive(&mut self, name: &str, value: &[u8]) {
+        self.0.push(Header::sensitive(name.as_bytes(), value));
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.0.iter().map(|field| {
+            (
+                std::str::from_utf8(&field.name).unwrap_or(""),
+                field.value.as_slice(),
+            )
+        })
+    }
+
+    /// First occurrence of a lowercase field name, without decoding the value.
+    pub fn get_bytes(&self, name: &str) -> Option<&[u8]> {
+        self.get_all_bytes(name).next()
+    }
+
+    /// Every occurrence in wire order. Commas stay within the original field,
+    /// including in Set-Cookie dates.
+    pub fn get_all_bytes<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a [u8]> {
+        self.0.iter().filter_map(move |field| {
+            (field.name.as_slice() == name.as_bytes()).then_some(field.value.as_slice())
+        })
+    }
+
+    /// Read an optional singleton, rejecting even identical repetitions.
+    pub fn unique_bytes(&self, name: &str) -> Result<Option<&[u8]>> {
+        let mut values = self.get_all_bytes(name);
+        let first = values.next();
+        if values.next().is_some() {
+            return Err(Error::InvalidHeaders);
+        }
+        Ok(first)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        std::str::from_utf8(self.get_bytes(name)?).ok()
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        self.get(":status")?.parse().ok()
+    }
+
+    pub fn size(&self) -> usize {
+        self.0
+            .iter()
+            .fold(0usize, |size, h| size.saturating_add(h.size()))
+    }
+
+    pub(crate) fn request_phase(&self, extended: bool, end: bool) -> Result<(Method, Phase)> {
+        let length = self.validate(Section::Request)?;
+        let method = self.get(":method").ok_or(Error::InvalidHeaders)?;
+        let scheme = self.get(":scheme");
+        let path = self.get(":path");
+        let authority = self.get(":authority");
+        let protocol = self.get(":protocol");
+        if !token(method) {
+            return Err(Error::InvalidHeaders);
+        }
+        let target = authority.map(parse_host).transpose()?;
+        if let Some(host) = self.get("host") {
+            let (name, port) = parse_host(host)?;
+            let default_port = match scheme {
+                Some("http") => Some(80),
+                Some("https") => Some(443),
+                _ => None,
+            };
+            if target.is_some_and(|(a, p)| !a.eq_ignore_ascii_case(name)
+                || p.or(default_port) != port.or(default_port))
+            {
+                return Err(Error::InvalidHeaders);
+            }
+        }
+        if method == "CONNECT" && protocol.is_none() {
+            if scheme.is_some()
+                || path.is_some()
+                || !target.is_some_and(|(_, port)| port.is_some())
+            {
+                return Err(Error::InvalidHeaders);
+            }
+        } else {
+            let scheme = scheme.ok_or(Error::InvalidHeaders)?;
+            let path = path.ok_or(Error::InvalidHeaders)?;
+            if !valid_scheme(scheme) || !valid_path(path, method, scheme) {
+                return Err(Error::InvalidHeaders);
+            }
+            if let Some(protocol) = protocol {
+                if !extended || method != "CONNECT" || !token(protocol) || authority.is_none() {
+                    return Err(Error::InvalidHeaders);
+                }
+            }
+        }
+        let method = match method {
+            "HEAD" => Method::Head,
+            "CONNECT" => Method::Connect,
+            _ => Method::Other,
+        };
+        let body = if method == Method::Connect {
+            if length.is_some_and(|n| n > 0) {
+                return Err(Error::InvalidHeaders);
+            }
+            None
+        } else {
+            length
+        };
+        Ok((method, Phase::Body(body).advance(0, end)?))
+    }
+
+    pub(crate) fn response_phase(&self, method: Method, end: bool) -> Result<Phase> {
+        let length = self.validate(Section::Response)?;
+        let raw = self.get(":status").ok_or(Error::InvalidHeaders)?;
+        let status = self.status().ok_or(Error::InvalidHeaders)?;
+        if raw.len() != 3 || !(100..=599).contains(&status) || status == 101 {
+            return Err(Error::InvalidHeaders);
+        }
+        if status < 200 {
+            if end || length.is_some() {
+                return Err(Error::InvalidHeaders);
+            }
+            return Ok(Phase::AwaitingHeaders);
+        }
+        if method == Method::Connect && status < 300 {
+            if length.is_some() {
+                return Err(Error::InvalidHeaders);
+            }
+            return Phase::Body(None).advance(0, end);
+        }
+        let empty = method == Method::Head || matches!(status, 204 | 205 | 304);
+        let body = if empty { Some(0) } else { length };
+        Phase::Body(body).advance(0, end)
+    }
+
+    pub(crate) fn trailers(&self) -> Result<()> {
+        self.validate(Section::Trailers).map(|_| ())
+    }
+
+    /// Parse framing fields identically for local and remote messages.
+    fn validate(&self, section: Section) -> Result<Option<u64>> {
+        let mut regular = false;
+        let mut host = false;
+        let mut length = None;
+        for (index, (name, value)) in self.iter().enumerate() {
+            if !valid_value(value) {
+                return Err(Error::InvalidHeaders);
+            }
+            if name.starts_with(':') {
+                let allowed = match section {
+                    Section::Request =>
+                        matches!(name, ":method" | ":scheme" | ":path" | ":authority" | ":protocol"),
+                    Section::Response => name == ":status",
+                    Section::Trailers => false,
+                };
+                if !allowed
+                    || regular
+                    || !value.is_ascii()
+                    || self.0[..index]
+                        .iter()
+                        .any(|f| f.name.as_slice() == name.as_bytes())
+                {
+                    return Err(Error::InvalidHeaders);
+                }
+                continue;
+            }
+            regular = true;
+            if !token(name) || name.bytes().any(|c| c.is_ascii_uppercase()) {
+                return Err(Error::InvalidHeaders);
+            }
+            match name {
+                "connection"
+                | "proxy-connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "upgrade" => {
+                    return Err(Error::InvalidHeaders);
+                }
+                "te" if section != Section::Request || !value.eq_ignore_ascii_case(b"trailers") => {
+                    return Err(Error::InvalidHeaders);
+                }
+                "host" => {
+                    if host || section == Section::Trailers || !value.is_ascii() {
+                        return Err(Error::InvalidHeaders);
+                    }
+                    host = true;
+                }
+                "content-length" => {
+                    if length.is_some()
+                        || section == Section::Trailers
+                        || !value.iter().all(|b| b.is_ascii_digit())
+                    {
+                        return Err(Error::InvalidHeaders);
+                    }
+                    let text = std::str::from_utf8(value).map_err(|_| Error::InvalidHeaders)?;
+                    length = Some(text.parse::<u64>().map_err(|_| Error::InvalidHeaders)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(length)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Request,
+    Response,
+    Trailers,
+}
+
+fn sensitive(name: &str) -> bool {
+    matches!(name, "authorization" | "proxy-authorization" | "cookie" | "set-cookie")
+}
+
+fn token(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn valid_value(value: &[u8]) -> bool {
+    !value.first().is_some_and(|b| matches!(*b, b' ' | b'\t'))
+        && !value.last().is_some_and(|b| matches!(*b, b' ' | b'\t'))
+        && value.iter().all(|b| *b == b'\t' || (*b >= 32 && *b != 127))
+}
+
+fn valid_scheme(text: &str) -> bool {
+    text.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+}
+
+fn parse_host(text: &str) -> Result<(&str, Option<u16>)> {
+    let (name, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (address, suffix) = rest.split_once(']').ok_or(Error::InvalidHeaders)?;
+        address
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| Error::InvalidHeaders)?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or(Error::InvalidHeaders)?)
+        };
+        (address, port)
+    } else {
+        let (name, port) = text
+            .split_once(':')
+            .map_or((text, None), |(name, port)| (name, Some(port)));
+        if name.is_empty() || !uri_component(name, false) {
+            return Err(Error::InvalidHeaders);
+        }
+        (name, port)
+    };
+    let Some(port) = port else {
+        return Ok((name, None));
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidHeaders);
+    }
+    Ok((
+        name,
+        Some(port.parse::<u16>().map_err(|_| Error::InvalidHeaders)?),
+    ))
+}
+
+fn valid_path(text: &str, method: &str, scheme: &str) -> bool {
+    if text.is_empty() {
+        return !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https");
+    }
+    text == "*" && method == "OPTIONS" || text.starts_with('/') && uri_component(text, true)
+}
+
+// RFC 3986 unreserved, sub-delimiters and percent escapes. Paths and
+// queries additionally admit colon, at-sign, slash and question mark.
+fn uri_component(text: &str, path: bool) -> bool {
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            for _ in 0..2 {
+                if !bytes.next().is_some_and(|c| c.is_ascii_hexdigit()) {
+                    return false;
+                }
+            }
+        } else if !b.is_ascii_alphanumeric()
+            && !b"-._~!$&'()*+,;=".contains(&b)
+            && !(path && b":@/?".contains(&b))
+        {
+            return false;
+        }
+    }
+    true
+}

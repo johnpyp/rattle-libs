@@ -1,0 +1,471 @@
+#![dialect(Rust)]
+
+//! Opening, stepping and closing an iterator may all enter guest code.
+//! A shared cursor lets both the loop and its finally handler observe
+//! exhaustion, including after suspension inside next() or return().
+
+mod array;
+mod close;
+mod resume;
+
+use super::{Vm, engine::Turn, generator::Method, properties::Access, stack::invalid};
+use crate::builtins::{self, Data};
+use crate::bytecode::Op;
+use crate::error::{Diagnostic, Fault, Result};
+use crate::object::Kind;
+use crate::snapshot::Check;
+use crate::promise::GroupKind;
+use crate::task::{Action, Control, Frame, Invoke, Script, Task};
+use crate::value::Value;
+use rattle_serde::Serde;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serde)]
+enum Mode {
+    Sync,
+    Async,
+    FromSync,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Cursor {
+    iterator: Value,
+    next: Value,
+    mode: Mode,
+    done: bool,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Continuation {
+    target: Value,
+    mode: Mode,
+    stage: Stage,
+    read: Read,
+}
+
+#[derive(Clone, Debug, Serde)]
+enum Stage {
+    Gather,
+    Length,
+    ArrayItem,
+    Mapped,
+    Append,
+    Abort(Value),
+    AbortReturn(Value),
+    AbortWait(Value),
+    Method,
+    Open,
+    Next,
+    Delegate(Value),
+    Result,
+    Awaited,
+    Done(Value),
+    Item,
+    Resolved,
+    Adapted(Value),
+    Final,
+    FinalAwaited,
+    Return,
+    Close,
+    Closed,
+    Terminal,
+    Exhausted,
+    ReturnValue,
+    CloseDone,
+}
+
+#[derive(Clone, Debug, Serde)]
+enum Read {
+    Item,
+    Loop,
+    Spread(Value),
+    Gather(Collect),
+    Async(array::Array),
+    Next(usize),
+    Rest(Value),
+    Delegate(Method),
+}
+
+#[derive(Clone, Debug, Serde)]
+struct Collect {
+    kind: GroupKind,
+    array: Value,
+}
+
+fn script(task: &mut Task) -> Result<&mut Script> {
+    let Some(Frame::Script(frame)) = task.frames.last_mut() else {
+        return Err(invalid());
+    };
+    Ok(frame)
+}
+
+impl Vm<'_> {
+    pub(super) fn iteration(&mut self, task: &mut Task, op: Op) -> Result<Turn> {
+        let frame = script(task)?;
+        if matches!(op, Op::PatternIterator | Op::Iterator(_) | Op::AsyncIterator) {
+            let mut target = self.pop(frame)?;
+            if op == Op::Iterator(true) {
+                let keys = self.enumerate(&target)?;
+                target = self.array(keys)?;
+            }
+            let mode = if op == Op::AsyncIterator {
+                Mode::Async
+            } else {
+                Mode::Sync
+            };
+            let read = if op == Op::PatternIterator {
+                Read::Item
+            } else {
+                Read::Loop
+            };
+            let state = Continuation {
+                target,
+                mode,
+                stage: Stage::Method,
+                read,
+            };
+            return self.open_iterator(task, state);
+        }
+        let target = frame.stack.last().cloned().ok_or_else(invalid)?;
+        let cursor = self.cursor(&target)?;
+        let mode = cursor.mode;
+        if op == Op::IterClose {
+            self.pop(frame)?;
+            if cursor.done {
+                return Ok(Turn::Continue);
+            }
+            let iterator = cursor.iterator;
+            self.exhausted(&target, true)?;
+            let state = Continuation {
+                target,
+                mode,
+                stage: Stage::Return,
+                read: Read::Item,
+            };
+            return self.read_iter_property(task, state, iterator, "return");
+        }
+        let read = match op {
+            Op::IterValue => Read::Item,
+            Op::Next(end) | Op::AsyncNext(end) => Read::Next(end),
+            Op::IterRest => Read::Rest(self.array(Vec::new())?),
+            _ => return Err(invalid()),
+        };
+        self.pull(
+            task,
+            Continuation {
+                target,
+                mode,
+                stage: Stage::Result,
+                read,
+            },
+        )
+    }
+
+    pub(super) fn spread(&mut self, task: &mut Task, target: Value, array: Value) -> Result<Turn> {
+        let state = Continuation {
+            target,
+            mode: Mode::Sync,
+            stage: Stage::Method,
+            read: Read::Spread(array),
+        };
+        self.open_iterator(task, state)
+    }
+
+    pub(super) fn collect_group(&mut self, kind: GroupKind, source: &Value) -> Result<Value> {
+        let read = Read::Gather(Collect {
+            kind,
+            array: self.array(Vec::new())?,
+        });
+        let state = Continuation {
+            target: source.clone(),
+            mode: Mode::Sync,
+            stage: Stage::Gather,
+            read,
+        };
+        self.defer(
+            Action::Return(Value::Undefined),
+            vec![Frame::Group(kind), Frame::Iteration(state)],
+        )
+    }
+
+    pub(super) fn delegate_open(
+        &mut self,
+        task: &mut Task,
+        target: Value,
+        asynchronous: bool,
+    ) -> Result<Turn> {
+        let mode = if asynchronous {
+            Mode::Async
+        } else {
+            Mode::Sync
+        };
+        self.open_iterator(
+            task,
+            Continuation {
+                target,
+                mode,
+                stage: Stage::Method,
+                read: Read::Delegate(Method::Next),
+            },
+        )
+    }
+
+    pub(super) fn delegate_next(
+        &mut self,
+        task: &mut Task,
+        target: Value,
+        method: Method,
+        value: Value,
+    ) -> Result<Turn> {
+        let cursor = self.cursor(&target)?;
+        // A failed getter or invocation exits delegation even when the
+        // generator catches the exception. Only a successful yield rearms it.
+        self.delegate_set(task, Value::Undefined)?;
+        let state = Continuation {
+            target,
+            mode: cursor.mode,
+            stage: Stage::Delegate(value),
+            read: Read::Delegate(method),
+        };
+        match method {
+            Method::Next => self.iter_callback(task, state, Action::Return(cursor.next)),
+            Method::Throw => self.read_iter_property(task, state, cursor.iterator, "throw"),
+            Method::Return => self.read_iter_property(task, state, cursor.iterator, "return"),
+        }
+    }
+
+    fn enumerate(&mut self, source: &Value) -> Result<Vec<Value>> {
+        if self.is_promise(source) {
+            return Err(Fault::invalid(
+                "for...in received an un-awaited Promise; await it before inspecting the result.",
+            ));
+        }
+        let mut object = source.clone();
+        let mut keys = Vec::new();
+        let mut seen = BTreeSet::new();
+        while !object.is_nullish() {
+            for key in self.own_keys(&object)? {
+                if super::keys::symbol_key(&key) || !seen.insert(key.clone()) {
+                    continue;
+                }
+                if self
+                    .descriptor(&object, &key)?
+                    .is_some_and(|d| d.enumerable)
+                {
+                    self.check_array_length(keys.len() + 1)?;
+                    keys.push(self.key_value(&key));
+                }
+            }
+            object = self.prototype(&object)?;
+        }
+        Ok(keys)
+    }
+
+    fn cursor(&self, value: &Value) -> Result<Cursor> {
+        let Kind::Iteration(cursor) = &self.record(value)?.kind else {
+            return Err(invalid());
+        };
+        Ok(cursor.clone())
+    }
+
+    fn exhausted(&mut self, value: &Value, done: bool) -> Result<()> {
+        let Kind::Iteration(cursor) = &mut self.record_mut(value)?.kind else {
+            return Err(invalid());
+        };
+        cursor.done = done;
+        Ok(())
+    }
+
+    fn open_iterator(&mut self, task: &mut Task, state: Continuation) -> Result<Turn> {
+        if state.target.is_nullish()
+            || self.namespace_path(&state.target).is_some()
+            || self.is_promise(&state.target)
+        {
+            return Err(state.missing(self));
+        }
+        let name = if state.mode == Mode::Async {
+            "asyncIterator"
+        } else {
+            "iterator"
+        };
+        let key = self.known_key(name).ok_or_else(invalid)?;
+        let receiver = state.target.clone();
+        self.read_iter_property(task, state, receiver, &key)
+    }
+
+    fn read_iter_property(
+        &mut self,
+        task: &mut Task,
+        state: Continuation,
+        receiver: Value,
+        key: &str,
+    ) -> Result<Turn> {
+        let action = match self.access(&receiver, &receiver, key)? {
+            Access::Data(value) => Action::Return(value),
+            Access::Getter(call) => Action::Call(call),
+        };
+        self.iter_callback(task, state, action)
+    }
+
+    fn iter_callback(
+        &mut self,
+        task: &mut Task,
+        state: Continuation,
+        action: Action,
+    ) -> Result<Turn> {
+        self.add_frame(task, Frame::Iteration(state))?;
+        task.action = action;
+        Ok(Turn::Continue)
+    }
+
+    fn pull(&mut self, task: &mut Task, mut state: Continuation) -> Result<Turn> {
+        let cursor = self.cursor(&state.target)?;
+        if cursor.done {
+            return self.iter_end(task, state.read);
+        }
+        // An exception while reading next or its result does not call return.
+        self.exhausted(&state.target, true)?;
+        if matches!(self.data(&cursor.iterator), Some(Data::Position(_)))
+            && self.native_name(&cursor.next) == Some("Iterator.prototype.next")
+        {
+            loop {
+                self.charge(1)?;
+                let Some(value) = builtins::next(self, &cursor.iterator)? else {
+                    if cursor.mode == Mode::FromSync {
+                        state.stage = Stage::Exhausted;
+                        return self.iter_callback(task, state, Action::Await(Value::Undefined));
+                    }
+                    return self.iter_end(task, state.read);
+                };
+                if cursor.mode == Mode::FromSync {
+                    state.stage = Stage::Resolved;
+                    return self.iter_callback(task, state, Action::Await(value));
+                }
+                if let Some(array) = state.read.destination() {
+                    self.append_items(array, vec![value])?;
+                } else {
+                    return self.accept_item(task, state, value);
+                }
+            }
+        }
+        state.stage = Stage::Result;
+        let action = Action::Call(Invoke::new(cursor.next, cursor.iterator, Vec::new()));
+        self.iter_callback(task, state, action)
+    }
+
+    fn accept_item(&mut self, task: &mut Task, state: Continuation, value: Value) -> Result<Turn> {
+        if !state.read.array_like() {
+            self.exhausted(&state.target, false)?;
+        }
+        if matches!(state.read, Read::Delegate(_)) {
+            // Async iterators own their yielded values. Only async-from-sync
+            // records have to unwrap promises supplied as data.
+            self.delegate_set(task, state.target)?;
+            return self.yield_value(task, value);
+        }
+        if matches!(state.read, Read::Async(_)) {
+            return self.map_item(task, state, value);
+        }
+        if let Some(array) = state.read.destination() {
+            self.append_items(array, vec![value])?;
+            return self.pull(task, state);
+        }
+        self.push(script(task)?, value)?;
+        Ok(Turn::Continue)
+    }
+
+    fn iter_end(&mut self, task: &mut Task, read: Read) -> Result<Turn> {
+        if let Read::Async(array) = read {
+            task.action = Action::Return(array.output);
+            return Ok(Turn::Continue);
+        }
+        if let Read::Gather(collect) = read {
+            task.action = Action::Return(collect.array);
+            return Ok(Turn::Continue);
+        }
+        let frame = script(task)?;
+        match read {
+            Read::Delegate(_) | Read::Gather(_) | Read::Async(_) | Read::Loop => return Err(
+                invalid(),
+            ),
+            Read::Spread(_) => (),
+            Read::Item => self.push(frame, Value::Undefined)?,
+            Read::Next(end) => {
+                self.pop(frame)?;
+                frame.pc = end;
+            }
+            Read::Rest(array) => {
+                self.pop(frame)?;
+                self.push(frame, array)?;
+            }
+        }
+        Ok(Turn::Continue)
+    }
+}
+
+impl Cursor {
+    pub(crate) fn validate(&self, check: &Check<'_>) -> std::result::Result<(), Diagnostic> {
+        check.object(&self.iterator)?;
+        check.object(&self.next)?;
+        Ok(())
+    }
+}
+
+impl Read {
+    fn array_like(&self) -> bool {
+        matches!(self, Self::Async(array) if array.array_like())
+    }
+
+    fn destination(&self) -> Option<&Value> {
+        match self {
+            Self::Rest(array) | Self::Spread(array) => Some(array),
+            Self::Gather(collect) => Some(&collect.array),
+            _ => None,
+        }
+    }
+}
+
+impl Continuation {
+    fn missing(&self, vm: &Vm) -> Fault {
+        let what = builtins::describe(vm, &self.target);
+        match &self.read {
+            Read::Spread(_) => Fault::invalid("Spread requires a synchronous iterable."),
+            Read::Delegate(_) => Fault::invalid("yield* requires a compatible iterable value."),
+            Read::Item => Fault::invalid(
+                "Array destructuring requires a supported iterable value.",
+            ),
+            Read::Gather(group) => {
+                let method = match group.kind {
+                    GroupKind::All => "all",
+                    GroupKind::AllSettled => "allSettled",
+                    GroupKind::Race => "race",
+                    GroupKind::Any => "any",
+                };
+                Fault::type_error(
+                    format!("Promise.{method} expects a synchronous iterable, received {what}."),
+                )
+            }
+            _ => Fault::invalid(format!("for...of requires an iterable value, received {what}.")),
+        }
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> std::result::Result<(), Diagnostic> {
+        check.value(&self.target)?;
+        if let Stage::Done(output)
+        | Stage::Delegate(output)
+        | Stage::Adapted(output)
+        | Stage::Abort(output)
+        | Stage::AbortReturn(output)
+        | Stage::AbortWait(output) = &self.stage
+        {
+            check.value(output)?;
+        }
+        if let Read::Async(array) = &self.read {
+            array.validate(check)?;
+        }
+        if let Some(array) = self.read.destination() {
+            check.object(array)?;
+        }
+        Ok(())
+    }
+}

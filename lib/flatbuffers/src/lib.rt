@@ -1,0 +1,240 @@
+#![dialect(Rust)]
+
+//! Native little-endian FlatBuffers. Use the checked borrowed views and builder
+//! directly, or share a record declaration with other Rattle Serde formats.
+
+mod build;
+mod decode;
+mod encode;
+mod error;
+mod fbs;
+mod read;
+mod schema;
+
+use rattle_serde::{Describe, Deserialize, Serialize};
+use std::marker::PhantomData;
+
+pub use build::{Builder, Field, Offset};
+pub use error::{Error, ErrorKind, Result};
+pub use fbs::fbs_file;
+pub use read::{root, size_prefixed_root, split_size_prefixed, Element, Scalar, Table, Vector};
+
+/// The vtable size in bytes is a u16 and includes two u16 header words.
+pub const MAX_FIELDS: usize = (u16::MAX as usize - 4) / 2;
+/// Maximum supported length including all headers and padding.
+pub const MAX_BUFFER_SIZE: usize = i32::MAX as usize;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Expect or write these four bytes after the root offset.
+    pub file_identifier: Option<[u8; 4]>,
+    /// Prefix the buffer with its byte length excluding the prefix itself.
+    pub size_prefixed: bool,
+}
+
+/// Bounds on work per typed operation. Shared subtrees count once per reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Encoded bytes, including the optional size prefix.
+    pub max_bytes: usize,
+    /// Tables and structs on one path. The root counts as one. Hard cap 128.
+    pub max_depth: usize,
+    /// All visited tables including map entry tables.
+    pub max_tables: usize,
+    /// Logical table slots, inline fields and individual vector elements.
+    pub max_values: usize,
+    /// Combined text and Bytes payload lengths after expanding shared references.
+    pub max_expanded_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            max_depth: 64,
+            max_tables: 100_000,
+            max_values: 1_000_000,
+            max_expanded_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Encode one ordinary, unprefixed buffer.
+pub fn encode<T: Serialize + Describe>(value: &T) -> Result<Vec<u8>> {
+    Codec::<T>::new()?.encode(value)
+}
+
+/// Read one ordinary, unprefixed buffer into an owned application record.
+pub fn decode<T: Describe + Deserialize>(input: &[u8]) -> Result<T> {
+    Codec::<T>::new()?.decode(input)
+}
+
+/// Check all reachable fields described by T and return a borrowed root.
+pub fn verify<T: Describe>(input: &[u8]) -> Result<Table<'_>> {
+    Codec::<T>::new()?.verify(input)
+}
+
+/// Compile once to process multiple buffers of the same type.
+pub struct Codec<T> {
+    schema: schema::Schema,
+    limits: Limits,
+    options: Options,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T> std::fmt::Debug for Codec<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Codec")
+            .field("table", &self.schema.records[0].name)
+            .field("limits", &self.limits)
+            .field("options", &self.options)
+            .finish()
+    }
+}
+
+impl<T: Describe> Codec<T> {
+    pub fn new() -> Result<Self> {
+        Self::with_limits(Limits::default())
+    }
+
+    pub fn with_limits(limits: Limits) -> Result<Self> {
+        Ok(Self {
+            schema: schema::Schema::compile::<T>()?,
+            limits,
+            options: Options::default(),
+            marker: PhantomData,
+        })
+    }
+}
+
+impl<T> Codec<T> {
+    pub fn file_identifier(mut self, id: [u8; 4]) -> Self {
+        self.options.file_identifier = Some(id);
+        self
+    }
+
+    pub fn size_prefixed(mut self, yes: bool) -> Self {
+        self.options.size_prefixed = yes;
+        self
+    }
+
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
+    fn framing(&self) -> Options {
+        Options {
+            size_prefixed: true,
+            ..self.options
+        }
+    }
+
+    /// Validate known fields without constructing a Serde tree or application record.
+    pub fn verify<'a>(&self, input: &'a [u8]) -> Result<Table<'a>> {
+        decode::verify(&self.schema, self.options, self.limits, input)
+    }
+
+    /// Verify and borrow one size-prefixed frame. Advance only on success.
+    pub fn verify_frame<'a>(&self, stream: &mut &'a [u8]) -> Result<Table<'a>> {
+        let (frame, rest) = split_size_prefixed(stream)?;
+        let table = decode::verify(&self.schema, self.framing(), self.limits, frame)?;
+        *stream = rest;
+        Ok(table)
+    }
+}
+
+impl<T: Serialize> Codec<T> {
+    pub fn encode(&self, value: &T) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode_into(value, &mut out)?;
+        Ok(out)
+    }
+
+    /// Append the same bytes as `encode`, preserving prior output on failure.
+    /// The byte limit applies to this buffer, including its configured headers.
+    pub fn encode_into(&self, value: &T, out: &mut Vec<u8>) -> Result<()> {
+        encode::append(&self.schema, self.options, self.limits, value, out)
+    }
+
+    /// Append one size-prefixed frame. Failed appends leave prior bytes intact.
+    /// Always includes a prefix, independent of the codec's default.
+    pub fn encode_frame_into(&self, value: &T, out: &mut Vec<u8>) -> Result<()> {
+        encode::append(&self.schema, self.framing(), self.limits, value, out)
+    }
+}
+
+impl<T: Deserialize> Codec<T> {
+    pub fn decode(&self, input: &[u8]) -> Result<T> {
+        decode::buffer(&self.schema, self.options, self.limits, input)
+    }
+
+    /// Decode one size-prefixed frame, advancing the cursor only on success.
+    /// Always expects a prefix, independent of the codec's default.
+    pub fn decode_frame(&self, stream: &mut &[u8]) -> Result<T> {
+        let (frame, rest) = split_size_prefixed(stream)?;
+        let value = decode::buffer(&self.schema, self.framing(), self.limits, frame)?;
+        *stream = rest;
+        Ok(value)
+    }
+}
+
+pub(crate) fn layout(size: usize, align: usize) -> Result<()> {
+    if size == 0
+        || size > MAX_BUFFER_SIZE
+        || !align.is_power_of_two()
+        || align > 256
+        || size % align != 0
+    {
+        return Err(Error::new(
+            ErrorKind::Alignment,
+            "Use a nonempty struct with size a multiple of its power-of-two alignment (1 to 256).",
+        ));
+    }
+    Ok(())
+}
+
+// Keep the same limits in both directions. Shared strings and tables must
+// not turn a small input into unbounded output.
+struct Budget(Limits);
+
+impl Budget {
+    fn record(&mut self, depth: usize, inline: bool, slots: usize) -> Result<()> {
+        if depth > self.0.max_depth.min(128) {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Record nesting limit exceeded.",
+            ));
+        }
+        if !inline {
+            self.0.max_tables = self
+                .0
+                .max_tables
+                .checked_sub(1)
+                .ok_or_else(|| Error::new(ErrorKind::Limit, "Table count limit exceeded."))?;
+        }
+        self.values(slots)
+    }
+
+    fn values(&mut self, count: usize) -> Result<()> {
+        self.0.max_values = self
+            .0
+            .max_values
+            .checked_sub(count)
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "Field and element limit exceeded."))?;
+        Ok(())
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<()> {
+        self.0.max_expanded_bytes =
+            self.0.max_expanded_bytes.checked_sub(len).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "Expanded string and byte count limit exceeded.",
+                )
+            })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

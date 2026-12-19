@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+
+//! Compact, signed JWTs with a caller-selected algorithm and public key.
+//! Only authenticated claims that pass the recipient's validation policy
+//! are returned. Signing supports custom proof formats with their own claims.
+
+mod algorithm;
+mod ecdsa;
+mod error;
+mod jwk;
+mod openssl;
+mod validation;
+
+pub use algorithm::Algorithm;
+pub use error::Error;
+pub use jwk::VerificationKeySet;
+pub use validation::Validation;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+use rattle_encoding::base64;
+use rattle_json::{Json, Limits, json};
+use openssl::{Key, Usage};
+
+const HEADER: Limits = Limits { max_bytes: 4096, max_depth: 8, max_values: 128 };
+const CLAIMS: Limits = Limits { max_bytes: 32 * 1024, max_depth: 32, max_values: 4096 };
+const MAX_TOKEN: usize = 64 * 1024;
+
+fn check_header(header: &Json, algorithm: Algorithm) -> Result<(), Error> {
+    if header.get("alg").as_str() != Some(algorithm.as_str())
+        || header.get("typ").as_str().is_none_or(|typ| typ.is_empty())
+        || header.field("crit").is_some() || header.field("b64").is_some()
+    {
+        return Err(Error::InvalidHeader);
+    }
+    Ok(())
+}
+
+/// An unexportable signing handle. Its OpenSSL key is released on drop.
+pub struct SigningKey(Key);
+
+impl SigningKey {
+    pub fn from_pem(algorithm: Algorithm, pem: &str) -> Result<Self, Error> {
+        Ok(Self(Key::import(algorithm, pem, Usage::Sign)?))
+    }
+
+    /// Generate a new process-local ES256 key.
+    pub fn generate_p256() -> Result<Self, Error> {
+        Ok(Self(Key::generate_p256()?))
+    }
+
+    pub fn algorithm(&self) -> Algorithm {
+        self.0.algorithm()
+    }
+
+    /// Return only the required public JWK members, without a key ID.
+    pub fn public_jwk(&self) -> Result<Json, Error> {
+        self.0.public_jwk()
+    }
+
+    /// Sign an object with a protected JWT type and the key's algorithm.
+    pub fn sign(&self, claims: &Json) -> Result<String, Error> {
+        self.sign_with_header(&json!({"alg": self.algorithm().as_str(), "typ": "JWT"}), claims)
+    }
+
+    /// The caller supplies a protected type, matching algorithm and any
+    /// profile-specific fields. The caller controls the claims being issued.
+    pub fn sign_with_header(&self, header: &Json, claims: &Json) -> Result<String, Error> {
+        check_header(header, self.algorithm())?;
+        if claims.as_object().is_none() {
+            return Err(Error::InvalidClaims);
+        }
+        let header = HEADER.encode(header).map_err(|_| Error::InvalidHeader)?;
+        let claims = CLAIMS.encode(claims).map_err(|_| Error::InvalidClaims)?;
+        let input = format!("{}.{}", base64::url(header.as_bytes()), base64::url(claims.as_bytes()));
+        let signature = self.0.sign(input.as_bytes())?;
+        Ok(format!("{input}.{}", base64::url(&signature)))
+    }
+}
+
+/// A trusted public key bound to one algorithm. No token header can supply,
+/// replace or redirect this key.
+pub struct VerificationKey(Key);
+
+impl VerificationKey {
+    pub fn from_pem(algorithm: Algorithm, pem: &str) -> Result<Self, Error> {
+        Ok(Self(Key::import(algorithm, pem, Usage::Verify)?))
+    }
+
+    /// Authenticate the compact token and enforce the recipient's policy.
+    pub fn verify(&self, token: &str, policy: &Validation<'_>) -> Result<Json, Error> {
+        self.verify_at(token, policy, unix_time()?)
+    }
+
+    /// Use a trusted application clock, in whole Unix seconds.
+    pub fn verify_at(&self, token: &str, policy: &Validation<'_>, now: u64) -> Result<Json, Error> {
+        verify_with(token, policy, now, self.0.algorithm(), |_| Ok(&self.0))
+    }
+}
+
+fn unix_time() -> Result<u64, Error> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::Clock)?.as_secs())
+}
+
+// Selection stays internal. The unauthenticated header can only identify a
+// preloaded key and never reaches an application callback.
+fn verify_with<'a>(
+    token: &str, policy: &Validation<'_>, now: u64, algorithm: Algorithm,
+    select: impl FnOnce(&Json) -> Result<&'a Key, Error>,
+) -> Result<Json, Error> {
+    if token.len() > MAX_TOKEN {
+        return Err(Error::Malformed);
+    }
+    let (input, signature) = token.rsplit_once('.').ok_or(Error::Malformed)?;
+    let (header, payload) = input.split_once('.').ok_or(Error::Malformed)?;
+    if header.is_empty() || payload.is_empty() || signature.is_empty() || payload.contains('.') {
+        return Err(Error::Malformed);
+    }
+    let bytes = base64::unurl(header).map_err(|_| Error::Malformed)?;
+    let header = HEADER.parse_bytes(&bytes).map_err(|_| Error::InvalidHeader)?;
+    check_header(&header, algorithm)?;
+    if header.get("typ").as_str() != Some(policy.token_type) {
+        return Err(Error::InvalidHeader);
+    }
+
+    // Authenticate the original bytes, before interpreting any claims.
+    let key = select(&header)?;
+    let signature = base64::unurl(signature).map_err(|_| Error::Malformed)?;
+    key.verify(input.as_bytes(), &signature)?;
+    let bytes = base64::unurl(payload).map_err(|_| Error::Malformed)?;
+    let claims = CLAIMS.parse_bytes(&bytes).map_err(|_| Error::InvalidClaims)?;
+    if claims.as_object().is_none() {
+        return Err(Error::InvalidClaims);
+    }
+    policy.check(&claims, now)?;
+    Ok(claims)
+}
+
+#[cfg(test)]
+mod tests;

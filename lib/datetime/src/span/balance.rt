@@ -1,0 +1,204 @@
+#![dialect(Rust)]
+
+//! A calendar boundary has no single width. Compute the actual endpoints
+//! before rounding, then carry into larger units only when a boundary was
+//! reached. The calculations use integral nanoseconds, including half ties.
+
+use super::options::Reference;
+use super::relative::{Anchor, reference};
+use super::{DAY, Error, Span, SpanRound, Unit};
+use crate::{RoundMode, round::{Increment, nanos}};
+
+impl Span {
+    /// Round to a unit, a (unit, increment) pair, or explicit SpanRound options.
+    /// Ties round away from zero unless a different mode is requested.
+    pub fn round<'a, R: Into<SpanRound<'a>>>(self, options: R) -> Result<Self, Error> {
+        let options = options.into();
+        let current = self.largest_unit();
+        let largest = options
+            .largest
+            .unwrap_or_else(|| current.max(options.smallest));
+        let increment = Increment::for_span(options.smallest, options.increment)?;
+        if largest < options.smallest {
+            return Err(Error::invalid(format!(
+                "largest unit ({}) cannot be smaller than smallest unit ({})",
+                largest.singular(),
+                options.smallest.singular()
+            )));
+        }
+        let settings = Balance {
+            largest,
+            increment,
+            mode: options.mode,
+        };
+        // Without a reference, name the specific option that requires one.
+        // Inspect explicit options before the existing largest field.
+        let anchor = if options.relative.is_none() {
+            reference(None, options.smallest).map_err(|e| e.context(
+                "error with `smallest` rounding option",
+            ))?;
+            if let Some(unit) = options.largest {
+                reference(None, unit).map_err(|e| e.context(
+                    "error with `largest` rounding option",
+                ))?;
+            }
+            reference(None, current).map_err(|e| e.context(
+                "error with largest unit in span to be rounded",
+            ))?;
+            Reference::Fixed
+        } else {
+            reference(options.relative, current.max(largest))?
+        };
+        match anchor {
+            Reference::Fixed => {
+                Self::from_time_nanos(settings.round_ns(self.invariant_nanos()), largest)
+            }
+            Reference::Civil(dt) => settings.at(&dt, self),
+            Reference::Zoned(zdt) => settings.at(zdt, self),
+        }
+    }
+}
+
+struct Balance {
+    largest: Unit,
+    increment: Increment,
+    mode: RoundMode,
+}
+
+struct Rounded {
+    span: Span,
+    endpoint: i128,
+    carry: bool,
+}
+
+impl Balance {
+    fn round_ns(&self, quantity: i128) -> i128 {
+        self.mode.round_by_i128(
+            quantity,
+            nanos(self.increment.unit()) * self.increment.value() as i128,
+        )
+    }
+
+    fn at<A: Anchor>(&self, start: &A, input: Span) -> Result<Span, Error> {
+        let end = start.plus(input)?;
+        let balanced = start.until_unit(&end, self.largest)?;
+        if balanced.is_zero() {
+            return Ok(balanced);
+        }
+        let unit = self.increment.unit();
+        let rounded = if unit > Unit::Day || (A::ZONED && unit == Unit::Day) {
+            self.calendar(start, balanced, end.position())?
+        } else if A::ZONED && self.largest >= Unit::Day {
+            self.zoned_time(start, balanced)?
+        } else {
+            self.fixed_time(balanced, end.position())?
+        };
+        rounded.carry_into(start, unit, self.largest)
+    }
+
+    fn fixed_time(&self, balanced: Span, end: i128) -> Result<Rounded, Error> {
+        let elapsed = balanced.weeks(0).invariant_nanos();
+        let rounded = self.round_ns(elapsed);
+        let span = Span::from_time_nanos(rounded, self.largest.min(Unit::Day))?
+            .years(balanced.get_years())
+            .months(balanced.get_months())
+            .weeks(balanced.get_weeks());
+        Ok(Rounded {
+            span,
+            endpoint: end + (rounded - elapsed),
+            carry: (rounded / DAY - elapsed / DAY).signum() == balanced.signum() as i128,
+        })
+    }
+
+    fn calendar<A: Anchor>(&self, start: &A, balanced: Span, end: i128) -> Result<Rounded, Error> {
+        let unit = self.increment.unit();
+        let step = self.increment.value() as i64;
+        let sign = balanced.signum() as i64;
+        let multiple = balanced.get_unit(unit) / step;
+        let base = balanced
+            .without_lower(unit)
+            .try_unit(unit, multiple * step)?;
+        let (low, high) = start.window(base, unit, sign * step)?;
+        let measured = end - low;
+        let width = (high - low).abs();
+        // Rounding relative to zero loses the parity of the already-counted
+        // intervals. Shift an odd multiple by one width for ties-to-even.
+        let parity = if self.mode == RoundMode::HalfEven && multiple % 2 != 0 {
+            width * sign as i128
+        } else {
+            0
+        };
+        let rounded = self.mode.round_by_i128(measured + parity, width) - parity;
+        let carry = (rounded - measured).signum() == sign as i128 || rounded == high - low;
+        let count = multiple as i128 * step as i128 + (rounded / width) * step as i128;
+        let count = i64::try_from(count).map_err(|_| Error::range("calendar rounding overflow"))?;
+        Ok(Rounded {
+            span: base.try_unit(unit, count)?,
+            endpoint: if carry { high } else { low },
+            carry,
+        })
+    }
+
+    fn zoned_time<A: Anchor>(&self, start: &A, balanced: Span) -> Result<Rounded, Error> {
+        let sign = balanced.signum() as i64;
+        let (low, high) = start.window(balanced.only_calendar(), Unit::Day, sign)?;
+        let mut time = self.round_ns(balanced.time_nanos());
+        let excess = time - (high - low);
+        let carry = excess == 0 || excess.signum() == sign as i128;
+        // Carrying across an offset change can leave a non-integral
+        // multiple of the requested clock increment. Round that remainder.
+        if carry {
+            time = self.round_ns(excess)
+        }
+        let span = Span::from_time_nanos(time, Unit::Hour)?
+            .years(balanced.get_years())
+            .months(balanced.get_months())
+            .weeks(balanced.get_weeks())
+            .try_days(balanced.get_days() as i64 + if carry { sign } else { 0 })?;
+        Ok(Rounded {
+            span,
+            endpoint: if carry { high + time } else { low + time },
+            carry,
+        })
+    }
+}
+
+impl Rounded {
+    fn carry_into<A: Anchor>(
+        self,
+        start: &A,
+        smallest: Unit,
+        largest: Unit,
+    ) -> Result<Span, Error> {
+        if !self.carry || smallest == Unit::Week {
+            return Ok(self.span);
+        }
+        let mut balanced = self.span;
+        let sign = balanced.signum() as i64;
+        let mut unit = smallest.max(Unit::Day);
+        while let Some(next) = unit.next() {
+            unit = next;
+            if unit > largest {
+                break;
+            }
+            // Months and years are balanced in days rather than weeks.
+            if unit == Unit::Week && largest != Unit::Week {
+                continue;
+            }
+            let candidate = balanced
+                .without_lower(unit)
+                .try_unit(unit, balanced.get_unit(unit) + sign)?;
+            let beyond = self.endpoint - start.measure(candidate)?;
+            if beyond != 0 && beyond.signum() != sign as i128 {
+                break;
+            }
+            balanced = candidate;
+        }
+        Ok(balanced)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod zoned_tests;

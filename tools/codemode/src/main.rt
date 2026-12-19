@@ -1,0 +1,215 @@
+#![dialect(Rust)]
+
+//! A hermetic guest host for a stream of recorded code-mode programs. No
+//! service, tool implementation, file handles or ambient process bindings
+//! are available to the program. Never echo guest text into the report.
+
+#[cfg(test)]
+mod tests;
+
+use rattle_json::{Deserialize, Json, Serialize, from_str, json, to_string};
+use rattle_psychoscript::{Call, Diagnostic, DiagnosticKind, Limits, Run, Runtime, Step};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+
+#[derive(Deserialize)]
+struct Cell {
+    source: String,
+    names: Vec<String>,
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    checkpoint: bool,
+}
+
+#[derive(Default, Serialize)]
+struct Stats {
+    tools: usize,
+    prints: usize,
+    loads: usize,
+    missing: usize,
+    checkpoints: usize,
+    diagnostic: Option<String>,
+}
+
+impl Stats {
+    fn classify(&mut self, error: &Diagnostic) {
+        let reason = &error.message;
+        let detail = [
+            ("Unknown identifier 'eval'", "eval"),
+            ("Unknown identifier 'Buffer'", "Buffer"),
+            ("Unknown identifier 'console'", "console"),
+            ("Unknown identifier 'process'", "process"),
+            ("Unknown identifier 'URL'", "URL"),
+            ("Unknown identifier 'TextDecoder'", "TextDecoder"),
+            ("Unknown identifier 'fetch'", "fetch"),
+            ("Unknown identifier 'window'", "window"),
+            ("Unknown identifier", "unknown name"),
+            ("JSON.parse received invalid JSON", "invalid JSON"),
+            ("Cannot read properties of undefined", "undefined property"),
+            ("Cannot read properties of null", "null property"),
+            ("Cannot read properties of a nullish value", "nullish property"),
+            ("is not iterable", "not iterable"),
+            ("un-awaited Promise", "unawaited promise"),
+            ("Unresolved promise", "pending"),
+            ("Invalid regular expression", "invalid regexp"),
+            ("undefined is not a function", "undefined function"),
+            ("null is not a function", "null function"),
+            ("is not a function", "not callable"),
+            ("is not callable", "not callable"),
+            ("not supported", "unsupported operation"),
+            ("SyntaxError", "syntax"),
+            ("ReferenceError", "reference"),
+            ("TypeError", "type"),
+            ("RangeError", "range"),
+        ]
+        .iter()
+        .find_map(|(needle, name)| reason.contains(needle).then_some(*name));
+        self.diagnostic = Some(match detail {
+            Some(name) => name.to_owned(),
+            None => format!("{:?}", error.kind),
+        });
+    }
+}
+
+type Memory = BTreeMap<String, Json>;
+
+fn host(names: &[String]) -> Runtime {
+    let mut catalog = Vec::new();
+    let mut rt = Runtime::new()
+        .timers(true)
+        .limits(Limits {
+            max_pending_calls: 32,
+            max_value_depth: 48,
+            ..Limits::default()
+        })
+        .namespace("tools");
+    for name in [
+        "text",
+        "image",
+        "audio",
+        "generatedImage",
+        "store",
+        "load",
+        "notify",
+        "yield_control",
+        "exit",
+    ] {
+        rt = rt.sync(name);
+    }
+    for name in names {
+        catalog.push(json!({"name":name,"description":"Fixture"}));
+        rt = rt.function(&format!("tools.{name}"));
+    }
+    rt.global("ALL_TOOLS", Json::Array(catalog))
+}
+
+fn key(call: &Call) -> String {
+    match call.args.first() {
+        Some(Json::String(s)) => s.clone(),
+        Some(v) => v.encode(),
+        None => "undefined".into(),
+    }
+}
+
+fn reply(
+    run: &mut Run,
+    call: &Call,
+    memory: &mut Memory,
+    stats: &mut Stats,
+) -> Result<(), Diagnostic> {
+    match call.name.as_str() {
+        "store" => {
+            let name = key(call);
+            if let Some(value) = call.args.get(1)
+                && !call.undefined.contains(&1)
+            {
+                let size = memory
+                    .iter()
+                    .filter(|(k, _)| **k != name)
+                    .map(|(k, v)| k.len() + v.encode().len())
+                    .sum::<usize>();
+                if size + name.len() + value.encode().len() > 1024 * 1024 {
+                    return run.reject(call.id, "Store quota exceeded.");
+                }
+                memory.insert(name, value.clone());
+            } else {
+                return run.reject(call.id, "Provide a serializable value.");
+            }
+        }
+        "load" => {
+            stats.loads += 1;
+            if let Some(value) = memory.get(&key(call)) {
+                return run.resolve(call.id, value.clone())
+            }
+            stats.missing += 1;
+        }
+        "text" | "image" | "audio" | "generatedImage" | "notify" => stats.prints += 1,
+        _ if call.name.starts_with("tools.") => {
+            stats.tools += 1;
+            // No tool args ever leave this function or reach an evaluator.
+            return run.resolve(
+                call.id,
+                json!({
+                "output":"", "exit_code":0, "wall_time_seconds":0, "original_token_count":0,
+                "chunk_id":"fixture", "content":[], "isError":false
+            }),
+            )
+        }
+        _ => {}
+    }
+    run.resolve_undefined(call.id)
+}
+
+fn execute(cell: Cell, memory: &mut Memory, stats: &mut Stats) -> Result<(), Diagnostic> {
+    if cell.reset {
+        memory.clear();
+    }
+    let runtime = host(&cell.names);
+    let mut run = runtime.start(&cell.source)?;
+    loop {
+        let calls = match run.advance(|| false)? {
+            Step::Done(_) => return Ok(()),
+            Step::Sync(call) if call.name == "exit" => return Ok(()),
+            Step::Sync(call) => {
+                reply(&mut run, &call, memory, stats)?;
+                continue
+            }
+            Step::Waiting(calls) if calls.is_empty() => return Err(Diagnostic::new(
+                DiagnosticKind::HostFailure,
+                "Unresolved promise.",
+            )),
+            Step::Waiting(calls) => calls,
+        };
+        if cell.checkpoint {
+            run = runtime.restore(&run.snapshot()?)?;
+            stats.checkpoints += 1;
+        }
+        for call in calls {
+            reply(&mut run, &call, memory, stats)?;
+        }
+    }
+}
+
+fn probe(cell: Cell, memory: &mut Memory) -> Stats {
+    let mut stats = Stats::default();
+    if let Err(error) = execute(cell, memory, &mut stats) {
+        stats.classify(&error);
+    }
+    stats
+}
+
+fn main() {
+    let mut memory = Memory::new();
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(cell) = from_str::<Cell>(&line) else {
+            println!(r#"{{"diagnostic":"bad input"}}"#);
+            continue
+        };
+        println!("{}", to_string(&probe(cell, &mut memory)).unwrap());
+        if io::stdout().flush().is_err() {
+            break
+        }
+    }
+}

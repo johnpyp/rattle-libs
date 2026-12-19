@@ -1,0 +1,450 @@
+#![dialect(Rust)]
+
+//! The public order is primary first. Editing and clipboard order are
+//! document order, with overlaps resolved before any offsets move.
+
+use super::{Edit, InputBudget, BudgetScope, TextEdit, floor};
+use rattle_grapheme::UnicodeSegmentation;
+use rune_text::Layout;
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Caret {
+    pub anchor: usize,
+    pub focus: usize,
+}
+
+impl Caret {
+    pub const fn caret(at: usize) -> Self {
+        Self::selection(at, at)
+    }
+
+    pub const fn selection(anchor: usize, focus: usize) -> Self {
+        Self { anchor, focus }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.anchor == self.focus
+    }
+
+    pub const fn range(self) -> (usize, usize) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub(super) fn ordered(self) -> Range<usize> {
+        let (a, b) = self.range();
+        a..b
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        let (a, b) = self.range();
+        let (c, d) = other.range();
+        if self.is_empty() || other.is_empty() {
+            c <= b && a <= d
+        } else {
+            c < b && a < d
+        }
+    }
+
+    fn directed(self, start: usize, end: usize) -> Self {
+        if self.focus >= self.anchor {
+            Self::selection(start, end)
+        } else {
+            Self::selection(end, start)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavedCaret {
+    caret: Caret,
+    column: Option<f32>,
+}
+
+impl SavedCaret {
+    pub fn anchor(&self) -> usize {
+        self.caret.anchor
+    }
+
+    pub fn focus(&self) -> usize {
+        self.caret.focus
+    }
+
+    pub fn as_caret(&self) -> Caret {
+        self.caret
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaretStamp {
+    primary: Caret,
+    secondary: Vec<Caret>,
+}
+
+impl CaretStamp {
+    pub fn same_carets(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    caret: Caret,
+    primary: bool,
+}
+
+fn ordered(carets: impl IntoIterator<Item = Caret>) -> Vec<Site> {
+    let mut sites: Vec<_> = carets
+        .into_iter()
+        .enumerate()
+        .map(|(i, caret)| Site {
+            caret,
+            primary: i == 0,
+        })
+        .collect();
+    sites.sort_by_key(|site| site.caret.range());
+    let mut merged: Vec<Site> = Vec::with_capacity(sites.len());
+    for site in sites {
+        if let Some(last) = merged.last_mut()
+            && last.caret.overlaps(site.caret)
+        {
+            let (start, end) = last.caret.range();
+            let direction = if site.primary { site.caret } else { last.caret };
+            last.primary |= site.primary;
+            last.caret = direction.directed(start, end.max(site.caret.range().1));
+        } else {
+            merged.push(site);
+        }
+    }
+    merged
+}
+
+impl TextEdit {
+    pub fn range(&self) -> (usize, usize) {
+        self.state.primary.range()
+    }
+
+    pub fn carets(&self) -> Vec<Caret> {
+        std::iter::once(self.state.primary)
+            .chain(self.secondary_carets())
+            .collect()
+    }
+
+    pub fn secondary_carets(&self) -> impl Iterator<Item = Caret> + '_ {
+        self.state.secondary.iter().copied()
+    }
+
+    pub fn caret_stamp(&self) -> CaretStamp {
+        CaretStamp {
+            primary: self.state.primary,
+            secondary: self.state.secondary.clone(),
+        }
+    }
+
+    pub fn has_extra_carets(&self) -> bool {
+        !self.state.secondary.is_empty()
+    }
+
+    pub fn has_any_selection(&self) -> bool {
+        !self.state.primary.is_empty() || self.secondary_carets().any(|c| !c.is_empty())
+    }
+
+    pub fn selected_all(&self) -> String {
+        if self.password {
+            return String::new();
+        }
+        if !self.has_extra_carets() {
+            return self.selected().to_owned();
+        }
+        ordered(self.carets())
+            .iter()
+            .filter(|s| !s.caret.is_empty())
+            .map(|s| &self.text[s.caret.ordered()])
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn snapshot_carets(&self) -> Vec<SavedCaret> {
+        self.carets()
+            .into_iter()
+            .enumerate()
+            .map(|(index, caret)| SavedCaret {
+                caret,
+                column: if index == 0 { self.column } else { None },
+            })
+            .collect()
+    }
+
+    pub fn restore_carets(&mut self, saved: &[SavedCaret]) {
+        if let Some((primary, others)) = saved.split_first() {
+            self.set_primary_with_saved_carets(primary.anchor(), primary.focus(), others);
+            self.column = primary.column;
+        }
+    }
+
+    pub fn set_primary_with_saved_carets(
+        &mut self,
+        anchor: usize,
+        focus: usize,
+        saved: &[SavedCaret],
+    ) {
+        self.set_carets(
+            Caret::selection(anchor, focus),
+            saved.iter().map(SavedCaret::as_caret),
+        );
+    }
+
+    pub fn set_carets(&mut self, primary: Caret, secondary: impl IntoIterator<Item = Caret>) {
+        self.set_selection(primary.anchor, primary.focus);
+        if !self.password {
+            self.state.secondary.extend(secondary);
+            self.normalize_carets();
+        }
+    }
+
+    pub fn add_caret(&mut self, byte: usize) -> bool {
+        self.add_selection(byte, byte)
+    }
+
+    pub fn add_selection(&mut self, anchor: usize, focus: usize) -> bool {
+        if self.password {
+            return false;
+        }
+        let before = self.caret_stamp();
+        self.state.secondary.push(Caret::selection(anchor, focus));
+        self.normalize_carets();
+        self.typing = None;
+        self.caret_stamp() != before
+    }
+
+    pub fn clear_extra_carets(&mut self) -> bool {
+        let had = self.has_extra_carets();
+        self.state.secondary.clear();
+        had
+    }
+
+    pub fn remove_collapsed_caret_at(&mut self, byte: usize) -> bool {
+        if !self.has_extra_carets() {
+            return false;
+        }
+        let at = Caret::caret(floor(&self.text, byte));
+        if self.state.primary == at {
+            self.state.primary = self.state.secondary.pop().unwrap();
+        } else if let Some(i) = self.state.secondary.iter().position(|&c| c == at) {
+            self.state.secondary.remove(i);
+        } else {
+            return false;
+        }
+        self.typing = None;
+        true
+    }
+
+    pub(super) fn normalize_carets(&mut self) {
+        if !self.has_extra_carets() {
+            self.state.primary = self.snap(self.state.primary);
+            return;
+        }
+        let sites = ordered(self.carets().into_iter().map(|c| self.snap(c)));
+        self.state.secondary.clear();
+        for site in sites {
+            if site.primary {
+                self.state.primary = site.caret;
+            } else {
+                self.state.secondary.push(site.caret);
+            }
+        }
+    }
+
+    pub fn add_caret_above(&mut self, layout: Option<&Layout>) -> bool {
+        self.add_vertical(layout, false)
+    }
+
+    pub fn add_caret_below(&mut self, layout: Option<&Layout>) -> bool {
+        self.add_vertical(layout, true)
+    }
+
+    fn add_vertical(&mut self, layout: Option<&Layout>, down: bool) -> bool {
+        if self.password || !self.multiline {
+            return false;
+        }
+        let byte = self.secondary_carets().fold(
+            self.caret(),
+            |edge, c| if down {
+                edge.max(c.focus)
+            } else {
+                edge.min(c.focus)
+            },
+        );
+        if let Some(layout) = layout {
+            let Some((at, _)) = layout.move_line(self.display_index(byte), down, None) else {
+                return false;
+            };
+            return self.add_caret(self.model_index(at));
+        }
+        let line = self.line_of_byte(byte);
+        let body = self.line_range(line);
+        let column = self.text[body.start..byte]
+            .trim_end_matches('\r')
+            .chars()
+            .count();
+        if down && body.end == self.text.len() || !down && line == 0 {
+            return false;
+        }
+        let next = self.line_range(if down { line + 1 } else { line - 1 });
+        let slice = self.text[next.clone()].trim_end_matches('\r');
+        let offset = slice
+            .char_indices()
+            .nth(column)
+            .map_or(slice.len(), |(i, _)| i);
+        self.add_caret(next.start + offset)
+    }
+
+    /// Select the current word or add the next non-overlapping occurrence.
+    /// Search wraps once at the end of the buffer.
+    pub fn add_next_occurrence(&mut self) -> bool {
+        if self.password {
+            return false;
+        }
+        let range = self.selection();
+        if range.is_empty() {
+            let Some((at, word)) = self.text.as_str().split_word_bound_indices().find(|(i, w)| !w
+                .trim()
+                .is_empty()
+                && *i <= range.start
+                && range.start <= *i + w.len())
+            else {
+                return false;
+            };
+            self.state.primary = Caret::selection(at, at + word.len());
+            self.normalize_carets();
+            self.typing = None;
+            return true;
+        }
+        let needle = &self.text[range];
+        let covered = ordered(self.carets());
+        let start = covered.last().unwrap().caret.range().1;
+        for part in [start..self.text.len(), 0..start] {
+            for (offset, _) in self.text[part.clone()].match_indices(needle) {
+                let i = part.start + offset;
+                let candidate = self.state.primary.directed(i, i + needle.len());
+                let first = covered.partition_point(|s| {
+                    let (a, b) = s.caret.range();
+                    b < i || b == i && a < b
+                });
+                if !covered
+                    .get(first)
+                    .is_some_and(|s| s.caret.overlaps(candidate))
+                {
+                    return self.add_selection(candidate.anchor, candidate.focus);
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn replace_many(
+        &mut self,
+        carets: Vec<Caret>,
+        inserted: &str,
+        kind: Edit,
+        user: bool,
+    ) {
+        let sites = ordered(carets);
+        let split = kind == Edit::Other
+            && user
+            && inserted.matches('\n').count() + 1 == sites.len();
+        let mut lines = inserted.split('\n');
+        let mut edits: Vec<_> = sites
+            .into_iter()
+            .map(|site| Replacement {
+                site,
+                input: if split {
+                    lines.next().unwrap()
+                } else {
+                    inserted
+                },
+                apply: true,
+            })
+            .collect();
+        if let Some(budget) = self
+            .budget
+            .filter(|b| user || b.scope() == BudgetScope::AllEdits)
+        {
+            fit(&mut edits, &self.text, budget);
+        }
+        let old = self.state.clone();
+        self.state.secondary.clear();
+        let mut prior = 0;
+        let mut next = 0;
+        for op in &edits {
+            let (a, b) = op.site.caret.range();
+            let start = next + (a - prior);
+            prior = b;
+            let caret = if op.apply {
+                next = start + op.input.len();
+                Caret::caret(next)
+            } else {
+                next = start + (b - a);
+                op.site.caret.directed(start, next)
+            };
+            if op.site.primary {
+                self.state.primary = caret;
+            } else {
+                self.state.secondary.push(caret);
+            }
+        }
+        // Apply from right to left so all ranges still index the original
+        // bytes. History stores one reversible transaction for every site.
+        let mut changes = Vec::new();
+        for op in edits.iter().rev() {
+            let range = op.site.caret.ordered();
+            if op.apply && self.text[range.clone()] != *op.input {
+                changes.push(self.apply(range, op.input, kind));
+            }
+        }
+        self.normalize_carets();
+        if !changes.is_empty() {
+            self.history.record(kind, old, &self.state, changes);
+            self.changed();
+        }
+    }
+}
+
+struct Replacement<'a> {
+    site: Site,
+    input: &'a str,
+    apply: bool,
+}
+
+// All replaced text lends its space to a single budget. Spend it in
+// document order, then preserve rejected selections wherever they fit.
+fn fit(edits: &mut [Replacement<'_>], text: &str, budget: InputBudget) {
+    let removed: usize = edits
+        .iter()
+        .map(|op| budget.measure(&text[op.site.caret.ordered()]))
+        .sum();
+    let mut room = budget.max().saturating_sub(budget.measure(text) - removed);
+    let mut any = false;
+    for op in edits.iter_mut() {
+        if op.input.is_empty() {
+            continue;
+        }
+        op.input = budget.fit_prefix(op.input, room);
+        op.apply = !op.input.is_empty();
+        any |= op.apply;
+        room -= budget.measure(op.input);
+    }
+    if any {
+        for op in edits.iter_mut().filter(|op| !op.apply) {
+            let cost = budget.measure(&text[op.site.caret.ordered()]);
+            op.apply = cost > room;
+            if !op.apply {
+                room -= cost;
+            }
+        }
+    }
+}

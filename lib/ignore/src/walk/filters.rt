@@ -1,0 +1,352 @@
+#![dialect(Rust)]
+
+//! Ordered, immutable scope snapshots. Sibling walks share their ancestors.
+//! The incremental matcher and both directory iterators use this same engine.
+
+use super::{Error, RuleSet, Settings, global};
+use crate::{Decision, Rule};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub(super) struct Filters {
+    pub(super) settings: Arc<Settings>,
+    explicit: Vec<Arc<RuleSet>>,
+    global: RuleSet,
+    parents: Mutex<BTreeMap<PathBuf, Arc<Layer>>>,
+}
+
+impl Filters {
+    pub(super) fn new(settings: Arc<Settings>) -> (Self, Vec<Error>) {
+        let options = &settings.options;
+        let mut warnings = Vec::new();
+        let mut explicit = settings.explicit.clone();
+        if !options.no_ignore_files {
+            for path in &options.ignore_file {
+                let mut rules = RuleSet::new(&settings.cwd);
+                let actual = settings.actual(path);
+                if let Some(error) = rules.load_as(&actual, path) {
+                    warnings.push(error);
+                }
+                explicit.push(Arc::new(rules));
+            }
+        }
+        let mut global = RuleSet::new(&settings.cwd);
+        if settings.vcs()
+            && !options.no_ignore_global
+            && let Some(path) = global::excludes()
+        {
+            global.case_insensitive(options.ignore_file_case_insensitive);
+            if path.is_file() {
+                let _ = global.load(&path);
+            }
+        }
+        (
+            Self {
+                settings,
+                global,
+                explicit,
+                parents: Mutex::new(BTreeMap::new()),
+            },
+            warnings,
+        )
+    }
+
+    pub(super) fn clear_parents(&self) {
+        self.parents.lock().unwrap().clear();
+    }
+
+    pub(super) fn decision(
+        &self,
+        scope: &Scope,
+        path: &Path,
+        actual: &Path,
+        is_dir: bool,
+    ) -> Decision {
+        let direct = self.settings.overrides.matched(path, is_dir);
+        if !direct.is_none() {
+            if direct.is_ignore()
+                && let Some(report) = &self.settings.skipped
+            {
+                if let Some(rule) = direct.inner().and_then(|g| g.rule()) {
+                    report(path, &format!("glob {}", rule.original()))
+                } else {
+                    report(path, "no matching include glob")
+                }
+            }
+            return direct.decision();
+        }
+        let matched = self.ignore(scope, path, actual, is_dir);
+        if let Some(rule) = matched
+            && rule.decision.is_ignore()
+        {
+            if let Some(report) = &self.settings.skipped {
+                if let Some(source) = rule.from() {
+                    report(
+                        path,
+                        &format!(
+                            "ignore rule {}:{} ({})",
+                            source.display(),
+                            rule.line,
+                            rule.original()
+                        ),
+                    );
+                } else {
+                    report(path, &format!("ignore rule {}", rule.original()))
+                }
+            }
+            return Decision::Ignore;
+        }
+        let typed = self.settings.types.matched(path, is_dir);
+        if typed.is_ignore()
+            && let Some(report) = &self.settings.skipped
+        {
+            if let Some(kind) = typed.inner().and_then(|g| g.file_type_def()) {
+                report(path, &format!("excluded file type {}", kind.name()));
+            } else {
+                report(path, "no matching file type")
+            }
+        }
+        if !typed.is_none() {
+            return typed.decision();
+        }
+        if matched.is_some() {
+            return Decision::Include;
+        }
+        if !self.settings.options.hidden
+            && path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+        {
+            self.settings.skip(path, "hidden");
+            return Decision::Ignore;
+        }
+        Decision::None
+    }
+
+    /// Priority is determined by the kind of file before its depth.
+    /// Only the nearest repository contributes Git-specific rules.
+    fn ignore<'a>(
+        &'a self,
+        scope: &'a Scope,
+        path: &Path,
+        actual: &Path,
+        is_dir: bool,
+    ) -> Option<&'a Rule> {
+        let mut repository = false;
+        let mut dot = None;
+        let mut git = None;
+        let mut exclude = None;
+        for layer in scope.0.iter().rev() {
+            for (source, rules) in layer.rules.iter().rev() {
+                let resolve = || rules.matching_rule(actual, is_dir);
+                match source {
+                    Source::Custom => {
+                        if let Some(rule) = resolve() {
+                            return Some(rule);
+                        }
+                    }
+                    Source::Ignore => dot = dot.or_else(resolve),
+                    Source::GitIgnore if !repository => git = git.or_else(resolve),
+                    Source::GitExclude if !repository => exclude = exclude.or_else(resolve),
+                    _ => {}
+                }
+            }
+            repository |= layer.repo;
+        }
+        if dot.is_some() {
+            return dot;
+        }
+        if repository || self.settings.options.no_require_git {
+            if let Some(rule) = git
+                .or(exclude)
+                .or_else(|| self.global.matching_rule(path, is_dir))
+            {
+                return Some(rule);
+            }
+        }
+        self.explicit
+            .iter()
+            .rev()
+            .find_map(|rules| rules.matching_rule(path, is_dir))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Scope(Vec<Arc<Layer>>);
+
+impl Scope {
+    pub(super) fn parents(filters: &Filters, absolute: &Path, errors: &mut Vec<Error>) -> Self {
+        let settings = &filters.settings;
+        let mut scope = Self::default();
+        let options = &settings.options;
+        if options.no_ignore_parent && !settings.vcs() && !options.follow {
+            return scope;
+        }
+        let mut dir = absolute.parent();
+        while let Some(path) = dir {
+            let cached = filters.parents.lock().unwrap().get(path).cloned();
+            let layer = if let Some(layer) = cached {
+                layer
+            } else {
+                let key = if options.follow {
+                    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+                } else {
+                    None
+                };
+                let mut layer = Layer::new(path, key);
+                if !options.no_ignore_parent {
+                    layer.load(settings, path, None, errors);
+                } else if settings.vcs() && !options.no_require_git {
+                    // Disabling parent rules still permits repository detection.
+                    layer.repo = path.join(".git").exists() || path.join(".jj").exists();
+                }
+                filters
+                    .parents
+                    .lock()
+                    .unwrap()
+                    .entry(path.to_owned())
+                    .or_insert_with(|| Arc::new(layer))
+                    .clone()
+            };
+            if layer.repo || layer.key.is_some() || !layer.rules.is_empty() {
+                scope.0.push(layer)
+            }
+            dir = path.parent();
+        }
+        scope.0.reverse();
+        scope
+    }
+
+    pub(super) fn push(
+        &mut self,
+        settings: &Settings,
+        path: &Path,
+        actual: &Path,
+        key: Option<(u64, u64)>,
+        present: Option<&dyn Fn(&OsStr) -> bool>,
+        errors: &mut Vec<Error>,
+    ) {
+        let mut layer = Layer::new(path, key);
+        layer.load(settings, actual, present, errors);
+        if layer.repo || key.is_some() || !layer.rules.is_empty() {
+            self.0.push(Arc::new(layer))
+        }
+    }
+
+    pub(super) fn ancestor(&self, key: (u64, u64)) -> Option<&Path> {
+        self.0
+            .iter()
+            .rev()
+            .find(|layer| layer.key == Some(key))
+            .map(|layer| layer.path.as_path())
+    }
+}
+
+enum Source {
+    Custom,
+    Ignore,
+    GitIgnore,
+    GitExclude,
+}
+
+struct Layer {
+    path: PathBuf,
+    key: Option<(u64, u64)>,
+    repo: bool,
+    rules: Vec<(Source, RuleSet)>,
+}
+
+impl Layer {
+    fn new(path: &Path, key: Option<(u64, u64)>) -> Self {
+        Self {
+            path: path.to_owned(),
+            key,
+            repo: false,
+            rules: Vec::new(),
+        }
+    }
+
+    fn load(
+        &mut self,
+        settings: &Settings,
+        dir: &Path,
+        found: Option<&dyn Fn(&OsStr) -> bool>,
+        errors: &mut Vec<Error>,
+    ) {
+        let options = &settings.options;
+        // The directory listing already tells us which files exist.
+        let present = |name: &OsStr| found.is_none_or(|found| found(name));
+        let git = dir.join(".git");
+        let git_present = settings.vcs() && present(OsStr::new(".git"));
+        self.repo = settings.vcs()
+            && !options.no_require_git
+            && ((git_present && git.exists())
+                || (present(OsStr::new(".jj")) && dir.join(".jj").exists()));
+        let mut add = |source: Source, path: PathBuf| {
+            if !path.is_file() {
+                return;
+            }
+            let mut matcher = RuleSet::new(dir);
+            matcher.case_insensitive(options.ignore_file_case_insensitive);
+            // A Git worktree can point outside this directory. Only rebase
+            // sources that belong to the directory being traversed.
+            let display = path.strip_prefix(dir).ok().map(|name| self.path.join(name));
+            if let Some(error) = matcher.load_as(&path, display.as_deref().unwrap_or(&path)) {
+                if !error.is_io()
+                    || error
+                        .io_error()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+                {
+                    errors.push(error);
+                }
+            }
+            if !matcher.is_empty() {
+                self.rules.push((source, matcher))
+            }
+        };
+        for name in &settings.custom {
+            if present(name) {
+                add(Source::Custom, dir.join(name))
+            }
+        }
+        if !options.no_ignore_dot && present(OsStr::new(".ignore")) {
+            add(Source::Ignore, dir.join(".ignore"))
+        }
+        if settings.vcs() && settings.git_ignore && present(OsStr::new(".gitignore")) {
+            add(Source::GitIgnore, dir.join(".gitignore"))
+        }
+        if git_present
+            && !options.no_ignore_exclude
+            && let Some(gitdir) = common_dir(&git, &settings.cwd)
+        {
+            add(Source::GitExclude, gitdir.join("info/exclude"));
+        }
+    }
+}
+
+fn common_dir(git: &Path, cwd: &Path) -> Option<PathBuf> {
+    if git.is_dir() {
+        return Some(git.to_owned());
+    }
+    if !git.is_file() {
+        return None;
+    }
+    let pointer = fs::read_to_string(git).ok()?;
+    let location = pointer.lines().next()?.strip_prefix("gitdir: ")?;
+    // Git writes relative paths from the worktree's root. Also accept
+    // ripgrep's historical convention relative to the current directory.
+    let mut gitdir = git.parent()?.join(location);
+    if !gitdir.is_dir() && Path::new(location).is_relative() {
+        gitdir = cwd.join(location)
+    }
+    let common = gitdir.join("commondir");
+    if !common.is_file() {
+        return Some(gitdir);
+    }
+    let line = fs::read_to_string(common).ok()?;
+    Some(gitdir.join(line.lines().next()?))
+}

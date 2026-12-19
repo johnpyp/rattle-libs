@@ -1,0 +1,508 @@
+#![dialect(Rust)]
+
+//! No exporter call executes while the admission lock is held. Barriers and
+//! measurements use the same FIFO, including during concurrent shutdown.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::thread;
+use std::time::{Duration, Instant};
+use rattle_json::{Json, obj, s};
+use crate::context::Ids;
+use crate::metrics::{Admission, Measurement, Registry};
+use crate::trace::{Finished, Log};
+use crate::{Batch, Builder, Context, Delivery, Exporter, Level, Signal};
+
+/// A cumulative snapshot across all signals. Queue admission counts individual
+/// measurements. Export counts aggregated metric points, spans and logs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub submitted: u64,
+    pub exported: u64,
+    /// Queue pressure or a record too large for one encoded batch.
+    pub dropped: u64,
+    /// Bad names, labels, descriptors, measurements or numeric overflow.
+    pub invalid: u64,
+    /// Measurements aggregated into an instrument's overflow series.
+    pub overflowed: u64,
+    /// Distinct envelopes, excluding retries.
+    pub batches: u64,
+    pub retries: u64,
+    /// Records declined by a collector reporting partial success.
+    pub rejected: u64,
+    /// Partial-success envelopes, including warnings with zero rejections.
+    pub warnings: u64,
+    /// Records lost after a permanent error or exhausted retry policy.
+    pub failed: u64,
+}
+
+struct Shared {
+    open: AtomicBool,
+    gate: Mutex<Gate>,
+    changed: Condvar,
+    submitted: AtomicU64,
+    exported: AtomicU64,
+    dropped: AtomicU64,
+    invalid: AtomicU64,
+    overflowed: AtomicU64,
+    batches: AtomicU64,
+    retries: AtomicU64,
+    rejected: AtomicU64,
+    warnings: AtomicU64,
+    failed: AtomicU64,
+}
+
+// There is exactly one sender. Taking it makes shutdown immediate even if the
+// queue is full. The receiver drains everything accepted before the close.
+struct Gate {
+    send: Option<SyncSender<Work>>,
+    bytes: usize,
+    finished: bool,
+}
+
+fn add(value: &AtomicU64, count: usize) {
+    value.fetch_add(count as u64, Ordering::Relaxed);
+}
+
+impl Shared {
+    fn new(send: SyncSender<Work>) -> Self {
+        Self {
+            open: AtomicBool::new(true),
+            gate: Mutex::new(Gate {
+                send: Some(send),
+                bytes: 0,
+                finished: false,
+            }),
+            changed: Condvar::new(),
+            submitted: AtomicU64::new(0),
+            exported: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            invalid: AtomicU64::new(0),
+            overflowed: AtomicU64::new(0),
+            batches: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+            warnings: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+        }
+    }
+
+    fn dequeued(&self, size: usize) {
+        // A waiting flush needs a free slot even when another barrier, with
+        // no associated bytes, was the item just removed from the queue.
+        self.gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .bytes -= size;
+        self.changed.notify_all();
+    }
+}
+
+pub(crate) enum Record {
+    Span(Finished),
+    Log(Log),
+    Metric(Measurement),
+}
+
+enum Work {
+    Item(Arc<str>, Record, usize),
+    Barrier(SyncSender<()>),
+}
+
+pub(crate) struct Client {
+    state: Arc<Shared>,
+    ids: Ids,
+    sampler: crate::Sampler,
+    pub level: Level,
+    traces: bool,
+    logs: bool,
+    metrics: bool,
+    limit: usize,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Client {
+    pub fn new(settings: Builder, exporter: Box<dyn Exporter>) -> Result<Self, String> {
+        let (send, receive) = mpsc::sync_channel(settings.capacity);
+        let state = Arc::new(Shared::new(send));
+        let client = Self {
+            state: state.clone(),
+            ids: Ids::new()?,
+            sampler: settings.sampler,
+            level: settings.level,
+            traces: exporter.enabled(Signal::Traces),
+            logs: exporter.enabled(Signal::Logs),
+            metrics: exporter.enabled(Signal::Metrics),
+            limit: settings.queue_bytes,
+        };
+        thread::Builder::new()
+            // Exporter diagnostics must never re-enter this or another
+            // application's default pipeline.
+            .spawn(move || crate::Snapshot::default().in_scope(|| {
+                let mut worker = Worker::new(settings, state.clone(), exporter);
+                worker.run(receive);
+                drop(worker);
+                state
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .finished = true;
+                state.changed.notify_all();
+            }))
+            .map_err(|_| String::from(
+                "Cannot start the telemetry exporter. Free a worker thread or disable telemetry.",
+            ))?;
+        Ok(client)
+    }
+
+    pub fn stats(&self) -> Stats {
+        let state = &self.state;
+        Stats {
+            submitted: state.submitted.load(Ordering::Relaxed),
+            exported: state.exported.load(Ordering::Relaxed),
+            dropped: state.dropped.load(Ordering::Relaxed),
+            invalid: state.invalid.load(Ordering::Relaxed),
+            overflowed: state.overflowed.load(Ordering::Relaxed),
+            batches: state.batches.load(Ordering::Relaxed),
+            retries: state.retries.load(Ordering::Relaxed),
+            rejected: state.rejected.load(Ordering::Relaxed),
+            warnings: state.warnings.load(Ordering::Relaxed),
+            failed: state.failed.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn accepting(&self) -> bool {
+        self.state.open.load(Ordering::Acquire)
+    }
+
+    pub fn enabled(&self, signal: Signal) -> bool {
+        self.accepting()
+            && match signal {
+                Signal::Traces => self.traces,
+                Signal::Metrics => self.metrics,
+                Signal::Logs => self.logs,
+            }
+    }
+
+    pub fn child(&self, parent: Option<&Context>) -> Context {
+        self.ids.child(parent, self.sampler)
+    }
+
+    pub fn invalid(&self) {
+        add(&self.state.invalid, 1);
+    }
+
+    pub fn submit(&self, scope: &Arc<str>, record: Record, bytes: usize) {
+        let bytes = bytes + scope.len();
+        let mut gate = self
+            .state
+            .gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(send) = &gate.send
+            && gate.bytes + bytes <= self.limit
+            && send
+                .try_send(Work::Item(scope.clone(), record, bytes))
+                .is_ok()
+        {
+            gate.bytes += bytes;
+            add(&self.state.submitted, 1);
+        } else {
+            add(&self.state.dropped, 1);
+        }
+    }
+
+    fn close(&self) {
+        let mut gate = self
+            .state
+            .gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.state.open.store(false, Ordering::Release);
+        gate.send.take();
+        self.state.changed.notify_all();
+    }
+
+    pub fn barrier(&self, timeout: Duration, stop: bool) -> Result<(), String> {
+        const TIMEOUT: &str = "Telemetry flush timed out. Check the collector or allow more time.";
+        const CLOSED: &str = "Telemetry worker stopped unexpectedly. Check the exporter and restart the pipeline.";
+        let start = Instant::now();
+        if stop {
+            self.close();
+        }
+        let (send, reply) = mpsc::sync_channel(1);
+        let mut marker = Work::Barrier(send);
+        let mut gate = self
+            .state
+            .gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(send) = &gate.send {
+                match send.try_send(marker) {
+                    Ok(()) => break,
+                    Err(TrySendError::Disconnected(_)) => return Err(CLOSED.into()),
+                    Err(TrySendError::Full(work)) => marker = work,
+                }
+            } else if gate.finished {
+                return Ok(());
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(TIMEOUT.into());
+            }
+            gate = self
+                .state
+                .changed
+                .wait_timeout(gate, remaining)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+        drop(gate);
+        match reply.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+            Ok(()) => Ok(()),
+            Err(RecvTimeoutError::Timeout) => Err(TIMEOUT.into()),
+            Err(RecvTimeoutError::Disconnected) => Err(CLOSED.into()),
+        }
+    }
+}
+
+struct Worker {
+    transport: Transport,
+    metrics: Registry,
+    groups: BTreeMap<(Signal, Arc<str>), Vec<(Json, usize)>>,
+    records: usize,
+    bytes: usize,
+    interval: Duration,
+}
+
+impl Worker {
+    fn new(settings: Builder, state: Arc<Shared>, exporter: Box<dyn Exporter>) -> Self {
+        let mut resource = obj(vec![]);
+        settings.resource.attach(&mut resource);
+        Self {
+            metrics: Registry::new(settings.series),
+            groups: BTreeMap::new(),
+            records: 0,
+            bytes: 0,
+            interval: settings.interval,
+            transport: Transport {
+                exporter,
+                resource,
+                state,
+                max_count: settings.batch_size,
+                max_bytes: settings.batch_bytes,
+                retries: settings.retries,
+            },
+        }
+    }
+
+    fn run(&mut self, receive: Receiver<Work>) {
+        let mut last = Instant::now();
+        loop {
+            let wait = self.interval.saturating_sub(last.elapsed());
+            match receive.recv_timeout(wait) {
+                Ok(Work::Item(scope, record, size)) => {
+                    self.transport.state.dequeued(size);
+                    self.record(scope, record);
+                    self.records += 1;
+                    self.bytes += size;
+                    if self.records < self.transport.max_count
+                        && self.bytes < self.transport.max_bytes
+                        && last.elapsed() < self.interval
+                    {
+                        continue;
+                    }
+                }
+                Ok(Work::Barrier(done)) => {
+                    self.transport.state.dequeued(0);
+                    self.flush();
+                    let _ = done.send(());
+                    last = Instant::now();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.flush();
+                    return;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            self.flush();
+            last = Instant::now();
+        }
+    }
+
+    fn record(&mut self, scope: Arc<str>, record: Record) {
+        let (signal, value) = match record {
+            Record::Span(span) => (Signal::Traces, span.wire()),
+            Record::Log(log) => (Signal::Logs, log.wire()),
+            Record::Metric(measurement) => {
+                match self.metrics.record(scope, measurement) {
+                    Admission::Invalid => add(&self.transport.state.invalid, 1),
+                    Admission::Overflow => add(&self.transport.state.overflowed, 1),
+                    Admission::Recorded => {}
+                }
+                return;
+            }
+        };
+        self.groups
+            .entry((signal, scope))
+            .or_default()
+            .push((value, 1));
+    }
+
+    fn flush(&mut self) {
+        if self.records == 0 {
+            return;
+        }
+        let mut groups = std::mem::take(&mut self.groups);
+        self.metrics.collect(|scope, metric, count| {
+            groups
+                .entry((Signal::Metrics, scope.clone()))
+                .or_default()
+                .push((metric, count));
+        });
+        for ((signal, scope), records) in groups {
+            self.transport.write(signal, &scope, records);
+        }
+        self.records = 0;
+        self.bytes = 0;
+    }
+}
+
+struct Transport {
+    exporter: Box<dyn Exporter>,
+    resource: Json,
+    state: Arc<Shared>,
+    max_count: usize,
+    max_bytes: usize,
+    retries: u32,
+}
+
+impl Transport {
+    fn envelope(&self, signal: Signal, scope: &str, values: Vec<Json>) -> Json {
+        let (resources, scopes, data) = signal.keys();
+        let group = obj(
+            vec![("scope", obj(vec![("name", s(scope))])), (data, Json::Array(values))],
+        );
+        let resource = obj(vec![
+            ("resource", self.resource.clone()), (scopes, Json::Array(vec![group])),
+        ]);
+        obj(vec![(resources, Json::Array(vec![resource]))])
+    }
+
+    fn write(&mut self, signal: Signal, scope: &str, values: Vec<(Json, usize)>) {
+        let base = self.envelope(signal, scope, Vec::new()).encoded_len();
+        let mut items = Vec::new();
+        let mut bytes = base;
+        let mut count = 0;
+        for (item, weight) in values {
+            let size = item.encoded_len();
+            if base + size > self.max_bytes || weight > self.max_count {
+                if signal == Signal::Metrics && weight > 1 {
+                    self.metric(scope, item, weight);
+                } else {
+                    add(&self.state.dropped, weight);
+                }
+                continue;
+            }
+            if !items.is_empty()
+                && (count + weight > self.max_count || bytes + size + 1 > self.max_bytes)
+            {
+                self.send(signal, scope, std::mem::take(&mut items), count);
+                bytes = base;
+                count = 0;
+            }
+            bytes += size + usize::from(!items.is_empty());
+            count += weight;
+            items.push(item);
+        }
+        if !items.is_empty() {
+            self.send(signal, scope, items, count);
+        }
+    }
+
+    // Keep each instrument's data points together where possible. Split only
+    // at complete point boundaries, repeating the same instrument metadata.
+    fn metric(&mut self, scope: &str, mut metric: Json, count: usize) {
+        let base = self
+            .envelope(Signal::Metrics, scope, Vec::new())
+            .encoded_len();
+        if count <= self.max_count && base + metric.encoded_len() <= self.max_bytes {
+            self.send(Signal::Metrics, scope, vec![metric], count);
+            return;
+        }
+        if count < 2 {
+            add(&self.state.dropped, 1);
+            return;
+        }
+        let mut other = Vec::new();
+        if let Json::Object(keys) = &mut metric {
+            for key in ["gauge", "sum", "histogram"] {
+                if let Some(Json::Object(data)) = keys.get_mut(key)
+                    && let Some(Json::Array(points)) = data.get_mut("dataPoints")
+                {
+                    other = points.split_off(count / 2);
+                    break;
+                }
+            }
+        }
+        let mut tail = metric.clone();
+        if let Json::Object(keys) = &mut tail {
+            for key in ["gauge", "sum", "histogram"] {
+                if let Some(Json::Object(data)) = keys.get_mut(key) {
+                    data.insert("dataPoints".into(), Json::Array(other));
+                    break;
+                }
+            }
+        }
+        self.metric(scope, metric, count / 2);
+        self.metric(scope, tail, count - count / 2);
+    }
+
+    fn send(&mut self, signal: Signal, scope: &str, items: Vec<Json>, count: usize) {
+        let body = self.envelope(signal, scope, items).encode();
+        let batch = Batch {
+            signal,
+            count,
+            body,
+        };
+        let mut attempts = 0;
+        add(&self.state.batches, 1);
+        loop {
+            match self.exporter.export(&batch) {
+                Delivery::Accepted => {
+                    add(&self.state.exported, count);
+                    return;
+                }
+                Delivery::Partial(rejected) if rejected <= count => {
+                    add(&self.state.exported, count - rejected);
+                    add(&self.state.rejected, rejected);
+                    add(&self.state.warnings, 1);
+                    return;
+                }
+                Delivery::Retry(delay) if attempts < self.retries => {
+                    let backoff = delay.unwrap_or_else(|| {
+                        let base = 50u64 << attempts;
+                        Duration::from_millis(base + crate::now() % (base / 2 + 1))
+                    });
+                    if backoff > Duration::from_secs(30) {
+                        break;
+                    }
+                    attempts += 1;
+                    add(&self.state.retries, 1);
+                    thread::sleep(backoff);
+                }
+                _ => break,
+            }
+        }
+        add(&self.state.failed, count);
+    }
+}

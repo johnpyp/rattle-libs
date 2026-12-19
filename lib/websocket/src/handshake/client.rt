@@ -1,0 +1,209 @@
+#![dialect(Rust)]
+
+use std::io::{BufReader, Read, Write};
+use std::path::Path;
+use std::time::Instant;
+use rattle_http::http1::{Deadline, RequestHead, Response, upgrade};
+use rattle_http::Client as Transport;
+use crate::{PlainHttp, Rejection, Stream, WebSocket, frame};
+use super::*;
+
+#[derive(Default)]
+pub struct Client {
+    preferences: Preferences,
+    headers: Headers,
+    limits: Limits,
+    transport: Transport,
+    rejection_bytes: usize,
+}
+
+impl Client {
+    preferences!();
+
+    pub fn origin(self, origin: &str) -> Self {
+        self.header("origin", origin)
+    }
+
+    /// Supply a configured HTTP dialer, e.g. Client::public_only().
+    pub fn transport(mut self, client: Transport) -> Self {
+        self.transport = client;
+        self
+    }
+
+    pub fn plain_http(mut self, policy: PlainHttp) -> Self {
+        self.transport = self.transport.plain_http(policy);
+        self
+    }
+
+    pub fn ca_bundle(mut self, path: impl AsRef<Path>) -> Self {
+        self.transport = self.transport.ca_bundle(path);
+        self
+    }
+
+    /// Opt in to reading bounded HTTP error bodies. The default is zero.
+    pub fn rejection_body_limit(mut self, bytes: usize) -> Self {
+        self.rejection_bytes = bytes;
+        self
+    }
+
+    /// WebSocket-specific regular fields for an extended CONNECT request.
+    /// The HTTP/2 transport supplies the pseudo-headers.
+    pub fn connect_headers(&self) -> Result<Headers> {
+        self.preferences.validate(&self.headers)?;
+        origin(&self.headers)?;
+        let mut headers = self.headers.clone();
+        headers.append(VERSION, "13");
+        if !self.preferences.protocols.is_empty() {
+            headers.append(PROTOCOL, &self.preferences.protocols.join(", "));
+        }
+        if let Some(policy) = self.preferences.deflate {
+            extensions::offer(&mut headers, policy);
+        }
+        Ok(headers)
+    }
+
+    /// Validate the regular fields of a successful extended CONNECT response.
+    pub fn finish_connect(&self, headers: &Headers) -> Result<Connection> {
+        self.preferences.validate(&self.headers)?;
+        clean_connect(headers)?;
+        self.preferences.verify(headers)
+    }
+
+    /// Construct a one-use HTTP/1.1 request and matching verifier.
+    pub fn request(&self, authority: &str, target: &str) -> Result<ClientHandshake> {
+        let mut headers = self.connect_headers()?;
+        let key = base64::encode(&frame::random::<16>()?);
+        headers.append("host", authority);
+        headers.append("upgrade", "websocket");
+        headers.append("connection", "Upgrade");
+        headers.append(KEY, &key);
+        let request = RequestHead {
+            method: "GET".into(),
+            target: target.into(),
+            headers,
+        };
+        upgrade::validate_request(&request, &self.limits)?;
+        Ok(ClientHandshake {
+            request,
+            expected: accept_value(&key),
+            preferences: self.preferences.clone(),
+            limits: self.limits,
+            rejection_bytes: self.rejection_bytes,
+        })
+    }
+
+    /// Open over a caller-supplied transport, preserving any read-ahead.
+    pub fn handshake<S: Read + Write>(
+        &self,
+        mut stream: S,
+        authority: &str,
+        target: &str,
+    ) -> Result<WebSocket<S>> {
+        let opening = self.request(authority, target)?;
+        opening.write(&mut stream)?;
+        let (connection, buffered, headers) = opening.read(&mut stream)?;
+        Ok(WebSocket::from_parts(stream, connection, buffered).with_headers(headers))
+    }
+
+    pub fn connect(&self, url: &str) -> Result<WebSocket<Stream>> {
+        self.connect_with(url, &|| false)
+    }
+
+    /// The connect budget includes resolution, TCP, TLS and HTTP upgrade.
+    /// Each URL opens a fresh transport. Redirects are never followed.
+    pub fn connect_with(&self, url: &str, stop: &dyn Fn() -> bool) -> Result<WebSocket<Stream>> {
+        if self.limits.read_timeout.is_zero() || self.limits.write_timeout.is_zero() {
+            return Err(Error::InvalidConfig);
+        }
+        let began = Instant::now();
+        let remaining = || self.limits.connect_timeout.saturating_sub(began.elapsed());
+        let (scheme, rest) = url.split_once("://").ok_or(Error::InvalidUrl)?;
+        let http = if scheme.eq_ignore_ascii_case("ws") {
+            "http"
+        } else if scheme.eq_ignore_ascii_case("wss") {
+            "https"
+        } else {
+            return Err(Error::InvalidUrl);
+        };
+        let endpoint = self.transport.endpoint(&format!("{http}://{rest}"))?;
+        let opening = self.request(endpoint.authority(), endpoint.path())?;
+        let mut wire = Vec::new();
+        opening.write(&mut wire)?;
+        let mut stream = endpoint.connect(remaining(), stop)?;
+        let mut deadline = Deadline::new(&mut stream, remaining(), stop);
+        deadline.write_all(&wire)?;
+        deadline.flush()?;
+        let (connection, buffered, headers) = opening.read(deadline)?;
+        stream
+            .tcp()
+            .set_read_timeout(Some(self.limits.read_timeout))?;
+        stream
+            .tcp()
+            .set_write_timeout(Some(self.limits.write_timeout))?;
+        Ok(WebSocket::from_parts(stream, connection, buffered).with_headers(headers))
+    }
+}
+
+/// Owns one nonce and the exact set of client offers. Consumed on verification.
+pub struct ClientHandshake {
+    request: RequestHead,
+    expected: String,
+    preferences: Preferences,
+    limits: Limits,
+    rejection_bytes: usize,
+}
+
+impl ClientHandshake {
+    pub fn request(&self) -> &RequestHead {
+        &self.request
+    }
+
+    pub fn write(&self, output: &mut impl Write) -> Result<()> {
+        upgrade::write_request(output, &self.request, &self.limits)?;
+        Ok(())
+    }
+
+    pub fn finish(self, response: &Response) -> Result<Connection> {
+        if response.status != 101 {
+            return Err(Error::Rejected(Rejection {
+                status: response.status,
+                headers: response.headers.clone(),
+                body: (self.rejection_bytes > 0
+                    && response.body.len() <= self.rejection_bytes).then(|| response.body.clone()),
+            }));
+        }
+        if !response.body.is_empty() || !response.trailers.is_empty() {
+            return Err(Error::Handshake("unexpected response body"));
+        }
+        let fields = &response.headers;
+        upgrade::validate_response(fields, &self.limits)?;
+        has_websocket(fields, true)?;
+        if single(fields, ACCEPT)? != Some(self.expected.as_str()) {
+            return Err(Error::Handshake("invalid Sec-WebSocket-Accept"));
+        }
+        self.preferences.verify(fields)
+    }
+
+    fn read(self, input: impl Read) -> Result<(Connection, Vec<u8>, Headers)> {
+        let mut input = BufReader::new(input);
+        let reply = upgrade::read_response(&mut input, &self.limits)?;
+        if reply.status != 101 {
+            let body = if self.rejection_bytes > 0 {
+                let limits = Limits {
+                    max_body_bytes: self.rejection_bytes,
+                    ..self.limits
+                };
+                upgrade::read_rejection_body(&mut input, "GET", &reply, &limits).ok()
+            } else {
+                None
+            };
+            return Err(Error::Rejected(Rejection {
+                status: reply.status,
+                headers: reply.headers,
+                body,
+            }));
+        }
+        let connection = self.finish(&reply)?;
+        Ok((connection, input.buffer().to_vec(), reply.headers))
+    }
+}

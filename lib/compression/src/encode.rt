@@ -1,0 +1,186 @@
+#![dialect(Rust)]
+
+//! A block at a time. Compression results depend on explicit flushes and
+//! content, never on the boundaries of Write calls.
+
+mod bits;
+mod block;
+mod lz;
+mod trees;
+
+use bits::Bits;
+use crate::checksum::Checksum;
+use crate::{Error, Result, retain_tail};
+use std::io::{self, Write};
+
+const BLOCK: usize = 32768;
+
+/// Select a speed/size trade-off. All levels use the same decoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Level {
+    /// Store bytes verbatim with DEFLATE framing.
+    Stored,
+    /// Search only a few nearby candidates.
+    Fast,
+    /// General-purpose compression.
+    #[default]
+    Balanced,
+    /// Search a longer history chain and compare adjacent matches.
+    Best,
+}
+
+/// Streaming compressor. Call `finish` to write the final block and trailer.
+/// Dropping an unfinished encoder performs no I/O.
+#[must_use]
+pub struct Encoder<W> {
+    out: W,
+    level: Level,
+    checksum: Checksum,
+    window: usize,
+    bytes: Vec<u8>,
+    start: usize,
+    bits: Bits,
+    failed: bool,
+}
+
+impl<W: Write> Encoder<W> {
+    pub(crate) fn new(
+        out: W,
+        level: Level,
+        checksum: Checksum,
+        window: usize,
+        dictionary: &[u8],
+    ) -> Self {
+        let bytes = dictionary[dictionary.len().saturating_sub(window)..].to_vec();
+        Self {
+            out,
+            level,
+            checksum,
+            window,
+            start: bytes.len(),
+            bytes,
+            bits: Bits::default(),
+            failed: false,
+        }
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        self.out.write_all(&self.bits.bytes)?;
+        self.bits.bytes.clear();
+        Ok(())
+    }
+
+    fn flush_writer(&mut self) -> Result<()> {
+        loop {
+            match self.out.flush() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                result => return Ok(result?),
+            }
+        }
+    }
+
+    fn block(&mut self, last: bool) -> Result<()> {
+        let input = &self.bytes[self.start..];
+        self.checksum.update(input);
+        block::write(
+            &mut self.bits,
+            &self.bytes,
+            self.start,
+            self.window,
+            self.level,
+            last,
+        );
+        if last {
+            self.bits.align();
+        } else {
+            retain_tail(&mut self.bytes, self.window);
+            self.start = self.bytes.len();
+        }
+        self.drain()
+    }
+
+    fn accept(&mut self, input: &[u8]) -> Result<usize> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        if !input.is_empty() && self.bytes.len() - self.start == BLOCK {
+            self.failed = true;
+            self.block(false)?;
+            self.failed = false;
+        }
+        let count = input.len().min(BLOCK - (self.bytes.len() - self.start));
+        self.bytes.extend_from_bytes(&input[..count]);
+        Ok(count)
+    }
+
+    /// Accept all input, buffering at most one block in addition to history.
+    pub fn push(&mut self, mut input: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        while !input.is_empty() {
+            let count = self.accept(input)?;
+            input = &input[count..];
+        }
+        Ok(())
+    }
+
+    /// Make all pending bytes decodable, aligning the next block on a byte
+    /// boundary and preserving history. Also flushes the underlying writer.
+    pub fn sync_flush(&mut self) -> Result<()> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        self.failed = true;
+        if self.start < self.bytes.len() {
+            self.block(false)?;
+        }
+        self.bits.stored(&[], false);
+        self.drain()?;
+        self.flush_writer()?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Flush, then forget the history, allowing a fresh raw decoder to
+    /// start at the following byte.
+    pub fn full_flush(&mut self) -> Result<()> {
+        self.sync_flush()?;
+        self.bytes.clear();
+        self.start = 0;
+        Ok(())
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.out
+    }
+
+    /// Complete this stream and return the flushed writer.
+    pub fn finish(mut self) -> Result<W> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        self.block(true)?;
+        self.checksum.write(&mut self.out)?;
+        self.flush_writer()?;
+        Ok(self.out)
+    }
+}
+
+impl Encoder<Vec<u8>> {
+    pub(crate) fn finish_message(mut self) -> Result<Vec<u8>> {
+        self.sync_flush()?;
+        self.out.truncate(self.out.len() - 4);
+        Ok(self.out)
+    }
+}
+
+impl<W: Write> Write for Encoder<W> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        Ok(self.accept(input)?)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(self.sync_flush()?)
+    }
+}

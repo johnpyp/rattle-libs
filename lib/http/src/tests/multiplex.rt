@@ -1,0 +1,385 @@
+#![dialect(Rust)]
+
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use rattle_http2::{Code, Config, Connection, Event, Headers, Session};
+use crate::{Client, ErrorKind, Limits, PoolConfig, Protocol, Request};
+use super::server;
+
+fn client() -> Client {
+    Client::new().protocol(Protocol::Http2).pool(PoolConfig {
+        max_connections: 1,
+        ..PoolConfig::default()
+    })
+}
+
+fn request(peer: &mut Session<TcpStream>) -> (u32, Headers, bool) {
+    loop {
+        if let Event::Headers {
+            stream_id,
+            headers,
+            end_stream,
+        } = peer.next_event().unwrap().unwrap()
+        {
+            return (stream_id, headers, end_stream);
+        }
+    }
+}
+
+fn reply(peer: &mut Session<TcpStream>, id: u32, body: &[u8]) {
+    peer.connection
+        .send_headers(id, &Headers::response(200), false)
+        .unwrap();
+    assert_eq!(peer.connection.send_data(id, body, true).unwrap(), body.len());
+    peer.flush().unwrap();
+}
+
+#[test]
+fn multiplexes_two_requests_and_delivers_reversed_replies_by_stream() {
+    let (url, worker) = server(|tcp| {
+        let mut peer = Session::new(Connection::server(), tcp);
+        let (first, a, end) = request(&mut peer);
+        assert!(end);
+        let (second, b, end) = request(&mut peer);
+        assert!(end);
+        assert_eq!((first, second), (1, 3));
+        reply(&mut peer, second, b.get(":path").unwrap().as_bytes());
+        reply(&mut peer, first, a.get(":path").unwrap().as_bytes());
+    });
+    let client = client();
+    let send = |suffix: &'static str| {
+        let client = client.clone();
+        let url = format!("{url}/{suffix}");
+        thread::spawn(move || {
+            let req = Request::get(&url).timeout(Duration::from_secs(3));
+            assert_eq!(client.execute(&req).unwrap().body, format!("/echo/{suffix}").as_bytes());
+        })
+    };
+    let first = send("one");
+    let second = send("two");
+    first.join().unwrap();
+    second.join().unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn cancelling_one_stream_keeps_another_stream_usable() {
+    let (url, worker) = server(|tcp| {
+        let mut peer = Session::new(Connection::server(), tcp);
+        let (first, _, _) = request(&mut peer);
+        peer.connection
+            .send_headers(first, &Headers::response(200), false)
+            .unwrap();
+        peer.connection.send_data(first, b"prefix", false).unwrap();
+        loop {
+            if let Event::Reset { stream_id, code } = peer.next_event().unwrap().unwrap() {
+                assert_eq!((stream_id, code), (first, Code::CANCEL));
+                break;
+            }
+        }
+        let (second, _, _) = request(&mut peer);
+        assert_eq!(second, 3);
+        reply(&mut peer, second, b"ready");
+    });
+    let client = client();
+    let req = Request::get(&url).timeout(Duration::from_secs(3));
+    let mut body = Vec::new();
+    client
+        .read(&req, &|| false, |_, bytes| {
+            body.extend_from_slice(bytes);
+            Ok(bytes.is_empty())
+        })
+        .unwrap();
+    assert_eq!(body, b"prefix");
+    assert_eq!(client.execute(&req).unwrap().body, b"ready");
+    worker.join().unwrap();
+}
+
+#[test]
+fn data_credit_upload_length_trailers_and_expect_are_independent() {
+    let (url, worker) = server(|tcp| {
+        let mut peer = Session::new(Connection::server(), tcp);
+        let (id, headers, end) = request(&mut peer);
+        assert!(!end);
+        assert_eq!(headers.get("content-length"), Some("131073"));
+        assert_eq!(headers.get("expect"), Some("100-continue"));
+        assert_eq!(headers.get("x-client"), Some("uploader"));
+        assert_eq!(headers.get("content-type"), Some("application/octet-stream"));
+        for status in [103, 100] {
+            peer.connection
+                .send_headers(id, &Headers::response(status), false)
+                .unwrap();
+        }
+        let mut data = Vec::new();
+        loop {
+            if let Event::Data {
+                stream_id,
+                data: chunk,
+                end_stream,
+            } = peer.next_event().unwrap().unwrap()
+            {
+                assert_eq!(id, stream_id);
+                peer.connection.release_capacity(id, chunk.len()).unwrap();
+                data.extend_from_slice(&chunk);
+                if end_stream {
+                    break;
+                }
+            }
+        }
+        assert_eq!(data.len(), 131073);
+        let mut response = Headers::response(200);
+        response.append("set-cookie", "a=1");
+        response.append("set-cookie", "b=2");
+        peer.connection.send_headers(id, &response, false).unwrap();
+        let mut pos = 0;
+        while pos < data.len() {
+            let n = peer.connection.send_data(id, &data[pos..], false).unwrap();
+            if n == 0 {
+                peer.next_event().unwrap().unwrap();
+            }
+            pos += n;
+        }
+        let mut trailers = Headers::new();
+        trailers.append("x-check", "done");
+        peer.connection.send_trailers(id, &trailers).unwrap();
+        peer.flush().unwrap();
+        let (next, _, _) = request(&mut peer);
+        peer.connection
+            .send_headers(next, &Headers::response(413), true)
+            .unwrap();
+        peer.flush().unwrap();
+    });
+    let client = client();
+    let headers = [("X-Client".into(), "uploader".into())];
+    let req = Request::post(&url)
+        .header("Content-Type", "application/octet-stream")
+        .headers(&headers)
+        .header("Expect", "100-continue")
+        .timeout(Duration::from_secs(3));
+    let input = vec![0xab; 131074];
+    let mut source = input.as_slice();
+    let reply = client
+        .upload(&req, &mut source, Some(131073), &|| false)
+        .unwrap();
+    assert_eq!(source, &[0xab]);
+    assert_eq!(reply.body, input[..131073]);
+    assert_eq!(reply.header_values("set-cookie").collect::<Vec<_>>(), ["a=1", "b=2"]);
+    assert_eq!(reply.trailers.get("x-check"), Some("done"));
+    let denied = client.upload(&req, &mut source, None, &|| false).unwrap();
+    assert_eq!(denied.status, 413);
+    assert_eq!(source, &[0xab]);
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_slow_receiver_does_not_hold_the_driver_lock_or_starve_a_peer() {
+    let (url, worker) = server(|tcp| {
+        let mut peer = Session::new(Connection::server(), tcp);
+        let (first, _, _) = request(&mut peer);
+        peer.connection
+            .send_headers(first, &Headers::response(200), false)
+            .unwrap();
+        let (second, _, _) = request(&mut peer);
+        reply(&mut peer, second, b"two");
+        peer.connection.send_data(first, b"one", true).unwrap();
+        peer.flush().unwrap();
+    });
+    let client = client();
+    let first = client.clone();
+    let address = url.clone();
+    let (waiting, started) = mpsc::channel();
+    let (release, ready) = mpsc::channel();
+    let transfer = thread::spawn(move || {
+        first
+            .read(&Request::get(&address), &|| false, |_, chunk| {
+                if chunk.is_empty() {
+                    waiting.send(()).unwrap();
+                    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+                } else {
+                    assert_eq!(chunk, b"one");
+                }
+                Ok(true)
+            })
+            .unwrap();
+    });
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    let request = Request::get(&url).timeout(Duration::from_secs(2));
+    assert_eq!(client.execute(&request).unwrap().body, b"two");
+    release.send(()).unwrap();
+    transfer.join().unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_stream_protocol_error_never_downgrades_to_http1_or_replays_the_post() {
+    let (url, worker) = server(|tcp| {
+        let mut peer = Session::new(Connection::server(), tcp);
+        let (id, fields, _) = request(&mut peer);
+        assert_eq!(fields.get(":method"), Some("POST"));
+        peer.connection.reset(id, Code::HTTP_1_1_REQUIRED).unwrap();
+        peer.flush().unwrap();
+    });
+    let error = client()
+        .execute(&Request::post(&url).body(b"once"))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    worker.join().unwrap();
+}
+
+#[test]
+fn idle_peers_can_pause_and_resume_admission() {
+    let (url, worker) = server(|tcp| {
+        let mut peer = Session::new(Connection::server(), tcp);
+        let (first, _, _) = request(&mut peer);
+        peer.connection
+            .update_settings(Config {
+                max_concurrent_streams: 0,
+                ..Config::default()
+            })
+            .unwrap();
+        peer.connection.ping(*b"paused!!").unwrap();
+        reply(&mut peer, first, b"pause");
+        loop {
+            if let Event::Pong(bytes) = peer.next_event().unwrap().unwrap() {
+                assert_eq!(bytes, *b"paused!!");
+                break;
+            }
+        }
+        peer.connection
+            .update_settings(Config {
+                max_concurrent_streams: 1,
+                ..Config::default()
+            })
+            .unwrap();
+        let (second, _, _) = request(&mut peer);
+        assert_eq!(second, 3);
+        reply(&mut peer, second, b"resume");
+    });
+    let client = client();
+    let req = Request::get(&url).timeout(Duration::from_secs(2));
+    assert_eq!(client.execute(&req).unwrap().body, b"pause");
+    assert_eq!(client.execute(&req).unwrap().body, b"resume");
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_goaway_while_idle_retires_the_connection_before_the_next_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (finish, idle) = mpsc::channel();
+    let (sent, closed) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for response in ["first", "second"] {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut peer = Session::new(Connection::server(), tcp);
+            let (id, _, _) = request(&mut peer);
+            assert_eq!(id, 1);
+            reply(&mut peer, id, response.as_bytes());
+            if response == "first" {
+                idle.recv_timeout(Duration::from_secs(2)).unwrap();
+                peer.connection.goaway(Code::NO_ERROR).unwrap();
+                peer.flush().unwrap();
+                drop(peer);
+                sent.send(()).unwrap();
+            }
+        }
+    });
+    let client = client();
+    let req = Request::get(&url).timeout(Duration::from_secs(2));
+    assert_eq!(client.execute(&req).unwrap().body, b"first");
+    finish.send(()).unwrap();
+    closed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(client.execute(&req).unwrap().body, b"second");
+    server.join().unwrap();
+}
+
+#[test]
+fn status_and_body_limits_do_not_poison_sibling_streams() {
+    let (url, worker) = server(|tcp| {
+        let mut peer = Session::new(Connection::server(), tcp);
+        let (id, _, _) = request(&mut peer);
+        let mut forbidden = Headers::response(204);
+        forbidden.append("content-length", "0");
+        peer.connection.send_headers(id, &forbidden, true).unwrap();
+        for _ in 0..2 {
+            let (id, _, _) = request(&mut peer);
+            let mut fields = Headers::response(200);
+            fields.append("content-length", "3");
+            peer.connection.send_headers(id, &fields, false).unwrap();
+            peer.connection.send_data(id, b"big", true).unwrap();
+        }
+        let (id, _, _) = request(&mut peer);
+        assert_eq!(id, 7);
+        reply(&mut peer, id, b"ok");
+    });
+    let client = client().limits(Limits {
+        max_encoded_bytes: 2,
+        ..Limits::default()
+    });
+    let req = Request::get(&url).timeout(Duration::from_secs(2));
+    assert_eq!(client.execute(&req).unwrap_err().kind, ErrorKind::Invalid);
+    let declined = client
+        .read(&req, &|| false, |_, bytes| {
+            assert!(bytes.is_empty());
+            Ok(false)
+        })
+        .unwrap();
+    assert_eq!(declined.status, 200);
+    assert_eq!(client.execute(&req).unwrap_err().kind, ErrorKind::Invalid);
+    assert_eq!(client.execute(&req).unwrap().body, b"ok");
+    worker.join().unwrap();
+}
+
+#[test]
+fn failed_streaming_uploads_reset_only_their_own_stream() {
+    let (url, worker) = server(|tcp| {
+        let mut peer = Session::new(Connection::server(), tcp);
+        for length in [None, Some("2")] {
+            let (id, headers, end) = request(&mut peer);
+            assert!(!end);
+            assert_eq!(headers.get("content-length"), length);
+            loop {
+                match peer.next_event().unwrap().unwrap() {
+                    Event::Reset { stream_id, code } => {
+                        assert_eq!((id, Code::CANCEL), (stream_id, code));
+                        break;
+                    }
+                    Event::Data { end_stream, .. } => assert!(!end_stream),
+                    _ => {}
+                }
+            }
+        }
+        let (id, _, _) = request(&mut peer);
+        reply(&mut peer, id, b"ok");
+    });
+    let client = client().limits(Limits {
+        max_request_bytes: 2,
+        ..Limits::default()
+    });
+    let req = Request::post(&url).timeout(Duration::from_secs(2));
+    for (mut source, length) in [(&b"big"[..], None), (&b"x"[..], Some(2))] {
+        let error = client
+            .upload(&req, &mut source, length, &|| false)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+    }
+    assert_eq!(client.execute(&req).unwrap().body, b"ok");
+    worker.join().unwrap();
+}
+
+#[test]
+fn waiting_for_initial_settings_uses_the_connection_deadline() {
+    let (url, worker) = server(|_tcp| {
+        thread::sleep(Duration::from_millis(240));
+    });
+    let client = client();
+    let req = Request::get(&url)
+        .connect_timeout(Duration::from_millis(60))
+        .timeout(Duration::from_secs(2));
+    assert_eq!(client.execute(&req).unwrap_err().kind, ErrorKind::Timeout);
+    assert_eq!(client.idle_connections(), 0);
+    worker.join().unwrap();
+}

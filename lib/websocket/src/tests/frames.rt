@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn rfc6455_vectors_and_all_splits() {
+    for (role, wire) in [
+        (Role::Client, &b"\x81\x05Hello"[..]),
+        (
+            Role::Server,
+            &b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58"[..],
+        ),
+        (Role::Client, &b"\x01\x03Hel\x80\x02lo"[..]),
+    ] {
+        for split in 0..=wire.len() {
+            let mut ws = connection(role);
+            let mut events = receive(&mut ws, &wire[..split]);
+            events.extend(receive(&mut ws, &wire[split..]));
+            assert_eq!(events, [Message::Text("Hello".into())]);
+        }
+    }
+}
+
+#[test]
+fn extended_lengths_even_across_partial_mask_keys() {
+    for n in [0usize, 1, 125, 126, 127, 65535, 65536, 65537] {
+        let data: Vec<u8> = (0..n).map(|x| x as u8).collect();
+        for role in [Role::Client, Role::Server] {
+            let mut tx = connection(role);
+            tx.send_binary(&data).unwrap();
+            let wire = tx.take_output();
+            assert_eq!(wire[0], 130);
+            assert_eq!(wire[1] & 127, if n <= 125 { n as u8 } else if n < 65536 { 126 } else { 127 });
+            assert_eq!(wire[1] & 128 != 0, role == Role::Client);
+            if n >= 65536 {
+                assert_eq!(&wire[2..10], &(n as u64).to_be_bytes());
+            } else if n >= 126 {
+                assert_eq!(&wire[2..4], &(n as u16).to_be_bytes());
+            }
+            for split in 0..=14.min(wire.len()) {
+                let mut ws = connection(if role == Role::Client {
+                    Role::Server
+                } else {
+                    Role::Client
+                });
+                let mut messages = receive(&mut ws, &wire[..split]);
+                messages.extend(receive(&mut ws, &wire[split..]));
+                assert_eq!(messages, [Message::Binary(data.clone())]);
+            }
+        }
+    }
+}
+
+#[test]
+fn automatic_fragmentation_through_utf8_and_manual_controls() {
+    let cfg = Config {
+        max_frame_bytes: 1,
+        ..Config::default()
+    };
+    let mut sender = Connection::new(Role::Client, cfg).unwrap();
+    sender.send_text("a€🙂").unwrap();
+    sender.send_binary_fragment(b"x", false).unwrap();
+    sender.ping(b"now").unwrap();
+    assert!(sender.send_text("invalid").is_err());
+    assert!(sender.send_text_fragment("invalid",true).is_err());
+    sender.pong(b"one way").unwrap();
+    sender.send_binary_fragment(b"", false).unwrap();
+    sender.send_binary_fragment(b"z", true).unwrap();
+    sender.send_text_fragment("new", false).unwrap();
+    sender.send_text_fragment("!", true).unwrap();
+    let mut receiver = Connection::new(Role::Server, cfg).unwrap();
+    let mut events = Vec::new();
+    for chunk in sender.output().chunks(1) {
+        events.extend(receive(&mut receiver, chunk));
+    }
+    assert_eq!(events, [
+        Message::Text("a€🙂".into()), Message::Ping(b"now".to_vec()),
+        Message::Pong(b"one way".to_vec()), Message::Binary(b"xz".to_vec()), Message::Text("new!".into())
+    ]);
+    assert_eq!(receiver.output(), b"\x8a\x03now");
+}
+
+fn rejects(data: &[u8], code: u16) {
+    let mut ws = connection(Role::Client);
+    let mut bytes = data;
+    let err = ws.next_message(&mut bytes).unwrap_err();
+    assert_eq!(err.close_code(), Some(code));
+    assert_eq!(ws.state(), State::Failed);
+    assert!(ws.next_message(&mut bytes).is_err());
+    assert!(ws.send_binary(b"x").is_err());
+    let mut peer = connection(Role::Server);
+    assert_eq!(receive(&mut peer, ws.output()), [Message::Close(Some(Close::new(code, "")))]);
+}
+
+#[test]
+fn reserved_bits_opcodes_masking_and_nonminimal_lengths() {
+    for code in [3u8, 4, 5, 6, 7, 11, 12, 13, 14, 15] {
+        rejects(&[128 | code, 0], 1002);
+    }
+    for bit in [16u8, 32, 64] {
+        rejects(&[129 | bit, 0], 1002);
+    }
+    for data in [
+        &b"\x82\x80"[..],
+        &b"\x82\x7e\0\x7d"[..],
+        &b"\x82\x7f\0\0\0\0\0\0\xff\xff"[..],
+        &b"\x82\x7f\x80\0\0\0\0\0\0\0"[..],
+        &b"\x80\0"[..],
+        &b"\x01\0\x82\0"[..],
+        &b"\x08\0"[..],
+        &b"\x09\0"[..],
+        &b"\x0a\0"[..],
+        &b"\x88\x7e"[..],
+        &b"\x89\x7f"[..],
+        &b"\x8a\x7e"[..],
+        &b"\x88\x01"[..],
+    ] {
+        rejects(data, 1002);
+    }
+    let mut server = connection(Role::Server);
+    assert!(server.next_message(&mut &b"\x81\x00"[..]).is_err());
+    assert_eq!(server.output(), b"\x88\x02\x03\xea");
+}
+
+#[test]
+fn invalid_utf8_fails_as_soon_as_decidable() {
+    for input in [
+        &b"\x81\x01\xc2"[..],
+        &b"\x81\x02\xc0\x80"[..],
+        &b"\x81\x03\xed\xa0\x80"[..],
+        &b"\x81\x04\xf4\x90\x80\x80"[..],
+        &b"\x01\x01\xe2\x80\x01\x82"[..],
+        &b"\x01\x05\xff"[..],
+        &b"\x01\x01\xe2\x00\x02a"[..],
+        &b"\x88\x03\x03\xe8\xff"[..],
+    ] {
+        rejects(input, 1007);
+    }
+}
+
+#[test]
+fn message_fragment_and_frame_limits_precede_payload_allocation() {
+    let config = Config {
+        max_message_bytes: 3,
+        max_fragments: 2,
+        ..Config::default()
+    };
+    let mut ws = Connection::new(Role::Client, config).unwrap();
+    assert!(matches!(ws.next_message(&mut &b"\x02\x02zz\x80\x02"[..]), Err(Error::MessageTooLarge)));
+    let mut ws = Connection::new(Role::Client, config).unwrap();
+    assert!(matches!(ws.next_message(&mut &b"\x02\0\0\0\x80\0"[..]), Err(Error::TooManyFragments)));
+    rejects(b"\x82\x7f\x7f\xff\xff\xff\xff\xff\xff\xff", 1009);
+    let mut ws = Connection::new(Role::Client, config).unwrap();
+    assert!(matches!(ws.send_binary(&[0; 4]), Err(Error::MessageTooLarge)));
+    assert!(ws.output().is_empty());
+    ws.send_binary(&[0; 3]).unwrap();
+}
+
+#[test]
+fn bounded_backpressure_atomic_writes_and_reserved_control_space() {
+    let cfg = Config {
+        max_pending_bytes: 6,
+        max_frame_bytes: 2,
+        ..Config::default()
+    };
+    let mut ws = Connection::new(Role::Server, cfg).unwrap();
+    assert!(matches!(ws.send_text("abc"), Err(Error::OutputFull)));
+    assert!(ws.output().is_empty());
+    ws.send_text("ab").unwrap();
+    ws.consume_output(2).unwrap();
+    ws.send_text("cd").unwrap();
+    assert_eq!(ws.output(), b"ab\x81\x02cd");
+    assert!(ws.consume_output(7).is_err());
+    let mut client = connection(Role::Client);
+    client.ping(&[1; 125]).unwrap();
+    client
+        .close(Some(Close::new(1000, "x".repeat(123))))
+        .unwrap();
+    assert_eq!(receive(&mut ws, client.output()).len(), 2);
+    assert_eq!(ws.pending_output(), 6+127+127);
+    assert!(ws.is_closed());
+}
+
+#[test]
+fn close_validation_echo_and_simultaneous_close() {
+    for code in [
+        0u16, 999, 1004, 1005, 1006, 1015, 1016, 2000, 2999, 5000, 65535,
+    ] {
+        let [a, b] = code.to_be_bytes();
+        rejects(&[136, 2, a, b], 1002);
+        assert!(connection(Role::Server).close(Some(Close::new(code,""))).is_err());
+    }
+    assert!(connection(Role::Server).close(Some(Close::new(1010, ""))).is_err());
+    assert!(connection(Role::Client).close(Some(Close::new(1000, "€".repeat(42)))).is_err());
+    for info in [
+        None,
+        Some(Close::new(1000, "OK")),
+        Some(Close::new(1013, "retry")),
+        Some(Close::new(4999, "应用")),
+    ] {
+        let mut client = connection(Role::Client);
+        let mut server = connection(Role::Server);
+        client.close(info.clone()).unwrap();
+        assert_eq!(client.state(), State::Closing);
+        assert!(client.send_text("late").is_err());
+        assert_eq!(receive(&mut server, client.output()), [Message::Close(info.clone())]);
+        assert_eq!(receive(&mut client, server.output()), [Message::Close(info)]);
+        server.finish().unwrap();
+        client.finish().unwrap();
+    }
+    let mut client = connection(Role::Client);
+    let mut server = connection(Role::Server);
+    client.close(None).unwrap();
+    server.close(None).unwrap();
+    let a = client.take_output();
+    let b = server.take_output();
+    receive(&mut server, &a);
+    receive(&mut client, &b);
+    assert!(server.output().is_empty() && client.output().is_empty());
+    assert!(matches!(connection(Role::Client).finish(), Err(Error::UnexpectedEof)));
+}

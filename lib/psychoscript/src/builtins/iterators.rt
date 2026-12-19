@@ -1,0 +1,372 @@
+#![dialect(Rust)]
+
+//! Built-in positions read their source lazily. Iterator helpers are small
+//! resumable generators, with no recursive traversal through the host stack.
+
+use crate::builtins::validate::{Check, Checked, require};
+use super::{
+    Continuation, Data, Outcome, arg, collections, consume, incompatible, index_value, length,
+    methods, unknown,
+};
+use crate::error::{Fault, Result};
+use crate::object::Descriptor;
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+mod helper;
+mod protocol;
+
+pub(crate) use helper::{Helper, Open, Step};
+pub(crate) use protocol::Pull;
+pub(super) use protocol::pull;
+
+#[derive(Clone, Copy, Debug, Serde)]
+enum Kind {
+    Keys,
+    Values,
+    Entries,
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Position {
+    source: Value,
+    kind: Kind,
+    arguments: Option<Vec<String>>,
+    index: usize,
+    done: bool,
+}
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    super::prototype(vm, "Iterator")?;
+    vm.method("Iterator", "next", 0)?;
+    vm.register("Iterator", 0)?;
+    vm.static_method("Iterator", "from", 1)?;
+    methods(
+        vm,
+        "Iterator",
+        &[
+            ("@@iterator", 0),
+            ("map", 1),
+            ("filter", 1),
+            ("take", 1),
+            ("drop", 1),
+            ("flatMap", 1),
+            ("toArray", 0),
+            ("reduce", 1),
+            ("forEach", 1),
+            ("some", 1),
+            ("every", 1),
+            ("find", 1),
+        ],
+    )?;
+    // Only helpers have return(). Install it in the fixed realm so a
+    // checkpoint never needs to manufacture native functions at restore.
+    let parent = vm.class_prototype("Iterator")?;
+    let args = vm.create(parent.clone())?;
+    let next = vm.get(&parent, "next")?;
+    vm.define(&args, "next", Descriptor::hidden(next.clone()))?;
+    vm.state
+        .prototypes
+        .insert("Arguments Iterator".to_owned(), args);
+    let prototype = vm.create(parent)?;
+    vm.define(&prototype, "next", Descriptor::hidden(next))?;
+    let function = vm.native("Iterator.prototype.return", 0)?;
+    vm.define(&prototype, "return", Descriptor::hidden(function))?;
+    vm.state
+        .prototypes
+        .insert("Iterator Helper".to_owned(), prototype);
+    Ok(())
+}
+
+pub(super) fn call(
+    vm: &mut Vm,
+    name: &str,
+    this: Value,
+    args: Vec<Value>,
+    construct: bool,
+) -> Result<Value> {
+    let first = arg(&args, 0);
+    match name {
+        "Iterator" if !construct => return Err(Fault::type_error(
+            "Constructor Iterator requires 'new'.",
+        )),
+        "Iterator" => return Err(Fault::type_error(
+            "Iterator is abstract; use Iterator.from(...) or a built-in iterator.",
+        )),
+        "Iterator.from" => return helper::from(vm, first.clone()),
+        "Iterator.prototype.@@iterator" => return Ok(this),
+        _ => {}
+    }
+    let op = name.trim_start_matches("Iterator.prototype.");
+    match op {
+        "next" => {
+            if matches!(vm.data(&this), Some(Data::Helper(_))) {
+                return Step::start(vm, this, false);
+            }
+            let item = next(vm, &this)?;
+            result(vm, item)
+        }
+        "return" => Step::start(vm, this, true),
+        "map" | "filter" | "take" | "drop" | "flatMap" => helper::transform(vm, this, op, first),
+        "toArray" | "reduce" | "forEach" | "some" | "every" | "find" => consume::terminal(
+            vm, this, op, &args,
+        ),
+        _ => Err(unknown(name)),
+    }
+}
+
+pub(crate) fn iterator(vm: &mut Vm, source: Value) -> Result<Value> {
+    if matches!(vm.data(&source), Some(Data::Position(_) | Data::Helper(_))) {
+        return Ok(source);
+    }
+    let kind = if matches!(vm.class_name(&source), "Map" | "Headers" | "URLSearchParams") {
+        "entries"
+    } else {
+        "values"
+    };
+    position(vm, source, kind)
+}
+
+pub(super) fn position(vm: &mut Vm, source: Value, kind: &str) -> Result<Value> {
+    let kind = match kind {
+        "keys" => Kind::Keys,
+        "entries" => Kind::Entries,
+        _ => Kind::Values,
+    };
+    if matches!(source, Value::String(_)) {
+        vm.reserve(source.bytes())?;
+    }
+    vm.builtin(
+        "Iterator",
+        Data::Position(Position {
+            source,
+            kind,
+            arguments: None,
+            index: 0,
+            done: false,
+        }),
+    )
+}
+
+pub(super) fn arguments(vm: &mut Vm, source: Value) -> Result<Value> {
+    let names = vm.keys(&source)?;
+    vm.reserve(
+        names
+            .iter()
+            .map(|key| key.len() + std::mem::size_of::<String>())
+            .sum(),
+    )?;
+    vm.builtin(
+        "Arguments Iterator",
+        Data::Position(Position {
+            source,
+            kind: Kind::Values,
+            arguments: Some(names),
+            index: 0,
+            done: false,
+        }),
+    )
+}
+
+/// Return one item without allocating a visible { value, done } object.
+/// Read the source length again on every step. Once done, stay done.
+pub(crate) fn next(vm: &mut Vm, iterator: &Value) -> Result<Option<Value>> {
+    let Some(Data::Position(position)) = vm.data(iterator) else {
+        return Err(incompatible(vm, "Iterator.prototype.next", iterator));
+    };
+    if position.done {
+        return Ok(None);
+    }
+    let kind = position.kind;
+    let mut index = position.index;
+    let start = index;
+    let pair = match &position.source {
+        source if let Some(fields) = &position.arguments => {
+            if let Some(name) = fields.get(index) {
+                let key = name.clone();
+                let source = source.clone();
+                index += 1;
+                Some((vm.key_value(&key), vm.get(&source, &key)?))
+            } else {
+                None
+            }
+        }
+        Value::String(text) => {
+            crate::strings::code_point_at(text, index).map(|value| {
+                index += value.len();
+                (Value::Undefined, Value::String(value.to_string()))
+            })
+        }
+        source if let Some(Data::List(list)) = vm.data(source) => list.pair(&mut index),
+        source if matches!(vm.data(source), Some(Data::Collection(_))) => {
+            collections::table(vm, source)?.pair(&mut index)
+        }
+        source => {
+            let source = source.clone();
+            if index == usize::MAX || index >= length(vm, &source)? {
+                None
+            } else {
+                let key = index_value(index);
+                let value = if matches!(kind, Kind::Keys) {
+                    Value::Undefined
+                } else {
+                    let key = index.to_string();
+                    if vm.is_array(&source) && !vm.has_own(&source, &key)? {
+                        Value::Undefined
+                    } else {
+                        vm.get(&source, &key)?
+                    }
+                };
+                index += 1;
+                Some((key, value))
+            }
+        }
+    };
+    vm.charge(index - start)?;
+    if let Some(Data::Position(position)) = vm.data_mut(iterator) {
+        position.index = index;
+        position.done = pair.is_none();
+    }
+    let Some((key, value)) = pair else {
+        return Ok(None);
+    };
+    Ok(Some(match kind {
+        Kind::Entries => vm.array(vec![key, value])?,
+        Kind::Keys => key,
+        Kind::Values => value,
+    }))
+}
+
+fn result(vm: &mut Vm, item: Option<Value>) -> Result<Value> {
+    let done = item.is_none();
+    vm.object(vec![
+        ("value".to_string(), item.unwrap_or(Value::Undefined)),
+        ("done".to_string(), Value::Bool(done)),
+    ])
+}
+
+#[derive(Clone, Debug, Serde)]
+pub(crate) struct Close {
+    remaining: Vec<Value>,
+    current:Option<Value>,
+    value: Value,
+    thrown: bool,
+}
+
+/// For flatMap, close the inner iterator before the outer one. A pending
+/// throw takes precedence over errors from an iterator's return method.
+pub(super) fn close(vm: &mut Vm, remaining: Vec<Value>, outcome: Outcome) -> Result<Value> {
+    let thrown = outcome.is_err();
+    let value = match outcome {
+        Ok(value) | Err(value) => value
+    };
+    Close {
+        remaining,
+        current: None,
+        value,
+        thrown,
+    }
+    .advance(vm)
+}
+
+impl Close {
+    fn record(&mut self, vm: &mut Vm, fault: Fault) -> Result<()> {
+        let exception = vm.exception(fault)?;
+        if !self.thrown {
+            self.value = exception;
+            self.thrown = true;
+        }
+        Ok(())
+    }
+
+    fn advance(mut self, vm: &mut Vm) -> Result<Value> {
+        if let Some(iterator) = self.remaining.pop() {
+            self.current = Some(iterator.clone());
+            return vm.get_async(&iterator, "return", Continuation::Close(self));
+        }
+        if self.thrown {
+            Err(Fault::Throw(self.value))
+        } else {
+            Ok(self.value)
+        }
+    }
+
+    pub(super) fn resume(mut self, vm: &mut Vm, outcome: Outcome) -> Result<Value> {
+        if let Some(iterator) = self.current.take() {
+            match outcome {
+                Ok(method) if method.is_nullish() => {},
+                Ok(method) if vm.is_callable(&method) => {
+                    return vm.invoke(method, iterator, vec![], Continuation::Close(self));
+                }
+                Ok(_) => self.record(vm, Fault::type_error("Iterator return() must be callable."))?,
+                Err(error) => self.record(vm, Fault::Throw(error))?,
+            }
+            return self.advance(vm);
+        }
+        match outcome {
+            Ok(Value::Object(_)) => {}
+            Ok(_) => self.record(
+                vm,
+                Fault::type_error("Iterator return() must return an object."),
+            )?,
+            Err(error) => self.record(vm, Fault::Throw(error))?,
+        }
+        self.advance(vm)
+    }
+}
+
+impl Position {
+    pub(crate) fn tag(&self, vm: &Vm) -> &'static str {
+        match vm.class_name(&self.source) {
+            "String" => "String Iterator",
+            "Map" => "Map Iterator",
+            "Set" => "Set Iterator",
+            "Headers" => "Headers Iterator",
+            "URLSearchParams" => "URLSearchParams Iterator",
+            _ => "Array Iterator",
+        }
+    }
+
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.value(&self.source)?;
+        if let Some(fields) = &self.arguments {
+            require(
+                check.object(&self.source)?.class == "Arguments"
+                    && self.index <= fields.len()
+                    && fields
+                        .iter()
+                        .all(|k| k.len() <= check.limits().max_string_bytes),
+                "argument iterator",
+            )?;
+        }
+        match &self.source {
+            Value::String(text) => require(
+                text.is_char_boundary(self.index),
+                "string iterator cursor",
+            ),
+            Value::Object(_) => require(
+                self.index
+                    <= check
+                        .limits()
+                        .max_array_length
+                        .max(check.limits().max_heap_bytes),
+                "iterator cursor",
+            ),
+            _ => require(false, "iterator source"),
+        }
+    }
+}
+
+impl Close {
+    pub(super) fn validate(&self, check: &Check<'_>) -> Checked {
+        check.value(&self.value)?;
+        if let Some(source) = &self.current {
+            check.object(source)?;
+        }
+        for source in &self.remaining {
+            check.object(source)?;
+        }
+        require(self.remaining.len() <= 1, "iterator close stack")
+    }
+}

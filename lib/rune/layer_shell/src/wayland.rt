@@ -1,0 +1,332 @@
+#![dialect(Rust)]
+
+//! A dedicated display, its proxies and one callback inbox. All requests
+//! and dispatch happen on the owning Rune thread.
+
+mod abi;
+mod events;
+mod protocol;
+mod wake;
+
+use wake::Wake;
+use rune_host::WindowWake;
+use crate::clipboard::{Transfer, MAX_WRITES};
+use std::cell::RefCell;
+use std::ffi::{c_void, CString};
+use std::os::linux;
+use std::ptr;
+use std::time::{Duration, Instant};
+use abi::{Native, errno};
+pub(crate) use abi::Arg;
+pub(crate) use events::{Fd, Signal};
+use events::Inbox;
+use protocol::Extensions;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Proxy(*mut Native);
+
+fn native_args(args: &[Arg]) -> [Arg; 8] {
+    let mut values = [Arg::NIL; 8];
+    values[..args.len()].copy_from_slice(args);
+    values
+}
+
+impl Proxy {
+    pub fn version(self) -> u32 {
+        unsafe { abi::wl_proxy_get_version(self.0) }
+    }
+
+    pub fn arg(self) -> Arg {
+        Arg::object(self.0)
+    }
+
+    /// Only the typed request methods in this crate call the marshaller.
+    /// Each slice follows the protocol signature in opcode order.
+    pub fn send(self, op: u32, args: &[Arg]) {
+        let mut values = native_args(args);
+        unsafe {
+            abi::wl_proxy_marshal_array_flags(
+                self.0,
+                op,
+                ptr::null(),
+                self.version(),
+                0,
+                values.as_mut_ptr(),
+            )
+        };
+    }
+}
+
+pub(crate) struct Connection {
+    display: Proxy,
+    extensions: Extensions,
+    inbox: Box<Inbox>,
+    children: RefCell<Vec<Proxy>>,
+    wake: Wake,
+}
+
+impl Connection {
+    pub fn connect(name: &str) -> Result<Self, String> {
+        if name.is_empty() {
+            return Err("Wayland display name is empty".into());
+        }
+        if std::env::var_os("WAYLAND_SOCKET").is_some() {
+            return Err("An inherited WAYLAND_SOCKET would override the requested display".into());
+        }
+        let name = CString::new(name).map_err(|_| "invalid Wayland display name")?;
+        let extensions = Extensions::new()?;
+        let raw = unsafe { abi::wl_display_connect(name.as_ptr()) };
+        if raw.is_null() {
+            return Err(format!("cannot connect to Wayland display {}",name.to_string_lossy()));
+        }
+        Ok(Self {
+            display: Proxy(raw),
+            extensions,
+            inbox: Box::default(),
+            children: RefCell::new(Vec::new()),
+            wake: Wake::default(),
+        })
+    }
+
+    pub fn waker(&self) -> Option<WindowWake> {
+        self.wake.handle()
+    }
+
+    pub fn registry(&mut self) -> Result<Proxy, String> {
+        self.create(self.display, 1, "wl_registry", 1, &[Arg::NIL])
+    }
+
+    pub fn bind(
+        &mut self,
+        registry: Proxy,
+        id: u32,
+        name: &str,
+        version: u32,
+    ) -> Result<Proxy, String> {
+        let interface = CString::new(name).map_err(|_| "invalid Wayland interface")?;
+        self.create(
+            registry,
+            0,
+            name,
+            version,
+            &[
+                Arg::u(id),
+                Arg::string(interface.as_ptr()),
+                Arg::u(version),
+                Arg::NIL,
+            ],
+        )
+    }
+
+    pub fn layer(
+        &mut self,
+        shell: Proxy,
+        surface: Proxy,
+        output: Option<Proxy>,
+        layer: u32,
+        namespace: &str,
+    ) -> Result<Proxy, String> {
+        let namespace = CString::new(namespace).map_err(|_| "invalid layer namespace")?;
+        self.create(
+            shell,
+            0,
+            "zwlr_layer_surface_v1",
+            shell.version(),
+            &[
+                Arg::NIL,
+                surface.arg(),
+                output.map_or(Arg::NIL, Proxy::arg),
+                Arg::u(layer),
+                Arg::string(namespace.as_ptr()),
+            ],
+        )
+    }
+
+    pub fn create(
+        &self,
+        parent: Proxy,
+        op: u32,
+        class: &str,
+        version: u32,
+        args: &[Arg],
+    ) -> Result<Proxy, String> {
+        let interface = self.extensions.interface(class)?;
+        // Constructor allocation can replace a new-id slot. Never pass an
+        // immutable slice as mutable storage to the C marshaller.
+        let mut values = native_args(args);
+        let raw = unsafe {
+            abi::wl_proxy_marshal_array_flags(
+                parent.0,
+                op,
+                interface,
+                version,
+                0,
+                values.as_mut_ptr(),
+            )
+        };
+        if raw.is_null() {
+            return Err(format!("Wayland rejected {class}"));
+        }
+        let proxy = Proxy(raw);
+        self.children.borrow_mut().push(proxy);
+        let data = (&*self.inbox as *const Inbox).cast::<c_void>();
+        if unsafe { abi::wl_proxy_add_dispatcher(raw, events::dispatch, data, ptr::null_mut()) }
+            != 0
+        {
+            return Err(format!("could not listen for {class} events"));
+        }
+        Ok(proxy)
+    }
+
+    pub fn destroy(&self, proxy: Proxy, opcode: Option<u32>) {
+        let mut children = self.children.borrow_mut();
+        let Some(idx) = children.iter().position(|p| *p == proxy) else {
+            return
+        };
+        children.remove(idx);
+        unsafe {
+            if let Some(op) = opcode {
+                // WL_MARSHAL_FLAG_DESTROY atomically retires the client-side proxy.
+                abi::wl_proxy_marshal_array_flags(
+                    proxy.0,
+                    op,
+                    ptr::null(),
+                    proxy.version(),
+                    1,
+                    ptr::null_mut(),
+                );
+            } else {
+                abi::wl_proxy_destroy(proxy.0);
+            }
+        }
+    }
+
+    fn error(&self) -> String {
+        let code = unsafe { abi::wl_display_get_error(self.display.0) };
+        format!("lost Wayland connection (error {code})")
+    }
+
+    pub fn flush(&self) -> Result<bool, String> {
+        if unsafe { abi::wl_display_flush(self.display.0) } >= 0 {
+            return Ok(true);
+        }
+        if errno() == 11 {
+            return Ok(false);
+        }
+        Err(self.error())
+    }
+
+    fn pending(&self) -> Result<Vec<Signal>, String> {
+        if unsafe { abi::wl_display_dispatch_pending(self.display.0) } < 0 {
+            return Err(self.error());
+        }
+        let signals = std::mem::take(&mut *self.inbox.borrow_mut());
+        for signal in &signals {
+            if let Signal::Clipboard(Transfer::Offer(proxy)) = signal {
+                self.children.borrow_mut().push(*proxy);
+            }
+        }
+        Ok(signals)
+    }
+
+    pub fn dispatch(
+        &self,
+        wait: Duration,
+        writers: impl Iterator<Item = i32>,
+    ) -> Result<Vec<Signal>, String> {
+        let start = Instant::now();
+        // Include outbound clipboard pipes in the same poll as the display.
+        let mut pollfd = [0u8; (2 + MAX_WRITES) * 8];
+        let mut count = 1;
+        if let Some(fd) = self.wake.fd() {
+            pollfd[8..12].copy_from_slice(&fd.to_ne_bytes());
+            pollfd[12..14].copy_from_slice(&1u16.to_ne_bytes());
+            count += 1;
+        }
+        for fd in writers.take(MAX_WRITES) {
+            let i = count * 8;
+            pollfd[i..i + 4].copy_from_slice(&fd.to_ne_bytes());
+            pollfd[i + 4..i + 6].copy_from_slice(&4u16.to_ne_bytes());
+            count += 1;
+        }
+        loop {
+            let pending = self.pending()?;
+            if !pending.is_empty() {
+                return Ok(pending);
+            }
+            let writable = !self.flush()?;
+            let display = self.display.0;
+            if unsafe { abi::wl_display_prepare_read(display) } != 0 {
+                continue;
+            }
+            // Every prepared read is paired with read_events or cancel_read.
+            let fd = unsafe { abi::wl_display_get_fd(display) };
+            pollfd[..4].copy_from_slice(&fd.to_ne_bytes());
+            let interests = if writable { 5u16 } else { 1u16 };
+            pollfd[4..6].copy_from_slice(&interests.to_ne_bytes());
+            let remaining = wait.saturating_sub(start.elapsed());
+            let ms = (remaining.as_micros().saturating_add(999) / 1000).min(
+                i32::MAX as u128,
+            ) as u32;
+            let status = linux::poll(&mut pollfd, count as u32, ms);
+            let revents = u16::from_ne_bytes([pollfd[6], pollfd[7]]);
+            if status > 0
+                && self.wake.fd().is_some()
+                && u16::from_ne_bytes([pollfd[14], pollfd[15]]) & 1 != 0
+            {
+                self.wake.drain();
+            }
+            if status > 0 && revents & 1 != 0 {
+                if unsafe { abi::wl_display_read_events(display) } < 0 {
+                    return Err(self.error());
+                }
+                return self.pending();
+            }
+            unsafe { abi::wl_display_cancel_read(display) };
+            if status < 0 && status != -4 || revents & 0x38 != 0 {
+                return Err(self.error());
+            }
+            if status > 0 && status > isize::from(revents != 0) {
+                return Ok(Vec::new());
+            }
+            if status == 0 || start.elapsed() >= wait {
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    /// Explicit sync callback gives startup a deadline even on a stalled compositor.
+    pub fn sync(&mut self) -> Result<Vec<Signal>, String> {
+        let fence = self.create(self.display, 0, "wl_callback", 1, &[Arg::NIL])?;
+        let result = self.until(|s| matches!(s, Signal::Done(p) if *p==fence));
+        self.destroy(fence, None);
+        result
+    }
+
+    pub fn until(&self, stop: impl Fn(&Signal) -> bool) -> Result<Vec<Signal>, String> {
+        let start = Instant::now();
+        let mut events = Vec::new();
+        loop {
+            let left = Duration::from_secs(4).saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err("timed out waiting for a Wayland response".into());
+            }
+            let batch = self.dispatch(left, std::iter::empty())?;
+            let done = batch.iter().any(|s| stop(s));
+            events.extend(batch);
+            if done {
+                return Ok(events);
+            }
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // This is a private display. Disconnect also releases all compositor resources.
+        for proxy in self.children.get_mut().drain(..).rev() {
+            unsafe { abi::wl_proxy_destroy(proxy.0) };
+        }
+        unsafe { abi::wl_display_disconnect(self.display.0) };
+    }
+}

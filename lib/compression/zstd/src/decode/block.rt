@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+
+//! One compressed block consists of a literals buffer and a stream of
+//! literal-copy / match-copy pairs. Entropy tables and repeat offsets are
+//! retained between blocks within a frame.
+
+use super::window::History;
+use crate::bytes::{Cursor, Reverse};
+use crate::codes::{Code, distance, LITERAL_BASE, LITERAL_BITS, MATCH_BASE, MATCH_BITS};
+use crate::entropy::{Cell, Huffman, Table, Tables};
+use crate::{Error, Result};
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+pub(super) struct Budget {
+    pub block: usize,
+    pub frame: Option<u64>,
+    pub remaining: usize,
+}
+
+impl Budget {
+    pub fn check(self, len: usize) -> Result<()> {
+        if len > self.block {
+            return Err(Error::InvalidBlock)
+        }
+        if len > self.remaining {
+            return Err(Error::LimitExceeded)
+        }
+        if self.frame.is_some_and(|n| len as u64 > n) {
+            return Err(Error::SizeMismatch)
+        }
+        Ok(())
+    }
+}
+
+fn literals(
+    data: &mut Cursor<'_>,
+    tree: &mut Option<Arc<Huffman>>,
+    output: &mut Vec<u8>,
+    budget: Budget,
+) -> Result<()> {
+    let first = *data.rest.first().ok_or(Error::Truncated)?;
+    let kind = first & 3;
+    let format = (first >> 2) & 3;
+    output.clear();
+    if kind < 2 {
+        let count = match format {
+            1 => data.int(2)? >> 4,
+            3 => data.int(3)? >> 4,
+            _ => (data.byte()? >> 3) as u64,
+        } as usize;
+        budget.check(count)?;
+        if kind == 0 {
+            output.extend_from_slice(data.take(count)?);
+        } else {
+            output.resize(count, data.byte()?);
+        }
+        return Ok(())
+    }
+    let extra = format.saturating_sub(1) as usize;
+    let header = data.int(3 + extra)? >> 4;
+    let width = 10 + extra * 4;
+    let count = (header & ((1 << width) - 1)) as usize;
+    let packed = (header >> width) as usize;
+    budget.check(count)?;
+    let mut stream = Cursor::new(data.take(packed)?);
+    if kind == 2 {
+        *tree = Some(Arc::new(Huffman::read(&mut stream)?));
+    }
+    let huffman = tree.as_ref().ok_or(Error::InvalidTable)?;
+    output.resize(count, 0);
+    huffman.decode(stream.rest, output, format != 0)
+}
+
+fn distribution<'a>(
+    src: &mut Cursor<'_>,
+    code: Code,
+    mode: u8,
+    table: &'a mut Option<Arc<Table>>,
+) -> Result<&'a Table> {
+    if mode != 3 {
+        let next = match mode {
+            0 => code.default_table(),
+            1 => {
+                let symbol = src.byte()?;
+                if symbol as usize >= code.symbols() {
+                    return Err(Error::InvalidTable)
+                }
+                Table::single(symbol)
+            }
+            _ => Table::read(src, code.symbols(), code.max_log())?,
+        };
+        *table = Some(Arc::new(next));
+    }
+    table.as_deref().ok_or(Error::InvalidTable)
+}
+
+struct State<'a> {
+    table: &'a Table,
+    cell: Cell,
+}
+
+impl<'a> State<'a> {
+    fn new(table: &'a Table, bits: &mut Reverse<'_>) -> Result<Self> {
+        let index = bits.take(table.log)?;
+        Ok(Self {
+            table,
+            cell: table.states[index],
+        })
+    }
+
+    fn symbol(&self) -> usize {
+        self.cell.symbol as usize
+    }
+
+    fn advance(&mut self, bits: &mut Reverse<'_>) -> Result<()> {
+        let index = self.cell.base as usize + bits.take(self.cell.bits as usize)?;
+        self.cell = self.table.states[index];
+        Ok(())
+    }
+}
+
+pub(super) fn decode(
+    block: &[u8],
+    budget: Budget,
+    history: &History,
+    dictionary: &[u8],
+    tables: &mut Tables,
+    scratch: &mut Vec<u8>,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let mut data = Cursor::new(block);
+    literals(&mut data, &mut tables.huffman, scratch, budget)?;
+    let first = data.byte()?;
+    if first == 0 {
+        if !data.rest.is_empty() {
+            return Err(Error::InvalidBlock)
+        }
+        std::mem::swap(output, scratch);
+        return Ok(())
+    }
+    let count = match first {
+        255 => 0x7f00 + data.int(2)? as usize,
+        128..=254 => ((first as usize - 128) << 8) + data.byte()? as usize,
+        _ => first as usize,
+    };
+    if count == 0 {
+        return Err(Error::InvalidBlock)
+    }
+    // Each sequence contains at least a three-byte match.
+    budget.check(scratch.len() + count * 3)?;
+    let modes = data.byte()?;
+    if modes & 3 != 0 {
+        return Err(Error::InvalidBlock)
+    }
+    let ll = distribution(&mut data, Code::Literal, modes >> 6, &mut tables.literal)?;
+    let of = distribution(
+        &mut data,
+        Code::Offset,
+        (modes >> 4) & 3,
+        &mut tables.offset,
+    )?;
+    let ml = distribution(
+        &mut data,
+        Code::Match,
+        (modes >> 2) & 3,
+        &mut tables.matches,
+    )?;
+    let mut bits = Reverse::new(data.rest)?;
+    let mut lengths = State::new(ll, &mut bits)?;
+    let mut offsets = State::new(of, &mut bits)?;
+    let mut matches = State::new(ml, &mut bits)?;
+    let mut pending = Cursor::new(scratch);
+    let mut size = scratch.len();
+    for i in 0..count {
+        let code = offsets.symbol();
+        let value = (1usize << code) + bits.take(code)?;
+        let m = matches.symbol();
+        let run = MATCH_BASE[m] + bits.take(MATCH_BITS[m] as usize)?;
+        let l = lengths.symbol();
+        let literal = LITERAL_BASE[l] + bits.take(LITERAL_BITS[l] as usize)?;
+        size += run;
+        budget.check(size)?;
+        let offset = distance(&mut tables.repeats, value, literal)?;
+        output.extend_from_slice(pending.take(literal)?);
+        history.copy(output, dictionary, offset, run)?;
+        if i + 1 < count {
+            lengths.advance(&mut bits)?;
+            matches.advance(&mut bits)?;
+            offsets.advance(&mut bits)?;
+        }
+    }
+    bits.finish()?;
+    output.extend_from_slice(pending.rest);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_codes_rotate_and_zero_literals_skip_the_first() {
+        let mut offsets = [7, 4, 8];
+        for (value, lit, expected) in [
+            (1, 2, [7, 4, 8]),
+            (1, 0, [4, 7, 8]),
+            (2, 0, [8, 4, 7]),
+            (3, 0, [7, 8, 4]),
+            (4, 1, [1, 7, 8]),
+        ] {
+            assert_eq!(distance(&mut offsets, value, lit), Ok(expected[0]));
+            assert_eq!(offsets, expected);
+        }
+        assert_eq!(distance(&mut offsets, 3, 0), Err(Error::InvalidDistance));
+    }
+
+    #[test]
+    fn references_cross_the_dictionary_ring_and_overlapping_match() {
+        let mut history = History::default();
+        history.reset(5);
+        history.push(b"cde");
+        let mut out = b"f".to_vec();
+        history.copy(&mut out, b"ab", 6, 10).unwrap();
+        assert_eq!(out, b"fabcdefabcd");
+        history.push(b"fgh");
+        out.clear();
+        history.copy(&mut out, b"ab", 5, 11).unwrap();
+        assert_eq!(out, b"defghdefghd");
+        assert_eq!(history.copy(&mut out, b"ab", 7, 2), Err(Error::InvalidDistance));
+    }
+}

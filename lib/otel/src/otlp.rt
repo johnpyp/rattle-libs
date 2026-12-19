@@ -1,0 +1,175 @@
+#![dialect(Rust)]
+
+//! OTLP/HTTP JSON over a dedicated, reusable HTTP(S) client. The collector
+//! cannot redirect a request or increase the response allocation.
+
+use std::time::Duration;
+use rattle_http::{Client, Request, Response, origin};
+use rattle_json::Json;
+use crate::{Batch, Delivery, Exporter, Signal};
+
+const BAD_URL: &str =
+    "Invalid OTLP endpoint. Use HTTPS or a loopback HTTP URL with no embedded credentials, query or fragment.";
+const BAD_HEADER: &str =
+    "Invalid OTLP header. Use distinct HTTP header names and printable values, without overriding framing or content headers.";
+const BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+pub struct Otlp {
+    endpoint: String,
+    exact: bool,
+    headers: Vec<(String, String)>,
+    timeout: Duration,
+    client: Client,
+}
+
+impl Otlp {
+    /// An endpoint such as http://127.0.0.1:4318 or https://example.org/otel.
+    /// The worker appends /v1/traces, /v1/logs or /v1/metrics.
+    pub fn http(endpoint: &str) -> Result<Self, String> {
+        Self::parse(endpoint, false)
+    }
+
+    pub(crate) fn parse(endpoint: &str, exact: bool) -> Result<Self, String> {
+        if endpoint.len() > 4096 || endpoint.contains('?') || origin(endpoint).is_err() {
+            return Err(BAD_URL.into());
+        }
+        let url = if exact {
+            endpoint
+        } else {
+            endpoint.trim_end_matches('/')
+        };
+        Ok(Self {
+            endpoint: url.to_owned(),
+            exact,
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("accept".into(), "application/json".into()),
+            ],
+            timeout: Duration::from_secs(10),
+            client: Client::new(),
+        })
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Result<Self, String> {
+        if timeout < Duration::from_millis(1) || timeout > Duration::from_secs(300) {
+            return Err("Invalid OTLP timeout. Set a timeout of 1 to 300000 milliseconds.".into());
+        }
+        self.timeout = timeout;
+        Ok(self)
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Result<Self, String> {
+        let key = name.to_ascii_lowercase();
+        if key.is_empty()
+            || key.len() > 128
+            || value.is_empty()
+            || value.len() > 8192
+            || !rattle_http::field_name(&key)
+            || !value.bytes().all(|c| (32..=126).contains(&c))
+            || matches!(key.as_str(), "host" | "connection" | "content-length" | "content-type"
+                | "content-encoding" | "transfer-encoding" | "expect" | "te" | "trailer"
+                | "upgrade" | "accept" | "accept-encoding" | "proxy-authorization")
+            || self.headers.len() >= 32
+            || self.headers.iter().any(|(existing, _)| existing == &key)
+        {
+            return Err(BAD_HEADER.into());
+        }
+        let mut bytes = key.len() + value.len();
+        for (prior, text) in &self.headers {
+            bytes += prior.len() + text.len() + 4;
+        }
+        if bytes > 16384 {
+            return Err(BAD_HEADER.into());
+        }
+        self.headers.push((key, value.to_owned()));
+        Ok(self)
+    }
+
+    fn url(&self, signal: Signal) -> String {
+        if self.exact {
+            self.endpoint.clone()
+        } else {
+            format!("{}{}", self.endpoint, signal.path())
+        }
+    }
+}
+
+impl Exporter for Otlp {
+    fn export(&mut self, batch: &Batch) -> Delivery {
+        if batch.body.len() > BODY_LIMIT {
+            return Delivery::Rejected;
+        }
+        let url = self.url(batch.signal);
+        let timeout_ms = self.timeout.as_millis() as u64;
+        let request = Request::post(&url)
+            .headers(&self.headers)
+            .body(batch.body.as_bytes())
+            .timeout(Duration::from_millis(timeout_ms));
+        let mut data = Vec::new();
+        let mut oversized = false;
+        let response = self
+            .client
+            .read(&request, &|| false, |head, bytes| {
+                // Error bodies may contain collector diagnostics. Only the status
+                // and Retry-After can affect delivery.
+                if head.status != 200 {
+                    return Ok(false);
+                }
+                if data.len() + bytes.len() > BODY_LIMIT {
+                    oversized = true;
+                    return Ok(false);
+                }
+                data.extend_from_slice(bytes);
+                Ok(true)
+            });
+        match response {
+            _ if oversized => Delivery::Rejected,
+            Ok(mut reply) => {
+                reply.body = data;
+                receipt(batch, reply)
+            }
+            Err(error) if error.retryable() => Delivery::Retry(None),
+            Err(_) => Delivery::Rejected,
+        }
+    }
+}
+
+fn receipt(batch: &Batch, reply: Response) -> Delivery {
+    match reply.status {
+        429 | 502 | 503 | 504 => {
+            return Delivery::Retry(reply.retry_after());
+        }
+        200 => {}
+        _ => return Delivery::Rejected,
+    }
+    if !reply.media("application/json") {
+        return Delivery::Rejected;
+    }
+    let Ok(text) = std::str::from_utf8(&reply.body) else {
+        return Delivery::Rejected
+    };
+    let Ok(value @ Json::Object(_)) = rattle_json::parse_input(text) else {
+        return Delivery::Rejected
+    };
+    let Some(partial) = value.field("partialSuccess") else {
+        return Delivery::Accepted
+    };
+    if partial.as_object().is_none() {
+        return Delivery::Rejected;
+    }
+    let key = match batch.signal {
+        Signal::Traces => "rejectedSpans",
+        Signal::Logs => "rejectedLogRecords",
+        Signal::Metrics => "rejectedDataPoints",
+    };
+    let rejected = match partial.field(key) {
+        Some(number) => number
+            .as_u64()
+            .or_else(|| number.as_str()?.parse::<u64>().ok()),
+        None => Some(0),
+    };
+    match rejected {
+        Some(count) if count <= batch.count as u64 => Delivery::Partial(count as usize),
+        _ => Delivery::Rejected,
+    }
+}

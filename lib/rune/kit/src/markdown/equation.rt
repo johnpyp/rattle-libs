@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! Inline expressions stay in the shaped paragraph. Display equations use a
+//! transparent native image or a bounded, multi-line Unicode rendering.
+
+use super::{figure::{Figure, Input}, inline::safe};
+use crate::Kit;
+use rattle_latex::{Formula, Limits};
+use rattle_latex_image::{Options, render};
+use rune_runtime::{Alignment, Color, El, Image, image, row, text};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+const MAX_IMAGES: usize = 16;
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const LIMITS: Limits = Limits {
+    max_bytes: 16384,
+    max_nodes: 2048,
+    max_grid_cells: 256,
+    max_rows: 96,
+    max_cells: 16384,
+    ..Limits::HARD
+};
+
+fn parse(source: &str, live: bool) -> Option<Formula> {
+    if live {
+        LIMITS.preview(source).ok().map(|frame| frame.formula)
+    } else {
+        LIMITS.parse(source).ok()
+    }
+}
+
+pub(super) fn inline(source: &str, live: bool) -> Option<String> {
+    let line = parse(source, live)?.inline().ok()?;
+    if line.is_empty() {
+        None
+    } else {
+        Some(safe(&line))
+    }
+}
+
+fn rgba(color: Color) -> [u8; 4] {
+    let [r, g, b, _] = color.alpha(1.0).premul_srgb(1.0);
+    [r, g, b, color.a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+// A supplied Formula may itself contain a recoverable expression. It must
+// never turn an invalid strict parse of the same bytes into a cache hit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Supplied,
+    Source,
+    Preview,
+}
+
+struct Entry {
+    source: String,
+    origin: Origin,
+    options: Options,
+    image: Image,
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    images: VecDeque<Entry>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn get(&mut self, source: &str, origin: Origin, options: Options) -> Option<Image> {
+        let index = self.images.iter().position(|entry| entry.origin == origin
+            && entry.source == source
+            && entry.options == options)?;
+        let entry = self.images.remove(index)?;
+        let image = entry.image.clone();
+        self.images.push_front(entry);
+        Some(image)
+    }
+
+    fn raster(&mut self, formula: &Formula, origin: Origin, options: Options) -> Option<Image> {
+        let result = render(formula, options).ok()?;
+        let width = result.width();
+        let height = result.height();
+        let bytes = Arc::try_unwrap(result.pixels).ok()?.into_rgba();
+        let image = Image::from_rgba(width, height, bytes).ok()?;
+        let size = image.decoded_bytes();
+        if size > MAX_IMAGE_BYTES {
+            return Some(image)
+        }
+        while self.images.len() >= MAX_IMAGES || self.bytes + size > MAX_IMAGE_BYTES {
+            let old = self.images.pop_back()?;
+            self.bytes -= old.image.decoded_bytes();
+        }
+        self.bytes += size;
+        self.images.push_front(Entry {
+            source: formula.source().to_owned(),
+            origin,
+            options,
+            image: image.clone(),
+        });
+        Some(image)
+    }
+}
+
+fn picture<S: 'static>(img: Image, scale: f32, source: &str) -> El<S> {
+    let size = (img.width() as f32 / scale, img.height() as f32 / scale);
+    row().center().min_w(0.0).pad_y(5.0).child(
+        image(img)
+            .role("img")
+            .label(safe(source))
+            .size(size.0, size.1),
+    )
+}
+
+impl<'a> Figure<'a, Formula> {
+    /// Borrow an already parsed formula without constructing a Markdown document.
+    pub fn new(formula: &'a Formula) -> Self {
+        Self {
+            input: Input::Parsed(formula),
+            ..Self::from_source(formula.source())
+        }
+    }
+
+    /// Show readable source if the expression cannot be displayed.
+    pub fn build<S: 'static>(&self, k: &Kit) -> El<S> {
+        self.try_build(k).unwrap_or_else(|| self.fallback(k))
+    }
+
+    /// Try a native image followed by a width-bounded Unicode rendering.
+    /// Return None when neither fits or the expression is unsupported.
+    pub fn try_build<S: 'static>(&self, k: &Kit) -> Option<El<S>> {
+        let inner = (self.width - 12.0).max(1.0);
+        let scale = self.scale.max(2.0);
+        let origin = match self.input {
+            Input::Parsed(_) => Origin::Supplied,
+            Input::Source => Origin::Source,
+            Input::Preview => Origin::Preview,
+        };
+        let options = Options {
+            em: 19.0 * scale,
+            foreground: rgba(k.c.text_base),
+            max_width: ((inner * scale) as u32).min(2048),
+            max_height: ((256.0 * scale) as u32).min(768),
+            ..Options::default()
+        };
+        let local = RefCell::<Cache>::default();
+        let equations = self.cache.map_or(&local, |cache| &cache.equations);
+        if self.graphics
+            && let Some(img) = equations.borrow_mut().get(self.source, origin, options)
+        {
+            return Some(picture(img, scale, self.source))
+        }
+
+        let parsed;
+        let formula = if let Input::Parsed(formula) = self.input {
+            formula
+        } else {
+            parsed = parse(self.source, origin == Origin::Preview)?;
+            &parsed
+        };
+        if self.graphics
+            && let Some(img) = equations.borrow_mut().raster(formula, origin, options)
+        {
+            return Some(picture(img, scale, self.source))
+        }
+        let char_width = rune_text::measure("0", k.ty.mono, None).w.max(1.0);
+        let drawing = formula.draw((inner / char_width) as usize).ok()?;
+        if drawing.width() == 0 {
+            return None
+        }
+        Some(
+            row().center().min_w(0.0).pad_y(5.0).child(
+                text(safe(&drawing.text()))
+                    .role("math")
+                    .label(safe(self.source))
+                    .text_align(Alignment::Left)
+                    .font(k.ty.mono)
+                    .wrap_text(false),
+            ),
+        )
+    }
+}
+
+#[test]
+fn equation_pixels_follow_scale_and_ink_with_bounded_retention() {
+    let mut cache = Cache::default();
+    let source = "\\frac{1}{2}";
+    let options = Options::default();
+    let formula = parse(source, false).unwrap();
+    let image = cache.raster(&formula, Origin::Source, options).unwrap();
+    let same = cache.get(source, Origin::Source, options).unwrap();
+    assert!(image.same_source(&same));
+    let light = Options {
+        foreground: [255, 240, 200, 255],
+        ..options
+    };
+    let recolored = cache.raster(&formula, Origin::Source, light).unwrap();
+    assert_ne!(image.pixels(), recolored.pixels());
+    let large = Options {
+        em: 2.0 * options.em,
+        ..options
+    };
+    assert!(cache.raster(&formula, Origin::Source, large).unwrap().width() > image.width());
+    for index in 0..24 {
+        let f = parse(&format!("x_{{{index}}}"), false).unwrap();
+        assert!(cache.raster(&f, Origin::Source, options).is_some());
+    }
+    assert_eq!(cache.images.len(), 16);
+    assert_eq!(cache.images.iter().map(|e| e.image.pixels().len()).sum::<usize>(), cache.bytes);
+    assert!(cache.bytes <= 4 * 1024 * 1024);
+}

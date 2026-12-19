@@ -1,0 +1,348 @@
+#![dialect(Rust)]
+
+//! Cache native shapes at hard paragraph boundaries. Each native layout keeps
+//! local UTF-8 offsets. Only the assembled document exposes screen coordinates,
+//! line numbers and byte offsets to callers.
+
+use super::{
+    Alignment, Direction, Flow, Layout, Line, Options, Span, TextDir, TextStyle, TextSystem, Wrap,
+    direction, first_strong_char, linux::Native, spans,
+};
+use rattle_grapheme::grapheme_indices;
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) struct Part {
+    byte: usize,
+    line: usize,
+    layout: Layout,
+}
+
+/// A view over one native shape in document coordinates. Even an unbounded
+/// center-aligned paragraph can move by a different fraction on each row.
+pub(super) struct Fragment<'a> {
+    pub native: &'a Native,
+    pub rows: &'a [Line],
+    pub byte: usize,
+    pub line: usize,
+    local: &'a [Line],
+}
+
+impl Fragment<'_> {
+    pub fn dx(&self, row: usize) -> f32 {
+        let native = self
+            .native
+            .origins
+            .get(row)
+            .copied()
+            .unwrap_or(self.local[row].rect.x);
+        self.rows[row].rect.x - native
+    }
+}
+
+pub(super) enum Shape {
+    Whole(Native),
+    Parts(Vec<Part>),
+}
+
+impl Part {
+    fn native(&self) -> &Native {
+        match &self.layout.0.shape {
+            Shape::Whole(native) => native,
+            Shape::Parts(_) => unreachable!("document fragments are always single native layouts"),
+        }
+    }
+
+    fn end(&self) -> usize {
+        self.byte + self.layout.text().len()
+    }
+}
+
+// Keep consecutive neutrals with the paragraph supplying their base
+// direction. In plaintext mode, leading neutrals inherit from the first
+// strong paragraph, then each strong paragraph determines the following ones.
+fn paragraphs(text: &str, dir: TextDir, style: TextStyle, spans: &[Span]) -> Vec<(usize, usize)> {
+    let mut ranges = direction::split(text, |ch| matches!(ch, '\r' | '\n' | '\u{2029}'));
+    if spans.is_empty() && !matches!(dir, TextDir::Plaintext(_)) {
+        return ranges;
+    }
+    let mut current = 0;
+    let mut seen = false;
+    let mut join_next = false;
+    for i in 0..ranges.len() {
+        let (start, end) = ranges[i];
+        // An empty paragraph's metrics depend on the font attributes
+        // crossing its separator. Keep both sides in one native layout.
+        let empty = start == end
+            && spans
+                .get(spans.partition_point(|s| s.end as usize <= start))
+                .is_some_and(|s| s.start as usize <= start && s.style(style) != style);
+        let mut join = join_next || empty;
+        join_next = empty;
+        if matches!(dir, TextDir::Plaintext(_)) {
+            let strong = Direction::of(&text[start..end]).is_some();
+            join |= !seen || !strong;
+            seen |= strong;
+        }
+        if join || i == 0 {
+            ranges[current].1 = end;
+        } else {
+            current += 1;
+            ranges[current] = (start, end);
+        }
+    }
+    ranges.truncate(current + 1);
+    ranges
+}
+
+fn local_spans(spans: &[Span], start: usize, end: usize) -> Vec<Span> {
+    let first = spans.partition_point(|span| span.end as usize <= start);
+    let mut out = Vec::new();
+    for span in &spans[first..] {
+        if span.start as usize >= end {
+            break;
+        }
+        let mut span = span.clone();
+        span.start = span.start.saturating_sub(start as u32);
+        span.end = span.end.min(end as u32) - start as u32;
+        out.push(span);
+    }
+    out
+}
+
+// With no wrapping width, Pango aligns to the widest row in the full
+// document. A constrained paragraph already has the correct origin.
+fn align(options: Options, row: &Line, width: f32) -> f32 {
+    if options.width.is_some_and(f32::is_finite) && options.wrap != Wrap::None {
+        return row.rect.x;
+    }
+    let delta = width - row.rect.w;
+    let rtl = row.rtl;
+    let reversed = if let TextDir::Plaintext(base) = options.direction {
+        rtl != (base == Some(Flow::Rtl))
+    } else {
+        false
+    };
+    let right = match options.alignment {
+        Alignment::Center => return (delta * 512.).floor() / 1024.,
+        Alignment::Left => reversed,
+        Alignment::Right => !reversed,
+        Alignment::End => !rtl,
+        _ => rtl,
+    };
+    if right { delta } else { 0. }
+}
+
+impl TextSystem {
+    pub(super) fn document(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        spans: &[Span],
+        opts: Options,
+        previous: Option<&Layout>,
+    ) -> Option<Layout> {
+        if !text.contains(['\r', '\n', '\u{2029}']) {
+            return None;
+        }
+        assert!(text.len() <= i32::MAX as usize, "Rune text exceeds Pango's byte limit");
+        // Auto has a single base direction for the whole document. Only
+        // Plaintext resolves a new one at each paragraph boundary.
+        let direction = if opts.direction == TextDir::Auto {
+            let rtl = first_strong_char(text, true) == Some(Direction::Rtl);
+            TextDir::Fixed(if rtl { Flow::Rtl } else { Flow::Ltr })
+        } else {
+            opts.direction
+        };
+        let child = Options { direction, ..opts };
+        let mut stops = Vec::new();
+        let spans = if spans.is_empty() {
+            Vec::new()
+        } else {
+            stops.extend(grapheme_indices(text).map(|(i, _)| i));
+            stops.push(text.len());
+            spans::resolve(spans, &stops)
+        };
+        let prior = if let Some(before) = previous
+            && let Shape::Parts(parts) = &before.0.shape
+        {
+            if before.text() == text && before.spans() == spans.as_slice() {
+                return Some(before.clone());
+            }
+            parts.as_slice()
+        } else {
+            &[]
+        };
+        let ranges = paragraphs(text, opts.direction, style, &spans);
+        if ranges.len() < 2 {
+            return None;
+        }
+        let reuse_stops = stops.is_empty();
+        let count = ranges.len();
+        let mut parts = Vec::with_capacity(count);
+        let mut width = 0f32;
+        let mut rows = 0;
+        for (index, (start, end)) in ranges.into_iter().enumerate() {
+            let local = local_spans(&spans, start, end);
+            let content = &text[start..end];
+            // Try unchanged prefix/suffix positions, including insertions
+            // and removals. A changed base direction invalidates both.
+            let reusable = |i| prior.get(i).map(|p: &Part| &p.layout).filter(|row| {
+                row.options() == child && row.text() == content && row.spans() == local.as_slice()
+            });
+            let layout = reusable(index)
+                .or_else(|| prior.len().checked_sub(count - index).and_then(reusable))
+                .cloned()
+                .unwrap_or_else(|| self.single(content, style, &local, child));
+            if reuse_stops {
+                stops.extend(layout.0.stops.iter().map(|&i| start + i));
+            }
+            let line = rows;
+            width = width.max(layout.width());
+            rows += layout.lines().len();
+            parts.push(Part {
+                byte: start,
+                line,
+                layout,
+            });
+        }
+
+        let mut lines = Vec::with_capacity(rows);
+        let mut y = 0.;
+        for part in &parts {
+            for (index, row) in part.layout.lines().iter().enumerate() {
+                let mut row = row.clone();
+                row.range.start += part.byte;
+                row.range.end += part.byte;
+                row.baseline = part.native().baselines[index].at(y);
+                row.rect.y = y;
+                row.rect.x = align(child, &row, width);
+                y += row.rect.h;
+                lines.push(row);
+            }
+        }
+        Some(Layout::assembled(
+            text,
+            style,
+            opts,
+            spans,
+            stops,
+            lines,
+            Shape::Parts(parts),
+            self.source(),
+        ))
+    }
+}
+
+impl Shape {
+    fn index(&self, before: impl Fn(&Part) -> bool) -> usize {
+        match self {
+            Shape::Whole(_) => 0,
+            Shape::Parts(parts) => parts.partition_point(before) - 1,
+        }
+    }
+
+    fn by_byte(&self, byte: usize) -> usize {
+        self.index(|part| part.byte <= byte)
+    }
+
+    pub fn missing(&self) -> usize {
+        match self {
+            Self::Whole(native) => native.missing,
+            Self::Parts(parts) => parts.iter().map(|p| p.native().missing).sum(),
+        }
+    }
+}
+
+impl Layout {
+    fn fragment(&self, index: usize) -> Fragment<'_> {
+        let rows = self.lines();
+        match &self.0.shape {
+            Shape::Whole(native) => Fragment {
+                native,
+                byte: 0,
+                line: 0,
+                local: rows,
+                rows,
+            },
+            Shape::Parts(parts) => {
+                let part = &parts[index];
+                let local = part.layout.lines();
+                Fragment {
+                    native: part.native(),
+                    byte: part.byte,
+                    line: part.line,
+                    local,
+                    rows: &rows[part.line..part.line + local.len()],
+                }
+            }
+        }
+    }
+
+    pub(super) fn cursor(&self, byte: usize) -> (usize, f32, f32) {
+        let source = self.fragment(self.0.shape.by_byte(byte));
+        let (line, strong, weak) = source.native.caret(byte - source.byte);
+        let shift = source.dx(line);
+        (line + source.line, strong + shift, weak + shift)
+    }
+
+    pub(super) fn hit(&self, line: usize, x: f32) -> (i32, i32) {
+        let source = self.fragment(self.0.shape.index(|p| p.line <= line));
+        let (byte, trailing) = source.native.hit(line - source.line, x);
+        (byte + source.byte as i32, trailing)
+    }
+
+    pub(super) fn fragments(&self, bytes: Range<usize>, mut visit: impl FnMut(Fragment<'_>)) {
+        if bytes.is_empty() {
+            return;
+        }
+        let first = self.0.shape.by_byte(bytes.start);
+        let last = self.0.shape.by_byte(bytes.end - 1);
+        for index in first..=last {
+            visit(self.fragment(index));
+        }
+    }
+
+    pub(super) fn step(&self, byte: usize, right: bool) -> (i32, i32) {
+        let parts = match &self.0.shape {
+            Shape::Whole(native) => return native.step(byte, right),
+            Shape::Parts(parts) => parts,
+        };
+        let i = self.0.shape.by_byte(byte);
+        let part = &parts[i];
+        let (next, trailing) = part.native().step(byte - part.byte, right);
+        let before = if next == i32::MAX && i + 1 < parts.len() {
+            i
+        } else if next < 0 && i != 0 {
+            i - 1
+        } else {
+            return (
+                if next < 0 {
+                    next
+                } else {
+                    next.saturating_add(part.byte as i32)
+                },
+                trailing,
+            );
+        };
+        let (a, b) = (&parts[before], &parts[before + 1]);
+        if a.layout.lines().last().is_some_and(|row| !row.rtl) && !b.layout.is_rtl() {
+            return (if next < 0 { a.end() } else { b.byte } as i32, 0);
+        }
+        // At a bidi paragraph boundary the visual neighbor depends on
+        // both paragraphs. Ask Pango about just that pair when crossing.
+        let start = a.byte;
+        let end = b.end();
+        let spans = local_spans(self.spans(), start, end);
+        let (next, trailing) = a.native().cross_boundary(
+            &self.text()[start..end],
+            self.style(),
+            &spans,
+            byte - start,
+            right,
+        );
+        (next.saturating_add(start as i32), trailing)
+    }
+}

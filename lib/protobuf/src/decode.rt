@@ -1,0 +1,493 @@
+#![dialect(Rust)]
+
+mod node;
+
+use crate::schema::{Mode, Plan, Scalar, Schema};
+use crate::wire::{Budget, Field, Value, WireType, unzigzag32, unzigzag64};
+use crate::{Decoded, Error, ErrorKind, Limits, Result, UnknownFields, wire};
+use node::{Fields, Kind, Node};
+use rattle_serde::Deserialize;
+
+pub(crate) fn message<T: Deserialize>(
+    schema: &Schema,
+    limits: Limits,
+    input: &[u8],
+    preserve: bool,
+) -> Result<Decoded<T>> {
+    limits.bytes(input.len())?;
+    let mut state = State {
+        schema,
+        budget: Budget::new(limits),
+        remaining: limits.max_values,
+        preserve,
+        found_unknown: false,
+    };
+    let mut root = Node::object(0, 0);
+    state.merge(&mut root, 0, input, 0, 0)?;
+    // Defaults and required fields are resolved only after all occurrences of
+    // a singular embedded message have been merged.
+    state.complete(&mut root, 0, 0)?;
+    let value = T::deserialize(&root).map_err(|e| {
+        let node = e.nearest(&root);
+        let (at, tag) = (node.at, node.tag);
+        let mut error = Error::typed(ErrorKind::Decode, e).at(at);
+        if tag != 0 {
+            error.field_number = Some(tag)
+        }
+        error
+    })?;
+    let unknown = if state.found_unknown {
+        root.take_unknown()
+    } else {
+        UnknownFields::default()
+    };
+    Ok(Decoded { value, unknown })
+}
+
+struct State<'s> {
+    schema: &'s Schema,
+    budget: Budget,
+    remaining: usize,
+    preserve: bool,
+    found_unknown: bool,
+}
+
+fn matching(plan: Plan, wire: WireType) -> bool {
+    match plan.mode {
+        Mode::Map { .. } => wire == WireType::LengthDelimited,
+        Mode::Repeated { .. } if plan.ty.packable() && wire == WireType::LengthDelimited => true,
+        _ => plan.ty.wire() == wire,
+    }
+}
+
+fn annotate(error: Error, field: &Field<'_>) -> Error {
+    error.at(field.offset).tag(field.number)
+}
+
+impl State<'_> {
+    fn charge(&mut self) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "Message exceeds the value count limit."))?;
+        Ok(())
+    }
+
+    fn merge<'a>(
+        &mut self,
+        node: &mut Node<'a>,
+        index: usize,
+        input: &'a [u8],
+        base: usize,
+        depth: usize,
+    ) -> Result<()> {
+        self.budget.limits.depth(depth).map_err(|e| e.at(base))?;
+        let Kind::Object(fields, extra) = &mut node.kind else {
+            unreachable!()
+        };
+        let msg = &self.schema.messages[index];
+        let mut pos = 0;
+        while let Some(field) =
+            self.budget
+                .field(input, &mut pos, base, depth)
+                .map_err(|mut error| {
+                    if let Some((parent, child)) = error
+                        .field_number
+                        .and_then(|tag| msg.route(tag, self.schema))
+                    {
+                        if let Some(variant) = child {
+                            error = error.field(variant.name)
+                        }
+                        error = error.field(parent.name);
+                    }
+                    error
+                })?
+        {
+            let route = msg.route(field.number, self.schema);
+            if let Some((parent, variant)) = route {
+                if matching(variant.unwrap_or(parent), field.wire_type()) {
+                    self.member(fields, parent, variant, &field, depth)
+                        .map_err(|e| annotate(e, &field).field(parent.name))?;
+                    continue;
+                }
+            }
+            // A field carrying the wrong wire type is an unknown field to a
+            // newer or older schema. Strict records can reject both cases.
+            if msg.strict {
+                let error = if let Some((parent, _)) = route {
+                    Error::new(
+                        ErrorKind::WireType,
+                        "Unexpected wire type for a known field.",
+                    )
+                    .field(parent.name)
+                } else {
+                    Error::new(
+                        ErrorKind::UnknownField,
+                        "Unrecognized field in a strict record.",
+                    )
+                };
+                return Err(annotate(error, &field));
+            }
+            if self.preserve {
+                self.found_unknown = true;
+                extra
+                    .get_or_insert_with(Default::default)
+                    .raw
+                    .push(field.raw().to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    fn member<'a>(
+        &mut self,
+        fields: &mut Fields<'a>,
+        parent: Plan,
+        variant: Option<Plan>,
+        field: &Field<'a>,
+        depth: usize,
+    ) -> Result<()> {
+        let name = parent.name;
+        if let Some(choice) = variant {
+            // Switching alternatives clears the previous arm. Repeated occurrences
+            // of the same message arm merge just like an ordinary embedded field.
+            let mut wrapper = fields
+                .remove(name)
+                .unwrap_or_else(|| Node::object(field.offset, field.number));
+            wrapper.at = field.offset;
+            wrapper.tag = field.number;
+            let Kind::Object(arms, _) = &mut wrapper.kind else {
+                unreachable!()
+            };
+            let old = arms.remove(choice.name);
+            arms.clear();
+            let selected = self
+                .scalar(
+                    choice.ty,
+                    field.value,
+                    field.payload_offset,
+                    field.number,
+                    depth,
+                    old,
+                )
+                .map_err(|e| e.field(choice.name))?;
+            arms.insert(choice.name.to_owned(), selected);
+            fields.insert(name.to_owned(), wrapper);
+            return Ok(());
+        }
+        match parent.mode {
+            Mode::Map { key } => {
+                if !fields.contains_key(name) {
+                    self.charge()?;
+                    fields.insert(name.to_owned(), Node::object(field.offset, field.number));
+                }
+                let slot = fields.get_mut(name).unwrap();
+                self.map_entry(slot, key, parent.ty, field, depth + 1)?;
+            }
+            Mode::Repeated { .. } => {
+                if !fields.contains_key(name) {
+                    self.charge()?;
+                    fields.insert(name.to_owned(), Node::array(field.offset, field.number));
+                }
+                let slot = fields.get_mut(name).unwrap();
+                let Kind::Array(items) = &mut slot.kind else {
+                    unreachable!()
+                };
+                if parent.ty.packable() && field.wire_type() == WireType::LengthDelimited {
+                    self.packed(items, parent.ty, field, depth)?;
+                } else {
+                    let next = self
+                        .scalar(
+                            parent.ty,
+                            field.value,
+                            field.payload_offset,
+                            field.number,
+                            depth,
+                            None,
+                        )
+                        .map_err(|e| e.index(items.len()))?;
+                    items.push(next);
+                }
+            }
+            _ => {
+                let old = fields.remove(name);
+                let value = self.scalar(
+                    parent.ty,
+                    field.value,
+                    field.payload_offset,
+                    field.number,
+                    depth,
+                    old,
+                )?;
+                fields.insert(name.to_owned(), value);
+            }
+        }
+        Ok(())
+    }
+
+    fn packed<'a>(
+        &mut self,
+        items: &mut Vec<Node<'a>>,
+        ty: Scalar,
+        field: &Field<'a>,
+        depth: usize,
+    ) -> Result<()> {
+        let Value::Bytes(input) = field.value else {
+            unreachable!()
+        };
+        let base = field.payload_offset;
+        let mut pos = 0;
+        while pos < input.len() {
+            let at = base + pos;
+            let mut read = || -> Result<Node<'a>> {
+                self.budget.count()?;
+                let raw = match ty.wire() {
+                    WireType::Varint => Value::Varint(wire::varint(input, &mut pos, base)?),
+                    WireType::Fixed32 => Value::Fixed32(u32::from_le_bytes(
+                        wire::take(input, &mut pos, 4, base)?.try_into().unwrap(),
+                    )),
+                    WireType::Fixed64 => Value::Fixed64(u64::from_le_bytes(
+                        wire::take(input, &mut pos, 8, base)?.try_into().unwrap(),
+                    )),
+                    _ => unreachable!(),
+                };
+                self.scalar(ty, raw, at, field.number, depth, None)
+            };
+            items.push(read().map_err(|e| e.index(items.len()).at(at))?);
+        }
+        Ok(())
+    }
+
+    fn map_entry<'a>(
+        &mut self,
+        node: &mut Node<'a>,
+        key_ty: Scalar,
+        value_ty: Scalar,
+        field: &Field<'a>,
+        depth: usize,
+    ) -> Result<()> {
+        self.budget.limits.depth(depth)?;
+        let Value::Bytes(input) = field.value else {
+            unreachable!()
+        };
+        let base = field.payload_offset;
+        let mut pos = 0;
+        let mut key = None;
+        let mut value = None;
+        let mut chunks = Vec::new();
+        while let Some(part) = self.budget.field(input, &mut pos, base, depth)? {
+            let read = |state: &mut Self, ty: Scalar, old: Option<Node<'a>>| {
+                state
+                    .scalar(ty, part.value, part.payload_offset, part.number, depth, old)
+                    .map_err(|e| annotate(e, &part))
+            };
+            match part.number {
+                1 if part.wire_type() == key_ty.wire() => key = Some(read(self, key_ty, None)?.key()),
+                2 if part.wire_type() == value_ty.wire() => value = Some(read(self, value_ty, value)?),
+                _ if self.preserve => {
+                    self.found_unknown = true;
+                    chunks.push(part.raw().to_vec());
+                }
+                _ => {}
+            }
+        }
+        let key = match key {
+            Some(k) => k,
+            None => self.default_scalar(key_ty, base, 1)?.key(),
+        };
+        let value = match value {
+            Some(v) => v,
+            None => self.default_scalar(value_ty, base, 2)?,
+        };
+        let Kind::Object(fields, extra) = &mut node.kind else {
+            unreachable!()
+        };
+        if !chunks.is_empty() {
+            extra
+                .get_or_insert_with(Default::default)
+                .entries
+                .insert(key.clone(), chunks);
+        } else if let Some(other) = extra {
+            other.entries.remove(&key);
+        }
+        fields.insert(key, value);
+        Ok(())
+    }
+
+    fn scalar<'a>(
+        &mut self,
+        ty: Scalar,
+        raw: Value<'a>,
+        at: usize,
+        tag: u32,
+        depth: usize,
+        old: Option<Node<'a>>,
+    ) -> Result<Node<'a>> {
+        use Scalar::*;
+        self.charge().map_err(|e| e.at(at))?;
+        let s = |n| Kind::Signed(n, Default::default());
+        let u = |n| Kind::Unsigned(n, Default::default());
+        let f = |n| Kind::Float(n, Default::default());
+        let kind = match (ty, raw) {
+            (Int32, Value::Varint(n)) => s(n as i32 as i64),
+            (Int64, Value::Varint(n)) => s(n as i64),
+            (Uint32, Value::Varint(n)) => u(n as u32 as u64),
+            (Uint64, Value::Varint(n)) => u(n),
+            (Sint32, Value::Varint(n)) => s(unzigzag32(n as u32) as i64),
+            (Sint64, Value::Varint(n)) => s(unzigzag64(n)),
+            (Sfixed32, Value::Fixed32(n)) => s(n as i32 as i64),
+            (Sfixed64, Value::Fixed64(n)) => s(n as i64),
+            (Fixed32, Value::Fixed32(n)) => u(n as u64),
+            (Fixed64, Value::Fixed64(n)) => u(n),
+            (Float, Value::Fixed32(n)) => f(f32::from_bits(n) as f64),
+            (Double, Value::Fixed64(n)) => f(f64::from_bits(n)),
+            (Bool, Value::Varint(n)) => Kind::Boolean(n != 0),
+            (Bytes, Value::Bytes(bytes)) => Kind::Bytes(bytes),
+            (String, Value::Bytes(bytes)) => Kind::Text(std::str::from_utf8(bytes).map_err(|e| {
+                Error::new(ErrorKind::Utf8, "Invalid UTF-8 string.").at(at + e.valid_up_to())
+            })?),
+            (Enum(index), Value::Varint(n)) => {
+                let code = n as i32;
+                let desc = &self.schema.enums[index];
+                if let Some(name) = desc.names.get(&code) {
+                    Kind::Text(name)
+                } else if let Some(catch) = desc.unknown {
+                    let mut fields = Fields::new();
+                    fields.insert(catch.to_owned(), Node::new(s(code as i64), at, tag));
+                    Kind::Object(fields, None)
+                } else {
+                    return Err(Error::new(
+                        ErrorKind::UnknownEnum,
+                        format!("Unknown enum number {code}."),
+                    )
+                    .at(at));
+                }
+            }
+            (Message(index), Value::Bytes(body)) => {
+                let mut child = old.unwrap_or_else(|| Node::object(at, tag));
+                self.merge(&mut child, index, body, at, depth + 1)?;
+                return Ok(child);
+            }
+            _ => {
+                return Err(Error::new(ErrorKind::WireType, "Field and payload types disagree.").at(at));
+            }
+        };
+        Ok(Node::new(kind, at, tag))
+    }
+
+    fn default_scalar<'a>(&mut self, ty: Scalar, at: usize, tag: u32) -> Result<Node<'a>> {
+        if matches!(ty, Scalar::Message(_)) {
+            self.charge()?;
+            return Ok(Node::object(at, tag));
+        }
+        let raw = match ty.wire() {
+            WireType::Varint => Value::Varint(0),
+            WireType::Fixed32 => Value::Fixed32(0),
+            WireType::Fixed64 => Value::Fixed64(0),
+            WireType::LengthDelimited => Value::Bytes(&[]),
+            _ => unreachable!(),
+        };
+        self.scalar(ty, raw, at, tag, 0, None)
+    }
+
+    fn complete(&mut self, node: &mut Node<'_>, index: usize, depth: usize) -> Result<()> {
+        self.budget.limits.depth(depth).map_err(|e| e.at(node.at))?;
+        let Kind::Object(fields, _) = &mut node.kind else {
+            unreachable!()
+        };
+        for plan in &self.schema.messages[index].fields {
+            self.complete_field(fields, *plan, node.at, depth)
+                .map_err(|mut e| {
+                    if plan.id != 0 {
+                        e = e.tag(plan.id)
+                    }
+                    e.field(plan.name).at(node.at)
+                })?;
+        }
+        Ok(())
+    }
+
+    fn complete_field(
+        &mut self,
+        fields: &mut Fields<'_>,
+        plan: Plan,
+        at: usize,
+        depth: usize,
+    ) -> Result<()> {
+        if !fields.contains_key(plan.name) {
+            let value = match plan.mode {
+                Mode::Optional => return Ok(()),
+                Mode::Required => {
+                    return Err(Error::new(
+                        ErrorKind::MissingField,
+                        "Missing required Protobuf field.",
+                    ));
+                }
+                Mode::Implicit => self.default_scalar(plan.ty, at, plan.id)?,
+                Mode::Repeated { .. } => {
+                    self.charge()?;
+                    Node::array(at, plan.id)
+                }
+                Mode::Map { .. } => {
+                    self.charge()?;
+                    Node::object(at, plan.id)
+                }
+            };
+            fields.insert(plan.name.to_owned(), value);
+        }
+        let node = fields.get_mut(plan.name).unwrap();
+        if let Mode::Repeated { len: Some(len), .. } = plan.mode {
+            let Kind::Array(items) = &node.kind else {
+                unreachable!()
+            };
+            if items.len() != len {
+                return Err(Error::new(
+                    ErrorKind::Decode,
+                    format!("Expected {len} repeated values."),
+                )
+                .at(node.at));
+            }
+        }
+        match plan.ty {
+            Scalar::Message(index) => match plan.mode {
+                Mode::Repeated { .. } => {
+                    let Kind::Array(items) = &mut node.kind else {
+                        unreachable!()
+                    };
+                    for (i, child) in items.iter_mut().enumerate() {
+                        self.complete(child, index, depth + 1)
+                            .map_err(|e| e.index(i))?;
+                    }
+                }
+                Mode::Map { .. } => {
+                    let Kind::Object(entries, _) = &mut node.kind else {
+                        unreachable!()
+                    };
+                    for (key, child) in entries {
+                        self.complete(child, index, depth + 2)
+                            .map_err(|e| e.field(key))?;
+                    }
+                }
+                _ => self.complete(node, index, depth + 1)?,
+            },
+            Scalar::Oneof(group) => {
+                let Kind::Object(arms, _) = &mut node.kind else {
+                    unreachable!()
+                };
+                let Some(choice) = self.schema.choices[group]
+                    .iter()
+                    .find(|choice| choice.id == node.tag)
+                else {
+                    unreachable!()
+                };
+                if let Scalar::Message(index) = choice.ty {
+                    let child = arms.get_mut(choice.name).unwrap();
+                    self.complete(child, index, depth + 1)
+                        .map_err(|e| e.field(choice.name).tag(node.tag))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

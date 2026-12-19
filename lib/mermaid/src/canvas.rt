@@ -1,0 +1,506 @@
+#![dialect(Rust)]
+
+//! A cell corresponds to one terminal column. Joined strokes are resolved
+//! after routing. Wide clusters reserve every column they occupy.
+
+mod drawing;
+mod glyph;
+mod ink;
+
+use crate::{Error, Node, Options, Stroke, text, width};
+use glyph::{E, N, S, W};
+pub use ink::Ink;
+pub use drawing::{Card, Drawing, Row, Span};
+use rattle_grapheme::graphemes;
+use std::fmt::Write;
+
+pub(crate) const MAX_COLUMNS: usize = 8192;
+const MAX_ROWS: usize = 65536;
+const MAX_CELLS: usize = 1024 * 1024;
+const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+enum Glyph {
+    Blank,
+    Scalar(char),
+    Cluster(String),
+    Tail(usize),
+    Joint(u8, Stroke),
+}
+
+#[derive(Clone, Debug)]
+struct Cell {
+    glyph: Glyph,
+    ink: Ink,
+    fill: Option<Ink>,
+}
+
+impl Cell {
+    fn new(glyph: Glyph, ink: Ink) -> Self {
+        Self {
+            glyph,
+            ink,
+            fill: None,
+        }
+    }
+
+    fn blank() -> Self {
+        Self::new(Glyph::Blank, Ink::Text)
+    }
+
+    fn empty(&self) -> bool {
+        self.fill.is_none() && matches!(self.glyph, Glyph::Blank | Glyph::Scalar(' '))
+    }
+
+    fn draw(&self, s: &mut String, ascii: bool) {
+        let ch = match &self.glyph {
+            Glyph::Scalar(c) => *c,
+            Glyph::Joint(bits, stroke) => glyph::joint(*bits, *stroke),
+            Glyph::Blank => ' ',
+            Glyph::Tail(_) => return,
+            Glyph::Cluster(cluster) => {
+                s.push_str(cluster);
+                return;
+            }
+        };
+        s.push(if ascii { glyph::ascii(ch) } else { ch });
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Canvas {
+    rows: Vec<Vec<Cell>>,
+    cards: Vec<Card>,
+    width: usize,
+    cells: usize,
+    overflow: bool,
+    exceeded: Option<crate::Limit>,
+}
+
+impl Canvas {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn check(&self, options: &Options) -> Result<(), Error> {
+        if let Some(limit) = self.exceeded {
+            return Err(Error::limit(1, limit.resource, limit.limit, limit.actual));
+        }
+        crate::limits::check(1, "canvas cells", options.limits.max_cells, self.cells)
+    }
+
+    fn reserve(&mut self, end: usize, y: usize) -> bool {
+        if self.overflow {
+            return false;
+        }
+        if end > MAX_COLUMNS || y >= MAX_ROWS {
+            self.exceeded = Some(if end > MAX_COLUMNS {
+                crate::Limit {
+                    resource: "canvas columns",
+                    limit: MAX_COLUMNS,
+                    actual: end,
+                }
+            } else {
+                crate::Limit {
+                    resource: "canvas rows",
+                    limit: MAX_ROWS,
+                    actual: y.saturating_add(1),
+                }
+            });
+            self.overflow = true;
+            return false;
+        }
+        if y >= self.height() {
+            self.rows.resize_with(y + 1, Vec::new);
+        }
+        let row = &mut self.rows[y];
+        if end > row.len() {
+            self.cells += end - row.len();
+            if self.cells > MAX_CELLS {
+                self.exceeded = Some(crate::Limit {
+                    resource: "canvas cells",
+                    limit: MAX_CELLS,
+                    actual: self.cells,
+                });
+                self.overflow = true;
+                return false;
+            }
+            row.resize(end, Cell::blank());
+            self.width = self.width.max(end);
+        }
+        true
+    }
+
+    // Erase a whole wide glyph if this write overlaps even its last cell.
+    fn clear_at(row: &mut [Cell], x: usize) {
+        let head = match row[x].glyph {
+            Glyph::Tail(n) => x - n,
+            _ => x,
+        };
+        row[head] = Cell::blank();
+        let mut k = head + 1;
+        while k < row.len() && matches!(row[k].glyph, Glyph::Tail(_)) {
+            row[k] = Cell::blank();
+            k += 1;
+        }
+    }
+
+    fn write(&mut self, x: usize, y: usize, cell: Cell, w: usize) {
+        if w == 0 || !self.reserve(x.saturating_add(w), y) {
+            return;
+        }
+        let row = &mut self.rows[y];
+        for k in x..x + w {
+            Self::clear_at(row, k);
+        }
+        row[x] = cell;
+        for n in 1..w {
+            row[x + n].glyph = Glyph::Tail(n);
+        }
+    }
+
+    pub fn set(&mut self, x: usize, y: usize, ch: char, ink: Ink) {
+        let ch = text::printable(ch);
+        let w = rattle_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if w == 0 {
+            self.write(x, y, Cell::new(Glyph::Cluster(format!("◌{ch}")), ink), 1);
+        } else {
+            self.write(x, y, Cell::new(Glyph::Scalar(ch), ink), w);
+        }
+    }
+
+    pub fn put(&mut self, x: usize, y: usize, s: &str, ink: Ink) {
+        for (dy, line) in s.split('\n').enumerate() {
+            let pos = y.saturating_add(dy);
+            if !self.reserve(x, pos) {
+                return;
+            }
+            let clean;
+            let line = if line.chars().any(|ch| ch != text::printable(ch)) {
+                clean = text::safe(line);
+                clean.as_str()
+            } else {
+                line
+            };
+            let mut col = x;
+            for part in graphemes(line) {
+                let ch = part.chars().next().unwrap();
+                let w = rattle_width::width(part);
+                let glyph = if w == 0 {
+                    // Standalone accents would otherwise attach to a border
+                    // or disappear entirely. Give them a visible base.
+                    Glyph::Cluster(format!("◌{part}"))
+                } else if ch.len_utf8() == part.len() {
+                    Glyph::Scalar(ch)
+                } else {
+                    Glyph::Cluster(part.to_string())
+                };
+                let w = w.max(1);
+                self.write(col, pos, Cell::new(glyph, ink), w);
+                if self.overflow {
+                    return;
+                }
+                col += w;
+            }
+        }
+    }
+
+    pub fn center(&mut self, x: usize, y: usize, w: usize, s: &str, ink: Ink) {
+        for (i, line) in s.split('\n').enumerate() {
+            let offset = w.saturating_sub(width(line)) / 2;
+            self.put(x.saturating_add(offset), y.saturating_add(i), line, ink);
+        }
+    }
+
+    pub fn line(&mut self, s: &str, ink: Ink) {
+        self.put(0, self.height(), s, ink);
+    }
+
+    pub fn card(&mut self, node: &Node, border: Ink, group: bool, dividers: Vec<usize>) {
+        self.cards.push(Card {
+            id: node.id.as_str().into(),
+            column: 0,
+            row: 0,
+            width: self.width(),
+            height: self.height(),
+            shape: node.shape,
+            dividers,
+            group,
+            border,
+            fill: node.fill,
+        });
+    }
+
+    pub fn paste(&mut self, x: usize, y: usize, other: &Canvas) {
+        self.overflow |= other.overflow;
+        self.exceeded = self.exceeded.or(other.exceeded);
+        for (dy, row) in other.rows.iter().enumerate() {
+            let pos = y.saturating_add(dy);
+            if !self.reserve(x.saturating_add(row.len()), pos) {
+                return;
+            }
+            for (dx, cell) in row.iter().enumerate() {
+                if matches!(cell.glyph, Glyph::Tail(_)) {
+                    continue;
+                }
+                let w = 1 + row[dx + 1..]
+                    .iter()
+                    .take_while(|c| matches!(c.glyph, Glyph::Tail(_)))
+                    .count();
+                self.write(x + dx, pos, cell.clone(), w);
+            }
+        }
+        for card in &other.cards {
+            self.cards.push(Card {
+                column: x + card.column,
+                row: y + card.row,
+                ..card.clone()
+            });
+        }
+    }
+
+    pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, ink: Ink) {
+        for j in y..y.saturating_add(h) {
+            if !self.reserve(x.saturating_add(w), j) {
+                return;
+            }
+            for cell in &mut self.rows[j][x..x + w] {
+                cell.fill = Some(ink);
+            }
+        }
+    }
+
+    /// Tint the complete group behind its child cards, including unused
+    /// rows and gutters. Existing child surfaces take precedence.
+    pub fn underlay(&mut self, fill: Ink) {
+        for row in &mut self.rows {
+            for cell in row {
+                cell.fill.get_or_insert(fill);
+            }
+        }
+    }
+
+    /// Complete the last half-cell of an edge without overwriting text,
+    /// annotations or the border's own stroke and color.
+    pub fn port(&mut self, x: usize, y: usize, horizontal: bool, positive: bool) {
+        if let Some(cell) = self.rows.get_mut(y).and_then(|row| row.get_mut(x))
+            && let Glyph::Joint(bits, _) = &mut cell.glyph
+        {
+            *bits |= match (horizontal, positive) {
+                (true, true) => E,
+                (true, false) => W,
+                (false, true) => S,
+                (false, false) => N,
+            };
+        }
+    }
+
+    fn join(&mut self, x: usize, y: usize, bits: u8, stroke: Stroke, ink: Ink) {
+        if stroke == Stroke::Invisible || !self.reserve(x.saturating_add(1), y) {
+            return;
+        }
+        let cell = &mut self.rows[y][x];
+        if let Glyph::Joint(prev, _) = cell.glyph {
+            cell.glyph = Glyph::Joint(prev | bits, stroke);
+            cell.ink = ink;
+        } else {
+            self.write(x, y, Cell::new(Glyph::Joint(bits, stroke), ink), 1);
+        }
+    }
+
+    pub fn horizontal(&mut self, a: usize, b: usize, y: usize, stroke: Stroke, ink: Ink) {
+        let (left, right) = (a.min(b), a.max(b));
+        if !self.reserve(right.saturating_add(1), y) {
+            return;
+        }
+        for x in left..=right {
+            let bits = if left == right {
+                W | E
+            } else if x == left {
+                E
+            } else if x == right {
+                W
+            } else {
+                W | E
+            };
+            self.join(x, y, bits, stroke, ink);
+        }
+    }
+
+    pub fn vertical(&mut self, x: usize, a: usize, b: usize, stroke: Stroke, ink: Ink) {
+        let (top, bottom) = (a.min(b), a.max(b));
+        if !self.reserve(x.saturating_add(1), bottom) {
+            return;
+        }
+        for y in top..=bottom {
+            let bits = if top == bottom {
+                N | S
+            } else if y == top {
+                S
+            } else if y == bottom {
+                N
+            } else {
+                N | S
+            };
+            self.join(x, y, bits, stroke, ink);
+            if self.overflow {
+                return;
+            }
+        }
+    }
+
+    pub fn hline(&mut self, a: usize, b: usize, y: usize, ink: Ink) {
+        self.horizontal(a, b, y, Stroke::Solid, ink);
+    }
+
+    pub fn vline(&mut self, x: usize, a: usize, b: usize, ink: Ink) {
+        self.vertical(x, a, b, Stroke::Solid, ink);
+    }
+
+    pub fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, ink: Ink) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let right = x.saturating_add(w - 1);
+        let bottom = y.saturating_add(h - 1);
+        self.hline(x, right, y, ink);
+        self.hline(x, right, bottom, ink);
+        self.vline(x, y, bottom, ink);
+        self.vline(right, y, bottom, ink);
+    }
+
+    pub fn finish(&self, options: &Options) -> Result<String, Error> {
+        Ok(self.output(options, false)?.text)
+    }
+
+    pub fn drawing(&self, options: &Options) -> Result<Drawing, Error> {
+        self.output(&options.color(false), true)
+    }
+
+    fn output(&self, options: &Options, styled: bool) -> Result<Drawing, Error> {
+        self.check(options)?;
+        let mut runs = Vec::new();
+        let mut intact = true;
+        let max = options.width.unwrap_or(MAX_COLUMNS).max(1);
+        let mut out = String::new();
+        let mut active = (Ink::Text, None);
+        for (y, row) in self.rows.iter().enumerate() {
+            if y > 0 {
+                out.push('\n');
+            }
+            let end = row
+                .iter()
+                .rposition(|c| !c.empty())
+                .map(|x| x + 1)
+                .unwrap_or(0);
+            let mut cols = 0;
+            let mut last_visible = (out.len(), active, runs.len());
+            for (x, cell) in row[..end].iter().enumerate() {
+                if matches!(cell.glyph, Glyph::Tail(_)) {
+                    continue;
+                }
+                let w = 1 + row[x + 1..]
+                    .iter()
+                    .take_while(|c| matches!(c.glyph, Glyph::Tail(_)))
+                    .count();
+                let (break_before, replace, next) = rattle_terminal_text::place(cols, w, max);
+                intact &= !break_before && !replace;
+                if break_before {
+                    out.truncate(last_visible.0);
+                    runs.truncate(last_visible.2);
+                    active = last_visible.1;
+                    if options.color {
+                        reset(&mut out, &mut active);
+                    }
+                    out.push('\n');
+                    last_visible = (out.len(), active, runs.len());
+                }
+                let fill = if options.outline { None } else { cell.fill };
+                if styled && (cols == 0 || break_before || active != (cell.ink, fill)) {
+                    active = (cell.ink, fill);
+                    runs.push(drawing::Run {
+                        start: out.len(),
+                        ink: cell.ink,
+                        fill,
+                    });
+                } else if options.color && active != (cell.ink, fill) {
+                    reset(&mut out, &mut active);
+                    active = (cell.ink, fill);
+                    active.0.write(&mut out);
+                    if let Some(Ink::Rgb(r, g, b)) = active.1 {
+                        let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
+                    }
+                }
+                if replace {
+                    out.push('?');
+                } else {
+                    cell.draw(&mut out, options.ascii);
+                }
+                if !cell.empty() {
+                    last_visible = (out.len(), active, runs.len());
+                }
+                cols = next;
+                if out.len() > MAX_OUTPUT {
+                    return Err(Error::limit(1, "output bytes", MAX_OUTPUT, out.len()));
+                }
+            }
+            if options.color {
+                reset(&mut out, &mut active);
+            }
+        }
+        while out.ends_with('\n') {
+            out.pop();
+        }
+        let cards = if styled && intact {
+            self.cards.clone()
+        } else {
+            Vec::new()
+        };
+        Ok(Drawing {
+            text: out,
+            runs,
+            cards,
+        })
+    }
+}
+
+fn reset(out: &mut String, active: &mut (Ink, Option<Ink>)) {
+    if *active != (Ink::Text, None) {
+        out.push_str("\x1b[0m");
+        *active = (Ink::Text, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_labels_and_overwrites_wide_glyphs() {
+        let mut c = Canvas::new();
+        c.rect(0, 0, 9, 5, Ink::Border);
+        c.hline(0, 8, 2, Ink::Border);
+        c.center(1, 1, 7, "雨e\u{301}", Ink::Text);
+        c.put(1, 3, "👤", Ink::Title);
+        c.set(2, 3, 'B', Ink::Text);
+        assert_eq!(
+            c.finish(&Options::new()).unwrap(),
+            "┌───────┐\n│  雨e\u{301}  │\n├───────┤\n│ B     │\n└───────┘"
+        );
+    }
+
+    #[test]
+    fn rejects_giant_coordinates() {
+        let mut c = Canvas::new();
+        c.hline(0, usize::MAX, 0, Ink::Border);
+        assert!(c.finish(&Options::new()).is_err());
+    }
+}

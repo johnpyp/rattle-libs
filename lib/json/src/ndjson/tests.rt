@@ -1,0 +1,261 @@
+#![dialect(Rust)]
+
+use super::{Error, Reader, Writer};
+use crate::{ErrorKind, Json, Serde, Limits, json, n};
+use std::io::{self, BufReader, Read, Write};
+
+fn limits(bytes: usize) -> Limits {
+    Limits {
+        max_bytes: bytes,
+        ..Limits::default()
+    }
+}
+
+fn rejected(error: Error, line: usize) -> ErrorKind {
+    assert!(error.is_recoverable());
+    assert_eq!(error.line(), line);
+    let Error::Json(cause) = error else {
+        panic!("expected a document error")
+    };
+    cause.kind
+}
+
+#[test]
+fn leaves_the_next_record_in_the_supplied_reader() {
+    let mut reader = Reader::new(&b"null\n42\n"[..]);
+    assert_eq!(reader.read(), Ok(Some(Json::Null)));
+    assert_eq!(reader.into_inner(), b"42\n");
+}
+
+#[test]
+fn delimiters_and_split_unicode_do_not_count_against_the_record_budget() {
+    let bytes = "\"☃\"\r\n12345\nfalse".as_bytes();
+    for size in 1..=bytes.len() {
+        let mut reader = Reader::with_limits(BufReader::with_capacity(size, bytes), limits(5));
+        assert_eq!(reader.next(), Some(Ok(json!("☃"))));
+        assert_eq!(reader.decode::<u64>(), Ok(Some(12345)));
+        assert_eq!(reader.next(), Some(Ok(Json::Bool(false))));
+        assert_eq!(reader.read(), Ok(None));
+        assert_eq!(reader.next(), None);
+    }
+}
+
+#[test]
+fn blank_lines_invalid_utf8_and_bare_cr_fail_locally() {
+    let bytes = &b"\n \t\r\n\"\xff\"\ntrue\r false\n1\r \n{\"x\":1,\"x\":2}\n42\n["[..];
+    let mut reader = Reader::new(bytes);
+    for line in 1..=6 {
+        let kind = rejected(reader.read().unwrap_err(), line);
+        match line {
+            3 => assert_eq!(kind, ErrorKind::InvalidUtf8),
+            6 => assert_eq!(kind, ErrorKind::DuplicateKey),
+            _ => assert!(matches!(kind, ErrorKind::Syntax(_))),
+        }
+    }
+    assert_eq!(reader.next(), Some(Ok(n(42))));
+    rejected(reader.read().unwrap_err(), 8);
+    assert_eq!(reader.next(), None);
+}
+
+#[test]
+fn oversized_input_drains_without_collecting_the_rest_of_the_line() {
+    let source = io::repeat(b'1')
+        .take(1_000_000)
+        .chain(&b"\r\n123\n1234\n5678"[..]);
+    let mut reader = Reader::with_limits(BufReader::with_capacity(137, source), limits(3));
+    assert_eq!(rejected(reader.read().unwrap_err(), 1), ErrorKind::ByteLimit);
+    assert!(reader.record.len() <= 5 && reader.record.capacity() < 1024);
+    assert_eq!(reader.read(), Ok(Some(n(123))));
+    assert_eq!(rejected(reader.read().unwrap_err(), 3), ErrorKind::ByteLimit);
+    assert_eq!(rejected(reader.read().unwrap_err(), 4), ErrorKind::ByteLimit);
+    assert_eq!(reader.read(), Ok(None));
+}
+
+#[test]
+fn zero_and_maximum_budgets_do_not_underflow_or_preallocate_the_limit() {
+    let mut empty = Reader::with_limits(&b""[..], limits(0));
+    assert_eq!(empty.next(), None);
+    let mut none = Reader::with_limits(&b"0\n1\r\n"[..], limits(0));
+    assert_eq!(rejected(none.read().unwrap_err(), 1), ErrorKind::ByteLimit);
+    assert_eq!(rejected(none.read().unwrap_err(), 2), ErrorKind::ByteLimit);
+    assert_eq!(none.next(), None);
+    let mut large = Reader::with_limits(&b"1\n2"[..], limits(usize::MAX));
+    assert_eq!(large.decode::<u64>(), Ok(Some(1)));
+    assert_eq!(large.decode::<u64>(), Ok(Some(2)));
+    assert!(large.record.capacity() < 1024);
+}
+
+#[derive(Debug, PartialEq, Eq, Serde)]
+struct Entry {
+    text: String,
+}
+
+#[test]
+fn typed_errors_consume_one_line_and_escaped_newlines_stay_in_one_record() {
+    let item = Entry {
+        text: String::from("a\r\nb"),
+    };
+    let mut out = Writer::new(Vec::new());
+    out.write(&json!({"text": 3})).unwrap();
+    out.write(&item).unwrap();
+    out.flush().unwrap();
+    let bytes = out.into_inner();
+    assert_eq!(bytes.as_slice(), b"{\"text\":3}\n{\"text\":\"a\\r\\nb\"}\n");
+    let mut input = Reader::new(bytes.as_slice());
+    let error = input.decode::<Entry>().unwrap_err();
+    assert!(matches!(&error, Error::Data { line: 1, source } if source.pointer() == "/text"));
+    assert!(error.is_recoverable());
+    assert_eq!(input.decode::<Entry>(), Ok(Some(item)));
+    assert_eq!(input.decode::<Entry>(), Ok(None));
+}
+
+#[test]
+fn validation_happens_before_writing_and_budgets_restart_on_each_line() {
+    let budget = Limits {
+        max_bytes: 5,
+        max_depth: 1,
+        max_values: 2,
+    };
+    let mut out = Writer::with_limits(Vec::new(), budget);
+    out.write(&json!([1])).unwrap();
+    assert_eq!(rejected(out.write(&json!([[]])).unwrap_err(), 2), ErrorKind::DepthLimit);
+    assert_eq!(rejected(out.write(&json!([1, 2])).unwrap_err(), 2), ErrorKind::ValueLimit);
+    assert_eq!(rejected(out.write(&json!("xxxx")).unwrap_err(), 2), ErrorKind::ByteLimit);
+    out.write(&json!([2])).unwrap();
+    assert_eq!(out.into_inner(), b"[1]\n[2]\n");
+    let mut input = Reader::with_limits(&b"[1]\n[[]]\n[1,2]\n[2]\n"[..], budget);
+    assert_eq!(input.next(), Some(Ok(json!([1]))));
+    assert_eq!(rejected(input.read().unwrap_err(), 2), ErrorKind::DepthLimit);
+    assert_eq!(rejected(input.read().unwrap_err(), 3), ErrorKind::ValueLimit);
+    assert_eq!(input.next(), Some(Ok(json!([2]))));
+}
+
+struct Disconnect {
+    bytes: &'static [u8],
+    interrupted: bool,
+}
+
+impl Read for Disconnect {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if !self.interrupted {
+            self.interrupted = true;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if self.bytes.is_empty() {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        self.bytes.read(out)
+    }
+}
+
+#[test]
+fn interrupted_reads_resume_but_connection_loss_ends_the_iterator() {
+    for bytes in [&b"1\n2"[..], &b"1\n23456789"[..]] {
+        let source = Disconnect {
+            bytes,
+            interrupted: false,
+        };
+        let mut reader = Reader::with_limits(BufReader::with_capacity(1, source), limits(1));
+        assert_eq!(reader.read(), Ok(Some(n(1))));
+        let error = reader.read().unwrap_err();
+        assert_eq!(error, Error::Io { line: 2, kind: io::ErrorKind::ConnectionReset });
+        assert!(!error.is_recoverable());
+        assert_eq!(reader.next(), None);
+        assert_eq!(reader.read(), Ok(None));
+    }
+}
+
+struct Sink {
+    bytes: Vec<u8>,
+    fail_at: Option<usize>,
+}
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.fail_at == Some(self.bytes.len()) {
+            self.fail_at = None;
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let count = bytes.len().min(1);
+        self.bytes.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
+}
+
+#[test]
+fn failed_payload_or_delimiter_forbids_further_output() {
+    for fail_at in [0, 1, 2] {
+        let mut out = Writer::new(Sink {
+            bytes: Vec::new(),
+            fail_at: Some(fail_at),
+        });
+        let error = out.write(&n(42)).unwrap_err();
+        assert_eq!(error, Error::Io { line: 1, kind: io::ErrorKind::BrokenPipe });
+        assert_eq!(out.write(&3u64), Err(error.clone()));
+        assert_eq!(out.flush(), Err(error));
+        assert_eq!(out.into_inner().bytes, &b"42"[..fail_at]);
+    }
+}
+
+#[test]
+fn a_flush_failure_is_also_terminal() {
+    let mut out = Writer::new(Sink {
+        bytes: Vec::new(),
+        fail_at: None,
+    });
+    out.write(&n(42)).unwrap();
+    let error = out.flush().unwrap_err();
+    assert!(!error.is_recoverable());
+    assert_eq!(out.write(&Json::Null), Err(error));
+    assert_eq!(out.into_inner().bytes, b"42\n");
+}
+
+#[derive(Serde, Debug, PartialEq)]
+struct Samples {
+    readings: Vec<f64>,
+}
+
+#[test]
+fn typed_iteration_supports_recovery_and_leaves_unread_lines_in_place() {
+    use std::error::Error as _;
+    let bytes = &b"{\"readings\":[1,\"private\"]}\n?\n{\"readings\":[2.5]}\ntrue"[..];
+    let mut reader = Reader::new(bytes);
+    {
+        let mut records = reader.records::<Samples>();
+        let error = records.next().unwrap().unwrap_err();
+        assert_eq!(error.line(), 1);
+        assert!(error.is_recoverable());
+        assert!(error.source().is_some());
+        assert!(!error.to_string().contains("private"));
+        assert!(matches!(error, Error::Data { source, .. } if source.pointer() == "/readings/1"));
+        let syntax = records.next().unwrap().unwrap_err();
+        assert_eq!(syntax.line(), 2);
+        assert!(matches!(syntax, Error::Json(_)));
+        assert_eq!(records.next(), Some(Ok(Samples { readings: vec![2.5] })));
+    }
+    assert_eq!(reader.decode::<bool>(), Ok(Some(true)));
+    assert_eq!(reader.read(), Ok(None));
+}
+
+#[test]
+fn typed_writer_reuses_the_line_after_rejecting_a_nested_value() {
+    let mut writer = Writer::new(Vec::new());
+    writer.write(&true).unwrap();
+    let bad = Samples {
+        readings: vec![1.0, f64::NAN],
+    };
+    let error = writer.write(&bad).unwrap_err();
+    assert_eq!(error.line(), 2);
+    assert!(error.is_recoverable());
+    assert!(matches!(error, Error::Data { source, .. } if source.pointer() == "/readings/1"));
+    writer
+        .write(&Samples {
+            readings: vec![1.5],
+        })
+        .unwrap();
+    assert_eq!(writer.into_inner(), b"true\n{\"readings\":[1.5]}\n");
+}

@@ -1,0 +1,314 @@
+#![dialect(Rust)]
+
+use crate::{Datetime, Error, ErrorKind, Options, Result, Version, scalar};
+use rattle_serde::{Deserialize, Deserializer, Map, Sequence, Serialize, Serializer, View};
+use rattle_serde::{Error as DataError, Result as DataResult};
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+pub type Table = BTreeMap<String, Value>;
+pub type Array = Vec<Value>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    String(String),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    Datetime(Datetime),
+    Array(Array),
+    Table(Table),
+}
+
+impl Value {
+    pub fn get(&self, key: &str) -> Option<&Self> {
+        self.as_table()?.get(key)
+    }
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Self> {
+        self.as_table_mut()?.get_mut(key)
+    }
+    pub fn as_table(&self) -> Option<&Table> {
+        if let Self::Table(t) = self {
+            Some(t)
+        } else {
+            None
+        }
+    }
+    pub fn as_table_mut(&mut self) -> Option<&mut Table> {
+        if let Self::Table(t) = self {
+            Some(t)
+        } else {
+            None
+        }
+    }
+    pub fn as_array(&self) -> Option<&Array> {
+        if let Self::Array(a) = self {
+            Some(a)
+        } else {
+            None
+        }
+    }
+    pub fn as_array_mut(&mut self) -> Option<&mut Array> {
+        if let Self::Array(a) = self {
+            Some(a)
+        } else {
+            None
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        if let Self::String(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    pub fn as_integer(&self) -> Option<i64> {
+        if let Self::Integer(n) = self {
+            Some(*n)
+        } else {
+            None
+        }
+    }
+    pub fn as_float(&self) -> Option<f64> {
+        if let Self::Float(n) = self {
+            Some(*n)
+        } else {
+            None
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        if let Self::Boolean(b) = self {
+            Some(*b)
+        } else {
+            None
+        }
+    }
+    pub fn as_datetime(&self) -> Option<&Datetime> {
+        if let Self::Datetime(t) = self {
+            Some(t)
+        } else {
+            None
+        }
+    }
+}
+
+impl FromStr for Value {
+    type Err = Error;
+    fn from_str(source: &str) -> Result<Self> {
+        crate::parse(source)
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, serializer: S) -> DataResult<S::Output> {
+        match self {
+            Self::String(s) => serializer.string(s),
+            Self::Integer(i) => i.serialize(serializer),
+            Self::Float(f) => f.serialize(serializer),
+            Self::Boolean(b) => serializer.boolean(*b),
+            Self::Datetime(t) => serializer.datetime(t),
+            Self::Array(a) => a.serialize(serializer),
+            Self::Table(t) => t.serialize(serializer),
+        }
+    }
+}
+
+fn number(text: &str) -> DataResult<Value> {
+    let input = if text == "NaN" { "nan" } else { text };
+    scalar::number(input)
+        .map(scalar::Number::into_value)
+        .ok_or_else(|| DataError::custom("Expected a signed 64-bit integer or a binary64 float."))
+}
+
+fn datetime(value: &Datetime) -> DataResult<Value> {
+    let parsed = scalar::datetime(value.as_str(), Version::V1_1)
+        .ok_or_else(|| DataError::custom("Invalid TOML date or time."))?;
+    if std::mem::discriminant(&parsed) != std::mem::discriminant(value) {
+        return Err(DataError::custom(
+            "Date or time disagrees with its declared kind.",
+        ));
+    }
+    Ok(Value::Datetime(parsed))
+}
+
+fn null() -> DataError {
+    DataError::custom("TOML has no null value. Omit optional fields instead.")
+}
+
+impl Deserialize for Value {
+    fn deserialize<D: Deserializer>(input: &D) -> DataResult<Self> {
+        match input.view() {
+            View::Null => Err(null()),
+            View::Bool(b) => Ok(Self::Boolean(b)),
+            View::String(s) => Ok(Self::String(s.to_owned())),
+            View::Number(n) => number(n),
+            View::Datetime(t) => datetime(t),
+            View::Bytes(bytes) => Ok(Self::Array(
+                bytes.iter().map(|b| Self::Integer(*b as i64)).collect(),
+            )),
+            View::Array(_) => Array::deserialize(input).map(Self::Array),
+            View::Object(_) => Table::deserialize(input).map(Self::Table),
+        }
+    }
+}
+
+pub fn from_value<T: Deserialize>(value: &Value) -> Result<T> {
+    let data = rattle_serde::to_value(value).map_err(|e| Error::typed(ErrorKind::Decode, e))?;
+    T::deserialize(&data).map_err(|e| Error::typed(ErrorKind::Decode, e))
+}
+
+pub fn to_value<T: Serialize>(value: &T) -> Result<Value> {
+    Options::default().to_value(value)
+}
+
+impl Options {
+    pub fn to_value<T: Serialize>(&self, value: &T) -> Result<Value> {
+        let mut budget = Budget {
+            values: self.max_values,
+            bytes: self.max_bytes,
+            exhausted: false,
+        };
+        let encoder = Encoder {
+            depth: self.max_depth.min(128),
+            budget: &mut budget,
+        };
+        value.serialize(encoder).map_err(|error| {
+            let kind = if budget.exhausted {
+                ErrorKind::Limit
+            } else {
+                ErrorKind::Encode
+            };
+            Error::typed(kind, error)
+        })
+    }
+}
+
+struct Budget {
+    values: usize,
+    bytes: usize,
+    exhausted: bool,
+}
+
+impl Budget {
+    // Check data before cloning a key or string. The writer subsequently
+    // accounts for escapes, delimiters and repeated header prefixes.
+    fn charge(&mut self, text: &str) -> DataResult<()> {
+        if text.len() > self.bytes {
+            self.exhausted = true;
+            return Err(DataError::custom("TOML output exceeds the byte limit."));
+        }
+        self.bytes -= text.len();
+        Ok(())
+    }
+}
+
+struct Encoder<'a> {
+    depth: usize,
+    budget: &'a mut Budget,
+}
+
+struct Items<'a> {
+    encoder: Encoder<'a>,
+    values: Array,
+}
+
+struct Fields<'a> {
+    encoder: Encoder<'a>,
+    fields: Table,
+}
+
+impl Encoder<'_> {
+    fn child(&mut self) -> DataResult<Encoder<'_>> {
+        if self.depth == 0 || self.budget.values == 0 {
+            self.budget.exhausted = true;
+            return Err(DataError::custom(
+                "TOML output exceeds the nesting or value limit.",
+            ));
+        }
+        self.budget.values -= 1;
+        Ok(Encoder {
+            depth: self.depth - 1,
+            budget: self.budget,
+        })
+    }
+}
+
+impl Sequence for Items<'_> {
+    fn element<T: Serialize>(&mut self, value: &T) -> DataResult<()> {
+        let index = self.values.len();
+        let child = self.encoder.child().map_err(|e| e.index(index))?;
+        self.values
+            .push(value.serialize(child).map_err(|e| e.index(index))?);
+        Ok(())
+    }
+}
+
+impl Map for Fields<'_> {
+    fn entry<T: Serialize>(&mut self, key: &str, value: &T) -> DataResult<()> {
+        self.encoder.budget.charge(key)?;
+        if self.fields.contains_key(key) {
+            return Err(DataError::custom("Duplicate TOML key.").field(key));
+        }
+        let child = self.encoder.child().map_err(|e| e.field(key))?;
+        self.fields.insert(
+            key.to_owned(),
+            value.serialize(child).map_err(|e| e.field(key))?,
+        );
+        Ok(())
+    }
+}
+
+impl<'a> Serializer for Encoder<'a> {
+    type Output = Value;
+    type Sequence = Items<'a>;
+    type Map = Fields<'a>;
+
+    fn null(self) -> DataResult<Value> {
+        Err(null())
+    }
+    fn boolean(self, b: bool) -> DataResult<Value> {
+        Ok(Value::Boolean(b))
+    }
+    fn string(self, text: &str) -> DataResult<Value> {
+        self.budget.charge(text)?;
+        Ok(Value::String(text.to_owned()))
+    }
+    fn number(self, text: &str) -> DataResult<Value> {
+        number(text)
+    }
+    fn datetime(self, value: &Datetime) -> DataResult<Value> {
+        self.budget.charge(value.as_str())?;
+        datetime(value)
+    }
+    fn float(self, value: f64, bits: u8) -> DataResult<Value> {
+        if bits == 32 && value.is_finite() {
+            return number(&format!("{:?}", value as f32));
+        }
+        Ok(Value::Float(value))
+    }
+    fn sequence(
+        self,
+        len: usize,
+        write: impl FnOnce(&mut Items<'a>) -> DataResult<()>,
+    ) -> DataResult<Value> {
+        let mut items = Items {
+            encoder: self,
+            values: Vec::with_capacity(len.min(1024)),
+        };
+        write(&mut items)?;
+        if items.values.len() != len {
+            return Err(DataError::custom(
+                "Sequence length disagrees with its declaration.",
+            ));
+        }
+        Ok(Value::Array(items.values))
+    }
+    fn map(self, write: impl FnOnce(&mut Fields<'a>) -> DataResult<()>) -> DataResult<Value> {
+        let mut fields = Fields {
+            encoder: self,
+            fields: Table::new(),
+        };
+        write(&mut fields)?;
+        Ok(Value::Table(fields.fields))
+    }
+}

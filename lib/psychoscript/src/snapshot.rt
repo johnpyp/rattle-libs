@@ -1,0 +1,307 @@
+#![dialect(Rust)]
+
+//! Checkpoints are private to a runtime version and capability profile.
+//! The embedding application owns their integrity and confidentiality.
+//! No machine code, bytecode instructions or native functions are loaded.
+//! Recompile the original sources and validate every live reference before
+//! exposing a Run to the caller.
+
+mod objects;
+mod tasks;
+#[cfg(test)]
+mod tests;
+
+use crate::compiler::Goal;
+use crate::error::{Diagnostic, DiagnosticKind};
+use crate::object::{Callable, Kind, Object};
+use crate::runtime::{Profile, Run};
+use crate::state::{State, Terminal};
+use crate::task::Frame;
+use crate::value::Value;
+use crate::vm::Vm;
+use crate::Limits;
+use rattle_cbor::{Error, ErrorKind, Limits as Budget};
+use rattle_json::Json;
+use rattle_serde::{Deserialize, Deserializer, Serde, Serialize};
+
+const VERSION: u32 = 2;
+
+/// Read the format version before interpreting any version-specific fields.
+struct Version;
+
+impl Deserialize for Version {
+    fn deserialize<D: Deserializer>(input: &D) -> rattle_serde::Result<Self> {
+        if u32::deserialize(input)? != VERSION {
+            return Err(rattle_serde::Error::custom("Unsupported checkpoint version."));
+        }
+        Ok(Self)
+    }
+}
+
+#[derive(Serde)]
+struct Source<T> {
+    goal: Goal,
+    text: T,
+}
+
+#[derive(Serialize)]
+struct Checkpoint<'a> {
+    version: u32,
+    profile: &'a Profile,
+    sources: Vec<Source<&'a str>>,
+    changes: Vec<Changed<'a>>,
+    state: &'a State,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    version: Version,
+    profile: Profile,
+    sources: Vec<Source<String>>,
+    changes: Vec<Override>,
+    state: State,
+}
+
+#[derive(Serialize)]
+struct Changed<'a> {
+    id: usize,
+    object: &'a Object,
+}
+
+#[derive(Deserialize)]
+struct Override {
+    id: usize,
+    object: Object,
+}
+
+fn budget(profile: &Profile) -> Budget {
+    Budget {
+        max_bytes: profile.limits.max_snapshot_bytes,
+        max_values: profile.limits.max_heap_bytes / 16,
+        max_depth: 128,
+    }
+}
+
+fn encoding(error: Error) -> Diagnostic {
+    let kind = match error.kind {
+        ErrorKind::ByteLimit | ErrorKind::ValueLimit | ErrorKind::DepthLimit =>
+            DiagnosticKind::SnapshotLimitExceeded,
+        _ => DiagnosticKind::SnapshotError,
+    };
+    Diagnostic::new(kind, format!("Checkpoint encoding failed. {error}"))
+}
+
+fn mismatch() -> Diagnostic {
+    Diagnostic::snapshot("Invalid checkpoint state.")
+}
+
+fn require(condition: bool) -> Result<(), Diagnostic> {
+    if !condition {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+pub(crate) fn save(run: &Run) -> Result<Vec<u8>, Diagnostic> {
+    let checkpoint = Checkpoint {
+        version: VERSION,
+        profile: &run.profile,
+        sources: run.programs.iter().map(|code| Source {
+            goal: code.goal,
+            text: code.source(),
+        }).collect(),
+        changes: run
+            .state
+            .heap
+            .changed
+            .iter()
+            .map(|&id| Changed {
+                id,
+                object: &run.state.heap.objects[id],
+            })
+            .collect(),
+        state: &run.state,
+    };
+    budget(&run.profile).to_vec(&checkpoint).map_err(encoding)
+}
+
+/// CBOR decimal fractions retain the exact coefficient and exponent, but
+/// decode as e.g. 125e-2. A guest projection must still expose "1.25" to
+/// the host and release the same number of bytes it originally reserved.
+pub(crate) fn guest_numbers(value: &mut Json) -> Result<(), Diagnostic> {
+    match value {
+        Json::Number(n) if n.as_str().contains('e') => {
+            let text = crate::number_text::number_string(n.as_f64().ok_or_else(mismatch)?);
+            *n = text.parse().map_err(|_| mismatch())?;
+        }
+        Json::Array(items) => {
+            for item in items {
+                guest_numbers(item)?;
+            }
+        }
+        Json::Object(fields) => {
+            for item in fields.values_mut() {
+                guest_numbers(item)?;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+fn restore_projections(state: &mut State) -> Result<(), Diagnostic> {
+    for pending in &mut state.pending {
+        for argument in &mut pending.call.args {
+            guest_numbers(argument)?;
+        }
+    }
+    for task in state.tasks.iter_mut().flatten() {
+        for frame in &mut task.frames {
+            if let Frame::Export(export) = frame {
+                export.restore_numbers()?;
+            }
+        }
+    }
+    if let Some(Terminal::Done(result)) = &mut state.terminal {
+        guest_numbers(result)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn restore(profile: &Profile, bytes: &[u8]) -> Result<Run, Diagnostic> {
+    profile.limits.check()?;
+    let codec = budget(profile);
+    if bytes.len() > codec.max_bytes {
+        return Err(Diagnostic::new(
+            DiagnosticKind::SnapshotLimitExceeded,
+            "Checkpoint byte limit exceeded.",
+        ));
+    }
+    let saved: Saved = codec.from_slice(bytes).map_err(encoding)?;
+    if codec.to_vec(&saved.profile).map_err(encoding)? != codec.to_vec(profile).map_err(encoding)? {
+        return Err(Diagnostic::snapshot(
+            "Checkpoint belongs to a different runtime configuration or authority.",
+        ));
+    }
+    let mut state = saved.state;
+    restore_projections(&mut state)?;
+    require(saved.sources.first().is_some_and(|s| s.goal == Goal::Cell))?;
+    // Dynamic code can outlive its temporary scope. Only ordinary cells
+    // have a permanent environment, but all code consumes retained memory.
+    require(saved.sources.iter().filter(|s| s.goal == Goal::Cell).count() <= state.scopes.len())?;
+    require(saved.sources.len() <= state.heap_bytes / std::mem::size_of::<crate::Compiled>())?;
+    require(state.heap_bytes <= profile.limits.max_heap_bytes)?;
+    let mut programs = Vec::with_capacity(saved.sources.len());
+    let mut remaining = state.heap_bytes;
+    for source in saved.sources {
+        require(source.text.len() <= remaining)?;
+        let code = profile.compile_source(&source.text, source.goal).map_err(|_| Diagnostic::snapshot(
+            "Checkpoint source failed to compile.",
+        ))?;
+        remaining = remaining.checked_sub(code.bytes()).ok_or_else(mismatch)?;
+        programs.push(code);
+    }
+
+    let mut base = State::default();
+    let mut never = || false;
+    let mut vm = Vm::new(profile, &mut programs, &mut base, &mut never);
+    vm.install().map_err(|fault| vm.diagnostic(fault, None))?;
+    remaining = remaining.checked_sub(base.heap_bytes).ok_or_else(mismatch)?;
+    require(state.prototypes == base.prototypes && state.well_known == base.well_known)?;
+    require(state.cell != 0)?;
+    require(
+        codec.to_vec(&state.scopes[0]).map_err(encoding)?
+            == codec.to_vec(&base.scopes[0]).map_err(encoding)?,
+    )?;
+    require(state.symbols.len() == base.symbols.len())?;
+    for (a, b) in state.symbols.iter().zip(&base.symbols) {
+        require(a.description == b.description)?;
+    }
+    base.heap.objects.truncate(base.heap.fixed);
+    for change in saved.changes {
+        let intrinsic = base.heap.objects.get_mut(change.id).ok_or_else(mismatch)?;
+        require(
+            intrinsic.prototype == change.object.prototype
+                && intrinsic.class == change.object.class,
+        )?;
+        require(match (&intrinsic.kind, &change.object.kind) {
+            (Kind::Ordinary, Kind::Ordinary) | (Kind::Array(_), Kind::Array(_)) => true,
+            (Kind::Function(Callable::Native(a)), Kind::Function(Callable::Native(b))) => a == b,
+            _ => false,
+        })?;
+        *intrinsic = change.object;
+        require(base.heap.changed.insert(change.id))?;
+    }
+    base.heap.objects.append(&mut state.heap.objects);
+    state.heap = base.heap;
+    let run = Run {
+        profile: profile.clone(),
+        programs,
+        state,
+    };
+    let check = Check { run: &run };
+    check.objects()?;
+    check.tasks()?;
+    if run.state.cell_bytes() > remaining {
+        return Err(Diagnostic::snapshot("Cell storage exceeds recorded interpreter memory."));
+    }
+    if save(&run)? != bytes {
+        return Err(Diagnostic::snapshot("Checkpoint is not in canonical form."));
+    }
+    Ok(run)
+}
+
+pub(crate) struct Check<'a> {
+    run: &'a Run,
+}
+
+impl Check<'_> {
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.run.profile.limits
+    }
+
+    pub(crate) fn object(&self, value: &Value) -> Result<&Object, Diagnostic> {
+        let Value::Object(id) = value else {
+            return Err(mismatch());
+        };
+        self.run.state.heap.objects.get(*id).ok_or_else(mismatch)
+    }
+
+    pub(crate) fn value(&self, value: &Value) -> Result<(), Diagnostic> {
+        match value {
+            Value::Object(_) => {
+                self.object(value)?;
+            }
+            Value::String(text) => require(
+                text.len() <= self.limits().max_string_bytes && crate::strings::canonical(text),
+            )?,
+            Value::BigInt(text) => require(
+                text.len() <= self.limits().max_string_bytes && crate::bigint::valid(text),
+            )?,
+            Value::Symbol(id) => require(*id < self.run.state.symbols.len())?,
+            _ => (),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn values(&self, values: &[Value]) -> Result<(), Diagnostic> {
+        for value in values {
+            self.value(value)?;
+        }
+        Ok(())
+    }
+
+    fn scope(&self, id: usize) -> Result<(), Diagnostic> {
+        require(id < self.run.state.scopes.len())
+    }
+
+    pub(crate) fn function(
+        &self,
+        program: usize,
+        function: usize,
+    ) -> Result<&crate::bytecode::Function, Diagnostic> {
+        let code = self.run.programs.get(program).ok_or_else(mismatch)?;
+        code.program.functions.get(function).ok_or_else(mismatch)
+    }
+}

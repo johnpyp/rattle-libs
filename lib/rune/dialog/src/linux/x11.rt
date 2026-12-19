@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+//! GTK requires one owner of its main context. This thread dispatches all
+//! open windows independently, and sleeps on the inbox when none are open.
+
+mod gtk;
+mod picker;
+
+use gtk::Gtk;
+use picker::Picker;
+use crate::{
+    Cancellation, FileDialogError as Error, FileDialogRequest, FileDialogOutcome, FileDialogResult,
+};
+use std::ptr;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+struct Job {
+    request: FileDialogRequest,
+    stop: Arc<AtomicBool>,
+    result: Sender<FileDialogResult>,
+}
+
+fn init() -> Result<Gtk, Error> {
+    let gtk = Gtk::load()?;
+    unsafe {
+        (gtk.gtk_disable_setlocale)();
+        if (gtk.gtk_init_check)(ptr::null_mut(), ptr::null_mut()) == 0 {
+            return Err(Error::Unavailable)
+        }
+        let display = (gtk.gdk_display_get_default)();
+        if display.is_null()
+            || (gtk.g_type_check_instance_is_a)(display, (gtk.gdk_x11_display_get_type)()) == 0
+        {
+            return Err(Error::Unavailable)
+        }
+    }
+    Ok(gtk)
+}
+
+fn run(rx: Receiver<Job>) {
+    let gtk = match init() {
+        Ok(gtk) => gtk,
+        Err(error) => {
+            while let Ok(job) = rx.recv() {
+                let _ = job.result.send(Err(error));
+            }
+            return
+        }
+    };
+    let mut active: Vec<(Job, Picker<'_>)> = Vec::new();
+    loop {
+        let incoming = if active.is_empty() {
+            match rx.recv() {
+                Ok(job) => Some(job),
+                Err(_) => return
+            }
+        } else {
+            rx.recv_timeout(Duration::from_millis(12)).ok()
+        };
+        if let Some(job) = incoming {
+            if job.stop.load(Ordering::Acquire) {
+                let _ = job.result.send(Ok(FileDialogOutcome::Cancelled));
+            } else {
+                match Picker::present(&gtk, &job.request) {
+                    Ok(dialog) => active.push((job, dialog)),
+                    Err(e) => {
+                        let _ = job.result.send(Err(e));
+                    }
+                }
+            }
+        }
+        for _ in 0..64 {
+            if unsafe { (gtk.g_main_context_iteration)(ptr::null_mut(), 0) } == 0 {
+                break
+            }
+        }
+        for i in (0..active.len()).rev() {
+            let (job, picker) = &active[i];
+            let result = if job.stop.load(Ordering::Acquire) {
+                Ok(FileDialogOutcome::Cancelled)
+            } else if let Some(result) = picker.result() {
+                result
+            } else {
+                continue
+            };
+            let (job, dialog) = active.swap_remove(i);
+            drop(dialog);
+            let _ = job.result.send(result);
+        }
+    }
+}
+
+pub(super) fn choose(request: &FileDialogRequest, cancel: &Cancellation) -> FileDialogResult {
+    static WORKER:OnceLock<Result<Sender<Job>,Error>>=OnceLock::new();
+    let queue = WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            thread::Builder::new()
+                .name("rune-x11-dialog".to_owned())
+                .spawn(move || run(rx))
+                .map_err(|_| Error::Worker)?;
+            Ok(tx)
+        })
+        .as_ref()
+        .map_err(|e| *e)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    cancel.on_cancel(move || signal.store(true, Ordering::Release));
+    let (tx, rx) = mpsc::channel();
+    queue
+        .send(Job {
+            request: request.clone(),
+            stop,
+            result: tx,
+        })
+        .map_err(|_| Error::Worker)?;
+    rx.recv().map_err(|_| Error::Worker)?
+}

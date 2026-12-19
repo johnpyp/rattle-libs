@@ -1,0 +1,416 @@
+#![dialect(Rust)]
+
+//! Pango and Cairo run without a window system. A single lock guards the
+//! private font map and every use or release of layouts sharing that map.
+
+mod ffi;
+pub(crate) mod fonts;
+mod raster;
+mod cursor;
+
+use std::ffi::CString;
+use std::ptr;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use super::{
+    Alignment, Direction, Elide, Family, Flow, Line, Options, Rect, Span, TextDir, TextStyle, Wrap,
+    first_strong_char,
+};
+use rune_core::OpticalSize;
+use ffi::*;
+
+fn engine() -> MutexGuard<'static, fonts::Fonts> {
+    static ENGINE:OnceLock<Mutex<fonts::Fonts>>=OnceLock::new();
+    ENGINE
+        .get_or_init(|| Mutex::new(fonts::Fonts::new()))
+        .lock()
+        .unwrap()
+}
+
+pub(super) fn bidi(ch: char) -> u32 {
+    unsafe { fribidi_get_bidi_type(ch as u32) }
+}
+
+const SCALE: f32 = 1024.0;
+
+fn units(v: f32) -> i32 {
+    (v * SCALE).round() as i32
+}
+
+fn tracking(style: TextStyle) -> i32 {
+    units(style.tracking.clamp(-4096.0, 4096.0))
+}
+
+fn points(v: i32) -> f32 {
+    v as f32 / SCALE
+}
+
+/// Preserve the original arithmetic when a wrapped row moves to another
+/// paragraph. Subtracting a rounded local y from a rounded baseline can
+/// shift ink by one pixel at high zoom.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Baseline {
+    ascent: f32,
+    leading: f32,
+}
+
+impl Baseline {
+    pub fn at(self, y: f32) -> f32 {
+        y + self.ascent + self.leading
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Native {
+    ptr: Handle,
+    pub missing:usize,
+    pub ellipsized:bool,
+    pub baselines: Vec<Baseline>,
+    /// Original X positions when tracking changed the Pango line budget.
+    pub origins: Vec<f32>,
+}
+
+// The layout and its entire native object graph are only entered under
+// engine(). The Arc owning this instance outlives every borrowed line.
+unsafe impl Send for Native {}
+
+unsafe impl Sync for Native {}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        let _lock = engine();
+        unsafe { g_object_unref(self.ptr) };
+    }
+}
+
+fn setting(value: &str) -> String {
+    value
+        .split(',')
+        .filter_map(|part| {
+            let mut pair = part
+                .trim()
+                .split(|c: char| c.is_whitespace() || c == '=')
+                .filter(|s| !s.is_empty());
+            let key = pair.next()?.trim_matches(|c| c == '\'' || c == '"');
+            if key.len() != 4 || !key.is_ascii() {
+                return None
+            }
+            let value = match pair.next().unwrap_or("1") {
+                "on" => "1",
+                "off" => "0",
+                v => v
+            };
+            Some(format!("{key}={value}"))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn size(style: TextStyle) -> f32 {
+    if style.size.is_finite() {
+        style.size.clamp(0.25, 4096.0)
+    } else {
+        13.0
+    }
+}
+
+fn height(style: TextStyle) -> f32 {
+    if style.line_height.is_finite() && style.line_height > 0.0 {
+        style.line_height.clamp(0.25, 8192.0)
+    } else {
+        size(style) * 1.25
+    }
+}
+
+fn desc(style: TextStyle) -> Handle {
+    let name = match style.family {
+        Family::Sans => "Rune Inter,Inter,sans-serif".into(),
+        Family::Mono => "Rune IBM Plex Mono,IBM Plex Mono,monospace".into(),
+        Family::SystemMono => "monospace".into(),
+        Family::Named(list) => list
+            .split(',')
+            .map(|part| part.trim().trim_matches(|c| c == '\'' || c == '"'))
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    let family = CString::new(name).unwrap_or_else(|_| CString::new("Inter").unwrap());
+    let mut vars = setting(style.variations);
+    let optical = match style.optical_size {
+        OpticalSize::Fixed(value) => {
+            vars = vars
+                .split(',')
+                .filter(|s| !s.starts_with("opsz="))
+                .collect::<Vec<_>>()
+                .join(",");
+            Some(value)
+        }
+        OpticalSize::Auto if !vars.contains("opsz=") => Some(size(style)),
+        _ => None,
+    };
+    if let Some(value) = optical
+        && value.is_finite()
+    {
+        if !vars.is_empty() {
+            vars.push(',')
+        }
+        vars.push_str(&format!("opsz={value}"));
+    }
+    unsafe {
+        let font = pango_font_description_new();
+        pango_font_description_set_family(font, family.as_ptr());
+        pango_font_description_set_weight(font, style.weight.clamp(1.0, 1000.0) as i32);
+        pango_font_description_set_style(font, if style.italic { 2 } else { 0 });
+        pango_font_description_set_absolute_size(font, units(size(style)) as f64);
+        if !vars.is_empty()
+            && let Ok(value) = CString::new(vars)
+        {
+            pango_font_description_set_variations(font, value.as_ptr());
+        }
+        font
+    }
+}
+
+fn attributes(layout: Handle, style: TextStyle, spans: &[Span]) {
+    unsafe {
+        let attrs = pango_attr_list_new();
+        let mut apply = |style: TextStyle, start: u32, end: u32, base: bool, color: bool| {
+            let put = |attr: *mut Attribute| {
+                (*attr).start = start;
+                (*attr).end = end;
+                pango_attr_list_change(attrs, attr);
+            };
+            let font = desc(style);
+            if base {
+                pango_layout_set_font_description(layout, font)
+            } else {
+                put(pango_attr_font_desc_new(font))
+            }
+            pango_font_description_free(font);
+            if style.tracking != 0.0 || !base {
+                put(pango_attr_letter_spacing_new(tracking(style)));
+            }
+            if !style.features.is_empty()
+                && let Ok(features) = CString::new(setting(style.features))
+            {
+                put(pango_attr_font_features_new(features.as_ptr()));
+            }
+            if color {
+                put(pango_attr_foreground_new(start as u16, (start >> 16) as u16, 0))
+            }
+        };
+        apply(style, 0, u32::MAX, true, false);
+        for span in spans {
+            // Decorations are painted from selection geometry. Installing
+            // an identical font description for them would break kerning
+            // and ligatures at the range boundaries.
+            let effective = span.style(style);
+            if effective != style || span.color.is_some() {
+                apply(effective, span.start, span.end, false, span.color.is_some());
+            }
+        }
+        pango_layout_set_attributes(layout, attrs);
+        pango_attr_list_unref(attrs);
+    }
+}
+
+fn lines(
+    layout: Handle,
+    style: TextStyle,
+    spans: &[Span],
+    movable: bool,
+) -> (Vec<Line>, Vec<Baseline>) {
+    let mut lines = Vec::new();
+    let mut baselines = Vec::new();
+    let mut y = 0.0;
+    unsafe {
+        let iter = pango_layout_get_iter(layout);
+        loop {
+            let line = pango_layout_iter_get_line_readonly(iter);
+            let start = pango_layout_line_get_start_index(line) as usize;
+            let end = start + pango_layout_line_get_length(line) as usize;
+            let mut logical = Bounds::default();
+            pango_layout_iter_get_line_extents(iter, ptr::null_mut(), &mut logical);
+            let mut h = height(style);
+            let first = spans.partition_point(|s| s.end as usize <= start);
+            for span in &spans[first..] {
+                if span.start as usize >= end {
+                    break
+                }
+                h = h.max(height(span.style(style)));
+            }
+            let baseline = Baseline {
+                ascent: points(pango_layout_iter_get_baseline(iter) - logical.y),
+                leading: (h - points(logical.h)) * 0.5,
+            };
+            if movable {
+                baselines.push(baseline);
+            }
+            lines.push(Line {
+                range: start..end,
+                rect: Rect::new(points(logical.x), y, points(logical.w), h),
+                baseline: baseline.at(y),
+                rtl: pango_layout_line_get_resolved_direction(line) == 1,
+            });
+            y += h;
+            if pango_layout_iter_next_line(iter) == 0 {
+                break
+            }
+        }
+        pango_layout_iter_free(iter);
+    }
+    (lines, baselines)
+}
+
+fn content(layout: Handle, text: &str, style: TextStyle, spans: &[Span]) {
+    let clean;
+    let value = if text.contains('\0') {
+        clean = text.replace('\0', " ");
+        clean.as_str()
+    } else {
+        text
+    };
+    unsafe { pango_layout_set_text(layout, value.as_ptr().cast(), value.len() as i32) };
+    attributes(layout, style, spans);
+}
+
+// The native layout uses the same width to break and align. Translate
+// the positioned glyphs back to the requested width, on the same integer
+// grid as Pango's caret and selection calls.
+fn realign(rows: &mut [Line], width: i32, align: i32, dir: TextDir, rtl: bool) -> Vec<f32> {
+    let auto = matches!(dir,TextDir::Plaintext(_));
+    if align == 0 && !auto {
+        return Vec::new()
+    }
+    let mut origins = Vec::with_capacity(rows.len());
+    for row in rows {
+        origins.push(row.rect.x);
+        let alignment = if auto && row.rtl != rtl {
+            2 - align
+        } else {
+            align
+        };
+        let free = width.saturating_sub(units(row.rect.w));
+        row.rect.x = points(match alignment {
+            1 => free / 2,
+            2 => free,
+            _ => 0
+        });
+    }
+    origins
+}
+
+pub(super) fn shape(
+    text: &str,
+    style: TextStyle,
+    spans: &[Span],
+    options: Options,
+) -> (Native, Vec<Line>) {
+    assert!(text.len()<=i32::MAX as usize,"Rune text exceeds Pango's byte limit");
+    let fonts = engine();
+    let rtl = match options.direction {
+        TextDir::Fixed(flow) => flow == Flow::Rtl,
+        TextDir::Plaintext(base) => base == Some(Flow::Rtl),
+        TextDir::Auto => first_strong_char(text, true) == Some(Direction::Rtl),
+    };
+    unsafe {
+        let context = pango_font_map_create_context(fonts.map);
+        let hints = cairo_font_options_create();
+        cairo_font_options_set_hint_metrics(hints, 1);
+        cairo_font_options_set_hint_style(hints, 1);
+        cairo_font_options_set_antialias(hints, 2);
+        pango_cairo_context_set_font_options(context, hints);
+        cairo_font_options_destroy(hints);
+        pango_context_set_round_glyph_positions(context, 0);
+        pango_context_set_base_dir(context, i32::from(rtl));
+        let layout = pango_layout_new(context);
+        g_object_unref(context);
+        pango_layout_set_auto_dir(
+            layout,
+            i32::from(matches!(options.direction,TextDir::Plaintext(_))),
+        );
+        content(layout, text, style, spans);
+        let align = match options.alignment {
+            Alignment::Center => 1,
+            Alignment::Left => 0,
+            Alignment::Right => 2,
+            Alignment::End if !rtl => 2,
+            Alignment::End => 0,
+            _ if rtl => 2,
+            _ => 0,
+        };
+        pango_layout_set_alignment(layout, align);
+        pango_layout_set_justify(layout, i32::from(options.alignment == Alignment::Justify));
+        let mut adjusted = None;
+        if let Some(width) = options.width
+            && width.is_finite()
+        {
+            if options.wrap != Wrap::None || options.max_lines.is_some() {
+                // Pango tests line breaks and ellipsis before dropping half
+                // a tracking interval at each outer edge. Match that budget
+                // to the advances returned by intrinsic measurement.
+                let width = units(width.clamp(0.0, 1_000_000.0));
+                let budget = (width + tracking(style)).max(0);
+                pango_layout_set_width(layout, budget);
+                if budget != width {
+                    adjusted = Some((width, budget));
+                }
+            }
+            pango_layout_set_wrap(
+                layout,
+                match options.wrap {
+                    Wrap::Word => 0,
+                    Wrap::Character => 1,
+                    _ => 2,
+                },
+            );
+            if let Some(limit) = options.max_lines {
+                pango_layout_set_height(
+                    layout,
+                    if limit <= 1 {
+                        0
+                    } else {
+                        -(limit.min(i32::MAX as usize) as i32)
+                    },
+                );
+                pango_layout_set_ellipsize(
+                    layout,
+                    match options.elide {
+                        Elide::Head => 1,
+                        Elide::Middle => 2,
+                        Elide::End => 3,
+                    },
+                );
+            }
+        }
+        if let Some((width, budget)) = adjusted
+            && options.alignment == Alignment::Justify
+        {
+            let distributed = || pango_layout_is_wrapped(layout) != 0
+                || pango_layout_is_ellipsized(layout) != 0;
+            if distributed() {
+                // Pango distributes spaces over its full width. Restore
+                // the target unless that would undo a required break.
+                pango_layout_set_width(layout, width);
+                if budget < width && !distributed() {
+                    pango_layout_set_width(layout, budget);
+                } else {
+                    adjusted = None;
+                }
+            }
+        }
+        let (mut rows, baselines) = lines(layout, style, spans, options.by_line);
+        let origins = adjusted.map_or_else(
+            Vec::new,
+            |(width, _)| realign(&mut rows, width, align, options.direction, rtl),
+        );
+        (
+            Native {
+                ptr: layout,
+                baselines,
+                origins,
+                missing: pango_layout_get_unknown_glyphs_count(layout) as usize,
+                ellipsized: pango_layout_is_ellipsized(layout) != 0,
+            },
+            rows,
+        )
+    }
+}

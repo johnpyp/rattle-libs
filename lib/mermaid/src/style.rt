@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+
+//! Resolve explicit styles after parsing so class definitions can follow uses.
+//! CSS is data. Only color and line attributes are interpreted.
+
+use crate::{Error, Graph, Ink, Stroke, label, limits};
+use std::collections::BTreeMap;
+
+const REFERENCE_BUDGET: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default)]
+struct Paint {
+    color: Option<Ink>,
+    border: Option<Ink>,
+    fill: Option<Ink>,
+    stroke: Option<Stroke>,
+}
+
+impl Paint {
+    fn merge(&mut self, other: Self) {
+        self.color = other.color.or(self.color);
+        self.border = other.border.or(self.border);
+        self.fill = other.fill.or(self.fill);
+        self.stroke = other.stroke.or(self.stroke);
+    }
+
+    fn parse(s: &str) -> Self {
+        let mut paint = Self::default();
+        let mut depth = 0usize;
+        let mut start = 0;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' | ';' if depth == 0 && !s[..i].ends_with('\\') => {
+                    paint.property(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => (),
+            }
+        }
+        paint.property(&s[start..]);
+        paint
+    }
+
+    fn property(&mut self, s: &str) {
+        let Some((key, value)) = s.split_once(':') else {
+            return;
+        };
+        let value = value.trim().trim_end_matches("!important").trim();
+        match key.trim() {
+            "color" | "text" => self.color = Ink::parse(value),
+            "stroke" => self.border = Ink::parse(value),
+            "fill" | "background" | "background-color" => self.fill = Ink::parse(value),
+            "border" => self.border = value.split_whitespace().last().and_then(Ink::parse),
+            "stroke-dasharray" if value != "none" && value != "0" => {
+                self.stroke = Some(Stroke::Dotted);
+            }
+            "stroke-width" if self.stroke.is_none() => {
+                if value.trim_end_matches("px").parse::<f64>().unwrap_or(1.0) >= 3.0 {
+                    self.stroke = Some(Stroke::Thick);
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Styles {
+    definitions: BTreeMap<String, Paint>,
+    classes: BTreeMap<String, Vec<String>>,
+    styles: BTreeMap<String, Paint>,
+    links: BTreeMap<String, Paint>,
+    references: usize,
+}
+
+impl Styles {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn assign(&mut self, id: &str, class_name: &str) {
+        // Keep class A,B,… X,Y,… from multiplying a small input into a
+        // large allocation. Report excess work when resolving styles.
+        let cost = 64 + id.len() + class_name.len();
+        if self.references > REFERENCE_BUDGET {
+            return;
+        }
+        self.references += cost;
+        if self.references > REFERENCE_BUDGET {
+            return;
+        }
+        self.classes
+            .entry(id.to_string())
+            .or_default()
+            .push(class_name.to_string());
+    }
+
+    pub fn statement(&mut self, s: &str) -> bool {
+        let Some((command, rest)) = s.trim().split_once(char::is_whitespace) else {
+            return false;
+        };
+        if !matches!(
+            command,
+            "classDef" | "class" | "cssClass" | "style" | "linkStyle"
+        ) {
+            return false;
+        }
+        let rest = rest.trim();
+        let mut end = 0;
+        let mut quote = false;
+        let mut comma = false;
+        for (i, ch) in rest.char_indices() {
+            if ch == '"' {
+                quote = !quote;
+            }
+            if ch.is_whitespace() && !quote {
+                if comma {
+                    continue;
+                }
+                end = i;
+                break;
+            }
+            comma = ch == ',';
+        }
+        if end == 0 {
+            return false;
+        }
+        let (ids, props) = rest.split_at(end);
+        let props = props.trim();
+        let paint = Paint::parse(props);
+        for id in label(ids).split(',').map(str::trim) {
+            match command {
+                "classDef" => self
+                    .definitions
+                    .entry(id.to_string())
+                    .or_default()
+                    .merge(paint),
+                "style" => self.styles.entry(id.to_string()).or_default().merge(paint),
+                "linkStyle" => self.links.entry(id.to_string()).or_default().merge(paint),
+                _ => {
+                    for name in props.split(',') {
+                        self.assign(id, name.trim());
+                        if self.references > REFERENCE_BUDGET {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn paint(&self, id: &str, default: bool) -> Paint {
+        let mut out = Paint::default();
+        if default {
+            if let Some(paint) = self.definitions.get("default") {
+                out.merge(*paint);
+            }
+        }
+        if let Some(names) = self.classes.get(id) {
+            for name in names {
+                if let Some(paint) = self.definitions.get(name) {
+                    out.merge(*paint);
+                }
+            }
+        }
+        if let Some(paint) = self.styles.get(id) {
+            out.merge(*paint);
+        }
+        out
+    }
+
+    pub fn emphasis(&self, id: &str) -> Option<Ink> {
+        let style = self.paint(id, false);
+        style.color.or(style.border).or(style.fill)
+    }
+
+    pub fn apply(&self, graph: &mut Graph) -> Result<(), Error> {
+        limits::check(
+            1,
+            "expanded style reference bytes",
+            REFERENCE_BUDGET,
+            self.references,
+        )?;
+        for node in &mut graph.nodes {
+            let paint = self.paint(&node.id, !node.group);
+            node.ink = paint.border.unwrap_or(node.ink);
+            node.fill = paint.fill.or(node.fill);
+            node.fg = paint.color.unwrap_or(node.fg);
+            if let Some(Ink::Rgb(r, g, b)) = node.fill {
+                if paint.color.is_none() {
+                    let light = 299 * r as usize + 587 * g as usize + 114 * b as usize > 145000;
+                    node.fg = if light {
+                        Ink::Rgb(0, 0, 0)
+                    } else {
+                        Ink::Rgb(255, 255, 255)
+                    };
+                }
+            }
+        }
+        for (i, edge) in graph.edges.iter_mut().enumerate() {
+            let mut p = self.links.get("default").copied().unwrap_or_default();
+            if let Some(style) = self.links.get(&i.to_string()) {
+                p.merge(*style);
+            }
+            if !edge.id.is_empty() {
+                p.merge(self.paint(&edge.id, false));
+            }
+            edge.ink = p.border.unwrap_or(edge.ink);
+            edge.label_ink = p.color.unwrap_or(edge.label_ink);
+            edge.stroke = p.stroke.unwrap_or(edge.stroke);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_styles_are_resolved_in_cascade_order() {
+        let mut g = Graph::new("LR");
+        g.edge("a", "b", "hello");
+        g.edge("b", "c", "");
+        let mut s = Styles::new();
+        assert!(s.statement("cssClass \"a,b\" pass"));
+        assert!(s.statement("classDef pass color:green,stroke:#abc,fill:#fff"));
+        assert!(s.statement("style b color:rgb(1,2,3)"));
+        assert!(s.statement("linkStyle 0,1 stroke:red,stroke-width:4px"));
+        s.apply(&mut g).unwrap();
+        assert_eq!(g.nodes[0].ink, Ink::Rgb(170, 187, 204));
+        assert_eq!(g.nodes[1].fg, Ink::Rgb(1, 2, 3));
+        assert_eq!(g.edges[0].ink, Ink::Rgb(255, 0, 0));
+        assert_eq!(g.edges[1].stroke, Stroke::Thick);
+    }
+}

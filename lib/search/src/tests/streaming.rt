@@ -1,0 +1,354 @@
+#![dialect(Rust)]
+
+use super::super::*;
+use super::{Seen, collect};
+use std::io::{self, ErrorKind, Read};
+
+/// Exercise short reads, interleaved interruption and read-ahead.
+struct Chunks<'a> {
+    data: &'a [u8],
+    width: usize,
+    interrupt: bool,
+    reads: usize,
+}
+
+impl<'a> Chunks<'a> {
+    fn new(data: &'a [u8], width: usize) -> Self {
+        Self {
+            data,
+            width,
+            interrupt: true,
+            reads: 0,
+        }
+    }
+}
+
+impl Read for Chunks<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.interrupt {
+            self.interrupt = false;
+            return Err(io::Error::from(ErrorKind::Interrupted));
+        }
+        self.reads += 1;
+        let n = self.width.min(buf.len()).min(self.data.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        self.interrupt = true;
+        Ok(n)
+    }
+}
+
+#[test]
+fn every_chunk_width_gives_the_same_record_windows() {
+    let input = b"aa\nxx\nx\r\n\r\nx34\nerr\nno\nmore\nlines\nx\n";
+    for opts in [
+        Options {
+            before: 2,
+            after: 1,
+            crlf: true,
+            ..Options::default()
+        },
+        Options {
+            before: 1,
+            after: 3,
+            invert: true,
+            ..Options::default()
+        },
+        Options {
+            max_count: Some(1),
+            after: 2,
+            invert: true,
+            ..Options::default()
+        },
+        Options {
+            max_bytes: Some(16),
+            passthru: true,
+            ..Options::default()
+        },
+        Options {
+            terminator: b'x',
+            collect_matches: false,
+            invert: true,
+            ..Options::default()
+        },
+    ] {
+        let matcher = Literal(b"x");
+        let (expected, counts) = collect(&matcher, input, &opts);
+        for width in 1..=input.len() {
+            let mut events = Vec::new();
+            let got = search_reader(&matcher, Chunks::new(input, width), &opts, |r| {
+                events.push(Seen::from(r));
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(events, expected);
+            // Inverted runs read ahead to a matching line or the end
+            // of their window. Early-stop byte counts depend on chunking.
+            if opts.invert && opts.max_count.is_some() {
+                let end = events.last().unwrap();
+                assert!(got.bytes_searched >= end.offset + end.bytes.len() as u64);
+                assert!(got.bytes_searched <= input.len() as u64);
+                assert_eq!(
+                    Stats {
+                        bytes_searched: counts.bytes_searched,
+                        ..got
+                    },
+                    counts
+                );
+            } else {
+                assert_eq!(got, counts);
+            }
+        }
+    }
+}
+
+#[test]
+fn stop_before_next_read_and_zero_before_first() {
+    let mut input = Chunks::new(b"x\ny\nz\n", 2);
+    let stats = search_reader(&Literal(b"x"), &mut input, &Options::default(), |_| {
+        Ok(false)
+    })
+    .unwrap();
+    assert!(stats.stopped);
+    assert_eq!(input.reads, 1);
+    let opts = Options {
+        max_count: Some(0),
+        ..Options::default()
+    };
+    let stats = search_reader(&Literal(b"y"), &mut input, &opts, |_| panic!()).unwrap();
+    assert!(stats.stopped);
+    assert_eq!(input.reads, 1);
+}
+
+#[test]
+fn binary_conversion_and_byte_boundaries() {
+    let input = &b"x\0y\0xx!"[..];
+    let opts = Options {
+        binary: Binary::Convert(0),
+        ..Options::default()
+    };
+    let mut got = Vec::new();
+    let stats = search_reader(&Literal(b"x"), input, &opts, |record| {
+        got.push((record.bytes.to_vec(), record.offset, record.binary_offset));
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(
+        got,
+        vec![(b"x\n".to_vec(), 0, Some(1)), (b"xx!".to_vec(), 4, Some(1))]
+    );
+    assert_eq!(stats.matches, 3);
+    let (events, stats) = collect(&Literal(b"x"), input, &opts);
+    assert_eq!(events[0].bytes.as_slice(), input);
+    assert_eq!(stats.binary_offset, Some(1));
+    assert_eq!(stats.bytes_searched, 1);
+    let opts = Options {
+        max_bytes: Some(1),
+        binary: Binary::Quit(0),
+        ..opts
+    };
+    let stats = search_reader(&Literal(b"x"), input, &opts, |_| Ok(true)).unwrap();
+    assert_eq!(stats.matches, 1);
+    assert_eq!(stats.binary_offset, None);
+}
+
+#[test]
+fn budgets_and_read_errors_restore_a_reusable_searcher() {
+    struct Failing;
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(ErrorKind::PermissionDenied))
+        }
+    }
+    let mut s = SearcherBuilder::new().heap_limit(Some(7)).build();
+    let term = Literal(b"x");
+    let mut sink = sinks::Bytes(|_, _: &[u8]| Ok(true));
+    let error = search_reader(&term, Failing, s.options(), |_| Ok(true)).unwrap_err();
+    assert!(matches!(error, SearchError::Io(e) if e.kind() == ErrorKind::PermissionDenied));
+    let error = search_reader(
+        &term,
+        Chunks::new(b"xxxxxxxx", 2),
+        s.options(),
+        |_| Ok(true),
+    )
+    .unwrap_err();
+    assert!(matches!(error, SearchError::Config(ConfigError::HeapLimit(7))));
+    let error = s.search_reader(&term, Failing, &mut sink).unwrap_err();
+    assert!(matches!(error,SearchError::Io(e) if e.kind()==ErrorKind::PermissionDenied));
+    let error = s
+        .search_reader(&term, Chunks::new(b"xxxxxxxx", 2), &mut sink)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SearchError::Config(ConfigError::HeapLimit(7))
+    ));
+    let stats = s
+        .search_reader(&term, Chunks::new(b"xxx", 1), &mut sink)
+        .unwrap();
+    assert_eq!(stats.matches, 3);
+    s.options_mut().multiline = true;
+    let error = s
+        .search_reader(&Literal(b"x\nx"), &b"xx\nxxx\nx"[..], &mut sink)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SearchError::Config(ConfigError::HeapLimit(7))
+    ));
+    s.release_buffers();
+    let stats = s
+        .search_reader(&Literal(b"x\nx"), &b"x\nx"[..], &mut sink)
+        .unwrap();
+    assert_eq!(stats.matched_lines, 2);
+}
+
+#[test]
+fn initial_binary_probe_preserves_search_progress() {
+    let input = &b"left \0foo foo\0foo!\0"[..];
+    let mut opts = Options {
+        binary: Binary::Convert(0),
+        invert: true,
+        ..Options::default()
+    };
+    let matcher = Literal(b"foo");
+    let stats = search_reader(&matcher, input, &opts, |r| {
+        assert_eq!(r.binary_offset, Some(5));
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(stats.bytes_searched, 14);
+    assert_eq!(stats.matched_lines, 1);
+    opts.invert = false;
+    opts.before = 1;
+    let stats = search_reader(&matcher, input, &opts, |r| {
+        assert_eq!(r.kind, Kind::Before);
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(stats.bytes_searched, 0);
+    assert_eq!(stats.matched_lines, 0);
+}
+
+#[test]
+fn whole_input_anchors_use_the_window_prefix() {
+    struct Start;
+    impl Matcher for Start {
+        fn requires_context(&self) -> bool {
+            true
+        }
+        fn find(&self, hay: &[u8], start: usize) -> Result<Option<Match>, String> {
+            if start == 0 && hay.starts_with(b"foo") {
+                Ok(Some(Match::new(0, 3)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+    let (events, stats) = collect(&Start, b"foo\nfoo\n", &Options::default());
+    assert_eq!((stats.matched_lines, stats.matches), (2, 1));
+    assert_eq!(events[0].hits, vec![Match::new(0, 3)]);
+    assert_eq!(events[1].hits, vec![]);
+    let (_, stats) = collect(
+        &Start,
+        b"foo\nfoo\n",
+        &Options {
+            multiline: true,
+            ..Options::default()
+        },
+    );
+    assert_eq!((stats.matched_lines, stats.matches), (1, 1));
+}
+
+#[test]
+fn inverted_runs_own_their_positive_delimiter() {
+    let mut options = Options {
+        invert: true,
+        stop_on_nonmatch: true,
+        before: 1,
+        after: 1,
+        ..Options::default()
+    };
+    let input = b"ok\nskip\nok\nskip\nskip\n";
+    let matcher = Literal(b"skip");
+    let (events, stats) = collect(&matcher, input, &options);
+    // As in grep-searcher, the first nonmatching run has already scanned
+    // the first "skip". The stop rule begins on the next individual line.
+    let kinds: Vec<_> = events.iter().map(|e| (e.number, e.kind)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (1, Kind::Match),
+            (2, Kind::Before),
+            (3, Kind::Match),
+            (4, Kind::After)
+        ]
+    );
+    assert_eq!(stats.bytes_searched, 16);
+
+    // A run boundary may still owe before-context after the limit.
+    options.max_count = Some(1);
+    options.stop_on_nonmatch = false;
+    options.after = 0;
+    let (events, stats) = collect(&matcher, input, &options);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].kind, Kind::Before);
+    assert_eq!(events[1].hits, vec![Match::new(0, 4)]);
+    assert_eq!(stats.bytes_searched, input.len() as u64);
+}
+
+#[test]
+fn count_only_uses_confirmed_lines_and_checks_candidate_bounds() {
+    struct Candidate(bool);
+    impl Matcher for Candidate {
+        fn find(&self, _: &[u8], _: usize) -> Result<Option<Match>, String> {
+            panic!("confirmed lines need no additional matching")
+        }
+        fn line_independent(&self, _: u8, _: bool) -> bool {
+            true
+        }
+        fn find_candidate_line(&self, hay: &[u8]) -> Result<Option<LineMatchKind>, String> {
+            if self.0 {
+                Ok(Some(LineMatchKind::Candidate(hay.len() + 1)))
+            } else {
+                Ok(hay
+                    .iter()
+                    .position(|b| *b == b'x')
+                    .map(LineMatchKind::Confirmed))
+            }
+        }
+    }
+    let input = b"no\nxx\nok\nx";
+    let mut options = Options {
+        collect_matches: false,
+        ..Options::default()
+    };
+    for invert in [false, true] {
+        options.invert = invert;
+        let (events, stats) = collect(&Candidate(false), input, &options);
+        assert_eq!(events[0].number, if invert { 1 } else { 2 });
+        assert_eq!((stats.matched_records, stats.matches), (2, 0));
+        assert!(search_slice(&Candidate(true), input, &options, |_| Ok(true)).is_err());
+    }
+}
+
+#[test]
+fn rolling_record_crosses_the_initial_window_and_reuses_storage() {
+    let mut input = vec![b'.'; 130_000];
+    input.extend_from_slice(b"x\nsecond\nx");
+    let mut searcher = Searcher::new();
+    let mut seen = Vec::new();
+    for width in [16381, 65536, 100000] {
+        seen.clear();
+        let stats = searcher
+            .search_reader(
+                &Literal(b"x"),
+                Chunks::new(&input, width),
+                &mut sinks::Records(|r: Record<'_>| {
+                    seen.push((r.line_number, r.offset, r.matches[0].start));
+                    Ok::<bool, String>(true)
+                }),
+            )
+            .unwrap();
+        assert_eq!(stats.bytes_searched, input.len() as u64);
+        assert_eq!(seen, vec![(1, 0, 130000), (3, 130009, 0)]);
+    }
+}

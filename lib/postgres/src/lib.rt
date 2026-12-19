@@ -1,0 +1,489 @@
+#![dialect(Rust)]
+
+//! A single PostgreSQL session with checked parameters and independently owned
+//! results. Cursor reads preserve the caller's transaction and allow nested reads.
+
+mod options;
+mod pq;
+mod row;
+mod sql;
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::{CString, c_char, c_void};
+use std::ptr;
+use pq::*;
+pub use options::{AccessMode, IsolationLevel, OpenOptions, TransactionOptions};
+pub use row::Row;
+pub use rattle_sql::{Bind, DbResult, Query, sql};
+
+rattle_sql::bind_queries!(Db, Row, rattle_sql::Dialect::Postgres);
+
+impl BoundQuery<'_> {
+    pub fn visit_paged(
+        &self,
+        page_size: usize,
+        read: impl FnMut(&Row) -> DbResult<bool>,
+    ) -> DbResult<()> {
+        self.try_visit_paged(page_size, read)
+    }
+
+    pub fn try_visit_paged<E: From<String>>(
+        &self,
+        page_size: usize,
+        read: impl FnMut(&Row) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        self.db
+            .try_visit_paged(&self.sql, self.params, page_size, read)
+    }
+}
+
+#[derive(Clone)]
+struct Plan {
+    name: CString,
+    rows: bool,
+}
+
+#[derive(Default)]
+struct Statements {
+    limit: usize,
+    issued: usize,
+    by_input: BTreeMap<(String, Vec<u32>), Plan>,
+}
+
+pub struct Db {
+    handle: *mut Connection,
+    cursor: Cell<u64>,
+    statements: RefCell<Statements>,
+}
+
+// libpq is thread-safe but a PGconn belongs to only one thread at a time.
+unsafe impl Send for Db {}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        unsafe { PQfinish(self.handle) }
+    }
+}
+
+struct Transaction<'a>(&'a Db);
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if matches!(self.0.state(), IN_TRANSACTION | IN_ERROR) {
+            let _ = self.0.control("ROLLBACK");
+        }
+    }
+}
+
+struct Cursor<'a> {
+    db: &'a Db,
+    name: String,
+}
+
+impl Drop for Cursor<'_> {
+    fn drop(&mut self) {
+        if !self.name.is_empty() && self.db.state() == IN_TRANSACTION {
+            let _ = self.db.control(&format!("CLOSE {}", self.name));
+        }
+    }
+}
+
+extern "C" fn discard_notice(_: *mut c_void, _: *const c_char) {}
+
+fn cstring(value: &str) -> DbResult<CString> {
+    CString::new(value).map_err(|_| String::from(
+        "Invalid PostgreSQL string. Remove embedded NUL bytes or bind binary data as a blob.",
+    ))
+}
+
+fn size(len: usize) -> DbResult<i32> {
+    i32::try_from(len).map_err(|_| String::from(
+        "PostgreSQL parameter is too large. Split the input into smaller records.",
+    ))
+}
+
+fn unavailable() -> String {
+    String::from("PostgreSQL connection lost. Verify the last commit and open a new session.")
+}
+
+impl Db {
+    /// A libpq connection string in URI or key=value form. A broken session is
+    /// never reconnected in place, because its transaction and advisory locks are gone.
+    pub fn open(dsn: &str) -> DbResult<Self> {
+        OpenOptions::default().open(dsn)
+    }
+
+    fn connect(dsn: &str, options: &OpenOptions) -> DbResult<Self> {
+        if dsn.trim().is_empty() {
+            return Err(
+                "Missing PostgreSQL settings. Supply a connection URI or libpq options.".into(),
+            );
+        }
+        if unsafe { PQisthreadsafe() } == 0 {
+            return Err("This libpq build lacks thread safety. Install a thread-safe libpq.".into());
+        }
+        let settings = cstring(dsn)?;
+        let timeout = cstring(&options.connect_timeout_secs.to_string())?;
+        let keys = [
+            c"connect_timeout".as_ptr(),
+            c"dbname".as_ptr(),
+            c"client_encoding".as_ptr(),
+            ptr::null(),
+        ];
+        let values = [
+            timeout.as_c_str().as_ptr(),
+            settings.as_c_str().as_ptr(),
+            c"UTF8".as_ptr(),
+            ptr::null(),
+        ];
+        let handle = unsafe { PQconnectdbParams(keys.as_ptr(), values.as_ptr(), 1) };
+        if handle.is_null() {
+            return Err("Cannot allocate a PostgreSQL connection. Free memory and retry.".into());
+        }
+        let statements = Statements {
+            limit: options.max_prepared_statements,
+            ..Statements::default()
+        };
+        let db = Self {
+            handle,
+            cursor: Cell::new(0),
+            statements: RefCell::new(statements),
+        };
+        if unsafe { PQstatus(handle) } != CONNECTED {
+            return Err(
+                "Cannot connect to PostgreSQL. Check the address, database, TLS settings and credentials.".into(),
+            );
+        }
+        unsafe { PQsetNoticeProcessor(handle, Some(discard_notice), ptr::null_mut()) };
+        Ok(db)
+    }
+
+    fn state(&self) -> i32 {
+        unsafe { PQtransactionStatus(self.handle) }
+    }
+
+    // Only used for control statements and FETCH commands built entirely here.
+    fn control_rows(&self, sql: &str, expected: i32) -> DbResult<Row> {
+        let command = cstring(sql)?;
+        let result = unsafe {
+            PQexecParams(
+                self.handle,
+                command.as_c_str().as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                1,
+            )
+        };
+        Row::take(result, expected)
+    }
+
+    fn control(&self, sql: &str) -> DbResult<()> {
+        self.control_rows(sql, COMMAND_OK)?;
+        Ok(())
+    }
+
+    fn block<T, E: From<String>>(
+        &self,
+        begin: &str,
+        run: impl FnOnce(&Db) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if self.state() != IDLE {
+            return Err(E::from(String::from(
+                "Cannot start a PostgreSQL transaction. Check the connection and finish the active transaction.",
+            )));
+        }
+        self.control(begin)?;
+        let _rollback = Transaction(self);
+        let result = run(self)?;
+        // COMMIT on an aborted transaction can itself succeed with the tag ROLLBACK.
+        if self.state() != IN_TRANSACTION {
+            return Err(E::from(String::from(
+                "PostgreSQL transaction ended or failed. Propagate statement errors and leave commit to the driver.",
+            )));
+        }
+        self.control("COMMIT")?;
+        Ok(result)
+    }
+
+    pub fn transaction<T, E: From<String>>(
+        &self,
+        run: impl FnOnce(&Db) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.block("BEGIN", run)
+    }
+
+    /// Apply isolation and access to this transaction only.
+    pub fn transaction_with<T, E: From<String>>(
+        &self,
+        options: TransactionOptions,
+        run: impl FnOnce(&Db) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.block(&options.begin(), run)
+    }
+
+    pub fn exec(&self, sql: &str, params: &[Bind<'_>]) -> DbResult<u64> {
+        self.statement(sql, params, COMMAND_OK)?.changes()
+    }
+
+    pub fn query_one<T>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        read: impl FnOnce(&Row) -> DbResult<T>,
+    ) -> DbResult<Option<T>> {
+        let row = self.statement(sql, params, TUPLES_OK)?;
+        match row.count() {
+            0 => Ok(None),
+            1 => Ok(Some(read(&row)?)),
+            _ => Err("Query returned multiple rows. Check its unique key or use query.".into()),
+        }
+    }
+
+    pub fn query<T>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        mut read: impl FnMut(&Row) -> DbResult<T>,
+    ) -> DbResult<Vec<T>> {
+        let mut row = self.statement(sql, params, TUPLES_OK)?;
+        let mut results = Vec::new();
+        for i in 0..row.count() {
+            row.index = i;
+            results.push(read(&row)?);
+        }
+        Ok(results)
+    }
+
+    pub fn visit(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        visit: impl FnMut(&Row) -> DbResult<bool>,
+    ) -> DbResult<()> {
+        self.try_visit(sql, params, visit)
+    }
+
+    pub fn try_visit<E: From<String>>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        visit: impl FnMut(&Row) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        self.try_visit_paged(sql, params, 1, visit)
+    }
+
+    /// Fetch up to page_size rows together. Returning false skips remaining
+    /// callbacks and prevents the next fetch. A prefetched row may already
+    /// have been evaluated by the server. Use visit for strict single stepping.
+    pub fn visit_paged(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        page_size: usize,
+        visit: impl FnMut(&Row) -> DbResult<bool>,
+    ) -> DbResult<()> {
+        self.try_visit_paged(sql, params, page_size, visit)
+    }
+
+    pub fn try_visit_paged<E: From<String>>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        page_size: usize,
+        visit: impl FnMut(&Row) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        if !(1..=256).contains(&page_size) {
+            return Err(E::from(String::from(
+                "Invalid PostgreSQL fetch size. Choose 1 to 256 rows.",
+            )));
+        }
+        if self.state() == IDLE {
+            return self.block(
+                "BEGIN READ ONLY",
+                |db| db.scan(sql, params, page_size, visit),
+            );
+        }
+        self.scan(sql, params, page_size, visit)
+    }
+
+    fn scan<E: From<String>>(
+        &self,
+        sql: &str,
+        params: &[Bind<'_>],
+        page_size: usize,
+        mut visit: impl FnMut(&Row) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        let number = self.cursor.get();
+        self.cursor.set(number.wrapping_add(1));
+        let name = format!("rattle_scan_{number}");
+        let declare = format!("DECLARE {name} NO SCROLL CURSOR WITHOUT HOLD FOR {sql}");
+        self.statement(&declare, params, COMMAND_OK)?;
+        let mut cursor = Cursor { db: self, name };
+        let fetch = format!("FETCH FORWARD {page_size} FROM {}", cursor.name);
+        'pages: loop {
+            let mut row = self.control_rows(&fetch, TUPLES_OK)?;
+            let count = row.count();
+            for index in 0..count {
+                row.index = index;
+                if !visit(&row)? {
+                    break 'pages;
+                }
+            }
+            if count < page_size as i32 {
+                break;
+            }
+        }
+        self.control(&format!("CLOSE {}", cursor.name))?;
+        cursor.name.clear();
+        Ok(())
+    }
+
+    // A repeated operation needs one round trip. The type vector distinguishes
+    // bindings such as Text and Blob even when the statement text is identical.
+    fn plan(&self, sql: &str, command: &str, types: Vec<u32>) -> DbResult<Plan> {
+        let cacheable = !types.is_empty()
+            && types.len() <= 128
+            && sql.len() <= 8192
+            && matches!(command, "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "WITH" | "MERGE" | "VALUES");
+        let mut cache = self.statements.borrow_mut();
+        if matches!(command, "ALTER" | "DROP" | "DEALLOCATE" | "DISCARD") {
+            cache.by_input.clear();
+        }
+        let key = (sql.to_owned(), types);
+        if cacheable {
+            if let Some(plan) = cache.by_input.get(&key) {
+                return Ok(plan.clone());
+            }
+        }
+        // Count issued names, even when an application invalidates cached
+        // statements. This bounds both server plans and retained SQL per session.
+        let named = cacheable && cache.issued < cache.limit;
+        let name = if named {
+            cache.issued += 1;
+            cstring(&format!("rattle_stmt_{}", cache.issued))?
+        } else {
+            cstring("")?
+        };
+        let query = cstring(sql)?;
+        let statement = name.as_c_str().as_ptr();
+        let count = key.1.len() as i32;
+        let description = unsafe {
+            Row::take(
+                PQprepare(
+                    self.handle,
+                    statement,
+                    query.as_c_str().as_ptr(),
+                    count,
+                    key.1.as_ptr(),
+                ),
+                COMMAND_OK,
+            )?;
+            Row::take(PQdescribePrepared(self.handle, statement), COMMAND_OK)?
+        };
+        if unsafe { PQnparams(description.result) } != count {
+            return Err("PostgreSQL parameter count mismatch. Check the bound values.".into());
+        }
+        let plan = Plan {
+            name,
+            rows: unsafe { PQnfields(description.result) } != 0,
+        };
+        if named {
+            cache.by_input.insert(key, plan.clone());
+        }
+        Ok(plan)
+    }
+
+    fn statement(&self, sql: &str, params: &[Bind<'_>], expected: i32) -> DbResult<Row> {
+        if unsafe { PQstatus(self.handle) } != CONNECTED {
+            return Err(unavailable());
+        }
+        if sql.trim().is_empty() || params.len() > 65_535 {
+            return Err("Supply one SQL command with at most 65535 PostgreSQL parameters.".into());
+        }
+        let command = sql::check(sql, params.len())?;
+        let count = params.len() as i32;
+        let mut types = Vec::with_capacity(params.len());
+        let mut values = Vec::with_capacity(params.len());
+        let mut lengths = Vec::with_capacity(params.len());
+        let formats = vec![1i32; params.len()];
+        // The byte arrays stay at stable addresses throughout PQexecPrepared.
+        let flags = [0u8, 1u8];
+        let numbers: Vec<[u8; 8]> = params
+            .iter()
+            .filter_map(|p| match p {
+                Bind::Int(n) => Some(n.to_be_bytes()),
+                Bind::Float(n) => Some(n.to_be_bytes()),
+                _ => None,
+            })
+            .collect();
+        let mut index = 0usize;
+        for param in params {
+            let (oid, data, len) = match param {
+                Bind::Null => (0, ptr::null(), 0),
+                Bind::Text(t) => {
+                    if t.as_bytes().contains(&0) {
+                        return Err(
+                            "PostgreSQL text contains NUL. Bind arbitrary bytes as a blob.".into(),
+                        );
+                    }
+                    (TEXT, t.as_ptr().cast::<c_char>(), size(t.len())?)
+                }
+                Bind::Blob(b) => (BYTEA, b.as_ptr().cast::<c_char>(), size(b.len())?),
+                Bind::Bool(v) => (BOOL, flags[*v as usize..].as_ptr().cast::<c_char>(), 1),
+                Bind::Int(_) | Bind::Float(_) => {
+                    let ptr = numbers[index].as_ptr().cast::<c_char>();
+                    index += 1;
+                    let kind = if matches!(param, Bind::Int(_)) {
+                        INT8
+                    } else {
+                        FLOAT8
+                    };
+                    (kind, ptr, 8)
+                }
+            };
+            types.push(oid);
+            values.push(data);
+            lengths.push(len);
+        }
+        // DECLARE never returns rows and the cursor name is unique to this scan.
+        if command == "DECLARE" && expected == COMMAND_OK {
+            let query = cstring(sql)?;
+            let result = unsafe {
+                PQexecParams(
+                    self.handle,
+                    query.as_c_str().as_ptr(),
+                    count,
+                    types.as_ptr(),
+                    values.as_ptr(),
+                    lengths.as_ptr(),
+                    formats.as_ptr(),
+                    1,
+                )
+            };
+            return Row::take(result, COMMAND_OK);
+        }
+        // Describe before executing so a mismatched RETURNING never starts a write.
+        let plan = self.plan(sql, &command, types)?;
+        if plan.rows != (expected == TUPLES_OK) {
+            return Err(
+                "Unexpected PostgreSQL columns. Use query for returned rows and exec otherwise.".into(),
+            );
+        }
+        let result = unsafe {
+            PQexecPrepared(
+                self.handle,
+                plan.name.as_c_str().as_ptr(),
+                count,
+                values.as_ptr(),
+                lengths.as_ptr(),
+                formats.as_ptr(),
+                1,
+            )
+        };
+        Row::take(result, expected)
+    }
+}

@@ -1,0 +1,250 @@
+#![dialect(Rust)]
+
+use super::{Decision, Error, Match, default_types::DEFAULT_TYPES};
+use rattle_glob::{GlobBuilder, GlobSet};
+use std::collections::BTreeMap;
+use std::fs::AsPath;
+
+const INVALID: Error = Error::InvalidDefinition;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTypeDef {
+    name: String,
+    globs: Vec<String>,
+}
+
+impl FileTypeDef {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn globs(&self) -> &[String] {
+        &self.globs
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Glob<'a>(Option<&'a FileTypeDef>);
+
+impl<'a> Glob<'a> {
+    pub fn file_type_def(&self) -> Option<&'a FileTypeDef> {
+        self.0
+    }
+}
+
+pub type TypesBuilder = TypeDefinitions;
+
+#[derive(Clone, Debug)]
+pub enum TypeChange {
+    Clear(String),
+    Add(String),
+    Select(String),
+    Negate(String),
+}
+
+/// A mutable registry. Matching takes a snapshot on build so that many
+/// independent filters can use the same definitions.
+#[derive(Clone, Debug, Default)]
+pub struct TypeDefinitions {
+    defs: BTreeMap<String, Vec<String>>,
+    selections: Vec<(String, Decision)>,
+}
+
+impl TypeDefinitions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_defaults() -> Self {
+        let mut defs = Self::new();
+        defs.add_defaults();
+        defs
+    }
+
+    pub fn add_defaults(&mut self) -> &mut Self {
+        for &(names, globs) in DEFAULT_TYPES {
+            for &name in names {
+                self.defs
+                    .entry(name.to_owned())
+                    .or_default()
+                    .extend(globs.iter().map(|&s| s.to_owned()));
+            }
+        }
+        self
+    }
+
+    pub fn add(&mut self, name: &str, glob: &str) -> Result<&mut Self, Error> {
+        if name.is_empty()
+            || name == "all"
+            || !name.chars().all(|c| c.is_alphanumeric())
+            || glob.is_empty()
+        {
+            return Err(INVALID);
+        }
+        self.defs
+            .entry(name.to_owned())
+            .or_default()
+            .push(glob.to_owned());
+        Ok(self)
+    }
+
+    /// Accept name:glob or name:include:one,two. Resolve every include
+    /// before modifying the registry, including references to the target.
+    pub fn add_def(&mut self, definition: &str) -> Result<&mut Self, Error> {
+        let (name, value) = definition.split_once(':').ok_or(INVALID)?;
+        if !value.contains(':') {
+            return self.add(name, value);
+        }
+        let include = value.strip_prefix("include:").ok_or(INVALID)?;
+        let mut expanded = Vec::new();
+        for source in include.split(',') {
+            let globs = self.defs.get(source).ok_or(INVALID)?;
+            expanded.extend_from_slice(globs);
+        }
+        for glob in expanded {
+            self.add(name, &glob)?;
+        }
+        Ok(self)
+    }
+
+    pub fn clear(&mut self, name: &str) -> &mut Self {
+        self.defs.remove(name);
+        self
+    }
+
+    fn push(&mut self, name: &str, action: Decision) -> &mut Self {
+        if name == "all" {
+            self.selections
+                .extend(self.defs.keys().map(|name| (name.clone(), action)));
+        } else {
+            self.selections.push((name.to_owned(), action));
+        }
+        self
+    }
+
+    pub fn select(&mut self, name: &str) -> &mut Self {
+        self.push(name, Decision::Include)
+    }
+
+    pub fn negate(&mut self, name: &str) -> &mut Self {
+        self.push(name, Decision::Ignore)
+    }
+
+    pub fn apply(&mut self, changes: &[TypeChange]) -> Result<&mut Self, Error> {
+        for change in changes {
+            match change {
+                TypeChange::Clear(name) => self.clear(name),
+                TypeChange::Add(spec) => self.add_def(spec)?,
+                TypeChange::Select(name) => self.select(name),
+                TypeChange::Negate(name) => self.negate(name),
+            };
+        }
+        Ok(self)
+    }
+
+    /// Sorted by type name and by glob, independently of selection order.
+    pub fn definitions(&self) -> Vec<FileTypeDef> {
+        self.defs
+            .iter()
+            .map(|(name, globs)| {
+                let mut globs = globs.clone();
+                globs.sort();
+                FileTypeDef {
+                    name: name.clone(),
+                    globs,
+                }
+            })
+            .collect()
+    }
+
+    pub fn type_list(&self) -> String {
+        let mut out = String::new();
+        for def in self.definitions() {
+            out.push_str(def.name());
+            out.push_str(": ");
+            out.push_str(&def.globs.join(", "));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn build(&self) -> Result<Types, Error> {
+        let mut types = Types {
+            defs: self.definitions(),
+            count: self.selections.len(),
+            ..Types::default()
+        };
+        for (name, decision) in &self.selections {
+            let index = types
+                .defs
+                .binary_search_by(|d| d.name.cmp(name))
+                .map_err(|_| Error::UnrecognizedFileType(name.clone()))?;
+            for pattern in &types.defs[index].globs {
+                let glob = GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|e| Error::Glob {
+                        glob: Some(pattern.clone()),
+                        err: e.into_reason(),
+                    })?;
+                types.patterns.add(glob);
+                types.sources.push((index, *decision));
+            }
+            types.includes |= decision.is_include();
+        }
+        Ok(types)
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Types {
+    defs: Vec<FileTypeDef>,
+    count: usize,
+    patterns: GlobSet,
+    sources: Vec<(usize, Decision)>,
+    includes: bool,
+}
+
+impl Types {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn definitions(&self) -> &[FileTypeDef] {
+        &self.defs
+    }
+
+    pub fn matched(&self, path: impl AsPath, is_dir: bool) -> Match<Glob<'_>> {
+        if is_dir || self.is_empty() {
+            return Match::None;
+        }
+        if let Some(name) = path.as_ref().file_name()
+            && let Some(index) = self.patterns.last_match(name)
+        {
+            let (kind, decision) = self.sources[index];
+            return decision.with(Glob(Some(&self.defs[kind])));
+        }
+        if self.includes {
+            Match::Ignore(Glob(None))
+        } else {
+            Match::None
+        }
+    }
+
+    pub fn explain(&self, path: impl AsPath, is_dir: bool) -> (Decision, Option<&str>) {
+        let matched = self.matched(path, is_dir);
+        let name = matched
+            .inner()
+            .and_then(|g| g.file_type_def())
+            .map(|def| def.name());
+        (matched.decision(), name)
+    }
+}

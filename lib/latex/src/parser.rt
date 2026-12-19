@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+
+//! A forward cursor over a single math expression. Each nesting operation
+//! spends a depth level. Definitions, expansion and external inputs do not
+//! exist in this language.
+
+mod commands;
+mod grid;
+mod scripts;
+
+use crate::{Class, Error, ErrorKind, Expr, Formula, Limits, Preview, symbols};
+use rattle_terminal_text::printable;
+use grid::Grid;
+
+type Result<T> = std::result::Result<T, Error>;
+
+struct Parser<'a> {
+    input: &'a str,
+    at: usize,
+    origin: usize,
+    limits: Limits,
+    nodes: usize,
+    cells: usize,
+    preview: bool,
+    complete: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Stop {
+    Group,
+    Index,
+    Right,
+    Cell { braced: bool },
+}
+
+fn strip_closer<'a>(source: &'a str, closer: &str) -> Option<&'a str> {
+    let body = source.strip_suffix(closer)?;
+    (body.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0).then_some(body)
+}
+
+pub(super) fn parse(source: &str, limits: Limits, preview: bool) -> Result<Preview> {
+    if source.len() > limits.max_bytes {
+        return Err(Error::size(limits.max_bytes))
+    }
+    if let Some((offset, _)) = source.char_indices().find(|(_, c)| !matches!(c, '\t' | '\n' | '\r')
+        && printable(*c) != *c)
+    {
+        return Err(Error::new(ErrorKind::Syntax, offset, "Control character in expression"))
+    }
+    let mut input = source.trim();
+    let mut origin = source.len() - source.trim_start().len();
+    let mut display = true;
+    let mut complete = true;
+    for (open, close, block) in [
+        ("$$", "$$", true),
+        ("\\[", "\\]", true),
+        ("\\(", "\\)", false),
+        ("$", "$", false),
+    ] {
+        if let Some(body) = input.strip_prefix(open) {
+            display = block;
+            origin += open.len();
+            if let Some(inner) = strip_closer(body, close) {
+                input = inner;
+            } else if preview {
+                complete = false;
+                // A two-byte terminator can arrive in two frames. Keep the
+                // existing drawing while waiting for the second half.
+                input = if close.len() == 2 {
+                    strip_closer(body, &close[..1]).unwrap_or(body)
+                } else {
+                    body
+                };
+            } else {
+                return Err(Error::new(
+                    ErrorKind::Incomplete,
+                    source.len(),
+                    "Unclosed math delimiter",
+                ))
+            }
+            break
+        }
+    }
+    let mut parser = Parser {
+        input,
+        at: 0,
+        origin,
+        limits,
+        nodes: 0,
+        cells: 0,
+        preview,
+        complete,
+    };
+    let expression = parser.grid(Grid::Expression, 0)?;
+    if matches!(&expression, Expr::Row(items) if items.is_empty()) {
+        parser.missing("Expected a math expression")?;
+    }
+    Ok(Preview {
+        complete: parser.complete,
+        formula: Formula {
+            source: source.to_owned(),
+            expression,
+            display,
+            limits,
+        },
+    })
+}
+
+impl<'a> Parser<'a> {
+    fn fail(&self, kind: ErrorKind, message: &'static str) -> Error {
+        Error::new(kind, self.origin + self.at, message)
+    }
+
+    fn missing(&mut self, message: &'static str) -> Result<()> {
+        if !self.preview {
+            return Err(self.fail(ErrorKind::Incomplete, message))
+        }
+        self.complete = false;
+        Ok(())
+    }
+
+    fn spend(&mut self, depth: usize) -> Result<()> {
+        if depth > self.limits.max_depth {
+            return Err(self.fail(ErrorKind::Limit, "Too many nested math groups"))
+        }
+        if self.nodes >= self.limits.max_nodes {
+            return Err(self.fail(ErrorKind::Limit, "Too many math tokens"))
+        }
+        self.nodes += 1;
+        Ok(())
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.input[self.at..]
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.rest().chars().next()?;
+        self.at += c.len_utf8();
+        Some(c)
+    }
+
+    fn eat(&mut self, value: &str) -> bool {
+        if self.rest().starts_with(value) {
+            self.at += value.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn keyword(&self, command: &str) -> bool {
+        self.rest().strip_prefix(command).is_some_and(|tail| !tail
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic))
+    }
+
+    fn skip(&mut self) {
+        loop {
+            let rest = self.rest().trim_start();
+            self.at = self.input.len() - rest.len();
+            if !rest.starts_with('%') {
+                break
+            }
+            self.at += rest.find('\n').unwrap_or(rest.len());
+        }
+    }
+
+    /// Called after consuming the backslash. A control symbol is one scalar.
+    fn command(&mut self) -> &'a str {
+        let source = self.rest();
+        let mut n = source.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if n == 0 {
+            n = source.chars().next().map_or(0, char::len_utf8);
+        }
+        self.at += n;
+        &source[..n]
+    }
+
+    fn closing(&mut self, close: &str) -> Result<()> {
+        if self.eat(close) {
+            Ok(())
+        } else if self.rest().is_empty() {
+            self.missing("Unclosed math group")
+        } else {
+            Err(self.fail(ErrorKind::Syntax, "Mismatched math group"))
+        }
+    }
+
+    fn stopped(&self, stop: Stop) -> bool {
+        match stop {
+            Stop::Group => self.rest().starts_with('}'),
+            Stop::Index => self.rest().starts_with(']'),
+            Stop::Right => self.keyword("\\right"),
+            Stop::Cell { braced } => self.rest().starts_with('&')
+                || self.rest().starts_with("\\\\")
+                || self.keyword("\\cr")
+                || self.keyword("\\end")
+                || (braced && self.rest().starts_with('}')),
+        }
+    }
+
+    fn sequence(&mut self, stop: Stop, depth: usize) -> Result<Expr> {
+        let mut items = Vec::new();
+        loop {
+            self.skip();
+            if self.rest().is_empty() || self.stopped(stop) {
+                return Ok(Expr::row(items))
+            }
+            if self.keyword("\\over") || self.keyword("\\atop") || self.keyword("\\choose") {
+                self.spend(depth)?;
+                self.at += 1;
+                let name = self.command();
+                let fraction = Expr::Fraction {
+                    numerator: Box::new(Expr::row(items)),
+                    denominator: Box::new(self.sequence(stop, depth + 1)?),
+                    rule: name == "over",
+                };
+                return Ok(if name == "choose" {
+                    fraction.delimit(Some('('), Some(')'))
+                } else {
+                    fraction
+                })
+            }
+            let body = self.atom(depth, Some(stop))?;
+            items.push(self.scripts(body, depth)?);
+        }
+    }
+
+    fn argument(&mut self, depth: usize) -> Result<Expr> {
+        self.skip();
+        self.atom(depth, None)
+    }
+
+    fn atom(&mut self, depth: usize, stop: Option<Stop>) -> Result<Expr> {
+        self.spend(depth)?;
+        let Some(c) = self.next() else {
+            self.missing("Missing operand")?;
+            return Ok(Expr::atom(Class::Ordinary, "□"))
+        };
+        match c {
+            '{' => {
+                let body = self.sequence(Stop::Group, depth + 1)?;
+                self.closing("}")?;
+                Ok(body)
+            }
+            '\\' => {
+                let name = self.command();
+                self.control(name, depth + 1, stop)
+            }
+            '}' | '&' | '#' | '^' | '_' | '$' => Err(self.fail(
+                ErrorKind::Syntax,
+                "Unexpected math separator",
+            )),
+            '~' => Ok(Expr::Space(6)),
+            _ => {
+                let scalar = match c {
+                    '-' => '−',
+                    '*' => '∗',
+                    _ => c,
+                };
+                Ok(Expr::atom(symbols::scalar(scalar), scalar.to_string()))
+            }
+        }
+    }
+}

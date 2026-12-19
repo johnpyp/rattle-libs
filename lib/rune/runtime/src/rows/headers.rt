@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+
+//! A sparse section index. Visiting any viewport takes one predecessor
+//! lookup and a walk up the active section chain, even after a large jump.
+
+use super::Rows;
+use crate::El;
+use crate::tree::Node;
+
+#[derive(Default)]
+pub(crate) struct Headers(Vec<Header>);
+
+struct Header {
+    index: usize,
+    depth: u8,
+    parent: Option<usize>,
+    end: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Section {
+    pub inset: f32,
+    pub end: f32,
+    pub next: bool,
+    pub clip: Option<f32>,
+    pub rebase: f32,
+}
+
+impl<S> El<S> {
+    /// Pin these virtual rows until the next header pushes them out.
+    pub fn virtual_sticky_headers(self, headers: impl IntoIterator<Item = usize>) -> Self {
+        self.virtual_sticky_header_levels(headers.into_iter().map(|index| (index, 0)))
+    }
+
+    /// Stack nested headers below their ancestors. Each section ends at
+    /// the next header of equal or shallower depth. A repeated row keeps
+    /// its shallowest declaration. Row indices beyond the list are ignored.
+    pub fn virtual_sticky_header_levels(
+        mut self,
+        headers: impl IntoIterator<Item = (usize, u8)>,
+    ) -> Self {
+        self.sticky().headers = Headers::new(headers);
+        self
+    }
+}
+
+impl Headers {
+    fn new(headers: impl IntoIterator<Item = (usize, u8)>) -> Self {
+        let mut entries: Vec<_> = headers.into_iter().collect();
+        entries.sort_unstable();
+        entries.dedup_by_key(|entry| entry.0);
+        let mut result: Vec<Header> = Vec::with_capacity(entries.len());
+        let mut stack: Vec<usize> = Vec::new();
+        for (index, depth) in entries {
+            while let Some(&i) = stack.last() {
+                if result[i].depth < depth {
+                    break
+                }
+                result[i].end = Some(index);
+                stack.pop();
+            }
+            result.push(Header {
+                index,
+                depth,
+                parent: stack.last().copied(),
+                end: None,
+            });
+            stack.push(result.len() - 1);
+        }
+        Self(result)
+    }
+
+    fn entry(&self, index: usize) -> Option<&Header> {
+        self.0
+            .binary_search_by_key(&index, |h| h.index)
+            .ok()
+            .map(|i| &self.0[i])
+    }
+
+    fn for_each_ancestor(&self, index: usize, mut visit: impl FnMut(usize)) {
+        let mut prev = self.0.partition_point(|h| h.index <= index).checked_sub(1);
+        while let Some(i) = prev {
+            let h = &self.0[i];
+            if h.index < index {
+                visit(h.index);
+            }
+            prev = h.parent;
+        }
+    }
+
+    pub(super) fn mount_ancestors(&self, index: usize, pinned: &mut Vec<usize>) {
+        self.for_each_ancestor(index, |header| pinned.push(header));
+        pinned.reverse();
+    }
+
+    pub(super) fn coverage(&self, rows: &Rows, target: usize) -> f64 {
+        let mut height = 0.0;
+        self.for_each_ancestor(target, |index| {
+            height += rows.extents.extent_of(index).unwrap_or(0.0);
+        });
+        height
+    }
+
+    // Mounted headers can expose only a strip or add their own top
+    // inset. The sparse extent index still stores their full height.
+    pub(super) fn correction<S>(&self, index: usize, target: usize, child: &Node<S>) -> f64 {
+        if index >= target
+            || !self
+                .entry(index)
+                .is_some_and(|h| h.end.is_none_or(|end| target < end))
+        {
+            return 0.0
+        }
+        let h = child.local.h;
+        let pin = child.el.sticky.as_ref().and_then(|sticky| sticky.y);
+        pin.filter(|pin| !pin.end)
+            .map_or(-f64::from(h), |pin| f64::from(pin.inset(h)))
+    }
+
+    pub(super) fn pin<S>(&self, index: usize, child: &mut El<S>) {
+        if self.entry(index).is_some() {
+            child.sticky().y.get_or_insert_with(Default::default);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Stack {
+    // Header depth, next pin position, and the bottom of the visible stack.
+    levels: Vec<(u8, f32, f32)>,
+}
+
+impl Stack {
+    pub(super) fn measure<S>(
+        &mut self,
+        headers: &Headers,
+        rows: &mut Rows,
+        index: usize,
+        child: &mut Node<S>,
+        precise: f64,
+    ) {
+        let Some(header) = headers.entry(index) else {
+            return
+        };
+        let Some(pin) = child.el.sticky.as_ref().and_then(|s| s.y) else {
+            return
+        };
+        if pin.end {
+            return
+        }
+        while self
+            .levels
+            .last()
+            .is_some_and(|&(depth, _, _)| depth >= header.depth)
+        {
+            self.levels.pop();
+        }
+        let inset = self.levels.last().map_or(0.0, |&(_, y, _)| y);
+        let clip = self.levels.last().map(|&(_, _, bottom)| bottom);
+        let next = header.end.filter(|&j| j < rows.extents.len());
+        let end = next.map_or_else(
+            || rows.extents.total_extent(),
+            |j| rows.extents.offset_of(j),
+        );
+        let end = (end - rows.origin) as f32;
+        let h = child.local.h;
+        let pin_at = inset + pin.inset(h);
+        let y = (precise as f32).max(pin_at.min(end - h));
+        let top = y.max(clip.unwrap_or(0.0));
+        let bottom = y + h;
+        if bottom > top && top < rows.viewport as f32 {
+            rows.headers.push((index, top, bottom));
+        }
+        self.levels
+            .push((header.depth, pin_at + h, bottom.max(top)));
+        // Keep the entire subtree near the camera. A header millions of
+        // rows behind it would otherwise quantize its child coordinates.
+        child.local.y = (precise as f32).max(
+            -((rows.viewport as f32).max(1.0) + h) + pin_at.min(0.0),
+        );
+        let rebase = (f64::from(child.local.y) - precise).max(0.0) as f32;
+        child.el.sticky().section = Some(Section {
+            inset,
+            end,
+            clip,
+            rebase,
+            next: next.is_some(),
+        });
+    }
+}

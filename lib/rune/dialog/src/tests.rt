@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::sync::{Arc, mpsc};
+use std::task::{Context, Poll, Wake, Waker};
+use std::future::Future;
+use std::time::Duration;
+
+struct Fixture;
+
+impl FileDialogBackend for Fixture {
+    fn choose(self, request: &FileDialogRequest, _cancel: &Cancellation) -> FileDialogResult {
+        Ok(FileDialogOutcome::Selected(vec![PathBuf::from(&request.options.title)]))
+    }
+}
+
+#[test]
+fn requests_complete_independently() {
+    let (tx, rx) = mpsc::channel();
+    let first = tx.clone();
+    let a = FileDialogRequest::open_files()
+        .title("A")
+        .start_with(Fixture, move |r| first.send(r).unwrap())
+        .unwrap();
+    let b = FileDialogRequest::open_files()
+        .title("B")
+        .start_with(Fixture, move |r| tx.send(r).unwrap())
+        .unwrap();
+    let one = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let two = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_ne!(one,two);
+    drop((a, b));
+}
+
+#[test]
+fn rejects_invalid_options_before_spawning_any_worker() {
+    for request in [
+        FileDialogRequest::open_files().title("embedded\0nul"),
+        FileDialogRequest::open_file().directory("relative"),
+        FileDialogRequest::open_file().file_name("unexpected"),
+        FileDialogRequest::open_file().parent(ParentWindow::X11(0)),
+        FileDialogRequest::open_file().parent(ParentWindow::X11(1 << 40)),
+        FileDialogRequest::open_file().parent(ParentWindow::Wayland("wayland:bad".into())),
+        FileDialogRequest::open_file().filter("Images", &["*.png", "../x"]),
+        FileDialogRequest::save_file().file_name("../map"),
+        FileDialogRequest::pick_folder().filter("Images", &["png"]),
+        FileDialogRequest {
+            kind: FileDialogKind::Save,
+            multiple: true,
+            ..FileDialogRequest::default()
+        },
+    ] {
+        assert!(request.validate().is_err(),"accepted {request:?}");
+        assert!(matches!(request.show_with(Fixture),Err(FileDialogError::InvalidRequest(_))));
+    }
+    assert!(FileDialogRequest::open_file().filter("Samples",&["jpg",".PNG","*.tar.gz","text/plain","image/*","*"]).validate().is_ok());
+}
+
+struct Gate {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl FileDialogBackend for Gate {
+    fn choose(self, _: &FileDialogRequest, cancel: &Cancellation) -> FileDialogResult {
+        self.entered.send(()).unwrap();
+        self.release.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        cancel.on_cancel(move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Cancellation must beat a late native return.
+        Ok(FileDialogOutcome::Selected(vec![PathBuf::from("/tmp/late")]))
+    }
+}
+
+struct Signal(mpsc::Sender<()>);
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.send(()).unwrap();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.send(()).unwrap();
+    }
+}
+
+#[test]
+fn cancellation_before_wakeup_registration_wakes_the_future_once() {
+    let (entered, ready) = mpsc::channel();
+    let (arm, release) = mpsc::channel();
+    let mut dialog = FileDialogRequest::open_file()
+        .show_with(Gate { entered, release })
+        .unwrap();
+    let (wake, woken) = mpsc::channel();
+    let waker = Waker::from(Arc::new(Signal(wake)));
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(dialog.try_take(),None);
+    let mut future = std::pin::pin!(dialog);
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(future.as_mut().poll(&mut cx),Poll::Pending));
+    future.cancel();
+    future.cancel();
+    arm.send(()).unwrap();
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(future.as_mut().poll(&mut cx),Poll::Ready(Ok(FileDialogOutcome::Cancelled))));
+    assert!(woken.try_recv().is_err());
+}
+
+#[test]
+fn dropping_a_handle_suppresses_undelivered_completion() {
+    let (entered, ready) = mpsc::channel();
+    let (arm, release) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let dialog = FileDialogRequest::open_file()
+        .start_with(Gate { entered, release }, move |r| tx.send(r).unwrap())
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(dialog);
+    arm.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Disconnected));
+}

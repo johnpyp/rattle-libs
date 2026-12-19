@@ -1,0 +1,321 @@
+#![dialect(Rust)]
+
+//! A bounded accelerator for common ASCII searches. A state is the ordered
+//! frontier of instruction addresses, independent of the input offsets.
+//! Edges carry a parallel assignment of start offsets. Register zero is the
+//! current position, every other register is inherited from an older thread.
+//!
+//! A graph too large for the configured cache, or a non-ASCII byte in the
+//! input, simply falls back to the ordered NFA. Captures use one NFA pass
+//! confined to the winning range.
+
+use crate::compile::{Program, Inst};
+use crate::control::Control;
+use std::collections::BTreeMap;
+
+const END: u8 = 128;
+const UNSET: u8 = 255;
+const STOP: usize = usize::MAX;
+const REGISTERS: usize = 32;
+const MAX_STATES: usize = 2048;
+const MAX_STEPS: usize = 250_000;
+
+/// A non-ASCII byte defers to the general matcher. A definitive miss
+/// stops the search, and cancellation always propagates as an error.
+pub(crate) enum Outcome {
+    Fallback,
+    Resolved(Option<(usize, usize)>),
+}
+
+pub(crate) struct Dfa {
+    symbols: [u8; 129],
+    contexts: [u8; 129],
+    stride: usize,
+    table: Vec<Edge>,
+    transfers: Vec<u8>,
+}
+
+struct Edge {
+    state: usize,
+    assignment: usize,
+    count: u8,
+    winner: u8,
+}
+
+impl Dfa {
+    pub fn build(program: &Program, limit: usize) -> Option<Self> {
+        if program.code.is_empty()
+            || program.code.len() > 256
+            || limit < std::mem::size_of::<Dfa>()
+        {
+            return None
+        }
+        let (symbols, contexts, alphabet, previous) = alphabet(program);
+        let width = alphabet.len() * previous.len();
+        let mut builder = Builder {
+            program,
+            budget: limit - std::mem::size_of::<Dfa>(),
+            work: MAX_STEPS,
+            table: Vec::new(),
+            assignments: Vec::new(),
+            queue: Vec::new(),
+            ids: BTreeMap::new(),
+            seen: vec![0; program.code.len()],
+            stack: Vec::new(),
+        };
+        builder.intern(Vec::new(), false)?;
+        let mut i = 0;
+        while i < builder.queue.len() {
+            let (seeds, settled) = builder.queue[i].clone();
+            builder.spend(width * std::mem::size_of::<Edge>())?;
+            for &before in &previous {
+                for &byte in &alphabet {
+                    builder.edge(&seeds, settled, before, byte)?;
+                }
+            }
+            i += 1;
+        }
+        for edge in &mut builder.table {
+            if edge.state != STOP {
+                edge.state *= width;
+            }
+        }
+        Some(Self {
+            symbols,
+            contexts,
+            stride: alphabet.len(),
+            table: builder.table,
+            transfers: builder.assignments,
+        })
+    }
+
+    pub fn find<C: Control>(
+        &self,
+        hay: &[u8],
+        start: usize,
+        earliest: bool,
+        prefix: Option<&crate::filter::Filter>,
+        control: &mut C,
+    ) -> Result<Outcome, C::Error> {
+        let mut previous = if start == 0 { END } else { hay[start - 1] };
+        if start > 0 && previous >= END {
+            return Ok(Outcome::Fallback)
+        }
+        let mut a = [0usize; REGISTERS + 1];
+        let mut b = [0usize; REGISTERS + 1];
+        let mut sources = &mut a;
+        let mut targets = &mut b;
+        let mut state = 0;
+        let mut winner = None;
+        let mut at = start;
+        while at <= hay.len() {
+            control.work(1)?;
+            // State zero has no live registers. Re-enter the SIMD scan and
+            // restore the preceding byte for any assertion at the new start.
+            if state == 0 && at != start {
+                if let Some(filter) = prefix {
+                    let Some(skip) = filter.earliest_start(&hay[at..], control)? else {
+                        return Ok(Outcome::Resolved(None))
+                    };
+                    at += skip;
+                    previous = hay[at - 1];
+                    if previous >= END {
+                        return Ok(Outcome::Fallback)
+                    }
+                }
+            }
+            let byte = if at == hay.len() { END } else { hay[at] };
+            if at < hay.len() && byte >= END {
+                return Ok(Outcome::Fallback)
+            }
+            let offset = self.contexts[previous as usize] as usize * self.stride
+                + self.symbols[byte as usize] as usize;
+            let edge = &self.table[state + offset];
+            sources[0] = at;
+            if edge.winner != UNSET {
+                winner = Some((sources[edge.winner as usize], at));
+                if earliest {
+                    return Ok(Outcome::Resolved(winner))
+                }
+            }
+            if edge.state == STOP {
+                break
+            }
+            for i in 0..edge.count as usize {
+                let from = self.transfers[edge.assignment + i] as usize;
+                targets[i + 1] = sources[from];
+            }
+            std::mem::swap(&mut sources, &mut targets);
+            state = edge.state;
+            previous = byte;
+            at += 1;
+        }
+        Ok(Outcome::Resolved(winner))
+    }
+}
+
+// Group adjacent bytes whose transitions and effects on assertions agree.
+// The virtual end symbol is distinct from NUL and every other byte.
+fn alphabet(p: &Program) -> ([u8; 129], [u8; 129], Vec<u8>, Vec<u8>) {
+    let mut first = [false; 129];
+    first[0] = true;
+    first[128] = true;
+    let mut look = false;
+    for op in &p.code {
+        match *op {
+            Inst::Byte(b, _) if b < 128 => {
+                first[b as usize] = true;
+                first[b as usize + 1] = true
+            }
+            Inst::Class(i, _) => {
+                for &(lo, hi) in &p.classes[i].ranges.0 {
+                    if lo >= 128 {
+                        break
+                    }
+                    first[lo as usize] = true;
+                    first[(hi + 1).min(128) as usize] = true;
+                }
+            }
+            Inst::Look(_, _) => look = true,
+            _ => {}
+        }
+    }
+    let mut contexts = [0; 129];
+    let mut previous = vec![END];
+    if look {
+        let mut seen = [0; 16];
+        for b in 0..END {
+            let word = b == b'_' || b.is_ascii_alphanumeric();
+            let tag = (word as usize)
+                | ((b == b'\n') as usize) << 1
+                | ((b == b'\r') as usize) << 2
+                | ((b == p.line) as usize) << 3;
+            if seen[tag] == 0 {
+                seen[tag] = previous.len() as u8;
+                previous.push(b);
+            }
+            contexts[b as usize] = seen[tag];
+            if b > 0 && contexts[b as usize - 1] != seen[tag] {
+                first[b as usize] = true
+            }
+        }
+    }
+    let mut symbols = [0; 129];
+    let mut alphabet = Vec::new();
+    for i in 0..=128 {
+        if first[i] {
+            alphabet.push(i as u8)
+        }
+        symbols[i] = (alphabet.len() - 1) as u8;
+    }
+    (symbols, contexts, alphabet, previous)
+}
+
+type Frontier = (Vec<usize>, bool);
+
+struct Builder<'a> {
+    program: &'a Program,
+    budget: usize,
+    work: usize,
+    table: Vec<Edge>,
+    assignments: Vec<u8>,
+    queue: Vec<Frontier>,
+    ids: BTreeMap<Frontier, usize>,
+    seen: Vec<usize>,
+    stack: Vec<(usize, u8)>,
+}
+
+impl Builder<'_> {
+    fn spend(&mut self, bytes: usize) -> Option<()> {
+        self.budget = self.budget.checked_sub(bytes)?;
+        Some(())
+    }
+
+    fn intern(&mut self, seeds: Vec<usize>, settled: bool) -> Option<usize> {
+        let key = (seeds, settled);
+        if let Some(id) = self.ids.get(&key) {
+            return Some(*id)
+        }
+        let id = self.queue.len();
+        if id >= MAX_STATES || key.0.len() > REGISTERS {
+            return None
+        }
+        self.spend(
+            2 * (std::mem::size_of::<Frontier>() + key.0.len() * std::mem::size_of::<usize>()),
+        )?;
+        self.ids.insert(key.clone(), id);
+        self.queue.push(key);
+        Some(id)
+    }
+
+    fn edge(&mut self, seeds: &[usize], settled: bool, before: u8, byte: u8) -> Option<()> {
+        let p = self.program;
+        let pair = [before, byte];
+        let begin = if before == END { 1 } else { 0 };
+        let end = if byte == END { 1 } else { 2 };
+        let turn = self.table.len() + 1;
+        if !settled {
+            self.stack.push((p.start, 0))
+        }
+        for i in (0..seeds.len()).rev() {
+            self.stack.push((seeds[i], (i + 1) as u8));
+        }
+        let mut dest = Vec::new();
+        let mut winner = UNSET;
+        let assignment = self.assignments.len();
+        while let Some((ip, from)) = self.stack.pop() {
+            self.work = self.work.checked_sub(1)?;
+            if self.seen[ip] == turn {
+                continue
+            }
+            self.seen[ip] = turn;
+            let target = match p.code[ip] {
+                Inst::Matched(_) => {
+                    winner = from;
+                    self.stack.clear();
+                    break
+                }
+                Inst::Split(a, b) => {
+                    self.stack.push((b, from));
+                    self.stack.push((a, from));
+                    continue
+                }
+                Inst::Save(_, next) => {
+                    self.stack.push((next, from));
+                    continue
+                }
+                Inst::Look(test, next) => {
+                    if test.matches(&pair[begin..end], 1 - begin, p.line) {
+                        self.stack.push((next, from));
+                    }
+                    continue
+                }
+                Inst::Class(i, jump) if byte != END && p.classes[i].contains(byte as u32) => jump,
+                Inst::Byte(b, jump) if byte != END && b == byte => jump,
+                _ => continue,
+            };
+            if !dest.contains(&target) {
+                if dest.len() == REGISTERS {
+                    return None
+                }
+                dest.push(target);
+                self.assignments.push(from);
+            }
+        }
+        self.spend(dest.len())?;
+        let count = dest.len() as u8;
+        let locked = settled || winner != UNSET;
+        let state = if byte == END || (locked && dest.is_empty()) {
+            STOP
+        } else {
+            self.intern(dest, locked)?
+        };
+        self.table.push(Edge {
+            state,
+            assignment,
+            count,
+            winner,
+        });
+        Some(())
+    }
+}

@@ -1,0 +1,194 @@
+#![dialect(Rust)]
+
+use super::{Client, Code, Error, Kind, Router, pump};
+use crate::health::Health;
+use crate::reflection::*;
+use rattle_protobuf::wire::Writer;
+use rattle_serde::Bytes;
+
+fn file(name: &str, dependencies: &[&str]) -> Writer {
+    let mut file = Writer::new();
+    file.string(1, name).unwrap();
+    file.string(2, "demo").unwrap();
+    for dependency in dependencies {
+        file.string(3, dependency).unwrap();
+    }
+    file
+}
+
+fn named(name: &str) -> Writer {
+    let mut output = Writer::new();
+    output.string(1, name).unwrap();
+    output
+}
+
+fn extension(name: &str, number: u64) -> Vec<u8> {
+    let mut field = named(name);
+    field.string(2, ".demo.Record").unwrap();
+    field.varint(3, number).unwrap();
+    field.varint(4, 1).unwrap();
+    field.varint(5, 9).unwrap();
+    field.finish()
+}
+
+// proto2 descriptors with two extensions and a diamond import graph.
+fn fixtures() -> Vec<Bytes> {
+    let mut base = file("base.proto", &[]);
+    base.bytes(4, named("Record").as_slice()).unwrap();
+    let mut left = file("left.proto", &["base.proto"]);
+    left.bytes(7, &extension("city", 103)).unwrap();
+    let mut right = file("right.proto", &["base.proto"]);
+    let mut outer = named("Outer");
+    outer.bytes(3, named("Inner").as_slice()).unwrap();
+    outer.bytes(6, &extension("state", 101)).unwrap();
+    right.bytes(4, outer.as_slice()).unwrap();
+    let main = file("main.proto", &["left.proto", "right.proto"]);
+    [main, left, right, base]
+        .into_iter()
+        .map(|file| Bytes(file.finish()))
+        .collect()
+}
+
+#[test]
+fn atomic_descriptor_imports_and_method_discovery() {
+    let mut index = Reflection::from_descriptor_set(STANDARD_DESCRIPTORS).unwrap();
+    let watch = index.method("/grpc.health.v1.Health/Watch").unwrap();
+    assert_eq!(watch.kind, Kind::ServerStreaming);
+    assert_eq!(watch.input, "grpc.health.v1.HealthCheckRequest");
+    assert_eq!(watch.output, "grpc.health.v1.HealthCheckResponse");
+    assert_eq!(index.methods().count(), 5);
+    index.add_descriptor_set(STANDARD_DESCRIPTORS).unwrap();
+    let health = index.file("grpc/health/v1/health.proto").unwrap();
+    for symbol in [
+        "grpc.health.v1.Health.Watch",
+        ".grpc.health.v1.HealthCheckResponse.ServingStatus",
+        "grpc.health.v1.HealthCheckResponse.SERVING",
+        "grpc.health.v1.HealthCheckResponse.status",
+    ] {
+        assert_eq!(index.file_containing_symbol(symbol).unwrap(), health);
+    }
+    let files = fixtures();
+    index.add_files(&files).unwrap();
+    assert_eq!(index.extension_numbers("demo.Record").unwrap(), vec![101, 103]);
+    assert_eq!(index.file_containing_extension(".demo.Record", 101).unwrap(), files[2].0.as_slice());
+    assert_eq!(index.file_containing_symbol("demo.Outer.Inner").unwrap(), files[2].0.as_slice());
+    let original = index.descriptor_set().unwrap();
+    for invalid in [
+        vec![Bytes(file("bad.proto", &["missing.proto"]).finish())],
+        vec![Bytes(file("aa.proto", &["bb.proto"]).finish()), Bytes(file("bb.proto", &["aa.proto"]).finish())],
+        vec![Bytes(file("ok.proto", &[]).finish()), Bytes(file("base.proto", &["left.proto"]).finish())],
+        vec![Bytes(Vec::new())],
+    ] {
+        assert!(matches!(index.add_files(&invalid), Err(Error::Descriptor(_))));
+        assert_eq!(original, index.descriptor_set().unwrap());
+    }
+    assert!(index.add_descriptor_set(b"\x0a\x80").is_err());
+    let second = Reflection::from_descriptor_set(&original).unwrap();
+    assert_eq!(second.file("left.proto"), Some(files[1].0.as_slice()));
+    assert_eq!(original, second.descriptor_set().unwrap());
+}
+
+#[test]
+fn reflection_answers_all_queries_and_recovers_from_in_band_errors() {
+    let mut router = Router::new();
+    Health::new().register(&mut router).unwrap();
+    let files = fixtures();
+    let mut registry = Reflection::new();
+    registry.add_files(&files).unwrap();
+    registry.register(&mut router).unwrap();
+    let mut server = router.server();
+    let mut client = Client::new("test");
+    let methods = ServerReflectionMethods::new().unwrap();
+    let call = methods.server_reflection_info(&mut client).unwrap();
+    let mut ask = |request| {
+        let input = ServerReflectionRequest {
+            host: "test".to_owned(),
+            message_request: request,
+        };
+        call.send(&mut client, &input).unwrap();
+        pump(&mut client, &mut server);
+        let reply = call.next(&mut client).unwrap().unwrap();
+        assert_eq!(reply.valid_host, "test");
+        assert_eq!(reply.original_request, Some(input));
+        reply.message_response.unwrap()
+    };
+    let MessageResponse::ErrorResponse(bad) = ask(None) else {
+        panic!("expected invalid request")
+    };
+    assert_eq!(bad.error_code, Code::InvalidArgument as i32);
+    let MessageResponse::ErrorResponse(missing) = ask(Some(MessageRequest::FileByFilename(
+        "unknown".to_owned(),
+    ))) else {
+        panic!("expected unknown file")
+    };
+    assert_eq!(missing.error_code, Code::NotFound as i32);
+    let MessageResponse::ListServicesResponse(list) = ask(Some(MessageRequest::ListServices(
+        String::new(),
+    ))) else {
+        panic!("expected services")
+    };
+    let names: Vec<_> = list.service.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec![crate::health::SERVICE_NAME, SERVICE_NAME, ALPHA_SERVICE_NAME]);
+    let MessageResponse::FileDescriptorResponse(main) = ask(Some(MessageRequest::FileByFilename(
+        "main.proto".to_owned(),
+    ))) else {
+        panic!("expected files")
+    };
+    assert_eq!(main.file_descriptor_proto, files);
+    let MessageResponse::FileDescriptorResponse(inner) = ask(Some(
+        MessageRequest::FileContainingSymbol("demo.Outer.Inner".to_owned()),
+    )) else {
+        panic!("expected nested message")
+    };
+    assert_eq!(inner.file_descriptor_proto, files[2..]);
+    let extension = ExtensionRequest {
+        containing_type: "demo.Record".to_owned(),
+        extension_number: 103,
+    };
+    let MessageResponse::FileDescriptorResponse(ext) = ask(Some(
+        MessageRequest::FileContainingExtension(extension),
+    )) else {
+        panic!("expected extension")
+    };
+    assert_eq!(ext.file_descriptor_proto, vec![files[1].clone(), files[3].clone()]);
+    let MessageResponse::AllExtensionNumbersResponse(all) = ask(Some(
+        MessageRequest::AllExtensionNumbersOfType("demo.Record".to_owned()),
+    )) else {
+        panic!("expected field numbers")
+    };
+    assert_eq!(all.extension_number, vec![101, 103]);
+    call.half_close(&mut client).unwrap();
+    pump(&mut client, &mut server);
+    assert!(call.status(&client).unwrap().is_ok());
+}
+
+#[test]
+fn reflection_alpha_uses_the_same_wire_contract_and_can_be_disabled() {
+    let methods = v1alpha::ServerReflectionMethods::new().unwrap();
+    let mut router = Router::new();
+    Reflection::new().register(&mut router).unwrap();
+    let mut server = router.server();
+    let mut client = Client::new("test");
+    let call = methods.server_reflection_info(&mut client).unwrap();
+    let request = v1alpha::ServerReflectionRequest {
+        host: String::new(),
+        message_request: Some(
+            v1alpha::server_reflection_request::MessageRequest::ListServices(String::new()),
+        ),
+    };
+    call.send(&mut client, &request).unwrap();
+    call.half_close(&mut client).unwrap();
+    pump(&mut client, &mut server);
+    let reply = call.next(&mut client).unwrap().unwrap();
+    assert_eq!(reply.original_request, Some(request));
+    pump(&mut client, &mut server);
+    assert!(call.status(&client).unwrap().is_ok());
+
+    let mut router = Router::new();
+    Reflection::new().register_v1(&mut router).unwrap();
+    let mut server = router.server();
+    let mut client = Client::new("test");
+    let call = methods.server_reflection_info(&mut client).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(call.status(&client).unwrap().code, Code::Unimplemented);
+}

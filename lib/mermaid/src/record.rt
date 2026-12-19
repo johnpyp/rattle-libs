@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+
+//! JSON and YAML documents form a graph of record cards. Scalar fields
+//! belong to the card where they occur. Paths identify nested collections
+//! independently of their (possibly repeated) display keys.
+
+mod value;
+
+use crate::*;
+use std::collections::BTreeMap;
+use value::{Record, Value};
+
+fn path(parent: &str, key: &str, index: bool) -> String {
+    let stem = if parent == "$" { "" } else { parent };
+    if index {
+        format!("{stem}[{key}]")
+    } else if !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        if stem.is_empty() {
+            key.to_string()
+        } else {
+            format!("{stem}.{key}")
+        }
+    } else {
+        let escaped = rattle_json::s(&key.to_string()).encode();
+        format!("{stem}[{escaped}]")
+    }
+}
+
+fn normalize(raw: &str) -> String {
+    let s = raw.strip_prefix("$.").unwrap_or(raw);
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(k) = rest.find("[\"") {
+        out.push_str(&rest[..k]);
+        rest = &rest[k + 2..];
+        let Some(end) = rest.find("\"]") else {
+            out.push_str("[\"");
+            break;
+        };
+        let key = &rest[..end];
+        if !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            if !out.is_empty() && !out.ends_with('.') {
+                out.push('.')
+            }
+            out.push_str(key);
+        } else {
+            out.push_str("[\"");
+            out.push_str(key);
+            out.push_str("\"]");
+        }
+        rest = &rest[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+struct Builder {
+    graph: Graph,
+    styles: Styles,
+    views: BTreeMap<String, bool>,
+    collapse: usize,
+    path_bytes: usize,
+}
+
+impl Builder {
+    fn statement(&mut self, raw: &str, line: usize) -> Result<bool, Error> {
+        let s = document::without_comment(raw).trim().trim_end_matches(';');
+        if let Some(rest) = s.strip_prefix("direction ") {
+            let dir = rest.trim().to_ascii_uppercase();
+            if !matches!(dir.as_str(), "LR" | "RL" | "TB" | "TD" | "BT") {
+                return Err(Error::new(line, "expected a record layout direction"));
+            }
+            self.graph.direction = dir;
+            return Ok(true);
+        }
+        if s.starts_with("style ") || s.starts_with("class ") || s.starts_with("classDef ") {
+            return Ok(self.styles.statement(&normalize(s)));
+        }
+        if let Some((target, suffix)) = s.split_once("@{") {
+            if !s.starts_with('"') && !s.starts_with('{') && suffix.ends_with('}') {
+                let meta = suffix.trim_end_matches('}').trim();
+                if let Some((key, value)) = meta.split_once(':') {
+                    if key.trim() == "view" {
+                        let collapsed = match label(value).as_str() {
+                            "collapsed" => true,
+                            "expanded" => false,
+                            _ => return Err(Error::new(line, "expected collapsed or expanded")),
+                        };
+                        self.views.insert(normalize(target.trim()), collapsed);
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn card(
+        &mut self,
+        id: &str,
+        heading: &str,
+        record: &Record,
+        depth: usize,
+    ) -> Result<(), Error> {
+        self.path_bytes += id.len();
+        limits::check(1, "record path bytes", 1024 * 1024, self.path_bytes)?;
+        let i = self.graph.ensure(id);
+        limits::check(
+            1,
+            "graph nodes",
+            Limits::HARD.max_nodes,
+            self.graph.nodes.len(),
+        )?;
+        let mut text = heading.to_string();
+        if let Some(name) = &record.anchor {
+            text.push_str(&format!(" &{name}"))
+        }
+        let mut rows = Vec::new();
+        let mut longest = 0;
+        let folded = self
+            .views
+            .get(id)
+            .copied()
+            .unwrap_or(depth >= self.collapse);
+        let entries: Vec<(String, &Record)> = match &record.kind {
+            Value::Scalar(s) => {
+                self.graph.nodes[i].text = format!("{text}\n---\n{s}");
+                return Ok(());
+            }
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(n, v)| (n.to_string(), v))
+                .collect(),
+            Value::Object(items) => items.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        };
+        let indexed = matches!(record.kind, Value::Array(_));
+        if folded || entries.is_empty() {
+            let count = if folded {
+                format!("… {} items", entries.len())
+            } else if indexed {
+                "[]".to_string()
+            } else {
+                "{}".to_string()
+            };
+            self.graph.nodes[i].text = format!("{text}\n---\n{count}");
+            return Ok(());
+        }
+        for (key, child) in entries {
+            let target = path(id, &key, indexed);
+            let name = if indexed {
+                format!("[{key}]")
+            } else if key.is_empty() || key.contains('\n') {
+                rattle_json::s(&key).encode()
+            } else {
+                key
+            };
+            let cell = match &child.kind {
+                Value::Scalar(value) => {
+                    if let Some(anchor) = &child.anchor {
+                        format!("&{anchor} {value}")
+                    } else {
+                        value.clone()
+                    }
+                }
+                Value::Object(v) if v.is_empty() => "{}".to_string(),
+                Value::Array(v) if v.is_empty() => "[]".to_string(),
+                _ => {
+                    self.card(&target, &name, child, depth + 1)?;
+                    self.graph.edge(id, &target, "");
+                    match &child.kind {
+                        Value::Array(v) => format!("[{}]", v.len()),
+                        Value::Object(v) => format!("{{{}}}", v.len()),
+                        _ => String::new(),
+                    }
+                }
+            };
+            let color = self.styles.emphasis(&target);
+            longest = longest.max(width(&name).min(20));
+            rows.push((name, cell, color));
+        }
+        text.push_str("\n---");
+        let mut row = 2;
+        for (name, cell, ink) in rows {
+            let gap = longest.saturating_sub(width(&name)) + 2;
+            text.push('\n');
+            text.push_str(&name);
+            text.push_str(&" ".repeat(gap));
+            text.push_str(&cell);
+            if let Some(color) = ink {
+                self.graph.nodes[i].rows.insert(row, color);
+            }
+            row += 1 + cell.bytes().filter(|&b| b == b'\n').count();
+        }
+        self.graph.nodes[i].text = text;
+        Ok(())
+    }
+}
+
+pub(crate) fn parse(doc: &Source) -> Result<Graph, Error> {
+    let mut builder = Builder {
+        graph: Graph::new("LR"),
+        styles: Styles::new(),
+        views: BTreeMap::new(),
+        collapse: doc
+            .config("json.collapseDepth")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(usize::MAX),
+        path_bytes: 0,
+    };
+    let mut body = String::new();
+    let mut start = doc.line;
+    let mut at = doc.line;
+    let mut in_meta = false;
+    let yaml = doc.kind == "yaml";
+    let lines = std::iter::once((doc.line, doc.header.as_str())).chain(
+        doc.lines
+            .iter()
+            .map(|line| (line.number, line.text.as_str())),
+    );
+    for (number, line) in lines {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if in_meta {
+            in_meta = !s.contains('}');
+            continue;
+        }
+        if body.is_empty() || !yaml {
+            if s.starts_with("accTitle:") || s.starts_with("accDescr:") {
+                continue;
+            }
+            if s.starts_with("accDescr {") {
+                in_meta = !s.contains('}');
+                continue;
+            }
+            if builder.statement(line, number)? {
+                continue;
+            }
+        }
+        if body.is_empty() {
+            start = number;
+            at = number;
+        }
+        while at < number {
+            body.push('\n');
+            at += 1
+        }
+        body.push_str(line);
+    }
+    let record = if yaml {
+        value::yaml(&body, start)?
+    } else {
+        value::json(data::json(&body, start)?)
+    };
+    builder.card("$", "$", &record, 0)?;
+    builder.styles.apply(&mut builder.graph)?;
+    Ok(builder.graph)
+}
+
+#[cfg(test)]
+mod tests;

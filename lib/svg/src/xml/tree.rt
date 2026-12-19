@@ -1,0 +1,253 @@
+#![dialect(Rust)]
+
+//! Construct full documents and icon fragments in the same flat arena.
+//! Track namespace changes only at the elements that introduce them.
+
+use std::collections::BTreeMap;
+use super::scan::{RawAttr, XmlScanner, XmlToken};
+use super::{NodeId, NodeKind, NsKind, XmlAttr, XmlDoc, XmlNode, classify_ns};
+use crate::limits::{CompileBudget, SvgError};
+
+#[derive(Default)]
+struct Namespaces {
+    bindings: BTreeMap<Box<str>, NsKind>,
+    changes: Vec<(Box<str>, Option<NsKind>)>,
+}
+
+impl Namespaces {
+    fn declare(&mut self, attrs: &[RawAttr]) {
+        for attr in attrs {
+            let Some(prefix) = declaration(attr) else {
+                continue
+            };
+            let previous = self
+                .bindings
+                .insert(prefix.into(), classify_ns(&attr.value));
+            self.changes.push((prefix.into(), previous));
+        }
+    }
+
+    fn restore(&mut self, mark: usize) {
+        while self.changes.len() > mark {
+            let (prefix, previous) = self.changes.pop().unwrap();
+            if let Some(ns) = previous {
+                self.bindings.insert(prefix, ns);
+            } else {
+                self.bindings.remove(&prefix);
+            }
+        }
+    }
+
+    fn element(&self, prefix: &str) -> NsKind {
+        let implicit = if prefix.is_empty() {
+            NsKind::Svg
+        } else {
+            NsKind::Other
+        };
+        self.bindings.get(prefix).copied().unwrap_or(implicit)
+    }
+
+    fn attributes(&self, attrs: Vec<RawAttr>) -> Vec<XmlAttr> {
+        let mut resolved = Vec::with_capacity(attrs.len());
+        for attr in attrs {
+            if declaration(&attr).is_some() {
+                continue
+            }
+            let ns = match attr.prefix.as_ref() {
+                "" => NsKind::Svg,
+                "xml" => NsKind::Xml,
+                prefix => self.element(prefix),
+            };
+            resolved.push(XmlAttr {
+                ns,
+                local: attr.local,
+                value: attr.value,
+            });
+        }
+        resolved
+    }
+}
+
+fn declaration(attr: &RawAttr) -> Option<&str> {
+    match attr.prefix.as_ref() {
+        "" if attr.local.as_ref() == "xmlns" => Some(""),
+        "xmlns" => Some(&attr.local),
+        _ => None,
+    }
+}
+
+pub(crate) fn has_svg_root(input: &str, limit: usize) -> bool {
+    let mut scanner = XmlScanner::new(input, limit);
+    loop {
+        match scanner.next_token() {
+            Ok(Some(XmlToken::Text(text))) if text.trim().is_empty() => {}
+            Ok(
+                Some(
+                    XmlToken::OpenTag {
+                        prefix,
+                        local,
+                        attrs,
+                        ..
+                    },
+                ),
+            ) => {
+                let mut namespaces = Namespaces::default();
+                namespaces.declare(&attrs);
+                return local.as_ref() == "svg" && namespaces.element(&prefix) == NsKind::Svg;
+            }
+            _ => return false,
+        }
+    }
+}
+
+struct OpenElement {
+    id: NodeId,
+    prefix: Box<str>,
+    scope: usize,
+}
+
+#[derive(Default)]
+struct Tree {
+    nodes: Vec<XmlNode>,
+    stack: Vec<OpenElement>,
+    namespaces: Namespaces,
+}
+
+impl Tree {
+    fn push(&mut self, kind: NodeKind) -> Result<NodeId, SvgError> {
+        let parent = self.stack.last().map(|entry| entry.id);
+        let id = NodeId::try_from(self.nodes.len()).map_err(|_| SvgError::new(
+            "Too many XML nodes",
+        ))?;
+        let mut previous = None;
+        if let Some(pid) = parent {
+            let parent = &mut self.nodes[pid as usize];
+            previous = parent.last_child.replace(id);
+            if let Some(last) = previous {
+                self.nodes[last as usize].next_sibling = Some(id);
+            } else {
+                parent.first_child = Some(id);
+            }
+        } else if id != 0 {
+            return Err(SvgError::new("SVG: multiple root XML elements"));
+        }
+        self.nodes.push(XmlNode {
+            kind,
+            parent,
+            first_child: None,
+            last_child: None,
+            prev_sibling: previous,
+            next_sibling: None,
+        });
+        Ok(id)
+    }
+
+    fn open(
+        &mut self,
+        prefix: Box<str>,
+        tag: Box<str>,
+        attrs: Vec<RawAttr>,
+        empty: bool,
+    ) -> Result<(), SvgError> {
+        let scope = self.namespaces.changes.len();
+        self.namespaces.declare(&attrs);
+        let ns = self.namespaces.element(&prefix);
+        let attrs = self.namespaces.attributes(attrs);
+        let id = self.push(NodeKind::Element { ns, tag, attrs })?;
+        if empty {
+            self.namespaces.restore(scope);
+        } else {
+            self.stack.push(OpenElement { id, prefix, scope });
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, prefix: &str, local: &str) -> Result<(), SvgError> {
+        let Some(open) = self.stack.pop() else {
+            return Err(SvgError::new("SVG: unexpected closing XML tag"));
+        };
+        let kind = &self.nodes[open.id as usize].kind;
+        if open.prefix.as_ref() != prefix
+            || !matches!(kind, NodeKind::Element { tag, .. } if tag.as_ref() == local)
+        {
+            return Err(SvgError::new("SVG: mismatched closing XML tag"));
+        }
+        self.namespaces.restore(open.scope);
+        Ok(())
+    }
+
+    fn parse(mut self, input: &str, budget: &mut CompileBudget) -> Result<XmlDoc, SvgError> {
+        let mut scanner = XmlScanner::new(input, budget.max_bytes);
+        // The synthetic fragment root is outside the user's input and cannot
+        // be closed by a tag in the fragment.
+        let base = self.stack.len();
+        while let Some(token) = scanner.next_token()? {
+            match token {
+                XmlToken::OpenTag {
+                    prefix,
+                    local,
+                    attrs,
+                    self_closing,
+                } => {
+                    // Allow a self-closing leaf inside the deepest open container.
+                    let depth = self.stack.len().saturating_sub(usize::from(self_closing));
+                    if depth > budget.max_xml_depth {
+                        return Err(SvgError::new(format!(
+                            "SVG exceeds maximum nesting depth of {}", budget.max_xml_depth
+                        )));
+                    }
+                    budget.charge_nodes(1)?;
+                    self.open(prefix, local, attrs, self_closing)?;
+                }
+                XmlToken::CloseTag { prefix, local } => {
+                    if self.stack.len() == base {
+                        return Err(SvgError::new("SVG: unexpected closing XML tag"));
+                    }
+                    self.close(&prefix, &local)?;
+                }
+                XmlToken::Text(text) => {
+                    if self.stack.is_empty() {
+                        if !text.trim().is_empty() {
+                            return Err(SvgError::new("SVG: unexpected text outside root element"));
+                        }
+                    } else if !text.is_empty() {
+                        budget.charge_nodes(1)?;
+                        self.push(NodeKind::Text(text.into_boxed_str()))?;
+                    }
+                }
+            }
+        }
+        if self.stack.len() != base {
+            return Err(SvgError::new("SVG: unclosed XML element"));
+        }
+        if self.nodes.is_empty() {
+            return Err(SvgError::new("SVG: empty XML document"));
+        }
+        Ok(XmlDoc {
+            nodes: self.nodes,
+            root: 0,
+        })
+    }
+}
+
+impl XmlDoc {
+    pub(crate) fn parse(input: &str, budget: &mut CompileBudget) -> Result<Self, SvgError> {
+        Tree::default().parse(input, budget)
+    }
+
+    /// Parse inner markup under a synthetic SVG root without rewriting the source.
+    pub(crate) fn parse_fragment(
+        input: &str,
+        budget: &mut CompileBudget,
+    ) -> Result<Self, SvgError> {
+        let mut tree = Tree::default();
+        tree.namespaces
+            .bindings
+            .insert("xlink".into(), NsKind::Xlink);
+        tree.open("".into(), "svg".into(), Vec::new(), false)?;
+        tree.parse(input, budget)
+    }
+}
+
+#[cfg(test)]
+mod tests;

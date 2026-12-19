@@ -1,0 +1,188 @@
+#![dialect(Rust)]
+
+//! Checks for kernel guarantees required by the safe constructors.
+
+use super::*;
+use std::cell::Cell;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::linux::{fcntl_add_seals, memfd_create};
+
+const F_ADD_SEALS: u32 = 1033;
+const GROW: u32 = 4;
+const SHRINK: u32 = 2;
+const WRITE: u32 = 8;
+const FUTURE_WRITE: u32 = 16;
+
+fn memory_file() -> io::Result<File> {
+    // MFD_CLOEXEC | MFD_ALLOW_SEALING
+    let fd = memfd_create(b"rattle_mmap\0", 3);
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(-fd as i32))
+    }
+    let mut file = unsafe { File::from_raw_fd(fd as i32) };
+    file.write_all(b"Hello, world!")?;
+    Ok(file)
+}
+
+fn seal(file: &File, seals: u32) {
+    assert_eq!(fcntl_add_seals(file.as_raw_fd() as u32, F_ADD_SEALS, seals), 0);
+}
+
+#[test]
+fn one_descriptor_is_used_for_the_seal_check_and_the_map() -> io::Result<()> {
+    struct Source<'a> {
+        file: &'a File,
+        calls: &'a Cell<usize>,
+    }
+
+    impl MmapAsRawDesc for Source<'_> {
+        fn as_raw_desc(&self) -> MmapRawDescriptor {
+            self.calls.set(self.calls.get() + 1);
+            self.file.as_raw_fd().as_raw_desc()
+        }
+    }
+
+    let calls = Cell::new(0);
+    let file = memory_file()?;
+    seal(&file, SHRINK | WRITE);
+    let view = Mmap::map_if_safe(Source {
+        file: &file,
+        calls: &calls,
+    })?;
+    assert_eq!(calls.get(), 1);
+    assert_eq!(view.as_slice(), b"Hello, world!");
+    Ok(())
+}
+
+#[test]
+fn immutable_requires_both_no_shrink_and_no_write() -> io::Result<()> {
+    let file = memory_file()?;
+    assert!(Mmap::map_if_safe(&file).unwrap_err().not_safe());
+    seal(&file, SHRINK);
+    assert!(Mmap::map_if_safe(&file).unwrap_err().not_safe());
+    seal(&file, WRITE);
+    let map = Mmap::map_if_safe(&file)?;
+    assert_eq!(map.as_slice(), b"Hello, world!");
+    assert!(map.make_mut().is_err());
+
+    for incomplete in [WRITE, GROW | SHRINK, SHRINK | FUTURE_WRITE] {
+        let file = memory_file()?;
+        seal(&file, incomplete);
+        assert!(Mmap::map_if_safe(file.as_raw_fd()).unwrap_err().not_safe());
+    }
+    Ok(())
+}
+
+#[test]
+fn sealed_descriptor_windows_survive_close_and_check_bounds() -> io::Result<()> {
+    let file = memory_file()?;
+    seal(&file, SHRINK | WRITE);
+    let fd = file.as_raw_fd();
+    let options = MmapOptions::new().offset(7);
+    let tail = options.map_if_safe(fd)?;
+    let short = options.len(5).map_if_safe(&file)?;
+    let empty = options.len(0).map_if_safe(&file)?;
+    assert!(empty.is_empty());
+    assert!(options.len(7).map_if_safe(&file).unwrap_err().not_safe());
+    assert!(options.offset(14).map_if_safe(fd).unwrap_err().map_failed());
+    assert!(options.offset(u64::MAX).len(1).map_if_safe(fd).unwrap_err().map_failed());
+    assert!(options.len(usize::MAX).map_if_safe(fd).unwrap_err().map_failed());
+    drop(file);
+    assert_eq!(tail.as_slice(), b"world!");
+    assert_eq!(short.as_slice(), b"world");
+    Ok(())
+}
+
+#[test]
+fn ordinary_files_and_invalid_descriptors_have_distinct_errors() -> io::Result<()> {
+    let file = fixture(b"ordinary", true)?;
+    let denied = Mmap::map_if_safe(&file).unwrap_err();
+    assert!(denied.not_safe());
+    assert!(!denied.map_failed());
+    assert!(!denied.not_supported());
+    assert!(denied.to_string().contains("fs-verity"));
+    assert_eq!(io::Error::from(denied).kind(), io::ErrorKind::InvalidInput);
+    let failure = Mmap::map_if_safe(-1).unwrap_err();
+    assert!(failure.map_failed());
+    assert!(!failure.not_safe());
+    assert_eq!(io::Error::from(failure).raw_os_error(), Some(9));
+    assert!(MmapRaw::map_raw(-1).is_err());
+    Ok(())
+}
+
+#[test]
+fn verity_file_is_accepted_where_supported() -> io::Result<()> {
+    // This ioctl is limited to the unlinked test fixture. Some test
+    // filesystems do not have fs-verity enabled.
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: usize, arg: *const u32) -> i32;
+    }
+    let file = fixture(b"verity", true)?;
+    let mut arg = [0u32; 32];
+    arg[0] = 1; // version
+    arg[1] = 1; // SHA-256
+    arg[2] = 4096;
+    if unsafe { ioctl(file.as_raw_fd(), 0x40806685, arg.as_ptr()) } != 0 {
+        let error = linux::last_error();
+        if matches!(error.raw_os_error(), Some(1 | 25 | 95)) {
+            eprintln!("fs-verity unavailable on test filesystem: {error}");
+            return Ok(())
+        }
+        return Err(error)
+    }
+    let view = Mmap::map_if_safe(&file)?;
+    assert_eq!(view.as_slice(), b"verity");
+    Ok(())
+}
+
+#[test]
+fn remove_is_limited_to_whole_pages_of_an_isolated_memfd() -> io::Result<()> {
+    let page = linux::page_size();
+    let file = memory_file()?;
+    file.set_len((page * 3) as u64)?;
+    let mut shared = unsafe { MmapMut::map_mut(&file) }?;
+    shared.fill(57);
+    // This disposable memory file is exclusively held by the test. Reject
+    // requests that would erase extra bytes due to kernel page rounding.
+    for (start, len) in [(1, page), (page, page - 1), (page, page + 1)] {
+        invalid(unsafe { shared.unchecked_advise_range(UncheckedAdvice::Remove, start, len) });
+    }
+    assert!(shared.iter().all(|&b| b == 57));
+    unsafe { shared.unchecked_advise_range(UncheckedAdvice::Remove, page, page) }?;
+    shared.flush()?;
+    drop(shared);
+    let remaining = unsafe { Mmap::map(&file) }?;
+    assert!(remaining[..page].iter().all(|&b| b == 57));
+    assert!(remaining[page..page * 2].iter().all(|&b| b == 0));
+    assert!(remaining[page * 2..].iter().all(|&b| b == 57));
+    Ok(())
+}
+
+#[test]
+fn hugetlb_file_windows_use_the_backing_page_size_and_unmap_on_drop() -> io::Result<()> {
+    // MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_2MB. Reserve no physical pages.
+    // Only inspect the address and process map entry, never the contents.
+    let fd = memfd_create(b"rattle-mmap-huge\0", 1 | 4 | (21 << 26));
+    if fd < 0 {
+        if matches!(fd, -1 | -22 | -38 | -95) {
+            eprintln!("Huge memfds are unavailable on this host");
+            return Ok(())
+        }
+        return Err(io::Error::from_raw_os_error(-fd as i32))
+    }
+    let file = unsafe { File::from_raw_fd(fd as i32) };
+    let huge: usize = 1 << 21;
+    file.set_len(huge as u64)?;
+    let start = linux::page_size() + 31;
+    let raw = MmapOptions::new()
+        .offset(start as u64)
+        .len(6)
+        .no_reserve_swap()
+        .map_raw(&file)?;
+    assert_eq!(raw.len(), 6);
+    assert_eq!((raw.as_ptr() as usize) % huge, start);
+    assert!(fs::read_to_string("/proc/self/maps")?.contains("memfd:rattle-mmap-huge"));
+    drop(raw);
+    assert!(!fs::read_to_string("/proc/self/maps")?.contains("memfd:rattle-mmap-huge"));
+    Ok(())
+}

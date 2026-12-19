@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+
+//! Read or write exactly one message. Keep the same buffered reader for
+//! subsequent messages. After any error the connection must be discarded.
+
+use std::io::{BufRead, ErrorKind, Write};
+use crate::head::{self, Plan};
+use crate::{Error, Limits, Request, RequestHead, Response, Result, body, encode};
+
+/// Clean EOF between requests is None. EOF inside a message is an error.
+pub fn read_request(input: &mut impl BufRead, limits: &Limits) -> Result<Option<Request>> {
+    let mut body = Vec::new();
+    let Some(mut request) = read_request_into(input, &mut body, limits)? else {
+        return Ok(None);
+    };
+    request.body = body;
+    Ok(Some(request))
+}
+
+/// Stream decoded body bytes into a sink and retain just the head and
+/// trailers. On error discard the connection and any partial sink output.
+pub fn read_request_into(
+    input: &mut impl BufRead,
+    sink: &mut impl Write,
+    limits: &Limits,
+) -> Result<Option<Request>> {
+    if !has_request(input)? {
+        return Ok(None);
+    }
+    let mut head = RequestHead::default();
+    let plan = head.read(input, limits, false)?;
+    let trailers = body::read(input, sink, plan.length, limits)?;
+    Ok(Some(head.complete(Vec::new(), trailers)))
+}
+
+/// Wait for the first byte separately. A keep-alive timeout between messages
+/// is different from a deadline during a partially received request.
+pub(crate) fn has_request(input: &mut impl BufRead) -> Result<bool> {
+    loop {
+        match input.fill_buf() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => return Ok(!result?.is_empty()),
+        }
+    }
+}
+
+impl RequestHead {
+    /// Retain the method even if a later field fails. Error responses to
+    /// HEAD must suppress their body just like successful responses do.
+    pub(crate) fn read(
+        &mut self,
+        input: &mut impl BufRead,
+        limits: &Limits,
+        allow_upgrade: bool,
+    ) -> Result<Plan> {
+        let mut remaining = limits.max_header_bytes;
+        let start = head::line(input, &mut remaining, Error::HeaderLimit)?;
+        let mut words = start.split(' ');
+        self.method = String::from(words.next().ok_or(Error::StartLine)?);
+        self.target = String::from(words.next().ok_or(Error::StartLine)?);
+        let version = words.next().ok_or(Error::StartLine)?;
+        if words.next().is_some() {
+            return Err(Error::StartLine);
+        }
+        if version != "HTTP/1.1" {
+            return Err(Error::Version);
+        }
+        self.headers = head::fields(input, &mut remaining, limits, false)?;
+        if allow_upgrade && self.headers.get("upgrade").is_some() && !self.target.starts_with('/') {
+            self.target = crate::upgrade::origin_target(&self.target, &self.headers)?;
+        }
+        head::request_plan(&self.method, &self.target, &self.headers, allow_upgrade)
+    }
+}
+
+/// Reads one response, including informational responses. The original
+/// request method determines whether a representation may follow the head.
+pub fn read_response(input: &mut impl BufRead, method: &str, limits: &Limits) -> Result<Response> {
+    let mut body = Vec::new();
+    let mut reply = read_response_into(input, method, &mut body, limits)?;
+    reply.body = body;
+    Ok(reply)
+}
+
+/// Decode one response to a sink, including its trailer fields. HEAD and
+/// no-content statuses never send bytes to the sink.
+pub fn read_response_into(
+    input: &mut impl BufRead,
+    method: &str,
+    sink: &mut impl Write,
+    limits: &Limits,
+) -> Result<Response> {
+    let (mut reply, plan) = response_head(input, method, limits)?;
+    reply.trailers = response_body(input, sink, reply.status, plan, limits)?;
+    Ok(reply)
+}
+
+pub(crate) fn response_head(
+    input: &mut impl BufRead,
+    method: &str,
+    limits: &Limits,
+) -> Result<(Response, Plan)> {
+    let (reply, http11) = response_fields(input, limits)?;
+    let mut plan = head::response(method, reply.status, &reply.headers)?;
+    if !http11 {
+        if reply.headers.get("transfer-encoding").is_some() {
+            return Err(Error::TransferEncoding);
+        }
+        plan.close = true;
+    }
+    Ok((reply, plan))
+}
+
+pub(crate) fn response_fields(
+    input: &mut impl BufRead,
+    limits: &Limits,
+) -> Result<(Response, bool)> {
+    let mut remaining = limits.max_header_bytes;
+    let start = head::line(input, &mut remaining, Error::HeaderLimit)?;
+    let (version, rest) = start.split_once(' ').ok_or(Error::StartLine)?;
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(Error::Version);
+    }
+    let (digits, _) = rest.split_once(' ').ok_or(Error::StartLine)?;
+    if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::StartLine);
+    }
+    let status = digits.parse::<u16>().map_err(|_| Error::StartLine)?;
+    let mut reply = Response::new(status);
+    reply.headers = head::fields(input, &mut remaining, limits, false)?;
+    Ok((reply, version == "HTTP/1.1"))
+}
+
+pub(crate) fn response_body(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    status: u16,
+    plan: Plan,
+    limits: &Limits,
+) -> Result<crate::Headers> {
+    let mut budget = *limits;
+    if status == 205 {
+        budget.max_body_bytes = 0;
+    }
+    match body::read(input, output, plan.length, &budget) {
+        Err(Error::BodyLimit) if status == 205 => Err(Error::UnexpectedBody),
+        result => result,
+    }
+}
+
+/// Host is required here. Connection::request supplies it automatically.
+pub fn write_request(output: &mut impl Write, request: &Request, limits: &Limits) -> Result<()> {
+    encode::request(request, request.body.len(), limits)?.write(output, &request.body)
+}
+
+/// HEAD sends representation metadata only, even when the handler supplied
+/// the full representation. A body on a 1xx, 204, 205 or 304 is an error.
+pub fn write_response(
+    output: &mut impl Write,
+    method: &str,
+    reply: &Response,
+    limits: &Limits,
+) -> Result<()> {
+    encode::response(method, reply, reply.body.len(), limits)?.write(output, &reply.body)
+}

@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+use super::*;
+use rattle_search::{Binary, Literal};
+
+#[test]
+fn automatic_text_and_raw_bytes() {
+    let data = &b"\xff\xfeA\0\n\0x\0"[..];
+    let opts = Options {
+        binary: Binary::Quit(0),
+        ..Options::default()
+    };
+    let auto = Input::new()
+        .search_reader(&Literal(b"x"), data, &opts, |r| {
+            assert_eq!((r.line_number, r.offset), (2, 2));
+            assert_eq!(r.bytes, b"x");
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(auto.matches, 1);
+    let raw = Input::new()
+        .raw()
+        .search_reader(&Literal(b"x"), data, &opts, |_| panic!())
+        .unwrap();
+    assert_eq!(raw.binary_offset, Some(3));
+}
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct Short<'a> {
+    input: &'a [u8],
+    width: usize,
+}
+
+impl Read for Short<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.width.min(out.len());
+        self.input.read(&mut out[..n])
+    }
+}
+
+#[test]
+fn split_marks_and_incomplete_byte_sequences() {
+    for (input, want) in [
+        (&b"\xef\xbb\xbfx\n"[..], &b"x\n"[..]),
+        (b"\xff\xfex\x00\n\x00", b"x\n"),
+        (b"\xfe\xff\0x\0\n", b"x\n"),
+        (b"\xffx\n", b"\xffx\n"),
+        (b"\xfe", b"\xfe"),
+        (b"\xef\xbb", b"\xef\xbb"),
+        (b"\xef\xbby", b"\xef\xbby"),
+    ] {
+        for width in 1..=input.len() {
+            let mut output = Vec::new();
+            let stats = Input::new()
+                .search_reader(
+                    &Literal(b""),
+                    Short { input, width },
+                    &Options::default(),
+                    |r| {
+                        output.extend_from_slice(r.bytes);
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            assert_eq!(output.as_slice(), want);
+            assert_eq!(stats.bytes_searched, want.len() as u64);
+        }
+    }
+}
+
+#[test]
+fn source_byte_limit_precedes_expansion_and_bom_removal() {
+    let opts = Options {
+        max_bytes: Some(1),
+        ..Options::default()
+    };
+    let latin = Encoding::for_label("windows-1252").unwrap();
+    let input = Input::new().encoding(latin);
+    let stats = input
+        .search_reader(&Literal("€".as_bytes()), &b"\x80\x80"[..], &opts, |r| {
+            assert_eq!(r.bytes, "€".as_bytes());
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(stats.matches, 1);
+    assert_eq!(stats.bytes_searched, 3);
+    let utf = &b"\xef\xbb\xbfX"[..];
+    let opts = Options {
+        max_bytes: Some(3),
+        ..opts
+    };
+    let stats = Input::new()
+        .search_slice(&Literal(b"X"), utf, &opts, |_| panic!())
+        .unwrap();
+    assert_eq!(stats.matches, 0);
+    assert_eq!(stats.bytes_searched, 0);
+    let stats = Input::new()
+        .bom_sniffing(false)
+        .search_slice(&Literal(b"X"), utf, &opts, |_| panic!())
+        .unwrap();
+    assert_eq!(stats.bytes_searched, 3);
+}
+
+#[test]
+fn strict_decoder_reports_invalid_data_without_swallowing_reader_errors() {
+    let mut s = Searcher::new();
+    let input = Input::new().encoding(Encoding::Utf8).strict(true);
+    let err = input
+        .search_reader(&Literal(b"x"), &b"\xffx"[..], s.options(), |_| Ok(true))
+        .unwrap_err();
+    assert!(matches!(err, SearchError::Io(e) if e.kind() == io::ErrorKind::InvalidData));
+    let err = input
+        .search_slice(&Literal(b"x"), b"x", s.options(), |_| Err("stop".into()))
+        .unwrap_err();
+    assert!(matches!(err, SearchError::Sink(message) if message == "stop"));
+    let mut sink = Records(|_: Record<'_>| Ok::<bool, u8>(true));
+    let err = input
+        .search_reader_into(&mut s, &Literal(b"x"), &b"\xffx"[..], &mut sink)
+        .unwrap_err();
+    assert!(matches!(err, SearchError::Io(e) if e.kind()==io::ErrorKind::InvalidData));
+    let stats = input
+        .strict(false)
+        .search_reader_into(&mut s, &Literal(b"x"), &b"\xffx"[..], &mut sink)
+        .unwrap();
+    assert_eq!(stats.bytes_searched, 4);
+    assert_eq!(stats.matches, 1);
+}
+
+#[test]
+fn unmarked_data_uses_full_windows_after_the_bom_probe() {
+    let mut all = vec![b'x'; 10_000];
+    all[3] = b'\n';
+    all[9500] = 0;
+    let opts = Options {
+        binary: Binary::Quit(0),
+        ..Options::default()
+    };
+    let stats = Input::new()
+        .search_reader(&Literal(b"x"), all.as_slice(), &opts, |_| panic!())
+        .unwrap();
+    assert_eq!(stats.binary_offset, Some(9500));
+    assert_eq!(stats.matched_records, 0);
+    // A record complete within the mark probe is delivered immediately.
+    all[1] = b'\n';
+    let stats = Input::new()
+        .search_reader(&Literal(b"x"), all.as_slice(), &opts, |_| Ok(true))
+        .unwrap();
+    assert_eq!(stats.matched_records, 1);
+    assert_eq!(stats.binary_offset, Some(9500));
+    struct Live(bool);
+    impl Read for Live {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.0);
+            self.0 = true;
+            dst[..2].copy_from_slice(b"x\n");
+            Ok(2)
+        }
+    }
+    let stats = Input::new()
+        .search_reader(&Literal(b"x"), Live(false), &opts, |_| Ok(false))
+        .unwrap();
+    assert!(stats.stopped);
+}
+
+#[test]
+fn mapped_paths_and_positioned_readers() -> io::Result<()> {
+    // The test is the sole writer. Close it before enabling mapping.
+    let root = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = format!("{root}/search-io-{stamp}");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(b"x\nnext\n")?;
+    drop(file);
+    let mut reader = File::open(&path)?;
+    let input = unsafe { Input::new().memory_map(true) };
+    let opts = Options::default();
+    let matcher = Literal(b"x");
+    let stats = input
+        .search_path(&matcher, &path, &opts, |_| Ok(true))
+        .unwrap();
+    assert_eq!(stats.matches, 2);
+    let stats = Searcher::new()
+        .search_path(
+            &matcher,
+            &path,
+            &mut Records(|_: Record<'_>| Ok::<bool, u8>(true)),
+        )
+        .unwrap();
+    assert_eq!(stats.matches, 2);
+    fs::remove_file(&path)?;
+    let error = input
+        .search_path(&matcher, &path, &opts, |_| Ok(true))
+        .unwrap_err();
+    assert!(matches!(error, SearchError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+    let error = input
+        .search_file(&matcher, &reader, &opts, |_| Err("done".into()))
+        .unwrap_err();
+    assert!(matches!(error, SearchError::Sink(message) if message == "done"));
+    let stats = input
+        .search_file(&matcher, &reader, &opts, |_| Ok(true))
+        .unwrap();
+    assert_eq!(stats.matched_records, 2);
+    assert_eq!(reader.seek(SeekFrom::Current(0))?, 0);
+    reader.seek(SeekFrom::Start(2))?;
+    let stats = input
+        .search_file(&matcher, &reader, &opts, |_| Ok(true))
+        .unwrap();
+    assert_eq!(stats.matches, 1);
+    assert_eq!(stats.bytes_searched, 5);
+    Ok(())
+}

@@ -1,0 +1,296 @@
+#![dialect(Rust)]
+
+mod edit;
+mod row;
+mod tableau;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::{
+    AddConstraintError, Constraint, Expression, InternalSolverError, RelationalOperator,
+    RemoveConstraintError, Strength, Variable,
+};
+use row::{near_zero, Row};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    External(Variable),
+    Slack,
+    Error,
+    Dummy,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Symbol(usize, Kind);
+
+impl Symbol {
+    fn external(self) -> bool {
+        matches!(self.1, Kind::External(_))
+    }
+
+    fn pivotable(self) -> bool {
+        matches!(self.1, Kind::Slack | Kind::Error)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct Tag {
+    marker: Symbol,
+    other: Option<Symbol>,
+}
+
+struct VariableData {
+    symbol: Symbol,
+    references: usize,
+    previous: f64,
+}
+
+struct Edit {
+    tag: Tag,
+    constraint: Constraint,
+    value: f64,
+}
+
+/// An incremental system of required linear relations and weighted preferences.
+/// Each entry in `rows` expresses one basic symbol in terms of nonbasic symbols.
+#[derive(Default)]
+pub struct Solver {
+    constraints: HashMap<Constraint, Tag>,
+    variables: HashMap<Variable, VariableData>,
+    edits: HashMap<Variable, Edit>,
+    rows: BTreeMap<Symbol, Row>,
+    objective: Row,
+    artificial: Option<Row>,
+    infeasible: Vec<Symbol>,
+    next_id: usize,
+    changed: HashSet<Variable>,
+    changes: Vec<(Variable, f64)>,
+}
+
+impl Solver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remove every constraint and edit, keeping the solver ready for reuse.
+    pub fn reset(&mut self) {
+        self.constraints.clear();
+        self.variables.clear();
+        self.edits.clear();
+        self.rows.clear();
+        self.objective = Row::default();
+        self.artificial = None;
+        self.infeasible.clear();
+        self.next_id = 0;
+        self.changed.clear();
+        self.changes.clear();
+    }
+
+    /// Add constraints in order, stopping at the first error.
+    pub fn add_constraints<I: IntoIterator<Item = Constraint>>(
+        &mut self,
+        constraints: I,
+    ) -> Result<(), AddConstraintError> {
+        for constraint in constraints {
+            self.add_constraint(constraint)?;
+        }
+        Ok(())
+    }
+
+    pub fn has_constraint(&self, constraint: &Constraint) -> bool {
+        self.constraints.contains_key(constraint)
+    }
+
+    /// Add one constraint and restore the minimum weighted error.
+    pub fn add_constraint(&mut self, constraint: Constraint) -> Result<(), AddConstraintError> {
+        if self.has_constraint(&constraint) {
+            return Err(AddConstraintError::DuplicateConstraint);
+        }
+        let (mut row, tag) = self.create_row(&constraint);
+        let mut subject = row.subject(tag);
+        if subject.is_none() && row.cells.iter().all(|(s, _)| s.1 == Kind::Dummy) {
+            // Required equalities have only dummy markers left when redundant.
+            if !near_zero(row.constant) {
+                self.release(constraint.expr());
+                return Err(AddConstraintError::UnsatisfiableConstraint);
+            }
+            subject = Some(tag.marker);
+        }
+        if let Some(s) = subject {
+            row.solve_for(s);
+            self.insert_row(s, row);
+        } else if !self.add_artificial(row)? {
+            self.release(constraint.expr());
+            self.optimize()?;
+            return Err(AddConstraintError::UnsatisfiableConstraint);
+        }
+        self.constraints.insert(constraint, tag);
+        self.optimize()?;
+        Ok(())
+    }
+
+    pub fn remove_constraint(
+        &mut self,
+        constraint: &Constraint,
+    ) -> Result<(), RemoveConstraintError> {
+        let tag = self
+            .constraints
+            .remove(constraint)
+            .ok_or(RemoveConstraintError::UnknownConstraint)?;
+        // The cost must disappear before pivoting the marker into the basis.
+        for symbol in [Some(tag.marker), tag.other].into_iter().flatten() {
+            if symbol.1 == Kind::Error {
+                let weight = -constraint.strength().value();
+                if let Some(row) = self.rows.get(&symbol) {
+                    self.objective.add_row(row, weight);
+                } else {
+                    self.objective.insert(symbol, weight);
+                }
+            }
+        }
+        if self.rows.remove(&tag.marker).is_none() {
+            let leaving = self
+                .leaving_for_marker(tag.marker)
+                .ok_or(InternalSolverError::FailedToFindLeavingRow)?;
+            let mut row = self.rows.remove(&leaving).unwrap();
+            if row.constant != 0.0 {
+                self.mark_changed(leaving);
+            }
+            row.insert(leaving, -1.0);
+            row.solve_for(tag.marker);
+            self.substitute(tag.marker, &row);
+        }
+        self.optimize()?;
+        self.release(constraint.expr());
+        Ok(())
+    }
+
+    /// Get a value without consuming the change list. Unknown variables read as zero.
+    pub fn get_value(&self, variable: Variable) -> f64 {
+        self.variables
+            .get(&variable)
+            .and_then(|v| self.rows.get(&v.symbol))
+            .map(|r| r.constant)
+            .unwrap_or(0.0)
+    }
+
+    /// Values changed since the last fetch, in unspecified order.
+    pub fn fetch_changes(&mut self) -> &[(Variable, f64)] {
+        self.changes.clear();
+        for variable in self.changed.drain() {
+            if let Some(data) = self.variables.get_mut(&variable) {
+                let value = self
+                    .rows
+                    .get(&data.symbol)
+                    .map(|r| r.constant)
+                    .unwrap_or(0.0);
+                if value != data.previous {
+                    self.changes.push((variable, value));
+                    data.previous = value;
+                }
+            }
+        }
+        &self.changes
+    }
+
+    fn mark_changed(&mut self, symbol: Symbol) {
+        if let Kind::External(v) = symbol.1 {
+            self.changed.insert(v);
+        }
+    }
+
+    fn symbol(&mut self, kind: Kind) -> Symbol {
+        self.next_id += 1;
+        Symbol(self.next_id, kind)
+    }
+
+    fn acquire(&mut self, variable: Variable) -> Symbol {
+        if let Some(data) = self.variables.get_mut(&variable) {
+            data.references += 1;
+            return data.symbol;
+        }
+        let symbol = self.symbol(Kind::External(variable));
+        self.variables.insert(
+            variable,
+            VariableData {
+                symbol,
+                references: 1,
+                previous: f64::NAN,
+            },
+        );
+        symbol
+    }
+
+    fn release(&mut self, expression: &Expression) {
+        for term in &expression.terms {
+            if !near_zero(term.coefficient) {
+                let data = self.variables.get_mut(&term.variable).unwrap();
+                data.references -= 1;
+                if data.references == 0 {
+                    self.variables.remove(&term.variable);
+                }
+            }
+        }
+    }
+
+    fn error_symbol(&mut self, row: &mut Row, coefficient: f64, strength: Strength) -> Symbol {
+        let symbol = self.symbol(Kind::Error);
+        row.insert(symbol, coefficient);
+        self.objective.insert(symbol, strength.value());
+        symbol
+    }
+
+    fn create_row(&mut self, constraint: &Constraint) -> (Row, Tag) {
+        let mut row = Row::new(constraint.expr().constant);
+        for term in &constraint.expr().terms {
+            if near_zero(term.coefficient) {
+                continue;
+            }
+            let symbol = self.acquire(term.variable);
+            if let Some(basic) = self.rows.get(&symbol) {
+                row.add_row(basic, term.coefficient);
+            } else {
+                row.insert(symbol, term.coefficient);
+            }
+        }
+
+        let strength = constraint.strength();
+        let tag = match constraint.op() {
+            RelationalOperator::Equal if strength == Strength::REQUIRED => {
+                let marker = self.symbol(Kind::Dummy);
+                row.insert(marker, 1.0);
+                Tag {
+                    marker,
+                    other: None,
+                }
+            }
+            RelationalOperator::Equal => {
+                // Both directions of error have the same cost.
+                let marker = self.error_symbol(&mut row, -1.0, strength);
+                let other = self.error_symbol(&mut row, 1.0, strength);
+                Tag {
+                    marker,
+                    other: Some(other),
+                }
+            }
+            relation => {
+                let coefficient = if relation == RelationalOperator::LessOrEqual {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let marker = self.symbol(Kind::Slack);
+                row.insert(marker, coefficient);
+                let other = if strength < Strength::REQUIRED {
+                    Some(self.error_symbol(&mut row, -coefficient, strength))
+                } else {
+                    None
+                };
+                Tag { marker, other }
+            }
+        };
+        if row.constant < 0.0 {
+            row.scale(-1.0);
+        }
+        (row, tag)
+    }
+}

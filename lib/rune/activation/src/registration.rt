@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+
+//! One cancellable worker per explicit registration. No input polling or
+//! bus work takes place in the UI thread.
+
+use rattle_dbus::{Connection, PollSource, Wakeup, poll_until};
+use rune_host::WindowSender;
+use std::os::fd::BorrowedFd;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Starting,
+    Active,
+    Failed(String),
+    Stopped,
+}
+
+struct State {
+    stop: Wakeup,
+    cancelled: AtomicBool,
+    status: Mutex<Status>,
+}
+
+impl State {
+    fn set(&self, next: Status) {
+        *self.status.lock().unwrap() = next;
+    }
+}
+
+/// Keep this value for the lifetime of the requested integration. Dropping
+/// it closes the registration and releases the bus name or shortcut grabs.
+#[must_use]
+pub struct Registration {
+    state: Arc<State>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Registration {
+    pub(crate) fn start(
+        name: &str,
+        sender: WindowSender,
+        run: impl FnOnce(&Service) -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let state = Arc::new(State {
+            cancelled: AtomicBool::new(false),
+            stop: Wakeup::new().map_err(|e| e.to_string())?,
+            status: Mutex::new(Status::Starting),
+        });
+        let service = Service {
+            state: state.clone(),
+            sender,
+        };
+        let worker = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let status = match run(&service) {
+                    Ok(()) => Status::Stopped,
+                    Err(_) if service.state.cancelled.load(Ordering::Acquire) => Status::Stopped,
+                    Err(error) => Status::Failed(error),
+                };
+                service.state.set(status);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            state,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn status(&self) -> Status {
+        self.state.status.lock().unwrap().clone()
+    }
+
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+        self.state.stop.wake();
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(crate) struct Service {
+    state: Arc<State>,
+    pub sender: WindowSender,
+}
+
+impl Service {
+    pub fn ready(&self) {
+        self.state.set(Status::Active);
+    }
+
+    pub fn stop(&self) -> BorrowedFd<'_> {
+        self.state.stop.as_fd()
+    }
+
+    /// Sleep until either the service's connection has work or its guard
+    /// has been released. A closed peer must never turn into a busy loop.
+    pub fn wait(&self, fd: BorrowedFd<'_>) -> Result<bool, String> {
+        let mut sources = [PollSource::read(fd), PollSource::read(self.stop())];
+        poll_until(&mut sources, None).map_err(|e| e.to_string())?;
+        if sources[1].is_readable() {
+            return Ok(false)
+        }
+        if sources[0].is_hup_or_err() {
+            return Err("Desktop service closed its connection.".into())
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) fn timeout() -> Duration {
+    Duration::from_secs(2)
+}
+
+pub(crate) fn bus(address: Option<&str>) -> Result<Connection, String> {
+    match address {
+        Some(address) => Connection::connect_address(address, timeout()),
+        None => Connection::session_timeout(timeout()),
+    }
+    .map_err(|e| e.to_string())
+}

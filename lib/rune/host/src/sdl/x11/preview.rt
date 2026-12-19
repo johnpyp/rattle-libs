@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+
+//! SDL owns the final drop. An opted-in window may also observe XDND
+//! offers and request the URI list for a preview on a separate XID.
+
+use super::{Atoms, Wire, abi, wire};
+use rune_core::{Event, transfer::file_path};
+use std::time::{Duration, Instant};
+
+pub(crate) const SYSWM: u32 = 0x201;
+
+#[repr(C)]
+struct SystemEvent {
+    tag: u32,
+    time: u32,
+    message: *const Message,
+}
+
+// SDL_SysWMmsg's X11 member starts with an XEvent. Project only the
+// XClientMessageEvent prefix on the supported Linux 64-bit ABI.
+#[repr(C)]
+struct Message {
+    version: abi::Version,
+    subsystem: i32,
+    event: XClientMessage,
+}
+
+#[repr(C)]
+struct XClientMessage {
+    kind: i32,
+    serial: u64,
+    sent: i32,
+    display: usize,
+    window: u64,
+    atom: u64,
+    format: i32,
+    data: [i64; 5],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Client {
+    pub window: u32,
+    atom: u32,
+    data: [u32; 5],
+}
+
+/// Copy immediately. SDL owns the original message until its next poll.
+pub(crate) unsafe fn client(raw: &abi::Raw) -> Option<Client> {
+    let system = unsafe { &*(raw as *const abi::Raw).cast::<SystemEvent>() };
+    let message = unsafe { system.message.as_ref() }?;
+    if message.subsystem != 2 || message.event.kind != 33 || message.event.format != 32 {
+        return None
+    }
+    let msg = &message.event;
+    Some(Client {
+        window: msg.window as u32,
+        atom: msg.atom as u32,
+        data: msg.data.map(|v| v as u32),
+    })
+}
+
+struct Hover {
+    source: u32,
+    x: Wire,
+    point: Option<(f32, f32)>,
+    deadline: Instant,
+    paths: Option<Vec<String>>,
+    moved: bool,
+}
+
+impl Hover {
+    fn start(atoms: &Atoms, data: [u32; 5], open: impl FnOnce() -> Option<Wire>) -> Option<Self> {
+        let source = data[0];
+        if source == 0 || !(3..=5).contains(&(data[1] >> 24)) {
+            return None
+        }
+        let x = open()?;
+        if x.owner(atoms.selection) != Some(source) {
+            return None
+        }
+        let offers_uris = if data[1] & 1 == 0 {
+            data[2..].contains(&atoms.uri)
+        } else {
+            let list = x.property(source, atoms.types, wire::ATOM, 32, 4096)?;
+            list.chunks_exact(4).any(|b| b == atoms.uri.to_ne_bytes())
+        };
+        if !offers_uris {
+            return None
+        }
+        Some(Self {
+            x,
+            source,
+            deadline: Instant::now() + Duration::from_secs(2),
+            point: None,
+            paths: None,
+            moved: false,
+        })
+    }
+
+    fn poll(&mut self, atoms: &Atoms) -> bool {
+        if self.paths.is_some() {
+            return true
+        }
+        if Instant::now() >= self.deadline || !self.x.live() {
+            return false
+        }
+        for _ in 0..32 {
+            let Some(msg) = self.x.receive() else { break };
+            if msg[0].to_ne_bytes()[0] & 127 != 31 {
+                continue
+            }
+            if msg[2] != self.x.window
+                || msg[3] != atoms.selection
+                || msg[4] != atoms.uri
+                || msg[5] != atoms.uri
+                || self.x.owner(atoms.selection) != Some(self.source)
+            {
+                return false
+            }
+            self.paths = self
+                .x
+                .property(self.x.window, atoms.uri, atoms.uri, 8, 1024 * 1024)
+                .and_then(|bytes| paths(&bytes));
+            return self.paths.is_some()
+        }
+        true
+    }
+}
+
+fn paths(bytes: &[u8]) -> Option<Vec<String>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue
+        }
+        if paths.len() == 4096 {
+            return None
+        }
+        paths.push(file_path(line)?);
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+pub struct Preview {
+    atoms: Atoms,
+    hover: Option<Hover>,
+}
+
+impl Preview {
+    pub fn new(x: &Wire) -> Option<Self> {
+        Some(Self {
+            atoms: Atoms::new(x)?,
+            hover: None,
+        })
+    }
+
+    pub fn leave(&mut self, events: &mut Vec<Event>) {
+        if self.hover.take().is_some_and(|hover| hover.paths.is_some()) {
+            events.push(Event::DragLeave);
+        }
+    }
+
+    pub fn receive(
+        &mut self,
+        msg: Client,
+        origin: [i32; 2],
+        events: &mut Vec<Event>,
+        open: impl FnOnce() -> Option<Wire>,
+    ) {
+        if msg.atom == self.atoms.enter {
+            self.leave(events);
+            self.hover = Hover::start(&self.atoms, msg.data, open);
+            return
+        }
+        let Some(hover) = &mut self.hover else { return };
+        if msg.data[0] != hover.source {
+            return
+        }
+        if msg.atom == self.atoms.position {
+            let xy = msg.data[2];
+            let x = (xy >> 16) as i16 as f32 - origin[0] as f32;
+            let y = xy as i16 as f32 - origin[1] as f32;
+            if hover.point.is_none() {
+                hover
+                    .x
+                    .convert(self.atoms.selection, self.atoms.uri, msg.data[3]);
+            }
+            hover.moved |= hover.point != Some((x, y));
+            hover.point = Some((x, y));
+        } else if msg.atom == self.atoms.leave {
+            self.leave(events);
+        } else if msg.atom == self.atoms.drop {
+            self.hover = None;
+        }
+    }
+
+    pub fn pump(&mut self, events: &mut Vec<Event>) -> bool {
+        let Some(hover) = &mut self.hover else {
+            return false
+        };
+        if !hover.poll(&self.atoms) {
+            self.leave(events);
+            return false
+        }
+        if let (Some(paths), Some((x, y))) = (&hover.paths, hover.point) {
+            if std::mem::take(&mut hover.moved) {
+                events.push(Event::DragFiles {
+                    x,
+                    y,
+                    paths: paths.clone(),
+                });
+            }
+            return false
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_accept_only_complete_local_uri_lists() {
+        assert_eq!(paths(b"# file list\r\nfile:///a%20b\r\nfile://localhost/c\n").unwrap(),
+            ["/a b", "/c"]);
+        assert!(paths(b"file:///one\r\nfile://remote/two").is_none());
+        assert!(paths(b"file:///one\r\nhttps://example.net").is_none());
+        assert!(paths(b"file:///one%ff").is_none());
+    }
+}

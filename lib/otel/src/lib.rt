@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+
+//! One recording scope for traces, logs and metrics. The host owns the
+//! pipeline. Recording never waits for an exporter to finish.
+
+mod ambient;
+mod context;
+mod environment;
+mod export;
+mod fields;
+mod macros;
+mod metrics;
+mod otlp;
+mod trace;
+mod worker;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub use ambient::{DefaultGuard, Snapshot, capture};
+pub use context::Context;
+pub use export::{Batch, Console, Delivery, Exporter, Memory, Signal};
+pub use fields::{Attribute, Fields, Value};
+pub use metrics::{Counter, Gauge, Histogram, Instrument, UpDownCounter};
+pub use otlp::Otlp;
+pub use trace::{Kind, Level, Span};
+pub use worker::Stats;
+use worker::Client;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 255 && !name.chars().any(|c| c.is_control())
+}
+
+/// Cloneable ownership of one background pipeline. A disabled handle starts
+/// no worker, allocates no IDs, and constructs scopes without allocating.
+#[derive(Clone, Default)]
+pub struct Telemetry(Option<Arc<Client>>);
+
+pub struct Builder {
+    service: String,
+    version: String,
+    resource: Fields,
+    sampler: Sampler,
+    level: Level,
+    capacity: usize,
+    queue_bytes: usize,
+    batch_size: usize,
+    batch_bytes: usize,
+    interval: Duration,
+    retries: u32,
+    series: usize,
+}
+
+impl Telemetry {
+    pub fn disabled() -> Self {
+        Self(None)
+    }
+
+    pub fn service(name: &str) -> Builder {
+        Builder {
+            service: name.to_owned(),
+            version: String::new(),
+            resource: Fields::new(),
+            sampler: Sampler::ParentBased(1.0),
+            level: Level::Info,
+            capacity: 2048,
+            queue_bytes: 8 * 1024 * 1024,
+            batch_size: 256,
+            batch_bytes: 1024 * 1024,
+            interval: Duration::from_secs(5),
+            retries: 3,
+            series: 2000,
+        }
+    }
+
+    pub fn scope(&self, name: &str) -> Scope {
+        if let Some(client) = &self.0
+            && client.accepting()
+            && valid_name(name)
+        {
+            return Scope(Some(Arc::new(Named {
+                client: client.clone(),
+                name: Arc::from(name),
+                instruments: metrics::Instruments::default(),
+            })));
+        }
+        Scope::default()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.0.as_ref().is_some_and(|client| client.accepting())
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.0
+            .as_ref()
+            .map_or_else(Stats::default, |client| client.stats())
+    }
+
+    /// Wait for records admitted before this barrier. Failures and rejected
+    /// records appear in Stats. A timeout leaves the worker running.
+    pub fn flush(&self, timeout: Duration) -> Result<Stats, String> {
+        self.barrier(timeout, false)
+    }
+
+    /// Close recording for all clones immediately, then wait for accepted
+    /// records to drain. A timeout leaves the drain running in the background.
+    pub fn shutdown(&self, timeout: Duration) -> Result<Stats, String> {
+        self.barrier(timeout, true)
+    }
+
+    fn barrier(&self, timeout: Duration, stop: bool) -> Result<Stats, String> {
+        if let Some(client) = &self.0 {
+            client.barrier(timeout, stop)?;
+        }
+        Ok(self.stats())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sampler {
+    /// Follow an incoming decision. Apply the ratio only at a root.
+    ParentBased(f64),
+    /// Use the trace ID to make a decision, including for incoming traces.
+    TraceIdRatio(f64),
+}
+
+impl Builder {
+    pub fn version(mut self, version: &str) -> Self {
+        self.version = version.to_owned();
+        self
+    }
+
+    pub fn resource(mut self, fields: Fields) -> Self {
+        self.resource.extend(fields);
+        self
+    }
+
+    /// Parent-based sampling. This ratio governs roots only.
+    pub fn sample_ratio(mut self, ratio: f64) -> Self {
+        self.sampler = Sampler::ParentBased(ratio);
+        self
+    }
+
+    pub fn sampler(mut self, sampler: Sampler) -> Self {
+        self.sampler = sampler;
+        self
+    }
+
+    pub fn level(mut self, minimum: Level) -> Self {
+        self.level = minimum;
+        self
+    }
+
+    pub fn queue_capacity(mut self, records: usize) -> Self {
+        self.capacity = records;
+        self
+    }
+
+    pub fn queue_bytes(mut self, bytes: usize) -> Self {
+        self.queue_bytes = bytes;
+        self
+    }
+
+    pub fn batch_size(mut self, records: usize) -> Self {
+        self.batch_size = records;
+        self
+    }
+
+    pub fn batch_bytes(mut self, bytes: usize) -> Self {
+        self.batch_bytes = bytes;
+        self
+    }
+
+    pub fn flush_every(mut self, duration: Duration) -> Self {
+        self.interval = duration;
+        self
+    }
+
+    pub fn retry_limit(mut self, count: u32) -> Self {
+        self.retries = count;
+        self
+    }
+
+    pub fn series_limit(mut self, count: usize) -> Self {
+        self.series = count;
+        self
+    }
+
+    pub fn export(mut self, exporter: impl Exporter + 'static) -> Result<Telemetry, String> {
+        if !valid_name(&self.service) || (!self.version.is_empty() && !valid_name(&self.version)) {
+            return Err(
+                "Invalid telemetry service or version. Supply a nonempty service name and use up to 255 printable bytes per field.".into(),
+            );
+        }
+        let ratio = match self.sampler {
+            Sampler::ParentBased(ratio) | Sampler::TraceIdRatio(ratio) => ratio,
+        };
+        if !(0.0..=1.0).contains(&ratio) {
+            return Err("Invalid trace sampling ratio. Choose a number from 0 to 1.".into());
+        }
+        if !(1..=65536).contains(&self.capacity)
+            || !(1..=4096).contains(&self.batch_size)
+            || !(1024..=268435456).contains(&self.queue_bytes)
+            || !(512..=4194304).contains(&self.batch_bytes)
+            || !(1..=65536).contains(&self.series)
+            || self.retries > 8
+            || self.interval < Duration::from_millis(1)
+            || self.interval > Duration::from_secs(3600)
+        {
+            return Err(
+                "Invalid telemetry limits. Check queue, batch, series, retry and flush settings against the rattle_otel guide.".into(),
+            );
+        }
+        self.resource.set("service.name", self.service.as_str());
+        if !self.version.is_empty() {
+            self.resource.set("service.version", self.version.as_str());
+        }
+        if self.resource.dropped() != 0 {
+            return Err(
+                "Invalid telemetry resource. Use fewer, shorter attributes and include a valid service name.".into(),
+            );
+        }
+        if ![Signal::Traces, Signal::Logs, Signal::Metrics]
+            .iter()
+            .any(|s| exporter.enabled(*s))
+        {
+            return Ok(Telemetry::disabled());
+        }
+        let client = Client::new(self, Box::new(exporter))?;
+        Ok(Telemetry(Some(Arc::new(client))))
+    }
+}
+
+struct Named {
+    client: Arc<Client>,
+    name: Arc<str>,
+    instruments: metrics::Instruments,
+}
+
+/// An inexpensive handle for one instrumentation library or subsystem.
+#[derive(Clone, Default)]
+pub struct Scope(Option<Arc<Named>>);
+
+impl Scope {
+    pub fn enabled(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|scope| scope.client.accepting())
+    }
+
+    pub fn records(&self, signal: Signal) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|scope| scope.client.enabled(signal))
+    }
+
+    fn active(&self, signal: Signal) -> Option<&Named> {
+        let scope = self.0.as_ref()?;
+        scope.client.enabled(signal).then_some(scope)
+    }
+}

@@ -1,0 +1,301 @@
+#![dialect(Rust)]
+
+//! Rune bindings for decoded frame pairs. The host keeps playback policy,
+//! decoder lifetimes, native dialogs and file permissions.
+
+use super::{
+    AnnotationTool, AspectRatio, Frame, GhostFrameLayer, MediaSlot, MediaViewerKeyAction as Action,
+    MediaViewerPhase, MediaViewerState, ViewerCamera, ViewerMode, WipeOrientation,
+    decode_media_viewer_key, paint::Frames, pane_at_point,
+};
+use crate::{Access, Kit, WheelMode};
+use crate::zoom_pan::{ZOOM_STEP, ZoomPanKeyAction as Zoom, wheel_zoom_factor};
+use rune_runtime::{Cursor, El, Event, Image, KeyEvent, MouseButton, Phase, Tx, canvas_with};
+use std::rc::Rc;
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub enum ViewerChange{
+    Camera(ViewerCamera),
+    Wipe(f32),
+    Mode(ViewerMode),
+    Tool(AnnotationTool),
+    Annotations,
+    Playhead(Frame),
+    Ghosts(bool),
+}
+
+impl MediaViewerState {
+    /// Start with the aspect of an existing decoded frame.
+    pub fn for_image(image: &Image) -> Self {
+        Self::new().with_aspect(AspectRatio::from_dimensions(image.width(), image.height()))
+    }
+
+    fn key_action(
+        &mut self,
+        key: &KeyEvent,
+        read_only: bool,
+        limit: Option<Frame>,
+    ) -> Option<ViewerChange> {
+        let Some(action) = decode_media_viewer_key(key) else {
+            if read_only || key.mods.ctrl || key.mods.cmd || key.mods.alt || key.mods.logo {
+                return None
+            }
+            self.set_tool(match key.key.as_str() {
+                "n" | "N" => AnnotationTool::Navigate,
+                "p" | "P" => AnnotationTool::Pen,
+                "l" | "L" => AnnotationTool::Line,
+                "a" | "A" => AnnotationTool::Arrow,
+                "r" | "R" => AnnotationTool::Rect,
+                "e" | "E" => AnnotationTool::Ellipse,
+                "x" | "X" => AnnotationTool::Eraser,
+                _ => return None,
+            });
+            return Some(ViewerChange::Tool(self.tool))
+        };
+        Some(match action {
+            Action::Zoom(zoom) => {
+                match zoom {
+                    Zoom::ZoomIn => self.set_zoom(self.camera.zoom * ZOOM_STEP),
+                    Zoom::ZoomOut => self.set_zoom(self.camera.zoom / ZOOM_STEP),
+                    Zoom::Fit => self.reset_camera(),
+                };
+                ViewerChange::Camera(self.camera)
+            }
+            Action::StepFrames(delta) => {
+                let n = self
+                    .playhead
+                    .saturating_add(delta)
+                    .clamp(0, limit.unwrap_or(i64::MAX));
+                self.set_playhead(n);
+                ViewerChange::Playhead(self.playhead)
+            }
+            Action::SetMode(mode) => {
+                self.set_mode(mode);
+                ViewerChange::Mode(mode)
+            }
+            Action::NudgeWipe(delta) if self.mode == ViewerMode::SplitWipe => {
+                self.set_wipe_position(self.wipe_position + delta);
+                ViewerChange::Wipe(self.wipe_position)
+            }
+            Action::ToggleGhosting if !key.repeat => {
+                self.set_ghost_enabled(!self.ghosts.enabled);
+                ViewerChange::Ghosts(self.ghosts.enabled)
+            }
+            Action::Undo if !read_only && self.undo() => ViewerChange::Annotations,
+            Action::Redo if !read_only && self.redo() => ViewerChange::Annotations,
+            Action::Escape if self.reset_camera() => ViewerChange::Camera(self.camera),
+            _ => return None,
+        })
+    }
+}
+
+type Notify<S> = Rc<dyn Fn(&mut S, &mut Tx, ViewerChange)>;
+
+pub struct MediaViewer<'a, S> {
+    key: String,
+    label: String,
+    state: &'a MediaViewerState,
+    access: Access<S, MediaViewerState>,
+    frames: Frames,
+    wheel: WheelMode,
+    read_only: bool,
+    end: Option<Frame>,
+    notify: Notify<S>,
+}
+
+impl<'a, S: 'static> MediaViewer<'a, S> {
+    pub fn new(
+        key: impl Into<String>,
+        state: &'a MediaViewerState,
+        access: impl Fn(&mut S) -> &mut MediaViewerState + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: "Image viewer".into(),
+            state,
+            access: Rc::new(access),
+            frames: Frames::default(),
+            wheel: WheelMode::Zoom,
+            read_only: false,
+            end: None,
+            notify: Rc::new(|_, _, _| {}),
+        }
+    }
+
+    pub fn label(mut self, value: impl Into<String>) -> Self {
+        self.label = value.into();
+        self
+    }
+
+    pub fn primary(mut self, image: Image) -> Self {
+        self.frames.primary = Some(image);
+        self
+    }
+
+    pub fn secondary(mut self, image: Image) -> Self {
+        self.frames.secondary = Some(image);
+        self
+    }
+
+    pub fn ghost_layer(mut self, layer: GhostFrameLayer) -> Self {
+        self.frames.ghosts.push(layer);
+        self
+    }
+
+    pub fn pixelated(mut self, yes: bool) -> Self {
+        self.frames.pixelated = yes;
+        self
+    }
+
+    pub fn wheel_mode(mut self, mode: WheelMode) -> Self {
+        self.wheel = mode;
+        self
+    }
+
+    pub fn read_only(mut self, yes: bool) -> Self {
+        self.read_only = yes;
+        self
+    }
+    /// Inclusive upper bound on keyboard frame stepping.
+    pub fn last_frame(mut self, frame: Frame) -> Self {
+        self.end = Some(frame.max(0));
+        self
+    }
+
+    pub fn on_change(mut self, f: impl Fn(&mut S, &mut Tx, ViewerChange) + 'static) -> Self {
+        self.notify = Rc::new(f);
+        self
+    }
+
+    pub fn build(self, k: &Kit) -> El<S> {
+        let Self {
+            state,
+            access,
+            key,
+            label,
+            frames,
+            wheel,
+            read_only,
+            end,
+            notify,
+        } = self;
+        let k = *k;
+        let cursor = if state.wipe_hovered || state.phase.is_dragging_wipe() {
+            if state.wipe_orientation == WipeOrientation::Vertical {
+                Cursor::ResizeHorizontal
+            } else {
+                Cursor::ResizeVertical
+            }
+        } else if state.phase.is_panning() {
+            Cursor::Grabbing
+        } else if read_only || state.tool == AnnotationTool::Navigate {
+            Cursor::Grab
+        } else {
+            Cursor::Crosshair
+        };
+        let paint = access.clone();
+        let drag = access.clone();
+        let change = notify.clone();
+        let mode = match state.mode {
+            ViewerMode::Single => "Single",
+            ViewerMode::SplitWipe => "Wipe",
+            ViewerMode::TwoUp => "Side by side",
+        };
+        let zoom = state.camera.zoom * 100.0;
+        let summary =
+            format!("{mode}, frame {}, zoom {zoom:.0}%, {} annotations",state.playhead,state.annotations.len());
+        let mut view = canvas_with(move |s, list, bounds| frames.draw(list, bounds, paint(s), &k))
+            .key(key.clone())
+            .role("group")
+            .label(label)
+            .value(summary)
+            .description(
+                "Plus and minus zoom, zero fits, left and right step frames. 1 shows a single frame, 2 compares, 3 wipes. Brackets move the divider.",
+            )
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .radius(k.radius.md)
+            .clip(true)
+            .focusable(true)
+            .focus_ring(k.focus_width(2.0), k.c.border_focus)
+            .cursor(cursor);
+        if state.mode == ViewerMode::SplitWipe {
+            let get = access.clone();
+            let set = notify.clone();
+            view = view
+                .role("slider")
+                .value_range(0.0, 100.0, 1.0, 100.0 * state.wipe_position)
+                .on_value(move |s, tx, target| {
+                    let state = get(s);
+                    if state.set_wipe_position(target / 100.0) {
+                        let value = state.wipe_position;
+                        set(s, tx, ViewerChange::Wipe(value));
+                    }
+                });
+        }
+        view.on_drag(move |s, d, tx| {
+            if tx.drag_button() != Some(MouseButton::Left) {
+                return
+            }
+            if d.phase == Phase::Down {
+                tx.focus(key.clone());
+            }
+            let state = drag(s);
+            state.set_viewport_size([d.w, d.h]);
+            let before = state.camera;
+            let outcome = state.handle_drag(d, read_only);
+            let camera = state.camera;
+            let wipe = state.wipe_position;
+            if outcome.annotations_changed {
+                change(s, tx, ViewerChange::Annotations);
+            }
+            if outcome.wipe_changed {
+                change(s, tx, ViewerChange::Wipe(wipe));
+            }
+            if before != camera {
+                change(s, tx, ViewerChange::Camera(camera));
+            }
+        })
+        .on_event(move |s, tx, event| {
+            let state = access(s);
+            let p = tx.local();
+            let point = [p.x, p.y];
+            state.set_viewport_size([tx.rect.w, tx.rect.h]);
+            let changed = match event {
+                Event::PointerLeave => return state.clear_hover(),
+                Event::PointerMove { .. } if matches!(state.phase,MediaViewerPhase::Idle) =>
+                    return state.update_hover(p.x, p.y),
+                Event::Scroll { dx, dy, mods, .. } => {
+                    let yes = if wheel.zooms(*mods) {
+                        state.zoom_at(wheel_zoom_factor(*dy), point)
+                    } else {
+                        let slot = pane_at_point(point, &state.layout())
+                            .map(|pane| pane.slot)
+                            .unwrap_or(MediaSlot::Primary);
+                        state.pan_by([-*dx, -*dy], slot)
+                    };
+                    if !yes {
+                        return false
+                    }
+                    ViewerChange::Camera(state.camera)
+                }
+                Event::KeyDown(key) => {
+                    let erased =
+                        matches!(state.phase,MediaViewerPhase::Erasing{erased_any:true,..});
+                    let change = state.key_action(key, read_only, end);
+                    let settled = erased && !state.phase.is_erasing();
+                    if settled && change != Some(ViewerChange::Annotations) {
+                        notify(s, tx, ViewerChange::Annotations);
+                    }
+                    let Some(change) = change else { return settled };
+                    change
+                }
+                _ => return false,
+            };
+            notify(s, tx, changed);
+            true
+        })
+    }
+}

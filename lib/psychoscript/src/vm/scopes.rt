@@ -1,0 +1,240 @@
+#![dialect(Rust)]
+
+//! A closure captures an environment by identity, not a copy of each
+//! variable. A loop iteration gets fresh bindings only after capture.
+
+use super::{Vm, properties::Access};
+use crate::error::{DiagnosticKind, Fault, Result};
+use crate::object::{Binding, Descriptor, Scope};
+use crate::task::{Action, Invoke};
+use crate::value::Value;
+use std::mem::size_of;
+
+impl Vm<'_> {
+    pub(crate) fn enter(&mut self, parent: Option<usize>) -> Result<usize> {
+        let id = self.state.scopes.len();
+        if id + self.state.heap.objects.len() >= self.limits().max_objects {
+            return Err(Fault::limit(
+                DiagnosticKind::ObjectLimitExceeded,
+                "Too many lexical environments.",
+            ));
+        }
+        self.reserve(size_of::<Scope>())?;
+        self.state.scopes.push(Scope {
+            parent,
+            ..Scope::default()
+        });
+        Ok(id)
+    }
+
+    pub(super) fn enter_variables(&mut self, parent: usize) -> Result<usize> {
+        let scope = self.enter(Some(parent))?;
+        self.state.scopes[scope].variables = true;
+        Ok(scope)
+    }
+
+    pub(crate) fn leave(&mut self, scope: usize) -> Result<usize> {
+        let parent = self.state.scopes[scope]
+            .parent
+            .ok_or_else(|| Fault::reference("Missing parent scope."))?;
+        if scope + 1 == self.state.scopes.len() && !self.state.scopes[scope].captured {
+            if let Some(old) = self.state.scopes.pop() {
+                let amount = size_of::<Scope>()
+                    + old
+                        .names
+                        .iter()
+                        .map(|(k, b)| binding_bytes(k, &b.value))
+                        .sum::<usize>();
+                self.state.heap_bytes = self.state.heap_bytes.saturating_sub(amount);
+            }
+        }
+        Ok(parent)
+    }
+
+    pub(crate) fn capture(&mut self, mut scope: usize) {
+        loop {
+            let current = &mut self.state.scopes[scope];
+            if current.captured {
+                return;
+            }
+            current.captured = true;
+            let Some(parent) = current.parent else {
+                return;
+            };
+            scope = parent;
+        }
+    }
+
+    pub(crate) fn reload(&mut self, id: usize) -> Result<usize> {
+        if !self.state.scopes[id].captured {
+            return Ok(id);
+        }
+        let next = self.enter(self.state.scopes[id].parent)?;
+        let bytes = self.state.scopes[id]
+            .names
+            .iter()
+            .map(|(name, b)| binding_bytes(name, &b.value))
+            .sum();
+        self.reserve(bytes)?;
+        self.state.scopes[next].names = self.state.scopes[id].names.clone();
+        Ok(next)
+    }
+
+    pub(crate) fn declare(
+        &mut self,
+        scope: usize,
+        name: &str,
+        value: Value,
+        mutable: bool,
+    ) -> Result<()> {
+        self.bind(scope, name, Binding { value, mutable, variable: false })
+    }
+
+    pub(super) fn variable(&mut self, scope: usize, name: &str, parameter: bool) -> Result<()> {
+        self.bind(scope, name, Binding {
+            value: if parameter { Value::Hole } else { Value::Undefined },
+            mutable: true,
+            variable: true,
+        })
+    }
+
+    fn bind(&mut self, scope: usize, name: &str, binding: Binding) -> Result<()> {
+        if self.state.scopes[scope].names.contains_key(name) {
+            return Err(Fault::syntax(format!("Identifier '{name}' has already been declared.")));
+        }
+        self.reserve(binding_bytes(name, &binding.value))?;
+        self.state.scopes[scope].names.insert(name.to_owned(), binding);
+        Ok(())
+    }
+
+    /// Validate the entire declaration list before installing any names.
+    /// An existing parameter or var is reused. A lexical binding anywhere
+    /// between the eval site and the variable environment is a syntax error.
+    pub(super) fn eval_variables(&mut self, scope: usize, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut target = scope;
+        while !self.state.scopes[target].variables {
+            self.charge(1)?;
+            target = self.state.scopes[target].parent.ok_or_else(super::stack::invalid)?;
+        }
+        let mut create = Vec::new();
+        for name in names {
+            let mut id = scope;
+            loop {
+                self.charge(1)?;
+                let env = &self.state.scopes[id];
+                if let Some(binding) = env.names.get(name) {
+                    if !binding.variable {
+                        return Err(Fault::syntax(format!(
+                            "Identifier '{name}' has already been declared."
+                        )));
+                    }
+                    break;
+                }
+                if id == target {
+                    create.push(name);
+                    break;
+                }
+                id = env.parent.ok_or_else(super::stack::invalid)?;
+            }
+        }
+        if target == 0 {
+            let global = self.global("globalThis")?;
+            for name in create {
+                if !self.has_own(&global, name)? {
+                    self.define(&global, name, Descriptor::data(Value::Undefined))?;
+                }
+            }
+        } else {
+            for name in create {
+                self.variable(target, name, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn binding(&self, scope: usize, name: &str) -> Option<usize> {
+        let mut id = scope;
+        loop {
+            let env = &self.state.scopes[id];
+            if env.names.contains_key(name) {
+                return Some(id);
+            }
+            id = env.parent?;
+        }
+    }
+
+    pub(crate) fn read(&mut self, scope: usize, name: &str, optional: bool) -> Result<Value> {
+        let Some(id) = self.binding(scope, name) else {
+            let global = self.global("globalThis")?;
+            if self.has_own(&global, name)? {
+                return match self.access(&global, &global, name)? {
+                    Access::Data(value) => Ok(value),
+                    Access::Getter(call) => self.defer(Action::Call(call), Vec::new()),
+                };
+            }
+            if optional {
+                return Ok(Value::Undefined);
+            }
+            return Err(Fault::reference(format!("Unknown identifier '{name}'.")));
+        };
+        let value = &self.state.scopes[id].names[name].value;
+        if *value == Value::Hole {
+            return Err(uninitialized(name));
+        }
+        Ok(value.clone())
+    }
+
+    pub(crate) fn write(
+        &mut self,
+        scope: usize,
+        name: &str,
+        value: Value,
+        initialize: bool,
+    ) -> Result<Option<Invoke>> {
+        let Some(id) = self.binding(scope, name) else {
+            let global = self.global("globalThis")?;
+            if !initialize && self.has_own(&global, name)? {
+                return self.assign(&global, &global, name, value);
+            }
+            return Err(Fault::reference(format!("Unknown identifier '{name}'.")));
+        };
+        let binding = &self.state.scopes[id].names[name];
+        if initialize {
+            if binding.value != Value::Hole {
+                return Err(Fault::reference(format!("{name} was already initialized.")));
+            }
+        } else {
+            if binding.value == Value::Hole {
+                return Err(uninitialized(name));
+            }
+            if !binding.mutable {
+                return Err(Fault::type_error(format!("Cannot assign to constant '{name}'.")));
+            }
+        }
+        let old = binding.value.bytes();
+        self.reserve(value.bytes().saturating_sub(old))?;
+        self.state.heap_bytes = self
+            .state
+            .heap_bytes
+            .saturating_sub(old.saturating_sub(value.bytes()));
+        self.state.scopes[id].names.get_mut(name).unwrap().value = value;
+        Ok(None)
+    }
+
+    pub fn global(&self, name: &str) -> Result<Value> {
+        self.state.scopes[0].names.get(name)
+            .map(|binding| binding.value.clone())
+            .ok_or_else(|| Fault::reference(format!("Unknown identifier '{name}'.")))
+    }
+}
+
+fn binding_bytes(name: &str, value: &Value) -> usize {
+    size_of::<Binding>() + 48 + name.len() + value.bytes()
+}
+
+fn uninitialized(name: &str) -> Fault {
+    Fault::reference(format!("Cannot access '{name}' before initialization"))
+}

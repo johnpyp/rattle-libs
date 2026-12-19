@@ -1,0 +1,511 @@
+#![dialect(Rust)]
+
+//! Program positions are UTF-16 code units. Iteration, in contrast, yields
+//! a full Unicode scalar at a time. Byte offsets never escape to the program.
+
+use super::{
+    append, arg, incompatible, index_value, iterators, methods, position, relative, regexp, Data,
+    statics, unknown,
+};
+use crate::error::{Fault, Result};
+use crate::value::Value;
+use crate::strings;
+use crate::vm::{Vm, convert::to_int32};
+use rattle_normalization::{Form, Normalizer};
+
+mod collation;
+mod literal;
+mod raw;
+
+pub(crate) use collation::Compare;
+
+mod replace;
+
+pub(crate) use raw::Template;
+pub(crate) use replace::Replace;
+pub(super) use replace::regex as replace_regex;
+
+pub(super) fn install(vm: &mut Vm) -> Result<()> {
+    vm.register("String", 1)?;
+    statics(
+        vm,
+        "String",
+        &[("fromCharCode", 1), ("fromCodePoint", 1), ("raw", 1)],
+    )?;
+    methods(
+        vm,
+        "String",
+        &[
+            ("toString", 0),
+            ("valueOf", 0),
+            ("toLowerCase", 0),
+            ("toUpperCase", 0),
+            ("toLocaleLowerCase", 0),
+            ("toLocaleUpperCase", 0),
+            ("trim", 0),
+            ("trimStart", 0),
+            ("trimLeft", 0),
+            ("trimEnd", 0),
+            ("trimRight", 0),
+            ("localeCompare", 1),
+            ("normalize", 0),
+            ("split", 2),
+            ("slice", 2),
+            ("includes", 1),
+            ("startsWith", 1),
+            ("endsWith", 1),
+            ("indexOf", 1),
+            ("lastIndexOf", 1),
+            ("replace", 2),
+            ("replaceAll", 2),
+            ("match", 1),
+            ("matchAll", 1),
+            ("search", 1),
+            ("repeat", 1),
+            ("padStart", 1),
+            ("padEnd", 1),
+            ("charAt", 1),
+            ("at", 1),
+            ("substring", 2),
+            ("substr", 2),
+            ("isWellFormed", 0),
+            ("toWellFormed", 0),
+            ("charCodeAt", 1),
+            ("codePointAt", 1),
+            ("concat", 1),
+            ("@@iterator", 0),
+        ],
+    )
+}
+
+/// Stream the mapping so long compatibility expansions and combining
+/// sequences are subject to the same budgets as any other string.
+fn normalized(vm: &mut Vm, input: &str, form: Form) -> Result<String> {
+    if input.is_ascii() {
+        return Ok(input.to_owned());
+    }
+    let mut normalizer = Normalizer::new(form);
+    let mut out = String::new();
+    let mut longest = 0;
+    for ch in input.chars() {
+        let bytes = out.len();
+        normalizer.push(ch, &mut out);
+        vm.charge(1 + out.len() - bytes)?;
+        vm.check_string_length(out.len())?;
+        if normalizer.pending() > longest {
+            vm.reserve((normalizer.pending() - longest) * 16)?;
+            longest = normalizer.pending();
+        }
+    }
+    normalizer.finish(&mut out);
+    vm.check_string_length(out.len())?;
+    Ok(out)
+}
+
+fn from_codes(vm: &mut Vm, args: &[Value], points: bool) -> Result<Value> {
+    let mut units = Vec::new();
+    for arg in args {
+        let n = vm.number(arg)?;
+        if points {
+            if !n.is_finite() || n.fract() != 0.0 || !(0.0..=1114111.0).contains(&n) {
+                return Err(Fault::range(
+                    "Arguments contain a value that is out of range of code points",
+                ));
+            }
+            let cp = n as u32;
+            if cp > 0xffff {
+                let value = cp - 0x10000;
+                units.push(0xd800 + (value >> 10) as u16);
+                units.push(0xdc00 + (value & 0x3ff) as u16);
+            } else {
+                units.push(cp as u16);
+            }
+        } else {
+            units.push(to_int32(n) as u16);
+        }
+        vm.check_string_length(units.len())?;
+    }
+    output(vm, strings::from_units(&units))
+}
+
+fn output(vm: &Vm, text: String) -> Result<Value> {
+    vm.check_string_length(text.len())?;
+    Ok(Value::String(text))
+}
+
+pub(super) fn whitespace(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
+// Only arguments a method actually consumes participate in conversions.
+// A callback may receive extra arguments such as the original collection.
+pub(super) fn hint(vm: &Vm, op: &str, slot: usize, value: &Value) -> Option<&'static str> {
+    let string = Some("string");
+    let number = Some("number");
+    if slot == 0 {
+        return if matches!(op, "toString" | "valueOf" | "@@iterator") {
+            None
+        } else {
+            string
+        };
+    }
+    match (op, slot) {
+        ("charAt" | "charCodeAt" | "codePointAt" | "at" | "repeat" | "padStart" | "padEnd", 1)
+        | ("slice" | "substring" | "substr", 1 | 2)
+        | ("includes" | "indexOf" | "lastIndexOf" | "startsWith" | "endsWith" | "split", 2) =>
+            number,
+        ("concat", _) | ("localeCompare" | "normalize", 1) | ("padStart" | "padEnd", 2) => string,
+        ("replace" | "replaceAll", 2) if !vm.is_callable(value) => string,
+        (
+            "includes"
+            | "startsWith"
+            | "endsWith"
+            | "indexOf"
+            | "lastIndexOf"
+            | "replace"
+            | "replaceAll"
+            | "split"
+            | "match"
+            | "matchAll"
+            | "search",
+            1,
+        ) if vm.class_name(value) != "RegExp" => string,
+        _ => None,
+    }
+}
+
+// Callable, iterator and host references are opaque. Reject a consumed
+// argument after earlier conversions, which may run or throw guest code.
+fn data(vm: &Vm, op: &str, slot: usize, value: &Value) -> Result<()> {
+    if vm.opaque(value) {
+        return Err(Fault::invalid(
+            format!("String.{op} expects argument {slot} to be a data value."),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn call(
+    vm: &mut Vm,
+    name: &str,
+    this: Value,
+    args: Vec<Value>,
+    construct: bool,
+) -> Result<Value> {
+    let first = arg(&args, 0);
+    let second = arg(&args, 1);
+    if construct {
+        return Err(Fault::type_error(
+            "new String(...) is not supported; call String(...) without new instead.",
+        ));
+    }
+    match name {
+        "String" if args.is_empty() => return Ok(Value::String(String::new())),
+        "String" if matches!(first, Value::Symbol(_)) => {
+            let description = vm.get(first, "description")?;
+            let text = if let Value::String(s) = description {
+                s
+            } else {
+                String::new()
+            };
+            return output(vm, format!("Symbol({text})"));
+        }
+        "String" => return Ok(Value::String(vm.string(first)?)),
+        "String.raw" => return Template::start(vm, args),
+        "String.fromCodePoint" => return from_codes(vm, &args, true),
+        "String.fromCharCode" => return from_codes(vm, &args, false),
+        _ => {}
+    }
+    let op = name.trim_start_matches("String.prototype.");
+    if this.is_nullish() {
+        let method = if op == "@@iterator" {
+            "[Symbol.iterator]"
+        } else {
+            op
+        };
+        return Err(Fault::type_error(
+            format!("String.prototype.{method} called on null or undefined."),
+        ));
+    }
+    let text = match this {
+        Value::String(s) => s,
+        _ if matches!(op, "valueOf" | "toString") => return Err(incompatible(vm, name, &this)),
+        _ => vm.string(&this)?,
+    };
+    vm.charge(text.len())?;
+    for (index, value) in args.iter().enumerate() {
+        let slot = index + 1;
+        if slot == 2 && matches!(op,"padStart"|"padEnd") {
+            break;
+        }
+        if hint(vm, op, slot, value).is_some() {
+            data(vm, op, slot, value)?;
+        }
+    }
+    if matches!(op, "replace" | "replaceAll") && vm.is_callable(second) {
+        vm.validate_callback(&format!("String.{op}"), second)?;
+    }
+    match op {
+        "valueOf" | "toString" => Ok(Value::String(text)),
+        "toWellFormed" => Ok(Value::String(strings::to_well_formed(text))),
+        "isWellFormed" => Ok(Value::Bool(strings::well_formed(&text))),
+        "@@iterator" => iterators::iterator(vm, Value::String(text)),
+        "trim" => output(vm, text.trim_matches(whitespace).to_owned()),
+        "trimStart" | "trimLeft" => output(vm, text.trim_start_matches(whitespace).to_owned()),
+        "trimEnd" | "trimRight" => output(vm, text.trim_end_matches(whitespace).to_owned()),
+        "toUpperCase" | "toLocaleUpperCase" => output(vm, text.to_uppercase()),
+        "toLowerCase" | "toLocaleLowerCase" => output(vm, text.to_lowercase()),
+        "localeCompare" => Compare::start(vm, text, &args),
+        "normalize" => {
+            let name = if matches!(first,Value::Undefined) {
+                String::from("NFC")
+            } else {
+                vm.string(first)?
+            };
+            let form = match name.as_str() {
+                "NFC" => Form::Nfc,
+                "NFD" => Form::Nfd,
+                "NFKC" => Form::Nfkc,
+                "NFKD" => Form::Nfkd,
+                _ => return Err(Fault::range(
+                    format!("String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got {name:?})."),
+                )),
+            };
+            Ok(Value::String(normalized(vm, &text, form)?))
+        }
+        "concat" => {
+            let mut result = text;
+            for part in args {
+                let part = vm.string(&part)?;
+                append(vm, &mut result, &part)?;
+            }
+            Ok(Value::String(result))
+        }
+        "repeat" => {
+            let n = vm.number(first)?.trunc();
+            if !n.is_finite() || n < 0.0 {
+                return Err(Fault::range("String.repeat expects a finite non-negative count."));
+            }
+            if text.is_empty() {
+                return Ok(Value::String(text));
+            }
+            let size = text.len().saturating_mul(n as usize);
+            vm.check_string_length(size)?;
+            vm.charge(size)?;
+            Ok(Value::String(strings::normalize(text.repeat(n as usize))))
+        }
+        "match" | "matchAll" | "search" => regexp::string_method(vm, op, text, first, second),
+        "replace" | "replaceAll" | "split" if matches!(vm.data(first), Some(Data::RegExp(_))) => {
+            regexp::string_method(vm, op, text, first, second)
+        }
+        "replace" | "replaceAll" => replace::plain(vm, text, first, second, op == "replaceAll"),
+        "split" => split(vm, text, first, second),
+        "padStart" | "padEnd" => pad(vm, text, first, second, op == "padStart"),
+        "includes" | "startsWith" | "endsWith" | "indexOf" | "lastIndexOf" => search(
+            vm, &text, op, first, second,
+        ),
+        "slice" | "substring" | "substr" | "charAt" | "at" | "charCodeAt" | "codePointAt" => {
+            units(vm, &text, op, first, second)
+        }
+        _ => Err(unknown(name)),
+    }
+}
+
+fn units(vm: &mut Vm, text: &str, op: &str, first: &Value, second: &Value) -> Result<Value> {
+    let len = strings::unit_len(text);
+    let (start, end) = match op {
+        "slice" => {
+            let start = relative(vm, first, len, 0)?;
+            (start, relative(vm, second, len, len)?.max(start))
+        }
+        "substr" => {
+            let start = relative(vm, first, len, 0)?;
+            let count = if matches!(second, Value::Undefined) {
+                len
+            } else {
+                vm.number(second)? as usize
+            };
+            (start, start.saturating_add(count).min(len))
+        }
+        "substring" => {
+            let start = (vm.number(first)? as usize).min(len);
+            let end = if matches!(second, Value::Undefined) {
+                len
+            } else {
+                (vm.number(second)? as usize).min(len)
+            };
+            (start.min(end), start.max(end))
+        }
+        _ => {
+            let index = if op == "at" {
+                position(vm, first, len)?
+            } else {
+                let n = vm.number(first)? as i64;
+                (n >= 0 && (n as usize) < len).then_some(n as usize)
+            };
+            let Some(i) = index else {
+                return Ok(match op {
+                    "charAt" => Value::String(String::new()),
+                    "charCodeAt" => Value::Number(f64::NAN),
+                    _ => Value::Undefined,
+                });
+            };
+            let high = strings::code_unit(text, i).unwrap_or_default() as u32;
+            if op == "codePointAt" {
+                let low = strings::code_unit(text, i + 1).unwrap_or_default() as u32;
+                if (0xd800..=0xdbff).contains(&high) && (0xdc00..=0xdfff).contains(&low) {
+                    return Ok(index_value(
+                        (0x10000 + (high - 0xd800) * 1024 + (low - 0xdc00)) as usize,
+                    ));
+                }
+            }
+            if matches!(op, "charCodeAt" | "codePointAt") {
+                return Ok(index_value(high as usize));
+            }
+            (i, i + 1)
+        }
+    };
+    output(vm, strings::slice(text, start, end))
+}
+
+fn split(vm: &mut Vm, text: String, separator: &Value, limit: &Value) -> Result<Value> {
+    let limit = if matches!(limit, Value::Undefined) {
+        u32::MAX
+    } else {
+        to_int32(vm.number(limit)?) as u32
+    } as usize;
+    if limit == 0 {
+        return vm.array(vec![]);
+    }
+    if matches!(separator, Value::Undefined) {
+        return vm.array(vec![Value::String(text)]);
+    }
+    let separator = vm.string(separator)?;
+    let mut parts = Vec::new();
+    if separator.is_empty() {
+        for code in strings::units(&text).take(limit) {
+            vm.check_array_length(parts.len() + 1)?;
+            vm.reserve(32)?;
+            parts.push(Value::String(strings::from_units(&[code])));
+        }
+    } else if strings::has_mark(&text) || strings::has_mark(&separator) {
+        let mut start = 0;
+        for hit in literal::find(vm, &text, &separator, false)?.take(limit) {
+            vm.check_array_length(parts.len() + 1)?;
+            let span = hit.whole;
+            parts.push(Value::String(regexp::segment(&text, start, span.start).into_owned()));
+            start = span.end;
+        }
+        if parts.len() < limit {
+            vm.check_array_length(parts.len() + 1)?;
+            parts.push(Value::String(regexp::segment(&text, start, text.len()).into_owned()));
+        }
+    } else {
+        for part in text.split(&separator).take(limit) {
+            vm.check_array_length(parts.len() + 1)?;
+            vm.reserve(32)?;
+            parts.push(Value::String(part.to_string()));
+        }
+    }
+    vm.array(parts)
+}
+
+fn pad(vm: &mut Vm, text: String, target: &Value, fill: &Value, start: bool) -> Result<Value> {
+    let width = vm.number(target)? as usize;
+    vm.check_string_length(width)?;
+    data(vm, if start { "padStart" } else { "padEnd" }, 2, fill)?;
+    let extra = width.saturating_sub(strings::unit_len(&text));
+    if extra == 0 {
+        return Ok(Value::String(text));
+    }
+    let fill = if matches!(fill, Value::Undefined) {
+        " ".to_owned()
+    } else {
+        vm.string(fill)?
+    };
+    if fill.is_empty() {
+        return Ok(Value::String(text));
+    }
+    vm.check_string_length(text.len().saturating_add(extra))?;
+    vm.charge(extra)?;
+    let units: Vec<_> = strings::units(&fill).take(extra).collect();
+    let units: Vec<_> = units.iter().copied().cycle().take(extra).collect();
+    let pad = strings::from_units(&units);
+    vm.check_string_length(text.len().saturating_add(pad.len()))?;
+    let (mut first, second) = if start { (pad, text) } else { (text, pad) };
+    strings::append(&mut first, &second);
+    Ok(Value::String(first))
+}
+
+fn search(vm: &mut Vm, text: &str, op: &str, needle: &Value, offset: &Value) -> Result<Value> {
+    if vm.class_name(needle) == "RegExp" && matches!(op, "startsWith" | "endsWith" | "includes") {
+        return Err(Fault::type_error(format!("String.{op} cannot take a regular expression.")));
+    }
+    let needle = vm.string(needle)?;
+    let len = strings::unit_len(text);
+    let n = vm.number(offset)?;
+    let start = if (op == "lastIndexOf" && n.is_nan())
+        || (op == "endsWith" && matches!(offset, Value::Undefined))
+    {
+        len
+    } else {
+        (n as usize).min(len)
+    };
+    if needle.is_empty() {
+        return Ok(if op.ends_with("IndexOf") || op == "indexOf" {
+            index_value(start)
+        } else {
+            Value::Bool(true)
+        });
+    }
+    if strings::has_mark(text) || strings::has_mark(&needle) {
+        let mut hits = literal::find(vm, text, &needle, true)?;
+        let width = strings::unit_len(&needle);
+        return Ok(match op {
+            "startsWith" => Value::Bool(hits.any(|hit| hit.whole.first == start)),
+            "endsWith" => Value::Bool(hits.any(|hit| hit.whole.last == start)),
+            "includes" => Value::Bool(hits.any(|hit| hit.whole.first >= start)),
+            "lastIndexOf" => hits
+                .take_while(|hit| hit.whole.last <= start.saturating_add(width))
+                .last()
+                .map_or(Value::Number(-1.0), |hit| index_value(hit.whole.first)),
+            _ => hits
+                .find(|hit| hit.whole.first >= start)
+                .map_or(Value::Number(-1.0), |hit| index_value(hit.whole.first)),
+        });
+    }
+    let bound = if op == "lastIndexOf" {
+        start.saturating_add(needle.encode_utf16().count()).min(len)
+    } else {
+        start
+    };
+    let mut byte = 0;
+    let mut units = 0;
+    for c in text.chars() {
+        if units >= bound {
+            break;
+        }
+        if units + c.len_utf16() > bound && op == "lastIndexOf" {
+            break;
+        }
+        byte += c.len_utf8();
+        units += c.len_utf16();
+    }
+    match op {
+        "startsWith" => Ok(Value::Bool(units == start && text[byte..].starts_with(&needle))),
+        "endsWith" => Ok(Value::Bool(units == start && text[..byte].ends_with(&needle))),
+        "includes" => Ok(Value::Bool(text[byte..].contains(&needle))),
+        _ => {
+            let found = if op == "lastIndexOf" {
+                text[..byte].rfind(&needle)
+            } else {
+                text[byte..].find(&needle).map(|i| byte + i)
+            };
+            Ok(
+                found
+                    .map(|i| index_value(text[..i].encode_utf16().count()))
+                    .unwrap_or(Value::Number(-1.0)),
+            )
+        }
+    }
+}

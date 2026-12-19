@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+//! Keep the exact original settings and descriptor together. A failed restore
+//! remains retryable even if the application redirected stdin in the meantime.
+
+use crate::unix;
+use std::fs::File;
+use std::io;
+use std::sync::Mutex;
+
+struct Saved {
+    tty: File,
+    settings: unix::Termios,
+    guards: usize,
+    manual: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Owner {
+    Explicit,
+    Guard,
+}
+
+struct State {
+    saved: Option<Saved>,
+    installed: bool,
+}
+
+static MODE: Mutex<State> = Mutex::new(State {
+    saved: None,
+    installed: false,
+});
+
+impl State {
+    fn acquire(&mut self, owner: Owner) -> io::Result<()> {
+        if self.saved.is_none() {
+            let tty = unix::input()?;
+            if !self.installed {
+                unix::at_exit(restore_at_exit)?;
+                // Rattle aborts after running the panic hook, without running Drop.
+                let previous = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    // A panic inside a mode change must not self-deadlock.
+                    if let Ok(mut state) = MODE.try_lock() {
+                        let _ = state.restore();
+                    }
+                    previous(info);
+                }));
+                self.installed = true;
+            }
+            let settings = unix::enable_raw(&tty)?;
+            self.saved = Some(Saved {
+                tty,
+                settings,
+                guards: 0,
+                manual: false,
+            });
+        }
+        if let Some(saved) = &mut self.saved {
+            match owner {
+                Owner::Explicit => saved.manual = true,
+                Owner::Guard => saved.guards += 1,
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, owner: Owner) -> io::Result<()> {
+        if let Some(saved) = &mut self.saved {
+            match owner {
+                Owner::Explicit => saved.manual = false,
+                Owner::Guard => saved.guards -= 1,
+            }
+            if !saved.manual && saved.guards == 0 {
+                return self.restore();
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        if let Some(saved) = &self.saved {
+            unix::apply(&saved.tty, &saved.settings)?;
+            self.saved = None;
+        }
+        Ok(())
+    }
+}
+
+extern "C" fn restore_at_exit() {
+    let _ = MODE.lock().unwrap().restore();
+}
+
+/// Enable character-at-a-time input without echo or terminal signal handling.
+/// Repeated calls are idempotent. Pair with disable_raw_mode, or use RawModeGuard.
+pub fn enable_raw_mode() -> io::Result<()> {
+    MODE.lock().unwrap().acquire(Owner::Explicit)
+}
+
+/// Restore the saved settings once all guards have also been dropped.
+pub fn disable_raw_mode() -> io::Result<()> {
+    MODE.lock().unwrap().release(Owner::Explicit)
+}
+
+/// Whether this library currently has raw mode enabled.
+pub fn is_raw_mode_enabled() -> io::Result<bool> {
+    Ok(MODE.lock().unwrap().saved.is_some())
+}
+
+/// Scoped access to raw mode. Guards can be nested and dropped in any order.
+#[must_use]
+pub struct RawModeGuard {
+    active: bool,
+}
+
+impl RawModeGuard {
+    pub fn new() -> io::Result<Self> {
+        MODE.lock().unwrap().acquire(Owner::Guard)?;
+        Ok(Self { active: true })
+    }
+
+    /// Release explicitly to observe errors from restoring the terminal.
+    pub fn restore(mut self) -> io::Result<()> {
+        self.active = false;
+        MODE.lock().unwrap().release(Owner::Guard)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = MODE.lock().unwrap().release(Owner::Guard);
+        }
+    }
+}

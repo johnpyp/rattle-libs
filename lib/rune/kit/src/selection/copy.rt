@@ -1,0 +1,374 @@
+#![dialect(Rust)]
+// Adapted from Rune (MIT). See lib/rune/LICENSE.
+
+//! Lazy selection inspection and bounded copying. The provider can borrow
+//! unmounted rows directly from the model. No layout or view building is needed.
+
+use std::cell::OnceCell;
+use std::ops::Range;
+use super::{DocumentSelection, Position, VirtualDocumentCopyRange, VirtualDocumentEndpoint};
+use super::document::boundary;
+
+/// A selected segment can be highlighted later, provided the same path still
+/// contains exactly these bytes. A new revision may have moved or replaced it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextMark {
+    path: String,
+    range: Range<usize>,
+    text: String,
+}
+
+impl TextMark {
+    pub fn new(path: impl Into<String>, range: Range<usize>, text: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            range,
+            text: text.into(),
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn matches(&self, path: &str, text: &str) -> bool {
+        self.path == path && text.get(self.range.clone()) == Some(self.text.as_str())
+    }
+}
+
+/// A read-only logical text. Use one ordinal per cell in reading order.
+/// Exclusions affect clipboard text only and are not a way to protect secrets.
+#[derive(Clone, Copy)]
+pub struct SelectionRow<'a> {
+    pub(super) path: &'a str,
+    pub(super) key: Option<&'a str>,
+    pub(super) text: &'a str,
+    pub(super) cell: bool,
+    pub(super) omit: &'a [Range<usize>],
+}
+
+impl<'a> SelectionRow<'a> {
+    pub fn new(path: &'a str, text: &'a str) -> Self {
+        Self {
+            path,
+            text,
+            key: None,
+            cell: false,
+            omit: &[],
+        }
+    }
+
+    pub fn key(mut self, key: &'a str) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// This text is beside the previous text. Separate them with a tab.
+    pub fn cell(mut self, yes: bool) -> Self {
+        self.cell = yes;
+        self
+    }
+
+    /// Omit sorted ranges of authored bytes from the clipboard. Invalid
+    /// ranges cause the entire copy to fail instead of exposing omitted text.
+    pub fn uncopied(mut self, ranges: &'a [Range<usize>]) -> Self {
+        self.omit = ranges;
+        self
+    }
+
+    fn endpoint(&self, p: Position) -> Option<VirtualDocumentEndpoint> {
+        if !self.text.is_char_boundary(p.byte) {
+            return None;
+        }
+        Some(VirtualDocumentEndpoint::new(p.row, self.key?, self.path, p.byte))
+    }
+
+    fn selected(&self, range: Range<usize>) -> Option<SelectedText> {
+        let mut from = range.start;
+        let mut previous = 0;
+        let mut copied = String::new();
+        for skip in self.omit {
+            if skip.start < previous || self.text.get(skip.clone()).is_none() {
+                return None;
+            }
+            previous = skip.end;
+            if skip.start > from {
+                copied.push_str(&self.text[from..skip.start.min(range.end)]);
+            }
+            from = from.max(skip.end).min(range.end);
+        }
+        copied.push_str(&self.text[from..range.end]);
+        Some(SelectedText {
+            mark: TextMark::new(self.path, range.clone(), &self.text[range]),
+            key: self.key.map(str::to_owned),
+            len: self.text.len(),
+            text: copied,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedText {
+    mark: TextMark,
+    key: Option<String>,
+    len: usize,
+    text: String,
+}
+
+impl SelectedText {
+    pub fn path(&self) -> &str {
+        self.mark.path()
+    }
+
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.mark.range()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn is_selected(&self) -> bool {
+        !self.mark.range.is_empty()
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.mark.range == (0..self.len)
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn mark(&self) -> TextMark {
+        self.mark.clone()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextSelection {
+    texts: Vec<SelectedText>,
+    text: String,
+    backward: bool,
+    truncated: bool,
+}
+
+impl TextSelection {
+    pub fn texts(&self) -> &[SelectedText] {
+        &self.texts
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn backward(&self) -> bool {
+        self.backward
+    }
+    /// More text exists. A copy handler can decline or mark the partial result.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+/// Collection bounds count rows read and authored UTF-8 bytes plus separators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionLimit {
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+impl Default for SelectionLimit {
+    fn default() -> Self {
+        Self {
+            rows: 10_000,
+            bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+impl DocumentSelection {
+    pub fn snapshot<'a>(
+        &self,
+        get: impl FnMut(usize) -> Option<SelectionRow<'a>>,
+    ) -> Option<TextSelection> {
+        self.snapshot_with(SelectionLimit::default(), get)
+    }
+
+    /// Keep blank lines between selected labels. Leading and trailing empty
+    /// labels do not introduce line breaks. Return None for a missing row.
+    pub fn snapshot_with<'a>(
+        &self,
+        limit: SelectionLimit,
+        mut get: impl FnMut(usize) -> Option<SelectionRow<'a>>,
+    ) -> Option<TextSelection> {
+        let (start, end) = self.range()?;
+        let mut snapshot = TextSelection {
+            backward: self.backward(),
+            ..TextSelection::default()
+        };
+        let mut pending = String::new();
+        let mut remaining = limit.bytes;
+        for index in start.row..=end.row {
+            if snapshot.texts.len() == limit.rows || remaining == 0 {
+                snapshot.truncated = true;
+                break;
+            }
+            let row = get(index)?;
+            let mut range = self.row_range(index, row.text)?;
+            if !snapshot.text.is_empty() {
+                pending.push(if row.cell { '\t' } else { '\n' });
+                remaining -= 1;
+            }
+            if range.len() > remaining {
+                range.end = boundary(row.text, range.start + remaining);
+                snapshot.truncated = true;
+            }
+            remaining -= range.len();
+            let selected = row.selected(range)?;
+            if !selected.text.is_empty() {
+                snapshot.text.push_str(&pending);
+                pending.clear();
+                snapshot.text.push_str(&selected.text);
+            }
+            snapshot.texts.push(selected);
+            if snapshot.truncated {
+                break;
+            }
+        }
+        Some(snapshot)
+    }
+
+    /// Capture the keyed endpoints only. No intermediate row is requested.
+    pub fn virtual_range<'a>(
+        &self,
+        list: &str,
+        revision: u64,
+        mut get: impl FnMut(usize) -> Option<SelectionRow<'a>>,
+    ) -> Option<VirtualDocumentCopyRange> {
+        self.range()?;
+        let a = self.anchor()?;
+        let b = self.focus()?;
+        Some(VirtualDocumentCopyRange::new(
+            list,
+            revision,
+            get(a.row)?.endpoint(a)?,
+            get(b.row)?.endpoint(b)?,
+        ))
+    }
+}
+
+impl VirtualDocumentCopyRange {
+    /// Validate the document and both stable endpoints before reading the range.
+    pub fn snapshot<'a>(
+        &self,
+        list: &str,
+        revision: u64,
+        mut get: impl FnMut(usize) -> Option<SelectionRow<'a>>,
+    ) -> Option<TextSelection> {
+        if list != self.list_path() || revision != self.revision() {
+            return None;
+        }
+        let mut endpoint = |end: &VirtualDocumentEndpoint| {
+            let at = Position::new(end.row_index(), end.byte_offset());
+            let row = get(at.row)?;
+            if row.key != Some(end.row_key())
+                || row.path != end.child_path()
+                || !row.text.is_char_boundary(at.byte)
+            {
+                return None;
+            }
+            Some((at, row))
+        };
+        let (anchor, first) = endpoint(self.anchor())?;
+        let (focus, last) = endpoint(self.focus())?;
+        if anchor.row == focus.row && (first.key != last.key || first.path != last.path) {
+            return None;
+        }
+        let mut selection = DocumentSelection::new();
+        selection.begin(anchor);
+        selection.extend(focus);
+        selection.snapshot(|row| {
+            if row == anchor.row {
+                Some(first)
+            } else if row == focus.row {
+                Some(last)
+            } else {
+                get(row)
+            }
+        })
+    }
+}
+
+/// A notification that resolves its snapshot at most once. Inspecting the
+/// gesture and logical endpoints never walks through the document.
+pub struct SelectionChange<'a> {
+    was: bool,
+    current: DocumentSelection,
+    dragging: bool,
+    range: Option<VirtualDocumentCopyRange>,
+    resolve: Box<dyn Fn(DocumentSelection) -> Option<TextSelection> + 'a>,
+    cached: OnceCell<Option<TextSelection>>,
+}
+
+impl<'a> SelectionChange<'a> {
+    pub fn new(
+        before: DocumentSelection,
+        current: DocumentSelection,
+        dragging: bool,
+        resolve: impl Fn(DocumentSelection) -> Option<TextSelection> + 'a,
+    ) -> Self {
+        Self {
+            was: before.range().is_some(),
+            current,
+            dragging,
+            range: None,
+            resolve: Box::new(resolve),
+            cached: OnceCell::new(),
+        }
+    }
+
+    pub fn with_virtual_range(mut self, range: VirtualDocumentCopyRange) -> Self {
+        self.range = Some(range);
+        self
+    }
+
+    pub fn virtual_document_selection(&self) -> Option<&VirtualDocumentCopyRange> {
+        self.range.as_ref()
+    }
+
+    pub fn selection(&self) -> Option<&TextSelection> {
+        self.current.range()?;
+        self.cached
+            .get_or_init(|| (self.resolve)(self.current))
+            .as_ref()
+    }
+
+    pub fn started(&self) -> bool {
+        !self.was && self.current.range().is_some()
+    }
+
+    pub fn cleared(&self) -> bool {
+        self.was && self.current.range().is_none()
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.dragging
+    }
+}

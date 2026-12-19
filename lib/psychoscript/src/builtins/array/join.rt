@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+//! String conversion visits nested arrays in order, with one stack of
+//! active arrays to break cycles. Reads, locale methods and primitive
+//! conversion hooks all return through the same resumable traversal.
+
+use crate::builtins::{Continuation, append, arg, length, needs_primitive, to_primitive};
+use crate::builtins::validate::{Check, Checked, require};
+use crate::error::{Fault, Result};
+use crate::task::Frame;
+use crate::value::Value;
+use crate::vm::Vm;
+use rattle_serde::Serde;
+
+#[derive(Clone,Debug,Serde)]
+struct Cursor {
+    source:Value,
+    length:usize,
+    next:usize,
+}
+
+#[derive(Clone,Debug,Serde)]
+enum Phase {
+    Item,
+    Method(Value),
+    Result,
+    Converted,
+}
+
+#[derive(Clone,Debug,Serde)]
+pub(crate) struct Join {
+    stack:Vec<Cursor>,
+    text:String,
+    separator:String,
+    locale:Option<Vec<Value>>,
+    phase:Phase,
+}
+
+fn standard(vm: &Vm, source: &Value, field: &str) -> Result<bool> {
+    let Some(method) = vm.lookup(source, field)? else {
+        return Ok(false);
+    };
+    Ok(
+        !method.accessor()
+            && vm.native_name(&method.value) == Some(format!("Array.prototype.{field}").as_str()),
+    )
+}
+
+fn nested(vm: &Vm, item: &Value, locale: bool) -> Result<bool> {
+    if !vm.is_array(item) {
+        return Ok(false);
+    }
+    if locale {
+        return standard(vm, item, "toLocaleString");
+    }
+    if let Some(key) = vm.known_key("toPrimitive")
+        && vm.has(item, &key)?
+    {
+        return Ok(false);
+    }
+    Ok(standard(vm, item, "toString")? && standard(vm, item, "join")?)
+}
+
+impl Join {
+    pub(crate) fn start(vm: &mut Vm, source: Value, locale: bool, args: &[Value]) -> Result<Value> {
+        let length = length(vm, &source)?;
+        let first = arg(args, 0);
+        let separator = if locale || matches!(first, Value::Undefined) {
+            String::from(",")
+        } else {
+            vm.string(first)?
+        };
+        vm.check_string_length(separator.len().saturating_mul(length.saturating_sub(1)))?;
+        let locale = locale.then(|| vec![first.clone(),arg(args,1).clone()]);
+        Self {
+            stack: vec![Cursor { source,length,next:0 }],
+            text: String::new(),
+            separator,
+            locale,
+            phase: Phase::Item,
+        }
+        .advance(vm, None)
+    }
+
+    fn advance(mut self, vm: &mut Vm, mut item: Option<Value>) -> Result<Value> {
+        loop {
+            vm.charge(1)?;
+            if let Some(value) = item.take() {
+                if value.is_nullish() {
+                    continue;
+                }
+                if nested(vm, &value, self.locale.is_some())? {
+                    if self.stack.iter().any(|cursor| cursor.source == value) {
+                        continue;
+                    }
+                    if self.stack.len() >= vm.limits().max_value_depth {
+                        return Err(Fault::range("Too much nesting in string conversion."));
+                    }
+                    let length = length(vm, &value)?;
+                    self.stack.push(Cursor {
+                        source: value,
+                        length,
+                        next: 0,
+                    });
+                    continue;
+                }
+                if self.locale.is_some() {
+                    self.phase = Phase::Method(value.clone());
+                    return vm.get_async(&value, "toLocaleString", Continuation::Join(self));
+                }
+                if needs_primitive(vm, &value, "string")? {
+                    return self.convert(vm, value);
+                }
+                self.write(vm, value)?;
+                continue;
+            }
+            let top = self.stack.len() == 1;
+            let Some(cursor) = self.stack.last_mut() else {
+                return Ok(Value::String(self.text));
+            };
+            if cursor.next == cursor.length {
+                self.stack.pop();
+                continue;
+            }
+            if cursor.next != 0 {
+                append(vm, &mut self.text, if top { &self.separator } else { "," })?;
+            }
+            let key = cursor.next.to_string();
+            cursor.next += 1;
+            let entry = if self.locale.is_some() {
+                vm.lookup(&cursor.source, &key)?
+            } else {
+                vm.descriptor(&cursor.source, &key)?
+            };
+            let Some(desc) = entry else {
+                continue;
+            };
+            if desc.accessor() {
+                let source = cursor.source.clone();
+                self.phase = Phase::Item;
+                return vm.get_async(&source, &key, Continuation::Join(self));
+            }
+            item = Some(desc.value);
+        }
+    }
+
+    fn convert(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        self.phase = Phase::Converted;
+        to_primitive(
+            vm,
+            value,
+            "string",
+            Frame::Builtin(Continuation::Join(self)),
+        )
+    }
+
+    fn write(&mut self, vm: &mut Vm, value: Value) -> Result<()> {
+        let text = if let Value::Symbol(id) = value {
+            let description = vm.state.symbols[id].description.as_deref().unwrap_or("");
+            format!("Symbol({description})")
+        } else {
+            vm.string(&value)?
+        };
+        append(vm, &mut self.text, &text)
+    }
+
+    pub(crate) fn resume(mut self, vm: &mut Vm, value: Value) -> Result<Value> {
+        match std::mem::replace(&mut self.phase, Phase::Item) {
+            Phase::Item => return self.advance(vm, Some(value)),
+            Phase::Method(receiver) => {
+                let Some(args) = self.locale.clone() else {
+                    return Err(Fault::type_error("Missing locale arguments."));
+                };
+                self.phase = Phase::Result;
+                return vm.invoke(value, receiver, args, Continuation::Join(self));
+            }
+            Phase::Result if needs_primitive(vm, &value, "string")? => return self.convert(
+                vm, value,
+            ),
+            Phase::Result | Phase::Converted => self.write(vm, value)?,
+        }
+        self.advance(vm, None)
+    }
+
+    pub(crate) fn validate(&self, check: &Check<'_>) -> Checked {
+        let limits = check.limits();
+        require(
+            !self.stack.is_empty()
+                && self.stack.len() <= limits.max_value_depth
+                && self.text.len() <= limits.max_string_bytes
+                && self.separator.len() <= limits.max_string_bytes,
+            "array string traversal",
+        )?;
+        if let Some(args) = &self.locale {
+            check.values(args)?;
+            require(args.len() == 2, "locale options")?;
+        }
+        if let Phase::Method(receiver) = &self.phase {
+            check.value(receiver)?;
+        }
+        for cursor in &self.stack {
+            check.object(&cursor.source)?;
+            require(
+                cursor.next <= cursor.length && cursor.length <= limits.max_array_length,
+                "array string cursor",
+            )?;
+        }
+        Ok(())
+    }
+}

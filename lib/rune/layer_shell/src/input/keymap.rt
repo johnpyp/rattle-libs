@@ -1,0 +1,268 @@
+#![dialect(Rust)]
+
+//! A compositor supplies the layout as an XKB keymap fd. Avoid reading user
+//! layout settings, xkb include paths or shell-environment overrides.
+
+use rune_core::{KeyCode, KeyEvent, Mods};
+use std::ffi::{c_char, c_void};
+use std::os::linux;
+use crate::wayland::Fd;
+
+type Native = *mut c_void;
+
+unsafe extern "C" {
+    fn xkb_context_new(flags: u32) -> Native;
+    fn xkb_context_unref(context: Native);
+    fn xkb_keymap_new_from_buffer(
+        ctx: Native,
+        bytes: *const c_char,
+        len: usize,
+        format: u32,
+        flags: u32,
+    ) -> Native;
+    fn xkb_keymap_unref(map: Native);
+    fn xkb_keymap_key_repeats(map: Native, key: u32) -> i32;
+    fn xkb_state_new(map: Native) -> Native;
+    fn xkb_state_unref(state: Native);
+    fn xkb_state_update_mask(
+        state: Native,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        depressed_layout: u32,
+        latched_layout: u32,
+        group: u32,
+    ) -> u32;
+    fn xkb_state_key_get_one_sym(state: Native, key: u32) -> u32;
+    fn xkb_state_key_get_utf8(state: Native, key: u32, bytes: *mut c_char, len: usize) -> i32;
+    fn xkb_state_mod_name_is_active(state: Native, name: *const c_char, which: u32) -> i32;
+    fn xkb_keysym_to_utf32(symbol: u32) -> u32;
+}
+
+pub(super) struct Keymap {
+    map: Native,
+    state: Native,
+}
+
+impl Drop for Keymap {
+    fn drop(&mut self) {
+        unsafe {
+            xkb_state_unref(self.state);
+            xkb_keymap_unref(self.map);
+        }
+    }
+}
+
+impl Keymap {
+    pub fn read(format: u32, fd: Fd, len: u32) -> Option<Self> {
+        if format != 1 || fd.0 < 0 || !(2..=8 * 1024 * 1024).contains(&len) {
+            return None;
+        }
+        let mut bytes = vec![0;len as usize];
+        let mut at = 0;
+        while at < bytes.len() {
+            let n = linux::pread64(fd.0 as u32, &mut bytes[at..], at);
+            if n == -4 {
+                continue;
+            }
+            if n <= 0 {
+                return None;
+            }
+            at += n as usize;
+        }
+        if bytes.pop() != Some(0) {
+            return None;
+        }
+        unsafe {
+            let ctx = xkb_context_new(3);
+            if ctx.is_null() {
+                return None;
+            }
+            let map = xkb_keymap_new_from_buffer(ctx, bytes.as_ptr().cast(), bytes.len(), 1, 0);
+            xkb_context_unref(ctx);
+            if map.is_null() {
+                return None;
+            }
+            let state = xkb_state_new(map);
+            if state.is_null() {
+                xkb_keymap_unref(map);
+                return None;
+            }
+            Some(Self { map, state })
+        }
+    }
+
+    pub fn update(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) -> Mods {
+        unsafe { xkb_state_update_mask(self.state, depressed, latched, locked, 0, 0, group) };
+        let active = |name: &[u8]| unsafe {
+            xkb_state_mod_name_is_active(self.state, name.as_ptr().cast(), 8) > 0
+        };
+        let ctrl = active(b"Control\0");
+        Mods {
+            shift: active(b"Shift\0"),
+            cmd: ctrl,
+            ctrl,
+            alt: active(b"Mod1\0"),
+            logo: active(b"Mod4\0"),
+        }
+    }
+
+    pub fn repeats(&self, code: u32) -> bool {
+        unsafe { xkb_keymap_key_repeats(self.map, code.saturating_add(8)) != 0 }
+    }
+
+    pub fn translate(&self, code: u32, mods: Mods, repeat: bool) -> (KeyEvent, Option<String>) {
+        let scan = code.saturating_add(8);
+        let symbol = unsafe { xkb_state_key_get_one_sym(self.state, scan) };
+        let key = logical(symbol);
+        let mut buffer = [0u8; 64];
+        let len = unsafe {
+            xkb_state_key_get_utf8(self.state, scan, buffer.as_mut_ptr().cast(), buffer.len())
+        };
+        let text = if !mods.ctrl
+            && !mods.alt
+            && !mods.logo
+            && len > 0
+            && (len as usize) < buffer.len()
+        {
+            std::str::from_utf8(&buffer[..len as usize])
+                .ok()
+                .filter(|s| !s.chars().any(char::is_control))
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        (
+            KeyEvent {
+                key,
+                code: physical(code),
+                mods,
+                repeat,
+            },
+            text,
+        )
+    }
+}
+
+fn logical(symbol: u32) -> String {
+    let name = match symbol {
+        0xff08 => "Backspace",
+        0xff09 | 0xfe20 => "Tab",
+        0xff0d | 0xff8d => "Enter",
+        0xff1b => "Escape",
+        0xffff | 0xff9f => "Delete",
+        0xff50 | 0xff95 => "Home",
+        0xff51 | 0xff96 => "ArrowLeft",
+        0xff52 | 0xff97 => "ArrowUp",
+        0xff53 | 0xff98 => "ArrowRight",
+        0xff54 | 0xff99 => "ArrowDown",
+        0xff55 | 0xff9a => "PageUp",
+        0xff56 | 0xff9b => "PageDown",
+        0xff57 | 0xff9c => "End",
+        0xff63 | 0xff9e => "Insert",
+        0xff67 => "ContextMenu",
+        0xffe1 | 0xffe2 => "Shift",
+        0xffe3 | 0xffe4 => "Control",
+        0xffe5 => "CapsLock",
+        0xffe9 | 0xffea => "Alt",
+        0xffeb | 0xffec => "Meta",
+        0xfe03 => "AltGraph",
+        0xffbe..=0xffe0 => return format!("F{}",symbol-0xffbd),
+        _ => {
+            let cp = unsafe { xkb_keysym_to_utf32(symbol) };
+            if let Some(ch) = char::from_u32(cp).filter(|c| !c.is_control()) {
+                return ch.to_string();
+            }
+            "Unidentified"
+        }
+    };
+    name.into()
+}
+
+fn physical(code: u32) -> Option<KeyCode> {
+    use KeyCode::*;
+    Some(match code {
+        1 => Escape,
+        2..=11 => [
+            Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9, Digit0,
+        ][(code - 2) as usize],
+        12 => Minus,
+        13 => Equal,
+        14 => Backspace,
+        15 => Tab,
+        16..=25 => [KeyQ, KeyW, KeyE, KeyR, KeyT, KeyY, KeyU, KeyI, KeyO, KeyP][(code
+            - 16) as usize],
+        26 => BracketLeft,
+        27 => BracketRight,
+        28 => Enter,
+        29 => ControlLeft,
+        30..=38 => [KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK, KeyL][(code - 30) as usize],
+        39 => Semicolon,
+        40 => Quote,
+        41 => Backquote,
+        42 => ShiftLeft,
+        43 => Backslash,
+        44..=50 => [KeyZ, KeyX, KeyC, KeyV, KeyB, KeyN, KeyM][(code - 44) as usize],
+        51 => Comma,
+        52 => Period,
+        53 => Slash,
+        54 => ShiftRight,
+        55 => NumpadMultiply,
+        56 => AltLeft,
+        57 => Space,
+        58 => CapsLock,
+        59..=68 => [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10][(code - 59) as usize],
+        69 => NumLock,
+        70 => ScrollLock,
+        71 => Numpad7,
+        72 => Numpad8,
+        73 => Numpad9,
+        74 => NumpadSubtract,
+        75 => Numpad4,
+        76 => Numpad5,
+        77 => Numpad6,
+        78 => NumpadAdd,
+        79 => Numpad1,
+        80 => Numpad2,
+        81 => Numpad3,
+        82 => Numpad0,
+        83 => NumpadDecimal,
+        86 => IntlBackslash,
+        87 => F11,
+        88 => F12,
+        96 => NumpadEnter,
+        97 => ControlRight,
+        98 => NumpadDivide,
+        99 => PrintScreen,
+        100 => AltRight,
+        102 => Home,
+        103 => ArrowUp,
+        104 => PageUp,
+        105 => ArrowLeft,
+        106 => ArrowRight,
+        107 => End,
+        108 => ArrowDown,
+        109 => PageDown,
+        110 => Insert,
+        111 => Delete,
+        113 => AudioVolumeMute,
+        114 => AudioVolumeDown,
+        115 => AudioVolumeUp,
+        119 => Pause,
+        125 => SuperLeft,
+        126 => SuperRight,
+        127 => ContextMenu,
+        _ => return None,
+    })
+}
+
+#[test]
+fn logical_labels_and_evdev_positions_are_distinct() {
+    assert_eq!(logical(0xff8d),"Enter");
+    assert_eq!(physical(96), Some(KeyCode::NumpadEnter));
+    assert_eq!(logical(0xffc9),"F12");
+    assert_eq!(logical(0x010003c0),"π");
+    assert_eq!(physical(30), Some(KeyCode::KeyA));
+    assert_eq!(logical(0xfe20),"Tab");
+    assert_eq!(physical(u32::MAX), None);
+}

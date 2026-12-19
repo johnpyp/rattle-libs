@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+//! RFC 9110 §10.2.3 and §5.6.7. The caller owns the retry policy and any
+//! deadline. Reading the server's requested delay never schedules a resend.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use rattle_datetime_calendar::epoch_day;
+use crate::Response;
+
+impl Response {
+    /// Parse Retry-After as delay-seconds or an HTTP date relative to the
+    /// current clock. Missing, repeated or invalid fields yield None.
+    pub fn retry_after(&self) -> Option<Duration> {
+        let value = self.headers.unique("retry-after").ok()??;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        delay(value.trim(), now)
+    }
+}
+
+fn digits(value: &str, width: usize) -> Option<u64> {
+    if value.len() != width || !value.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn delay(value: &str, now: Duration) -> Option<Duration> {
+    if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    if value.len() > 40 {
+        return None;
+    }
+    let short = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let long = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+    let (day, month, year, time, obsolete) = match fields.as_slice() {
+        [weekday, day, month, year, time, "GMT"] if short.contains(&weekday.strip_suffix(',')?) => (
+            digits(day, 2)?,
+            *month,
+            digits(year, 4)?,
+            *time,
+            false,
+        ),
+        [weekday, month, day, time, year] if short.contains(weekday) && day.len() <= 2 => (
+            digits(day, day.len())?,
+            *month,
+            digits(year, 4)?,
+            *time,
+            false,
+        ),
+        [weekday, date, time, "GMT"] if long.contains(&weekday.strip_suffix(',')?) => {
+            let mut parts = date.split('-');
+            let day = digits(parts.next()?, 2)?;
+            let month = parts.next()?;
+            let year = digits(parts.next()?, 2)?;
+            if parts.next().is_some() {
+                return None;
+            }
+            (day, month, year, *time, true)
+        }
+        _ => return None,
+    };
+    let mut clock = time.split(':');
+    let hour = digits(clock.next()?, 2)?;
+    let minute = digits(clock.next()?, 2)?;
+    let second = digits(clock.next()?, 2)?;
+    if clock.next().is_some() || hour >= 24 || minute >= 60 || second > 60 || day == 0 || day > 31 {
+        return None;
+    }
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = months.iter().position(|item| *item == month)? as i8 + 1;
+    let time = hour * 3600 + minute * 60 + second;
+    let mut year = year as i16;
+    if obsolete {
+        // Pick the last occurrence of the two-digit year no more than
+        // 50 years ahead. A leap day can cross a non-leap boundary year,
+        // so compare from month start and validate the resolved date below.
+        year += 1900;
+        while year < 9900 {
+            let boundary = epoch_day(year + 50, month, 1)? + day as i32 - 1;
+            if timestamp(boundary, time) > now {
+                break;
+            }
+            year += 100;
+        }
+    }
+    if year < 1900 {
+        return None;
+    }
+    let date = epoch_day(year, month, day as i8)?;
+    Some(timestamp(date, time).saturating_sub(now))
+}
+
+fn timestamp(days: i32, time: u64) -> Duration {
+    Duration::from_secs((days as i64 * 86400 + time as i64).max(0) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_preserves_server_delay_and_rejects_ambiguous_headers() {
+        let mut response = Response::new(503);
+        assert_eq!(response.retry_after(), None);
+        response.headers.append("Retry-After", " 120 ");
+        assert_eq!(response.retry_after(), Some(Duration::from_secs(120)));
+        response.headers.append("retry-after", "0");
+        assert_eq!(response.retry_after(), None);
+    }
+
+    #[test]
+    fn short_year_advances_exactly_fifty_years_before_the_instant() {
+        let start_2020 = Duration::from_secs(1_577_836_800);
+        let start_2070 = Duration::from_secs(3_155_760_000);
+        let short = "Wednesday, 01-Jan-70 00:00:00 GMT";
+        assert_eq!(delay(short, start_2020 - Duration::from_millis(1)), Some(Duration::ZERO));
+        assert_eq!(delay(short, start_2020), Some(start_2070 - start_2020));
+        assert_eq!(delay("Tuesday, 29-Feb-00 00:00:00 GMT", Duration::ZERO),
+            Some(Duration::from_secs(951_782_400)));
+        assert_eq!(delay("Wednesday, 31-Dec-69 23:59:60 GMT", Duration::ZERO), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_after_reads_all_http_dates_and_rolls_the_short_year() {
+        let now = Duration::from_millis(784111775500);
+        for date in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(delay(date, now), Some(Duration::from_millis(1500)));
+            assert_eq!(delay(date, now + Duration::from_secs(2)), Some(Duration::ZERO));
+        }
+        assert_eq!(delay("Saturday, 01-Jan-00 00:00:00 GMT", now),
+            delay("Sat, 01 Jan 2000 00:00:00 GMT", now));
+        assert_eq!(delay("Tue, 29 Feb 2000 00:00:00 GMT", Duration::ZERO), Some(Duration::from_secs(951782400)));
+        for bad in [
+            "",
+            "+1",
+            "-5",
+            "1.2",
+            "Mon, 29 Feb 2100 00:00:00 GMT",
+            "Sun, 06 Nov 1994 24:00:00 GMT",
+        ] {
+            assert_eq!(delay(bad, now), None);
+        }
+    }
+}

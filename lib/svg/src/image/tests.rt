@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+
+use super::{Image, Options, decode, probe, sniff};
+use rattle_compression::gzip;
+
+const RECT: &[u8] =
+    br##"<svg width="3" height="2"><rect width="3" height="2" fill="#ff000080"/></svg>"##;
+
+fn read(source: &[u8], options: Options) -> Image {
+    let size = probe(source, options.clone()).unwrap();
+    let image = decode(source, options).unwrap();
+    assert_eq!((image.width, image.height), size);
+    assert_eq!(image.rgba.len(), (size.0 * size.1 * 4) as usize);
+    image
+}
+
+#[test]
+fn sniff_root_and_fit_keep_the_intrinsic_ratio() {
+    assert!(sniff(RECT));
+    assert!(sniff(b"\xef\xbb\xbf <?xml version='1.0'?>\n<!-- diagram --><svg/>"));
+    assert!(sniff(b"<x:svg xmlns:x='http://www.w3.org/2000/svg'/>"));
+    assert!(!sniff(b"<html><svg/></html>"));
+    assert!(!sniff(b"<!-- <svg/> -->"));
+    assert!(!sniff(b"<svg-data/>"));
+    assert!(!sniff(&gzip::compress(b"text").unwrap()));
+    let image = read(RECT, Options::default());
+    assert_eq!(image.intrinsic, [3.0, 2.0]);
+    assert_eq!((image.width, image.height), (6, 4));
+    assert_eq!(image.rgba, [255u8, 0, 0, 128].repeat(24));
+    for (width, height, expected) in [
+        (Some(90), None, (90, 60)),
+        (None, Some(60), (90, 60)),
+        (Some(90), Some(40), (60, 40)),
+        (Some(30), Some(40), (30, 20)),
+        (Some(1), Some(1), (1, 1)),
+    ] {
+        let options = Options {
+            width,
+            height,
+            ..Options::default()
+        };
+        let image = read(RECT, options);
+        assert_eq!((image.width, image.height), expected);
+    }
+}
+
+#[test]
+fn limits_apply_before_rendering() {
+    for options in [
+        Options {
+            max_side: 5,
+            ..Options::default()
+        },
+        Options {
+            max_pixels: 23,
+            ..Options::default()
+        },
+        Options {
+            max_bytes: RECT.len() - 1,
+            ..Options::default()
+        },
+        Options {
+            width: Some(0),
+            ..Options::default()
+        },
+        Options {
+            height: Some(u32::MAX),
+            ..Options::default()
+        },
+        Options {
+            scale: f32::NAN,
+            ..Options::default()
+        },
+        Options {
+            scale: 0.0,
+            ..Options::default()
+        },
+        Options {
+            scale: f32::INFINITY,
+            ..Options::default()
+        },
+    ] {
+        assert!(probe(RECT, options.clone()).is_err());
+        assert!(decode(RECT, options).is_err());
+    }
+}
+
+#[test]
+fn member_boundaries_do_not_reset_size_or_bypass_checksums() {
+    let (first, last) = RECT.split_at(13);
+    let mut joined = gzip::compress(first).unwrap();
+    joined.extend_from_slice(&gzip::compress(last).unwrap());
+    assert!(sniff(&joined));
+    assert_eq!(read(&joined, Options::default()), read(RECT, Options::default()));
+    let mut large = b" ".repeat(4096);
+    large.extend_from_slice(RECT);
+    let mut small = gzip::compress(&large[..2048]).unwrap();
+    small.extend_from_slice(&gzip::compress(&large[2048..]).unwrap());
+    let exact = Options {
+        max_bytes: large.len(),
+        ..Options::default()
+    };
+    assert_eq!(read(&small, exact.clone()), read(RECT, exact.clone()));
+    assert!(decode(&small, Options { max_bytes: large.len() - 1, ..exact }).is_err());
+    let crc = joined.len() - 8;
+    joined[crc] ^= 1;
+    assert!(decode(&joined, Options::default()).is_err());
+    joined[crc] ^= 1;
+    joined.push(0);
+    assert!(decode(&joined, Options::default()).is_err());
+}
+
+#[test]
+fn empty_gzip_members_and_blocks_have_independent_limits() {
+    let member = gzip::compress(b"").unwrap();
+    let mut members = member.repeat(64);
+    members.extend_from_slice(&gzip::compress(RECT).unwrap());
+    assert!(decode(&members, Options::default()).is_ok());
+    members.extend_from_slice(&member);
+    assert!(decode(&members, Options::default()).is_err());
+
+    // Prepend non-final, empty stored blocks before the original member body.
+    let source = gzip::compress(RECT).unwrap();
+    for count in [64, 65] {
+        let mut data = source[..10].to_vec();
+        data.extend_from_slice(&[0u8, 0, 0, 255, 255].repeat(count));
+        data.extend_from_slice(&source[10..]);
+        assert_eq!(decode(&data, Options::default()).is_ok(), count == 64);
+    }
+}
+
+#[test]
+fn bounded_sniff_distinguishes_the_prefix_from_the_complete_file() {
+    use rattle_compression::Level;
+
+    let mut source = b"<svg width='8' height='6'><!--".to_vec();
+    source.extend_from_slice(&b"x".repeat(130_000));
+    source.extend_from_slice(b"--></svg>");
+    for level in [Level::Stored, Level::Fast] {
+        let compressed = gzip::compress_with(&source, level).unwrap();
+        assert!(sniff(&compressed));
+        assert_eq!(probe(&compressed, Options::default()).unwrap(), (16, 12));
+        assert!(probe(&compressed[..compressed.len() - 1], Options::default()).is_err());
+    }
+    let mut late = b" ".repeat(64 << 10);
+    late.extend_from_slice(RECT);
+    assert!(!sniff(&late));
+    assert!(!sniff(&gzip::compress(&late).unwrap()));
+    assert!(probe(&late, Options::default()).is_ok());
+}
+
+#[test]
+fn external_resources_never_reach_embedded_image_callbacks() {
+    use std::sync::Arc;
+
+    let source = br##"<svg width="6" height="4">
+        <style>@import url(https://invalid.example/frame.css);</style>
+        <image href="file:///absent" width="2" height="2"/>
+        <image href="//invalid.example/asset.png" width="2" height="2"/>
+        <image href="../image.png" width="2" height="2"/>
+        <image href="https://invalid.example/map.png" width="2" height="2"/>
+        <script>throw new Error("not executable")</script>
+    </svg>"##;
+    let mut options = Options::default();
+    options.svg.raster_header_check = Some(Arc::new(|_, _| panic!("unexpected header check")));
+    options.svg.raster_decode = Some(Arc::new(|_, _| panic!("unexpected raster decoder")));
+    let image = read(source, options);
+    assert!(image.rgba.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn raster_header_limits_precede_the_optional_decoder() {
+    use crate::DecodedRaster;
+    use std::sync::Arc;
+
+    let source = br#"<svg width="1" height="1">
+        <image href="data:image/png;base64,A QI D" width="1" height="1"/>
+    </svg>"#;
+    let mut options = Options::default();
+    options.svg.raster_header_check = Some(Arc::new(|mime, data| {
+        assert_eq!(mime, "image/png");
+        assert_eq!(data, &[1u8, 2, 3]);
+        Ok((1, 1))
+    }));
+    options.svg.raster_decode = Some(Arc::new(|_, _| Ok(Some(DecodedRaster {
+        width: 1,
+        height: 1,
+        rgba: vec![0u8, 255, 0, 128],
+    }))));
+    let frame = read(source, options.clone());
+    assert_eq!(&frame.rgba[..4], &[0u8, 255, 0, 128]);
+    options.svg.raster_decode = Some(Arc::new(|_, _| Ok(Some(DecodedRaster {
+        width: 1,
+        height: 1,
+        rgba: vec![0u8; 3],
+    }))));
+    assert!(decode(source, options.clone()).is_err());
+    options.svg.raster_header_check = Some(Arc::new(|_, _| Ok((u32::MAX, u32::MAX))));
+    options.svg.raster_decode = Some(Arc::new(|_, _| panic!("oversized image reached decoder")));
+    assert!(decode(source, options).is_err());
+}
+
+#[test]
+fn cover_uses_the_unrounded_intrinsic_ratio() {
+    let source = br#"<svg width="7.5" height="3.75"/>"#;
+    let mut options = Options {
+        width: Some(20),
+        height: Some(14),
+        cover: true,
+        ..Options::default()
+    };
+    let image = read(source, options.clone());
+    assert_eq!(image.intrinsic, [7.5, 3.75]);
+    assert_eq!((image.width, image.height), (28, 14));
+    options.cover = false;
+    assert_eq!(probe(source, options.clone()).unwrap(), (20, 10));
+    options.cover = true;
+    options.max_side = 27;
+    assert!(decode(source, options.clone()).is_err());
+    options.width = Some(0);
+    assert!(probe(source, options).is_err());
+}
+
+#[test]
+fn only_valid_supplied_fonts_enter_the_ordered_collection() {
+    use crate::FontSet;
+
+    let mut fonts = FontSet::new();
+    assert!(fonts.add_font_bytes(vec![0u8; 128]).is_err());
+    assert_eq!(fonts.blobs().count(), 0);
+    assert_eq!(fonts.fallback_family(), None);
+    let inter = font_fixtures::inter();
+    let plex = font_fixtures::plex();
+    fonts.add_font_bytes(inter.clone()).unwrap();
+    fonts.add_font_bytes(plex.clone()).unwrap();
+    fonts.set_fallback_family("  IBM Plex Mono ");
+    assert_eq!(fonts.fallback_family(), Some("IBM Plex Mono"));
+    assert_eq!(fonts.blobs().collect::<Vec<_>>(), vec![inter.as_slice(), plex.as_slice()]);
+}

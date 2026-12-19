@@ -1,0 +1,386 @@
+#![dialect(Rust)]
+
+//! Measure, publish and paint one surface. Its accelerators and hit tests
+//! use the same snapshot as its text, controls and accessible projection.
+
+mod controls;
+mod projection;
+
+use super::{
+    CodeLayoutSnapshot,
+    FoldRange,
+    VisualRow,
+    VisibleLineMetrics,
+    fold::boundary,
+    highlight::{Colors, Syntax},
+    layout::finite,
+    state::Geometry,
+    surface::{Kind, Pane, Surface},
+};
+use crate::Kit;
+use rune_runtime::{
+    Caret, Cx, El, Cursor, Direction, Point, Rect, Size, TextStyle, Transform, canvas,
+};
+use std::{rc::Rc, sync::Arc, time::Duration};
+
+pub(super) struct View {
+    pub surface: Surface,
+    pub kit: Kit,
+    pub font: TextStyle,
+    pub colors: Colors,
+    pub caret_alpha: f32,
+    gutter: f32,
+    folds: Arc<[FoldRange]>,
+}
+
+#[derive(Clone)]
+pub(super) struct Frame {
+    pub snapshot: Rc<CodeLayoutSnapshot>,
+    pub size: Size,
+    pub gutter: f32,
+    /// Text viewport relative to the element. Padding is outside this box.
+    pub text: Rect,
+    pub offset: [f32; 2],
+    pub max: [f32; 2],
+    pub desired_height: f32,
+}
+
+impl Frame {
+    pub fn rows(&self) -> &[VisibleLineMetrics] {
+        self.snapshot.viewport(
+            self.offset[1] - self.text.y,
+            self.offset[1] + self.size.h - self.text.y,
+        )
+    }
+
+    pub fn row_at(&self, p: Point) -> Option<VisualRow> {
+        self.snapshot
+            .visual_row_at_y(p.y - self.text.y + self.offset[1])
+    }
+
+    pub fn byte_at(&self, p: Point) -> usize {
+        self.snapshot.byte_at(
+            p.x - self.text.x + self.offset[0],
+            p.y - self.text.y + self.offset[1],
+        )
+    }
+
+    pub fn caret(&self, byte: usize) -> Rect {
+        let [x, y] = self.snapshot.position_for_byte(byte);
+        Rect::new(
+            self.text.x + x - self.offset[0],
+            self.text.y + y - self.offset[1],
+            1.,
+            self.snapshot.line_height(),
+        )
+    }
+}
+
+fn blink<S: 'static>(surface: &Surface, cx: Option<&mut Cx<S>>) -> f32 {
+    let Some(cx) = cx else {
+        return 1.;
+    };
+    let style = &surface.style;
+    let handle = surface.handle.0.borrow();
+    let timer = format!("{}:editor-blink",surface.key);
+    if !handle.focused
+        || !style.blink
+        || cx.reduced_motion()
+        || surface.doc.kind != Kind::Editor
+        || surface.doc.preedit.is_some()
+        || surface.behavior.read_only
+        || surface.behavior.disabled
+    {
+        cx.cancel_timer(&timer);
+        return 1.;
+    }
+    let elapsed = (cx.time() - handle.last_action).max(0.);
+    if let Some(duration) = style.caret_style.pulse {
+        cx.request_frame();
+        let phase = elapsed / duration.as_secs_f64();
+        return (0.5 + 0.5 * (std::f64::consts::TAU * phase).cos()) as f32;
+    }
+    let next = 0.5 - (elapsed % 0.5);
+    cx.after(timer, Duration::from_secs_f64(next.max(0.001)), |_| {});
+    if elapsed % 1. < 0.5 { 1. } else { 0. }
+}
+
+impl View {
+    fn new<S: 'static>(
+        mut surface: Surface,
+        syntax: Syntax,
+        k: &Kit,
+        cx: Option<&mut Cx<S>>,
+    ) -> Self {
+        let doc = &mut surface.doc;
+        let handle = &surface.handle;
+        let mut viewport = handle.0.borrow_mut();
+        let style = &surface.style;
+        let font = style.font.unwrap_or(k.ty.mono);
+        let count = if let Some(starts) = &surface.starts {
+            starts.len().max(1)
+        } else if let Some(prev) = &viewport.snapshot
+            && prev.accepts(&doc.source)
+        {
+            prev.line_count()
+        } else {
+            doc.source.bytes().filter(|&b| b == b'\n').count() + 1
+        };
+        let gutter = if style.numbers {
+            surface.gutter.measure(
+                style.first.saturating_add(count - 1),
+                !surface.folds.is_empty(),
+                font,
+                &mut viewport.text.borrow_mut(),
+            )
+        } else {
+            0.
+        };
+        if doc.kind == Kind::View
+            && surface.behavior.selectable
+            && viewport
+                .snapshot
+                .as_ref()
+                .is_none_or(|old| old.accepts(&doc.source))
+        {
+            let selected = viewport.selection;
+            doc.primary = Caret::selection(
+                boundary(&doc.source, selected.anchor),
+                boundary(&doc.source, selected.focus),
+            );
+        }
+        viewport.selection = doc.primary;
+        drop(viewport);
+        let syntax = if doc.secure {
+            Syntax::default()
+        } else {
+            syntax
+        };
+        let colors = syntax.prepare(handle, &doc.source, k);
+        let folds = Arc::from(std::mem::take(&mut surface.folds));
+        let caret_alpha = blink(&surface, cx);
+        Self {
+            surface,
+            kit: *k,
+            font,
+            colors,
+            gutter,
+            folds,
+            caret_alpha,
+        }
+    }
+
+    pub fn frame(&self, size: Size) -> Frame {
+        let surface = &self.surface;
+        let style = &surface.style;
+        let [px, py] = style.pad;
+        let mut viewport = surface.handle.0.borrow_mut();
+        let standalone = surface.doc.kind == Kind::Gutter;
+        let width = if size.w > 0. {
+            size.w
+        } else if standalone {
+            self.gutter
+        } else {
+            style.width.unwrap_or(0.)
+        };
+        let gutter = if width > 0. {
+            self.gutter.min(width)
+        } else {
+            self.gutter
+        };
+        let inner = (width - gutter - 2. * px).max(1.);
+        let wrap = if style.wrap || standalone {
+            match (style.wrap_width, width > 0. && !standalone) {
+                (Some(w), true) => Some(inner.min(w)),
+                (None, true) => Some(inner),
+                (other, _) => other,
+            }
+        } else {
+            None
+        };
+        let key = Geometry {
+            style: self.font,
+            first: style.first,
+            pad: py,
+            width: wrap,
+            anywhere: style.anywhere,
+            starts: surface.starts.clone(),
+            folds: self.folds.clone(),
+        };
+        if surface.local
+            && viewport
+                .snapshot
+                .as_ref()
+                .is_some_and(|old| !old.accepts(&surface.doc.source))
+        {
+            viewport.selection = Caret::default();
+            viewport.gesture = None;
+            viewport.scroll = [0.; 2];
+            viewport.column = None;
+            viewport.hover = None;
+        }
+        let snapshot = viewport.measure(surface.doc.source.clone(), key, surface.behavior.by_line);
+        let lines = style.rows.map_or(
+            snapshot.total_height(),
+            |n| n as f32 * snapshot.line_height(),
+        );
+        let desired = style
+            .height
+            .unwrap_or(lines.max(style.min_inner_height) + 2. * py);
+        let desired_height = desired.min(style.max_height.unwrap_or(f32::MAX)).max(1.);
+        let height = if size.h > 0. { size.h } else { desired_height };
+        let size = Size::new(width, height);
+        let text = Rect::new(gutter + px, py, inner, (height - 2. * py).max(1.));
+        let offset = if style.internal {
+            viewport.max_scroll[1] = (snapshot.total_height() - text.h).max(0.);
+            if wrap.is_some() {
+                viewport.max_scroll[0] = 0.;
+            }
+            if viewport.reveal && width > 0. {
+                let focus = viewport.selection.focus;
+                viewport.bring_into_view(focus, text.w, text.h);
+                viewport.reveal = false;
+            }
+            let [x, y] = viewport.scroll;
+            viewport.move_to(x, y);
+            viewport.scroll
+        } else {
+            [0.; 2]
+        };
+        Frame {
+            snapshot,
+            size,
+            gutter,
+            text,
+            offset,
+            max: viewport.max_scroll,
+            desired_height,
+        }
+    }
+}
+
+impl<S: 'static> Pane<S> {
+    pub(super) fn build(self, k: &Kit, mut cx: Option<&mut Cx<S>>) -> El<S> {
+        let view = Rc::new(View::new(self.surface, self.syntax, k, cx.as_deref_mut()));
+        let actions = Rc::new(self.handlers);
+        let surface = &view.surface;
+        let doc = &surface.doc;
+        let style = &surface.style;
+        let handle = surface.handle.clone();
+        // A private reader inherits its local cells at reconciliation,
+        // after the builder has returned. Use the mounted width to size its
+        // rows before that handoff, including after a live window resize.
+        let known = if surface.local && !surface.key.is_empty() {
+            cx.as_ref()
+                .and_then(|window| window.rect(&surface.key))
+                .map_or(Size::ZERO, |r| r.size())
+        } else {
+            handle.0.borrow().size
+        };
+        let mut frame = view.frame(known);
+        if style.internal {
+            let mut viewport = handle.0.borrow_mut();
+            viewport.advance(cx.as_deref_mut());
+            frame.offset = viewport.scroll;
+        }
+        let indicators = handle.0.borrow_mut().indicators.paint(&view, &frame, cx);
+        let paint = view.clone();
+        let mut element = canvas(move |list, bounds| {
+            let actual = paint.frame(bounds.size());
+            let rect = actual.text.translated(bounds.x, bounds.y);
+            paint.surface.handle.0.borrow_mut().rect = Some([rect.x, rect.y, rect.w, rect.h]);
+            paint.paint(&actual, list, bounds);
+            if !indicators.is_empty() {
+                list.push_transform(Transform::translation(bounds.x, bounds.y));
+                list.commands.extend(indicators.commands.iter().cloned());
+                list.pop_transform();
+            }
+        })
+        .reading_direction(Direction::Ltr)
+        .clip(true)
+        .min_w(0.)
+        .h(frame.desired_height)
+        .on_size_if(move |_, size| {
+            let mut viewport = handle.0.borrow_mut();
+            let changed = viewport.size != size;
+            viewport.size = size;
+            changed
+        });
+        // An implicit reader has no application-owned handle. Its private
+        // viewport follows the keyed element across reconciliation. An
+        // explicit handle always stays with its application owner.
+        if surface.local {
+            element = element.retain_local(&surface.handle.0);
+        }
+        if !surface.key.is_empty() {
+            element = element.key(surface.key.clone());
+        }
+        if doc.kind == Kind::Gutter {
+            element = element.w(view.gutter);
+        } else if let Some(width) = style.width {
+            element = element.w(width);
+        } else {
+            element = element.w_full();
+        }
+        if style.plain {
+            element = element.focus_ring(1., k.c.border_focus.alpha(0.34));
+        } else {
+            let border = if style.invalid {
+                k.c.danger.fg
+            } else {
+                k.c.border_base
+            };
+            let ring = if style.invalid {
+                k.c.danger.fg
+            } else {
+                k.c.border_focus
+            };
+            element = element
+                .fill(k.c.bg_base)
+                .radius(k.radius.md)
+                .border(1., border)
+                .focus_ring(1.5, ring);
+        }
+
+        let disabled = surface.behavior.disabled || doc.secure;
+        let role = match doc.kind {
+            Kind::Gutter => "group",
+            Kind::Editor => "textbox",
+            Kind::View => "document"
+        };
+        element = element
+            .role(role)
+            .focusable(surface.behavior.selectable && !disabled);
+        if surface.behavior.selectable {
+            element = element.cursor(Cursor::Text);
+        }
+        if let Some(label) = &surface.label {
+            element = element.label(label.clone());
+        }
+        if let Some(description) = &surface.description {
+            element = element.description(description.clone());
+        }
+        if disabled {
+            return element.disabled(true).opacity(0.55);
+        }
+        if doc.kind != Kind::Gutter {
+            element = projection::attach(element, &view, &actions, &frame);
+        }
+        element = controls::attach(element, &view, &actions, &frame);
+        let drag = view.clone();
+        let touch = actions.clone();
+        let hover = view.clone();
+        let report = actions.clone();
+        element = element
+            .keeps_focus(!surface.key.is_empty())
+            .on_drag(move |s, d, tx| touch.drag(&drag, s, d, tx))
+            .on_hover_change(move |s, inside, tx| if !inside {
+                report.clear_hover(&hover, s, tx);
+            });
+        let owner = view.clone();
+        let callbacks = actions.clone();
+        element
+            .on_focus(move |state, focused, tx| callbacks.focus_changed(&owner, state, tx, focused))
+            .on_event(move |state, tx, event| actions.receive(&view, state, tx, event))
+    }
+}

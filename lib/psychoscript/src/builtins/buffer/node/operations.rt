@@ -1,0 +1,319 @@
+#![dialect(Rust)]
+
+use super::{Encoding, View, bytes, fail, number};
+use crate::builtins::{arg, buffer::{Kind, codec::write_utf8, methods}, describe, index_value};
+use crate::error::{DiagnosticKind, Fault, Result};
+use crate::value::Value;
+use crate::vm::Vm;
+use std::cmp::Ordering;
+use std::mem::size_of;
+
+pub(super) fn compare(a: &[u8], b: &[u8]) -> Value {
+    Value::Number(match a.cmp(b) {
+        Ordering::Less => -1.0,
+        Ordering::Equal => 0.0,
+        Ordering::Greater => 1.0,
+    })
+}
+
+fn clamp(vm: &mut Vm, input: &Value, limit: usize, default: usize) -> Result<usize> {
+    if *input == Value::Undefined {
+        return Ok(default);
+    }
+    Ok((vm.number(input)? as usize).min(limit))
+}
+
+pub(super) fn call(
+    vm: &mut Vm,
+    op: &str,
+    this: Value,
+    target: &View,
+    args: &[Value],
+) -> Result<Value> {
+    let first = arg(args, 0);
+    let second = arg(args, 1);
+    let third = arg(args, 2);
+    let size = target.size;
+    match op {
+        "slice" | "subarray" => methods::slice(vm, target, args, true),
+        "toString" => {
+            let encoding = Encoding::require(vm, first)?;
+            let start = clamp(vm, second, size, 0)?;
+            let end = clamp(vm, third, size, size)?.max(start);
+            vm.charge(1 + (end - start) / 32)?;
+            Ok(Value::String(encoding.decode(vm, &target.bytes(vm)?[start..end])?))
+        }
+        "toJSON" => {
+            vm.charge(size)?;
+            if size.saturating_mul(size_of::<Value>()) > vm.limits().max_heap_bytes {
+                return Err(Fault::limit(
+                    DiagnosticKind::MemoryLimitExceeded,
+                    "Interpreter heap budget exceeded.",
+                ));
+            }
+            let items = target
+                .bytes(vm)?
+                .iter()
+                .map(|&n| index_value(n as usize))
+                .collect();
+            let data = vm.array(items)?;
+            vm.object(
+                vec![(String::from("type"), Value::String(String::from("Buffer"))), (String::from("data"), data)],
+            )
+        }
+        "equals" | "compare" => {
+            let Some(other) = bytes(vm, first) else {
+                return Err(Fault::type_error(format!(
+                    "The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array. Received {}",
+                    describe(vm, first)
+                )));
+            };
+            vm.charge(1 + size.min(other.size) / 64)?;
+            if op == "equals" {
+                return Ok(Value::Bool(target.bytes(vm)? == other.bytes(vm)?));
+            }
+            let begin = clamp(vm, second, other.size, 0)?;
+            let end = clamp(vm, third, other.size, other.size)?.max(begin);
+            let from = clamp(vm, arg(args, 3), size, 0)?;
+            let to = clamp(vm, arg(args, 4), size, size)?.max(from);
+            Ok(compare(&target.bytes(vm)?[from..to], &other.bytes(vm)?[begin..end]))
+        }
+        "copy" => {
+            let Some(dest) = bytes(vm, first) else {
+                return fail(
+                    vm,
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "The target must be a Buffer or Uint8Array.",
+                );
+            };
+            let at = clamp(vm, second, dest.size, 0)?;
+            let start = clamp(vm, third, size, 0)?;
+            let end = clamp(vm, arg(args, 3), size, size)?;
+            let n = end.saturating_sub(start).min(dest.size - at);
+            vm.charge(1 + n / 64)?;
+            let copy = target.bytes(vm)?[start..start + n].to_vec();
+            dest.bytes_mut(vm)?[at..at + n].copy_from_slice(&copy);
+            Ok(index_value(n))
+        }
+        "write" => write(vm, target, args),
+        "fill" => {
+            let (start, end, encoding) = if matches!(second, Value::String(_)) {
+                (0, size, second)
+            } else if matches!(third, Value::String(_)) {
+                (clamp(vm, second, size, 0)?, size, third)
+            } else {
+                (
+                    clamp(vm, second, size, 0)?,
+                    clamp(vm, third, size, size)?,
+                    arg(args, 3),
+                )
+            };
+            fill(vm, target, first, encoding, start, end.max(start))?;
+            Ok(this)
+        }
+        "indexOf" | "lastIndexOf" | "includes" => search(vm, target, op, args),
+        "swap16" | "swap32" | "swap64" => {
+            let width = match op {
+                "swap16" => 2,
+                "swap32" => 4,
+                _ => 8
+            };
+            if size % width != 0 {
+                return fail(
+                    vm,
+                    "RangeError",
+                    "ERR_INVALID_BUFFER_SIZE",
+                    format!(
+                    "Buffer size must be a multiple of {}-bits", width * 8
+                ),
+                );
+            }
+            vm.charge(1 + size / 32)?;
+            for block in target.bytes_mut(vm)?.chunks_exact_mut(width) {
+                block.reverse();
+            }
+            Ok(this)
+        }
+        _ => number::call(vm, op, target, args),
+    }
+}
+
+fn write(vm: &mut Vm, target: &View, args: &[Value]) -> Result<Value> {
+    let Value::String(text) = arg(args, 0) else {
+        return fail(
+            vm,
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            "The string argument must be of type string.",
+        );
+    };
+    let second = arg(args, 1);
+    let third = arg(args, 2);
+    let (offset, length, enc) = if matches!(second, Value::String(_)) {
+        (0, target.size, second)
+    } else {
+        let start = if *second == Value::Undefined {
+            0
+        } else {
+            number::index(vm, second, "offset", 0, target.size)?
+        };
+        let max = target.size - start;
+        if matches!(third, Value::String(_)) {
+            (start, max, third)
+        } else {
+            let len = if *third == Value::Undefined {
+                max
+            } else {
+                number::index(vm, third, "length", 0, target.size)?.min(max)
+            };
+            (start, len, arg(args, 3))
+        }
+    };
+    let encoding = Encoding::require(vm, enc)?;
+    if let Encoding::Utf8 = encoding {
+        vm.charge(1 + text.len().min(length) / 32)?;
+        let dest = &mut target.bytes_mut(vm)?[offset..offset + length];
+        let (_, written) = write_utf8(text, dest);
+        return Ok(index_value(written));
+    }
+    let data = encoding.bytes(vm, text)?;
+    let count = length.min(data.len());
+    let count = if matches!(encoding, Encoding::Utf16) {
+        count & !1
+    } else {
+        count
+    };
+    target.bytes_mut(vm)?[offset..offset + count].copy_from_slice(&data[..count]);
+    Ok(index_value(count))
+}
+
+pub(super) fn fill(
+    vm: &mut Vm,
+    target: &View,
+    value: &Value,
+    encoding: &Value,
+    start: usize,
+    end: usize,
+) -> Result<()> {
+    let pattern = match value {
+        Value::String(text) if text.is_empty() => vec![0],
+        Value::String(text) => Encoding::require(vm, encoding)?.bytes(vm, text)?,
+        _ => match bytes(vm, value) {
+            Some(source) => source.bytes(vm)?.to_vec(),
+            None => vec![Kind::Buffer.encode(vm, value)? as u8],
+        }
+    };
+    if pattern.is_empty() {
+        return fail(
+            vm,
+            "TypeError",
+            "ERR_INVALID_ARG_VALUE",
+            "The fill value is invalid.",
+        );
+    }
+    vm.charge(1 + (end - start) / 32)?;
+    for part in target.bytes_mut(vm)?[start..end].chunks_mut(pattern.len()) {
+        part.copy_from_slice(&pattern[..part.len()]);
+    }
+    Ok(())
+}
+
+fn search(vm: &mut Vm, target: &View, op: &str, args: &[Value]) -> Result<Value> {
+    let value = arg(args, 0);
+    let second = arg(args, 1);
+    let (offset, encoding) = if matches!(second, Value::String(_)) {
+        (&Value::Undefined, second)
+    } else {
+        (second, arg(args, 2))
+    };
+    let needle = match value {
+        Value::String(text) => Encoding::require(vm, encoding)?.bytes(vm, text)?,
+        Value::Number(_) => vec![Kind::Buffer.encode(vm, value)? as u8],
+        _ => {
+            let Some(input) = bytes(vm, value) else {
+                return fail(
+                    vm,
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "Expected a string, number, Buffer or Uint8Array.",
+                );
+            };
+            input.bytes(vm)?.to_vec()
+        }
+    };
+    let reverse = op == "lastIndexOf";
+    let n = vm.number(offset)?;
+    let from = if n.is_nan() {
+        if reverse { target.size } else { 0 }
+    } else if n.trunc() < 0.0 {
+        target.size.saturating_sub((-n) as usize)
+    } else {
+        target.size.min(n as usize)
+    };
+    vm.charge(1 + (target.size + needle.len()) / 16)?;
+    let found = if needle.is_empty() {
+        Some(from)
+    } else if reverse && n.trunc() < -(target.size as f64) || needle.len() > target.size {
+        None
+    } else {
+        if needle.len() > 1 {
+            vm.reserve(needle.len() * size_of::<u32>())?;
+        }
+        let haystack = target.bytes(vm)?;
+        if reverse {
+            find(
+                &haystack[..target.size.min(from + needle.len())],
+                &needle,
+                true,
+            )
+        } else {
+            find(&haystack[from..], &needle, false).map(|i| from + i)
+        }
+    };
+    if op == "includes" {
+        return Ok(Value::Bool(found.is_some()));
+    }
+    Ok(found.map_or(Value::Number(-1.0), index_value))
+}
+
+// A prefix table keeps repeated searches linear even for long runs of
+// identical bytes. Return the last overlapping match when reading backwards.
+fn find(bytes: &[u8], pattern: &[u8], last: bool) -> Option<usize> {
+    if pattern.len() == 1 {
+        return if last {
+            bytes.iter().rposition(|b| *b == pattern[0])
+        } else {
+            bytes.iter().position(|b| *b == pattern[0])
+        };
+    }
+    let mut prefix = vec![0u32; pattern.len()];
+    let mut matched = 0;
+    for i in 1..pattern.len() {
+        while matched > 0 && pattern[matched] != pattern[i] {
+            matched = prefix[matched - 1] as usize;
+        }
+        if pattern[matched] == pattern[i] {
+            matched += 1;
+        }
+        prefix[i] = matched as u32;
+    }
+    matched = 0;
+    let mut found = None;
+    for (i, &byte) in bytes.iter().enumerate() {
+        while matched > 0 && pattern[matched] != byte {
+            matched = prefix[matched - 1] as usize;
+        }
+        if pattern[matched] == byte {
+            matched += 1;
+        }
+        if matched == pattern.len() {
+            found = Some(i + 1 - matched);
+            if !last {
+                break;
+            }
+            matched = prefix[matched - 1] as usize;
+        }
+    }
+    found
+}

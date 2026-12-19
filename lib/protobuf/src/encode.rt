@@ -1,0 +1,490 @@
+#![dialect(Rust)]
+
+use crate::schema::{Mode, Plan, Scalar, Schema};
+use crate::wire::{Writer, zigzag32, zigzag64};
+use crate::{Error, ErrorKind, Limits, Result, UnknownFields};
+use rattle_serde::{Error as DataError, Map, Result as DataResult, Sequence, Serialize, Serializer};
+
+pub(crate) fn append<T: Serialize>(
+    schema: &Schema,
+    limits: Limits,
+    value: &T,
+    unknown: Option<&UnknownFields>,
+    framed: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let start = out.len();
+    if framed {
+        out.push(0)
+    }
+    let writer = Writer::with_buffer(limits, std::mem::take(out));
+    let mut state = State {
+        writer,
+        limits,
+        remaining: limits.max_values,
+        failure: None,
+    };
+    let plan = Plan {
+        name: "",
+        id: 0,
+        ty: Scalar::Message(0),
+        mode: Mode::Required,
+    };
+    let encoder = Encoder {
+        schema,
+        state: &mut state,
+        plan,
+        depth: 0,
+        unknown,
+    };
+    let result = match value.serialize(encoder) {
+        Err(error) => {
+            if let Some(mut original) = state.failure {
+                original.path = error.pointer();
+                Err(original)
+            } else {
+                Err(Error::typed(ErrorKind::Encode, error))
+            }
+        }
+        Ok(()) if framed => state.writer.close(start),
+        Ok(()) => Ok(()),
+    };
+    *out = state.writer.finish();
+    if result.is_err() {
+        out.truncate(start)
+    }
+    result
+}
+
+struct State {
+    writer: Writer,
+    limits: Limits,
+    remaining: usize,
+    failure: Option<Error>,
+}
+
+impl State {
+    fn check<T>(&mut self, result: Result<T>) -> DataResult<T> {
+        result.map_err(|e| {
+            let error = DataError::custom(e.message.clone());
+            self.failure = Some(e);
+            error
+        })
+    }
+
+    fn write<T>(&mut self, operation: impl FnOnce(&mut Writer) -> Result<T>) -> DataResult<T> {
+        let result = operation(&mut self.writer);
+        self.check(result)
+    }
+
+    fn charge(&mut self) -> DataResult<()> {
+        if self.remaining == 0 {
+            return self.check(Err(Error::new(
+                ErrorKind::Limit,
+                "Message exceeds the value count limit.",
+            )));
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+}
+
+struct Encoder<'a> {
+    state: &'a mut State,
+    schema: &'a Schema,
+    plan: Plan,
+    depth: usize,
+    unknown: Option<&'a UnknownFields>,
+}
+
+struct Items<'a> {
+    encoder: Encoder<'a>,
+    count: usize,
+    packed: bool,
+}
+
+struct Fields<'a> {
+    encoder: Encoder<'a>,
+}
+
+fn mismatch() -> DataError {
+    DataError::custom("Serialized value disagrees with its Protobuf field type.")
+}
+fn overflow() -> DataError {
+    DataError::custom("Numeric value exceeds its Protobuf field width.")
+}
+
+impl Encoder<'_> {
+    fn id(&self) -> Option<u32> {
+        (self.plan.id != 0).then_some(self.plan.id)
+    }
+
+    fn omit(&self, default: bool) -> bool {
+        default && self.plan.mode == Mode::Implicit
+    }
+
+    fn push_integer(&mut self, value: u64) -> DataResult<()> {
+        if self.omit(value == 0) {
+            return Ok(());
+        }
+        let id = self.id();
+        self.state.write(|w| w.integer(id, value))
+    }
+
+    fn push32(&mut self, value: u32) -> DataResult<()> {
+        if self.omit(value == 0) {
+            return Ok(());
+        }
+        let id = self.id();
+        self.state.write(|w| w.word32(id, value))
+    }
+
+    fn push64(&mut self, value: u64) -> DataResult<()> {
+        if self.omit(value == 0) {
+            return Ok(());
+        }
+        let id = self.id();
+        self.state.write(|w| w.word64(id, value))
+    }
+
+    fn push_bytes(&mut self, value: &[u8]) -> DataResult<()> {
+        if self.omit(value.is_empty()) {
+            return Ok(());
+        }
+        self.state.write(|w| w.bytes(self.plan.id, value))
+    }
+
+    fn enter(&mut self) -> DataResult<()> {
+        self.depth += 1;
+        self.state.check(self.state.limits.depth(self.depth))
+    }
+}
+
+impl Sequence for Items<'_> {
+    fn element<T: Serialize>(&mut self, value: &T) -> DataResult<()> {
+        let index = self.count;
+        self.count += 1;
+        let parent = &mut self.encoder;
+        let id = if self.packed { 0 } else { parent.plan.id };
+        let plan = Plan {
+            id,
+            mode: Mode::Optional,
+            ..parent.plan
+        };
+        let unknown = parent.unknown.and_then(|u| u.element(index));
+        parent.state.charge().map_err(|e| e.index(index))?;
+        value
+            .serialize(Encoder {
+                state: parent.state,
+                schema: parent.schema,
+                depth: parent.depth,
+                plan,
+                unknown,
+            })
+            .map_err(|e| e.index(index))
+    }
+}
+
+impl Map for Fields<'_> {
+    fn entry<T: Serialize>(&mut self, key: &str, value: &T) -> DataResult<()> {
+        self.member(key, None, value).map_err(|e| e.field(key))
+    }
+    fn field<T: Serialize>(
+        &mut self,
+        name: &'static str,
+        id: Option<u32>,
+        value: &T,
+    ) -> DataResult<()> {
+        self.member(name, id, value).map_err(|e| e.field(name))
+    }
+}
+
+impl Fields<'_> {
+    fn member<T: Serialize>(&mut self, name: &str, id: Option<u32>, value: &T) -> DataResult<()> {
+        let parent = &mut self.encoder;
+        parent.state.charge()?;
+        let unknown = parent.unknown.and_then(|u| u.child(name));
+        let schema = parent.schema;
+        if let Mode::Map { key } = parent.plan.mode {
+            // A map entry contains both its key and its value.
+            parent.state.charge()?;
+            let depth = parent.depth + 1;
+            parent.state.check(parent.state.limits.depth(depth))?;
+            let at = parent.state.write(|w| w.open(parent.plan.id))?;
+            let key_plan = Plan {
+                name: "key",
+                id: 1,
+                ty: key,
+                mode: Mode::Required,
+            };
+            let key_out = Encoder {
+                state: parent.state,
+                schema,
+                depth,
+                plan: key_plan,
+                unknown: None,
+            };
+            emit_key(key_out, name)?;
+            let plan = Plan {
+                name: "value",
+                id: 2,
+                ty: parent.plan.ty,
+                mode: Mode::Required,
+            };
+            value.serialize(Encoder {
+                state: parent.state,
+                schema,
+                depth,
+                plan,
+                unknown,
+            })?;
+            if let Some(extra) = parent.unknown.and_then(|u| u.entries.get(name)) {
+                for chunk in extra {
+                    parent.state.write(|w| w.preserve(chunk, depth))?;
+                }
+            }
+            return parent.state.write(|w| w.close(at));
+        }
+        let Scalar::Message(index) = parent.plan.ty else {
+            return Err(mismatch());
+        };
+        let msg = &schema.messages[index];
+        let slot = if let Some(tag) = id {
+            msg.by_id.get(&tag).map(|route| route.field)
+        } else {
+            msg.by_name.get(name).copied()
+        }
+        .ok_or_else(mismatch)?;
+        let plan = msg.fields[slot];
+        if plan.name != name || id.is_some_and(|n| plan.id != n) {
+            return Err(mismatch());
+        }
+        value.serialize(Encoder {
+            state: parent.state,
+            schema,
+            depth: parent.depth,
+            plan,
+            unknown,
+        })
+    }
+}
+
+fn key_number<T: std::str::FromStr + ToString>(name: &str) -> DataResult<T> {
+    let value = name
+        .parse::<T>()
+        .map_err(|_| DataError::custom("Invalid Protobuf map key."))?;
+    if value.to_string() != name {
+        return Err(DataError::custom("Use canonical decimal map keys."));
+    }
+    Ok(value)
+}
+
+fn emit_key(encoder: Encoder<'_>, name: &str) -> DataResult<()> {
+    use Scalar::*;
+    match encoder.plan.ty {
+        String => encoder.string(name),
+        Bool => encoder.boolean(key_number::<bool>(name)?),
+        Int32 | Sint32 | Sfixed32 => encoder.signed(key_number::<i32>(name)? as i128, 32),
+        Int64 | Sint64 | Sfixed64 => encoder.signed(key_number::<i64>(name)? as i128, 64),
+        Uint32 | Fixed32 => encoder.unsigned(key_number::<u32>(name)? as u128, 32),
+        Uint64 | Fixed64 => encoder.unsigned(key_number::<u64>(name)? as u128, 64),
+        _ => Err(mismatch()),
+    }
+}
+
+impl<'a> Serializer for Encoder<'a> {
+    type Output = ();
+    type Sequence = Items<'a>;
+    type Map = Fields<'a>;
+
+    fn null(self) -> DataResult<()> {
+        Err(DataError::custom(
+            "Protobuf has no explicit null. Omit an optional field instead.",
+        ))
+    }
+
+    fn boolean(mut self, b: bool) -> DataResult<()> {
+        if self.plan.ty != Scalar::Bool {
+            return Err(mismatch());
+        }
+        self.push_integer(b as u64)
+    }
+
+    fn string(mut self, text: &str) -> DataResult<()> {
+        if self.plan.ty != Scalar::String {
+            return Err(mismatch());
+        }
+        self.push_bytes(text.as_bytes())
+    }
+
+    fn bytes(mut self, bytes: &[u8]) -> DataResult<()> {
+        if self.plan.ty != Scalar::Bytes {
+            return Err(mismatch());
+        }
+        self.push_bytes(bytes)
+    }
+
+    fn number(self, text: &str) -> DataResult<()> {
+        use Scalar::*;
+        match self.plan.ty {
+            Int32 | Int64 | Sint32 | Sint64 | Sfixed32 | Sfixed64 => {
+                self.signed(text.parse().map_err(|_| overflow())?, 64)
+            }
+            Uint32 | Uint64 | Fixed32 | Fixed64 => {
+                self.unsigned(text.parse().map_err(|_| overflow())?, 64)
+            }
+            Float => self.float(text.parse::<f32>().map_err(|_| overflow())? as f64, 32),
+            Double => self.float(text.parse().map_err(|_| overflow())?, 64),
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn signed(mut self, value: i128, _bits: u8) -> DataResult<()> {
+        use Scalar::*;
+        let long = i64::try_from(value).map_err(|_| overflow())?;
+        let int = || i32::try_from(value).map_err(|_| overflow());
+        match self.plan.ty {
+            Int32 => self.push_integer(int()? as u64),
+            Int64 => self.push_integer(long as u64),
+            Sint32 => self.push_integer(zigzag32(int()?) as u64),
+            Sint64 => self.push_integer(zigzag64(long)),
+            Sfixed32 => self.push32(int()? as u32),
+            Sfixed64 => self.push64(long as u64),
+            Enum(index) => {
+                let code = int()?;
+                let desc = &self.schema.enums[index];
+                if desc.unknown.is_none() || desc.names.contains_key(&code) {
+                    return Err(DataError::custom(
+                        "Use the declared variant for a known enum number.",
+                    ));
+                }
+                self.push_integer(code as u64)
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn unsigned(mut self, value: u128, _bits: u8) -> DataResult<()> {
+        let long = u64::try_from(value).map_err(|_| overflow())?;
+        let int = || u32::try_from(value).map_err(|_| overflow());
+        match self.plan.ty {
+            Scalar::Uint32 => self.push_integer(int()? as u64),
+            Scalar::Uint64 => self.push_integer(long),
+            Scalar::Fixed32 => self.push32(int()?),
+            Scalar::Fixed64 => self.push64(long),
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn float(mut self, value: f64, _bits: u8) -> DataResult<()> {
+        match self.plan.ty {
+            Scalar::Float => self.push32((value as f32).to_bits()),
+            Scalar::Double => self.push64(value.to_bits()),
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn unit_variant(
+        mut self,
+        _name: &'static str,
+        tag: &'static str,
+        id: Option<u32>,
+    ) -> DataResult<()> {
+        let Scalar::Enum(index) = self.plan.ty else {
+            return Err(mismatch());
+        };
+        let code = id.ok_or_else(mismatch)?;
+        if self.schema.enums[index].names.get(&(code as i32)) != Some(&tag) {
+            return Err(mismatch());
+        }
+        self.push_integer(code as u64)
+    }
+
+    fn newtype_variant<T: Serialize>(
+        self,
+        _name: &'static str,
+        tag: &'static str,
+        id: Option<u32>,
+        value: &T,
+    ) -> DataResult<()> {
+        let result = match self.plan.ty {
+            Scalar::Oneof(index) => {
+                let plan = *self.schema.choices[index]
+                    .iter()
+                    .find(|p| p.name == tag && Some(p.id) == id)
+                    .ok_or_else(mismatch)?;
+                let unknown = self.unknown.and_then(|u| u.child(tag));
+                value.serialize(Self {
+                    plan,
+                    unknown,
+                    ..self
+                })
+            }
+            Scalar::Enum(index) if self.schema.enums[index].unknown == Some(tag) => {
+                value.serialize(self)
+            }
+            _ => Err(mismatch()),
+        };
+        result.map_err(|e| e.field(tag))
+    }
+
+    fn sequence(
+        self,
+        len: usize,
+        write: impl FnOnce(&mut Items<'a>) -> DataResult<()>,
+    ) -> DataResult<()> {
+        let Mode::Repeated { packed, len: fixed } = self.plan.mode else {
+            return Err(mismatch());
+        };
+        if fixed.is_some_and(|n| n != len) {
+            return Err(mismatch());
+        }
+        let start = if packed && len != 0 {
+            Some(self.state.write(|w| w.open(self.plan.id))?)
+        } else {
+            None
+        };
+        let mut items = Items {
+            encoder: self,
+            count: 0,
+            packed,
+        };
+        write(&mut items)?;
+        if items.count != len {
+            return Err(DataError::custom(
+                "Sequence length disagrees with its declaration.",
+            ));
+        }
+        if let Some(start) = start {
+            items.encoder.state.write(|w| w.close(start))?;
+        }
+        Ok(())
+    }
+
+    fn map(mut self, write: impl FnOnce(&mut Fields<'a>) -> DataResult<()>) -> DataResult<()> {
+        if matches!(self.plan.mode, Mode::Map { .. }) {
+            return write(&mut Fields { encoder: self });
+        }
+        if !matches!(self.plan.ty, Scalar::Message(_)) {
+            return Err(mismatch());
+        }
+        let start = if let Some(tag) = self.id() {
+            self.enter()?;
+            Some(self.state.write(|w| w.open(tag))?)
+        } else {
+            None
+        };
+        let mut fields = Fields { encoder: self };
+        write(&mut fields)?;
+        let encoder = fields.encoder;
+        if let Some(extra) = encoder.unknown {
+            for chunk in &extra.raw {
+                encoder.state.write(|w| w.preserve(chunk, encoder.depth))?;
+            }
+        }
+        if let Some(start) = start {
+            encoder.state.write(|w| w.close(start))?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,234 @@
+#![dialect(Rust)]
+
+//! A portal peer on the private test daemon. Response deliberately precedes
+//! each method reply to check that the client subscribes before requesting.
+
+use rattle_dbus::{
+    CallContext, Connection, DbusDecode, Decoder, EncodedBody, Interface, MethodError, ObjectPath,
+    Signature, Value, VarDict, fdo,
+};
+use rune_activation::{Binding, Shortcuts, Status};
+use rune_core::Event;
+use rune_host::Window;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const NAME: &str = "org.freedesktop.portal.Desktop";
+const PATH: &str = "/org/freedesktop/portal/desktop";
+const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Consent {
+    Grant,
+    Deny,
+    Pending,
+    Incomplete,
+}
+
+#[derive(Default)]
+struct Observed {
+    address: String,
+    session: String,
+    bound: bool,
+    closed: bool,
+}
+
+struct Mock {
+    mode: Consent,
+    seen: Arc<Mutex<Observed>>,
+}
+
+struct Session(Arc<Mutex<Observed>>);
+
+impl Interface for Session {
+    fn name(&self) -> &'static str {
+        "org.freedesktop.portal.Session"
+    }
+
+    fn call(
+        &self,
+        _: &CallContext<'_>,
+        member: &str,
+        _: &mut Decoder<'_>,
+    ) -> Result<EncodedBody, MethodError> {
+        assert_eq!(member,"Close");
+        self.0.lock().unwrap().closed = true;
+        Ok(EncodedBody::empty())
+    }
+}
+
+fn shortcuts(granted: bool) -> Value {
+    let mut entries = Vec::new();
+    if granted {
+        entries.push(Value::Struct(vec![
+            Value::Str("palette".into()),
+            Value::Dict(Signature::from_static("s"), Signature::from_static("v"),Vec::new()),
+        ]));
+    }
+    Value::Array(Signature::from_static("(sa{sv})"), entries)
+}
+
+impl Interface for Mock {
+    fn name(&self) -> &'static str {
+        SHORTCUTS
+    }
+
+    fn call(
+        &self,
+        ctx: &CallContext<'_>,
+        member: &str,
+        args: &mut Decoder<'_>,
+    ) -> Result<EncodedBody, MethodError> {
+        let client = ctx.sender().unwrap();
+        let key = client.strip_prefix(':').unwrap().replace('.', "_");
+        let mut seen = self.seen.lock().unwrap();
+        let mut fields = VarDict::new();
+        let mut status = 0u32;
+        let options = match member {
+            "CreateSession" => {
+                let options = VarDict::decode(args)?;
+                let token = options["session_handle_token"].as_str().unwrap();
+                seen.address = client.to_owned();
+                seen.session = format!("{PATH}/session/{key}/{token}");
+                ctx.conn.serve_at(&seen.session, Session(self.seen.clone()));
+                fields.insert("session_handle".into(), Value::Str(seen.session.clone()));
+                options
+            }
+            "BindShortcuts" => {
+                assert_eq!(ObjectPath::decode(args)?.as_str(),seen.session.as_str());
+                let entries = Vec::<(String, VarDict)>::decode(args)?;
+                assert_eq!(entries.len(),1);
+                assert_eq!(entries[0].0,"palette");
+                assert_eq!(entries[0].1["description"].as_str(),Some("Show palette"));
+                assert_eq!(entries[0].1["preferred_trigger"].as_str(),Some("CTRL+ALT+k"));
+                assert!(String::decode(args)?.starts_with("x11:"));
+                seen.bound = true;
+                if self.mode == Consent::Deny {
+                    status = 1;
+                }
+                fields.insert("shortcuts".into(), shortcuts(self.mode == Consent::Grant));
+                VarDict::decode(args)?
+            }
+            _ => return Err(MethodError::unknown_method(member)),
+        };
+        let token = options["handle_token"].as_str().unwrap();
+        let path = ObjectPath::new(format!("{PATH}/request/{key}/{token}"))?;
+        if member == "CreateSession" || self.mode != Consent::Pending {
+            ctx.conn.emit_signal(
+                Some(client),
+                &path,
+                "org.freedesktop.portal.Request",
+                "Response",
+                &(status, fields),
+            )?;
+        }
+        Ok(EncodedBody::encode(&(path,))?)
+    }
+}
+
+fn pump(conn: &Connection, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        conn.pump_incoming().unwrap();
+        assert!(start.elapsed()<Duration::from_secs(4),"portal exchange timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn run(window: &mut Window, address: &str, mode: Consent) {
+    let limit = Duration::from_secs(2);
+    let conn = Connection::connect_address(address, limit).unwrap();
+    let seen = Arc::new(Mutex::new(Observed::default()));
+    assert!(conn.serve_at(PATH,Mock { mode,seen:seen.clone() }));
+    assert_eq!(conn.request_name(NAME,fdo::REQUEST_NAME_DO_NOT_QUEUE,limit).unwrap(),1);
+    let binding = Binding::new("palette", "ctrl+alt+k")
+        .unwrap()
+        .description("Show palette");
+    let worker = Shortcuts::new([binding])
+        .unwrap()
+        .portal_at(window, address)
+        .unwrap();
+    pump(
+        &conn,
+        || worker.status() != Status::Starting
+            || (mode == Consent::Pending && seen.lock().unwrap().bound),
+    );
+    assert!(seen.lock().unwrap().bound,"{:?}",worker.status());
+    match mode {
+        Consent::Deny | Consent::Incomplete => assert!(matches!(worker.status(),Status::Failed(_))),
+        Consent::Pending => {
+            let start = Instant::now();
+            worker.cancel();
+            assert_eq!(super::wait(&worker),Status::Stopped);
+            assert!(start.elapsed()<Duration::from_secs(2));
+        }
+        Consent::Grant => {
+            assert_eq!(worker.status(),Status::Active);
+            let peer = Connection::connect_address(address, limit).unwrap();
+            let state = seen.lock().unwrap();
+            let fire = |from: &Connection, path: &str, id: &str, member: &str| {
+                let session = ObjectPath::new(path).unwrap();
+                from.emit_signal(
+                    Some(&state.address),
+                    PATH,
+                    SHORTCUTS,
+                    member,
+                    &(session, id, 1u64, VarDict::new()),
+                )
+                .unwrap();
+            };
+            // Other senders, sessions, unapproved IDs and repeat presses
+            // cannot enqueue extra actions in the original window.
+            fire(&peer, &state.session, "palette", "Activated");
+            fire(&conn, "/another", "palette", "Activated");
+            fire(&conn, &state.session, "other", "Activated");
+            fire(&conn, &state.session, "palette", "Activated");
+            fire(&conn, &state.session, "palette", "Activated");
+            fire(&conn, &state.session, "palette", "Deactivated");
+            fire(&conn, &state.session, "palette", "Activated");
+            let start = Instant::now();
+            let mut names = Vec::new();
+            while names.len() < 2 {
+                for event in window.events(20).unwrap() {
+                    if let Event::Shortcut(id) = event {
+                        names.push(id);
+                    }
+                }
+                assert!(start.elapsed()<limit);
+            }
+            assert_eq!(names,["palette","palette"]);
+
+            // A later partial grant revokes the original registration.
+            let session = ObjectPath::new(state.session.clone()).unwrap();
+            let empty = Vec::<(String, VarDict)>::new();
+            conn.emit_signal(
+                Some(&state.address),
+                PATH,
+                SHORTCUTS,
+                "ShortcutsChanged",
+                &(session, empty),
+            )
+            .unwrap();
+            fire(&conn, &state.session, "palette", "Deactivated");
+            fire(&conn, &state.session, "palette", "Activated");
+            drop(state);
+            pump(&conn, || worker.status() != Status::Active);
+            assert!(matches!(worker.status(), Status::Failed(_)));
+            assert!(!window.events(0).unwrap().iter().any(|e|matches!(e,Event::Shortcut(_))));
+        }
+    }
+    drop(worker);
+    pump(&conn, || seen.lock().unwrap().closed);
+    assert_eq!(conn.release_name(NAME,limit).unwrap(),1);
+}
+
+pub fn exercise(window: &mut Window, address: &str) {
+    for mode in [
+        Consent::Deny,
+        Consent::Incomplete,
+        Consent::Pending,
+        Consent::Grant,
+    ] {
+        run(window, address, mode);
+    }
+}

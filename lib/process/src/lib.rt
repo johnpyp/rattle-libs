@@ -1,0 +1,346 @@
+#![dialect(Rust)]
+
+//! Run a process group with a deadline, cancellation and bounded output.
+//! Use Command::builder for capture or streaming, or pass a borrowed
+//! Command to run when the argument vector is already available.
+
+mod builder;
+mod cancel;
+mod interaction;
+mod posix;
+mod pty;
+
+pub use builder::{Builder, Output};
+pub use cancel::Cancel;
+pub use interaction::{Input, Mode};
+pub use pty::pty_unavailable;
+use interaction::execute;
+use posix::{PollFd, nonblocking};
+use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::OwnedFd;
+use std::ffi::{AsOsStr, OsStr};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Arguments go directly to the executable. No shell expansion or PATH lookup.
+pub struct Command<'a> {
+    /// The first element must be an absolute executable path.
+    pub argv: &'a [&'a str],
+    /// Resolved in the child before inherited descriptors are closed.
+    pub cwd: &'a str,
+    /// The child gets EOF after these bytes.
+    pub stdin: &'a [u8],
+    /// Optional, validated single line sent on fd 3. For arbitrary bytes use Builder::fd3.
+    pub header: Option<&'a str>,
+    /// A zero timeout returns immediately without launching anything.
+    pub timeout_ms: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Environment {
+    Minimal,
+    Empty,
+    Parent,
+}
+
+// A borrowed launch description shared by the UTF-8 and OS-native APIs.
+struct Program<'a, A> {
+    argv: &'a [A],
+    cwd: &'a OsStr,
+    env: &'a [(String, String)],
+    removed: &'a [String],
+    base: Environment,
+}
+
+impl<'a> Program<'a, &'a str> {
+    fn minimal(argv: &'a [&'a str], cwd: &'a str, env: &'a [(String, String)]) -> Self {
+        Self {
+            argv,
+            cwd: OsStr::new(cwd),
+            env,
+            removed: &[],
+            base: Environment::Minimal,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Source<'a> {
+    Bytes(&'a [u8]),
+    File(PathBuf),
+}
+
+enum Secondary<'a> {
+    Header(&'a str),
+    Bytes(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+    TimedOut,
+    Cancelled,
+}
+
+impl Exit {
+    /// True only for a normal exit with code zero.
+    pub fn success(self) -> bool {
+        self == Self::Code(0)
+    }
+}
+
+/// The callback receives arbitrary byte chunks from either pipe. It runs inline
+/// and controls how much to retain. An error, timeout or cancellation kills the
+/// child process group and reaps its leader before returning.
+pub fn run(
+    command: Command<'_>,
+    cancel: &Cancel,
+    output: impl FnMut(Stream, &[u8]) -> Result<(), String>,
+) -> Result<Exit, String> {
+    run_env(command, &[], cancel, output)
+}
+
+/// Like run, with explicit additions to the child environment.
+pub fn run_env(
+    command: Command<'_>,
+    env: &[(String, String)],
+    cancel: &Cancel,
+    output: impl FnMut(Stream, &[u8]) -> Result<(), String>,
+) -> Result<Exit, String> {
+    execute(
+        Program::minimal(command.argv, command.cwd, env),
+        &Source::Bytes(command.stdin),
+        command.timeout_ms,
+        command.header.map(Secondary::Header),
+        Mode::Plain,
+        cancel,
+        |_| Ok(()),
+        || Ok(Input::Close),
+        output,
+    )
+}
+
+/// Let a protocol driver use a child's unbuffered stdout and stdin directly.
+/// Both handles start in blocking mode. Stderr goes to /dev/null. The child
+/// receives the minimal environment plus the given overrides.
+///
+/// Cancellation before launch returns `Ok(None)`. After launch the callback
+/// owns I/O, deadlines and cancellation checks. On return the runner closes
+/// its pipe ends, kills the group, reaps the leader and returns `Ok(Some(value))`.
+pub fn with_pipes<T>(
+    argv: &[&str],
+    cwd: &str,
+    env: &[(String, String)],
+    cancel: &Cancel,
+    callback: impl FnOnce(&PipeReader, &PipeWriter) -> T,
+) -> Result<Option<T>, String> {
+    if cancel.cancelled() {
+        return Ok(None);
+    }
+    let (in_read, stdin) = io::pipe().map_err(pipe_error)?;
+    let (stdout, out_write) = io::pipe().map_err(pipe_error)?;
+    let stderr = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .map_err(pipe_error)?;
+    let ends = posix::Stdio::Pipes([
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(stderr),
+    ]);
+    let program = Program::minimal(argv, cwd, env);
+    let Some(child) = posix::spawn(program, ends, None, cancel)? else {
+        return Ok(None);
+    };
+    let result = callback(&stdout, &stdin);
+    drop(stdin);
+    drop(stdout);
+    drop(child);
+    Ok(Some(result))
+}
+
+/// Exchange frames with a long-lived child. Both callbacks run on the poll
+/// thread and must return promptly. None means no input yet. Closing stdout,
+/// cancellation or an I/O failure tears down the whole process group.
+/// Only the explicit environment entries and the three base defaults are set.
+pub fn duplex(
+    argv: &[&str],
+    cwd: &str,
+    env: &[(String, String)],
+    cancel: &Cancel,
+    mut next: impl FnMut() -> Option<Vec<u8>>,
+    output: impl FnMut(Stream, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    duplex_frames(
+        argv,
+        cwd,
+        env,
+        cancel,
+        || Ok(next().map(|bytes| Frame {
+            bytes,
+            cancel: None,
+        })),
+        output,
+    )
+}
+
+/// A complete record, including any delimiter required by the child.
+pub struct Frame {
+    pub bytes: Vec<u8>,
+    pub cancel: Option<Cancel>,
+}
+
+impl Frame {
+    fn discard(&self, written: usize) -> Result<bool, String> {
+        if !self.cancel.as_ref().is_some_and(Cancel::cancelled) {
+            return Ok(false);
+        }
+        if written > 0 {
+            // Continuing this write could start expired work. Skipping the
+            // suffix would splice the next frame onto an incomplete record.
+            return Err(
+                "Cancelled a partial input frame. Reconnect the child before sending more.".into(),
+            );
+        }
+        Ok(true)
+    }
+}
+
+/// Like duplex, with independently cancellable frames. Cancellation before
+/// the first byte skips the frame. Cancellation during a partial write tears
+/// down the process group. A fully sent record requires protocol cancellation.
+pub fn duplex_frames(
+    argv: &[&str],
+    cwd: &str,
+    env: &[(String, String)],
+    cancel: &Cancel,
+    mut next: impl FnMut() -> Result<Option<Frame>, String>,
+    mut output: impl FnMut(Stream, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if cancel.cancelled() {
+        return Ok(());
+    }
+    let (in_read, in_write) = io::pipe().map_err(pipe_error)?;
+    let (out_read, out_write) = io::pipe().map_err(pipe_error)?;
+    let (err_read, err_write) = io::pipe().map_err(pipe_error)?;
+    let ends = posix::Stdio::Pipes([
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ]);
+    let mut stdin = Some(nonblocking(in_write)?);
+    let mut stdout = Some(nonblocking(out_read)?);
+    let mut stderr = Some(nonblocking(err_read)?);
+    let program = Program::minimal(argv, cwd, env);
+    let Some(_child) = posix::spawn(program, ends, None, cancel)? else {
+        return Ok(());
+    };
+    let mut buffer = [0u8; 16_384];
+    let mut frame = Frame {
+        bytes: Vec::new(),
+        cancel: None,
+    };
+    let mut offset = 0;
+    while stdout.is_some() && !cancel.cancelled() {
+        if offset == frame.bytes.len() {
+            frame = next()?.unwrap_or_else(|| Frame {
+                bytes: Vec::new(),
+                cancel: None,
+            });
+            offset = 0;
+        }
+        if frame.discard(offset)? {
+            frame.bytes.clear();
+            continue;
+        }
+        let mut watch = [
+            PollFd::for_read(&stdout),
+            PollFd::for_read(&stderr),
+            if frame.bytes.is_empty() {
+                PollFd::for_write(&None::<PipeWriter>)
+            } else {
+                PollFd::for_write(&stdin)
+            },
+        ];
+        if !posix::wait(&mut watch, 10)? {
+            continue;
+        }
+        let [out_event, err_event, in_event] = watch;
+        if out_event.ready() {
+            drain(&mut stdout, Stream::Stdout, &mut buffer, &mut output)?;
+        }
+        if err_event.ready() {
+            drain(&mut stderr, Stream::Stderr, &mut buffer, &mut output)?;
+        }
+        if in_event.ready() && stdout.is_some() && !cancel.cancelled() {
+            if frame.discard(offset)? {
+                frame.bytes.clear();
+                continue;
+            }
+            match stdin.as_mut().unwrap().write(&frame.bytes[offset..]) {
+                Ok(0) => break,
+                Ok(n) => offset += n,
+                Err(error) if retry(&error) => continue,
+                Err(error) => return Err(pipe_error(error)),
+            }
+        }
+    }
+    // A well-behaved server exits on EOF, which lets it close any child
+    // connections of its own. Keep the process group fenced until it closes
+    // stdout or exhausts this grace period, then kill and reap it on drop.
+    if cancel.cancelled() {
+        drop(stdin);
+        let closing = Instant::now();
+        while stdout.is_some() && closing.elapsed().as_millis() < 500 {
+            let mut watch = [PollFd::for_read(&stdout), PollFd::for_read(&stderr)];
+            if posix::wait(&mut watch, 10)? {
+                if watch[0].ready() {
+                    drain(&mut stdout, Stream::Stdout, &mut buffer, &mut |_, _| Ok(()))?;
+                }
+                if watch[1].ready() {
+                    drain(&mut stderr, Stream::Stderr, &mut buffer, &mut |_, _| Ok(()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pipe_error(error: io::Error) -> String {
+    format!("Child process I/O failed ({error}). Check the command and available file descriptors.")
+}
+
+fn retry(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::Interrupted || error.kind() == ErrorKind::WouldBlock
+}
+
+fn drain<F: FnMut(Stream, &[u8]) -> Result<(), String>>(
+    pipe: &mut Option<PipeReader>,
+    stream: Stream,
+    buf: &mut [u8],
+    output: &mut F,
+) -> Result<usize, String> {
+    if let Some(reader) = pipe {
+        match reader.read(buf) {
+            Ok(0) => *pipe = None,
+            Ok(size) => {
+                output(stream, &buf[..size])?;
+                return Ok(size);
+            }
+            Err(e) if pty::hung_up(&e) => *pipe = None,
+            Err(e) if retry(&e) => {}
+            Err(e) => return Err(pipe_error(e)),
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests;

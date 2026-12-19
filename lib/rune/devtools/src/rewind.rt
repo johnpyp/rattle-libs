@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+
+//! Geometry-only rewind. Each run starts with a complete keyframe. Each
+//! subsequent sample records changed and removed IDs. Eviction drops whole
+//! runs, so the oldest surviving frame is always independently readable.
+
+use rattle_json::{Serialize, to_string};
+use rune_runtime::{Geometry, Runtime};
+use std::collections::{BTreeMap, VecDeque};
+use std::mem::{self, size_of};
+
+const CHECKPOINT: usize = 32;
+const FRAMES: usize = 3600;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Shot {
+    pub sequence: u64,
+    pub time: f64,
+    pub keyframe: bool,
+    pub changed: Vec<Geometry>,
+    pub removed: Vec<u64>,
+}
+
+impl Shot {
+    fn data_bytes(&self) -> usize {
+        self.changed.capacity() * size_of::<Geometry>() + self.removed.capacity() * size_of::<u64>()
+    }
+
+    fn apply(&self, values: &mut BTreeMap<u64, Geometry>) {
+        if self.keyframe {
+            values.clear();
+        }
+        for id in &self.removed {
+            values.remove(id);
+        }
+        for node in &self.changed {
+            values.insert(node.id, *node);
+        }
+    }
+}
+
+pub struct Rewind {
+    frames: VecDeque<Shot>,
+    previous: Vec<Geometry>,
+    bytes: usize,
+    budget: usize,
+    since_key: usize,
+    horizon: f64,
+}
+
+impl Default for Rewind {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Rewind {
+    pub fn new() -> Self {
+        Self::with_limits(30.0, 8 * 1024 * 1024)
+    }
+
+    pub fn with_limits(seconds: f64, bytes: usize) -> Self {
+        Self {
+            horizon: seconds.max(0.0),
+            budget: bytes,
+            frames: VecDeque::new(),
+            bytes: 0,
+            previous: Vec::new(),
+            since_key: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.bytes
+            + self.previous.capacity() * size_of::<Geometry>()
+            + self.frames.capacity() * size_of::<Shot>()
+    }
+
+    pub fn clear(&mut self) {
+        self.frames = VecDeque::new();
+        self.previous = Vec::new();
+        self.bytes = 0;
+        self.since_key = 0;
+    }
+
+    pub fn record<S>(&mut self, rt: &Runtime<S>) -> bool {
+        let size = rt.node_count().saturating_mul(size_of::<Geometry>());
+        if size.saturating_mul(2) > self.budget {
+            self.clear();
+            return false
+        }
+        let mut current = Vec::with_capacity(rt.node_count());
+        current.extend(rt.geometry());
+        current.sort_unstable_by_key(|item| item.id);
+        let now = rt.time();
+        let keyframe = self.frames.is_empty() || self.since_key >= CHECKPOINT;
+        let mut shot = Shot {
+            sequence: rt.frame_count(),
+            time: now,
+            keyframe,
+            changed: Vec::new(),
+            removed: Vec::new(),
+        };
+        if keyframe {
+            shot.changed = current.clone();
+            self.since_key = 0;
+        } else {
+            diff(&self.previous, &current, &mut shot);
+        }
+        self.previous = current;
+        self.bytes += shot.data_bytes();
+        self.frames.push_back(shot);
+        self.since_key += 1;
+        while self.frames.len() > FRAMES
+            || self.retained_bytes() > self.budget
+            || self
+                .frames
+                .front()
+                .is_some_and(|frame| now - frame.time > self.horizon)
+        {
+            while let Some(first) = self.frames.pop_front() {
+                self.bytes -= first.data_bytes();
+                if self.frames.front().is_none_or(|f| f.keyframe) {
+                    break
+                }
+            }
+            if self.frames.is_empty() {
+                self.frames = VecDeque::new();
+                let latest = Shot {
+                    sequence: rt.frame_count(),
+                    time: now,
+                    keyframe: true,
+                    changed: self.previous.clone(),
+                    removed: Vec::new(),
+                };
+                self.bytes = latest.data_bytes();
+                self.frames.push_back(latest);
+                self.since_key = 1;
+                if self.retained_bytes() > self.budget {
+                    self.clear();
+                    return false
+                }
+                break
+            }
+        }
+        true
+    }
+
+    pub fn freeze(&mut self) -> Clip {
+        let frames = mem::take(&mut self.frames);
+        self.clear();
+        Clip {
+            frames: frames.into(),
+        }
+    }
+}
+
+fn diff(before: &[Geometry], after: &[Geometry], shot: &mut Shot) {
+    let mut i = 0;
+    for now in after {
+        while i < before.len() && before[i].id < now.id {
+            shot.removed.push(before[i].id);
+            i += 1;
+        }
+        if i < before.len() && before[i].id == now.id {
+            if before[i] != *now {
+                shot.changed.push(*now);
+            }
+            i += 1;
+        } else {
+            shot.changed.push(*now);
+        }
+    }
+    shot.removed.extend(before[i..].iter().map(|g| g.id));
+}
+
+/// An immutable sequence, independent of the live tree and its closures.
+#[derive(Debug, Default, Serialize)]
+pub struct Clip {
+    frames: Vec<Shot>,
+}
+
+impl Clip {
+    pub fn frames(&self) -> &[Shot] {
+        &self.frames
+    }
+
+    pub fn json(&self) -> Result<String, String> {
+        to_string(self).map_err(|e| e.to_string())
+    }
+
+    pub fn at(&self, index: usize) -> Option<Vec<Geometry>> {
+        let frames = self.frames.get(..=index)?;
+        let start = frames.iter().rposition(|s| s.keyframe)?;
+        let mut values = BTreeMap::new();
+        for shot in &frames[start..] {
+            shot.apply(&mut values);
+        }
+        Some(values.into_values().collect())
+    }
+
+    pub fn path(&self, id: u64) -> Vec<(f64, Option<Geometry>)> {
+        let mut last = None;
+        self.frames
+            .iter()
+            .map(|frame| {
+                if frame.keyframe || frame.removed.contains(&id) {
+                    last = None
+                }
+                if let Some(g) = frame.changed.iter().find(|g| g.id == id) {
+                    last = Some(*g)
+                }
+                (frame.time, last)
+            })
+            .collect()
+    }
+}

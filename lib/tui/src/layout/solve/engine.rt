@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+
+// Adapted from Ratatui 0.30.2 (MIT). See LICENSE.
+
+use rattle_kasuari::{AddConstraintError, Expression, Solver, Strength, Variable};
+use rattle_kasuari::WeightedRelation::{EQ, GE, LE};
+use super::{Constraint, Direction, Flex, Layout, Rect, Rects, Spacing, Split};
+
+// Solve in hundredths of a cell, then round shared boundaries once per axis.
+const SCALE: f64 = 100.0;
+
+// Ratatui priorities, in descending order. Only bounds are mandatory.
+const EDGE: Strength = Strength::REQUIRED.sub(Strength::WEAK);
+const SPACER: Strength = Strength::REQUIRED.div_f64(10.0);
+const LIMIT: Strength = Strength::STRONG.mul_f64(100.0);
+const LENGTH: Strength = Strength::STRONG.mul_f64(10.0);
+const PERCENTAGE: Strength = Strength::STRONG;
+const RATIO: Strength = Strength::STRONG.div_f64(10.0);
+const PREFERRED_LIMIT: Strength = Strength::MEDIUM.mul_f64(10.0);
+const FILL: Strength = Strength::MEDIUM;
+const GROW: Strength = Strength::MEDIUM.div_f64(10.0);
+const SPACE_GROW: Strength = Strength::WEAK.mul_f64(10.0);
+const EQUALIZE: Strength = Strength::WEAK;
+
+type Result<T> = std::result::Result<T, AddConstraintError>;
+
+#[derive(Clone, Copy)]
+struct Element {
+    start: Variable,
+    end: Variable,
+}
+
+impl Element {
+    fn size(self) -> Expression {
+        self.end - self.start
+    }
+}
+
+fn position(value: f64) -> u16 {
+    (value.round() / SCALE).round() as u16
+}
+
+impl Layout {
+    fn rect(&self, area: Rect, start: u16, end: u16) -> Rect {
+        let size = end.saturating_sub(start);
+        match self.direction {
+            Direction::Horizontal => Rect {
+                x: start,
+                width: size,
+                ..area
+            },
+            Direction::Vertical => Rect {
+                y: start,
+                height: size,
+                ..area
+            },
+        }
+    }
+
+    // Equal fills can satisfy every pairwise ratio at once. With no spacing,
+    // all growth goes to the segments, so the boundaries divide the axis evenly.
+    // This also avoids constructing a quadratic set of redundant equations.
+    fn uniform_fills(&self, area: Rect, start: u16, end: u16) -> Split {
+        let count = self.constraints.len();
+        let length = f64::from(end - start) * SCALE;
+        let mut segments = Vec::with_capacity(count);
+        let mut spacers = Vec::with_capacity(count + 1);
+        let mut previous = start;
+        spacers.push(self.rect(area, start, start));
+        for i in 1..=count {
+            let boundary = start + position(length * i as f64 / count as f64);
+            segments.push(self.rect(area, previous, boundary));
+            spacers.push(self.rect(area, boundary, boundary));
+            previous = boundary;
+        }
+        (segments.into(), spacers.into())
+    }
+
+    pub(super) fn solve(&self, area: Rect) -> Result<Split> {
+        let area = area.inner(self.margin);
+        let (start, end) = match self.direction {
+            Direction::Horizontal => (area.x, area.right()),
+            Direction::Vertical => (area.y, area.bottom()),
+        };
+
+        if matches!(self.spacing, Spacing::Space(0) | Spacing::Overlap(0))
+            && matches!(self.constraints.first(), Some(Constraint::Fill(_)))
+            && self.constraints.iter().all(|&c| c == self.constraints[0])
+        {
+            return Ok(self.uniform_fills(area, start, end));
+        }
+
+        // Edges alternate between a spacer and a segment. Each pair shares
+        // a boundary with the next, with one more spacer than segment.
+        let count = self.constraints.len();
+        let variables: Vec<_> = (0..2 * count + 2).map(|_| Variable::new()).collect();
+        let elements = |offset: usize| -> Vec<Element> {
+            variables[offset..]
+                .chunks_exact(2)
+                .map(|pair| Element {
+                    start: pair[0],
+                    end: pair[1],
+                })
+                .collect()
+        };
+        let spacers = elements(0);
+        let segments = elements(1);
+        let bounds = Element {
+            start: variables[0],
+            end: variables[variables.len() - 1],
+        };
+        let mut solver = Solver::new();
+        solver.add_constraint(bounds.start | EQ(Strength::REQUIRED) | (f64::from(start) * SCALE))?;
+        solver.add_constraint(bounds.end | EQ(Strength::REQUIRED) | (f64::from(end) * SCALE))?;
+        for &v in &variables {
+            solver.add_constraint(v | GE(Strength::REQUIRED) | bounds.start)?;
+            solver.add_constraint(v | LE(Strength::REQUIRED) | bounds.end)?;
+        }
+        // Spacers can be negative for overlaps. Segments must be nonnegative.
+        for segment in &segments {
+            solver.add_constraint(segment.start | LE(Strength::REQUIRED) | segment.end)?;
+        }
+
+        self.configure_spacers(&mut solver, bounds, &spacers)?;
+        self.configure_segments(&mut solver, bounds, &segments)?;
+
+        let rects = |elements: &[Element]| -> Rects {
+            elements
+                .iter()
+                .map(|e| self.rect(
+                    area,
+                    position(solver.get_value(e.start)),
+                    position(solver.get_value(e.end)),
+                ))
+                .collect()
+        };
+        Ok((rects(&segments), rects(&spacers)))
+    }
+
+    fn configure_spacers(
+        &self,
+        solver: &mut Solver,
+        area: Element,
+        spacers: &[Element],
+    ) -> Result<()> {
+        let first = spacers[0];
+        let last = spacers[spacers.len() - 1];
+        let middle = spacers.get(1..spacers.len() - 1).unwrap_or(&[]);
+        // Match Ratatui's signed 16-bit spacing, including the minimum i16.
+        let spacing = match self.spacing {
+            Spacing::Space(n) => n as i16,
+            Spacing::Overlap(n) => (n as i16).wrapping_neg(),
+        };
+        let gap = f64::from(spacing) * SCALE;
+        match self.flex {
+            Flex::SpaceEvenly | Flex::SpaceAround | Flex::SpaceBetween => {
+                let between = self.flex.is_space_between();
+                let around = self.flex.is_space_around() && !middle.is_empty();
+                let equal = if between || around { middle } else { spacers };
+                for (i, left) in equal.iter().enumerate() {
+                    for right in &equal[i + 1..] {
+                        solver.add_constraint(left.size() | EQ(SPACER) | right.size())?;
+                    }
+                }
+                if around {
+                    solver.add_constraint(
+                        middle[0].size() | EQ(SPACER) | (first.size() * 2.0_f64),
+                    )?;
+                    solver.add_constraint(middle[0].size() | EQ(SPACER) | (last.size() * 2.0_f64))?;
+                }
+                for spacer in if between { middle } else { spacers } {
+                    solver.add_constraint(spacer.size() | GE(SPACER) | gap)?;
+                    solver.add_constraint(spacer.size() | EQ(SPACE_GROW) | area.size())?;
+                }
+                if between {
+                    solver.add_constraint(first.size() | EQ(EDGE) | 0.0_f64)?;
+                    solver.add_constraint(last.size() | EQ(EDGE) | 0.0_f64)?;
+                }
+            }
+            flex => {
+                for spacer in middle {
+                    solver.add_constraint(spacer.size() | EQ(SPACER) | gap)?;
+                }
+                match flex {
+                    Flex::Legacy => {
+                        solver.add_constraint(first.size() | EQ(EDGE) | 0.0_f64)?;
+                        solver.add_constraint(last.size() | EQ(EDGE) | 0.0_f64)?;
+                    }
+                    Flex::Start | Flex::End => {
+                        let (fixed, loose) = if flex.is_start() {
+                            (first, last)
+                        } else {
+                            (last, first)
+                        };
+                        solver.add_constraint(fixed.size() | EQ(EDGE) | 0.0_f64)?;
+                        solver.add_constraint(loose.size() | EQ(GROW) | area.size())?;
+                    }
+                    Flex::Center => {
+                        solver.add_constraint(first.size() | EQ(GROW) | area.size())?;
+                        solver.add_constraint(last.size() | EQ(GROW) | area.size())?;
+                        solver.add_constraint(first.size() | EQ(SPACER) | last.size())?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn configure_segments(
+        &self,
+        solver: &mut Solver,
+        area: Element,
+        segments: &[Element],
+    ) -> Result<()> {
+        let mut fills = Vec::new();
+        for (&segment, &constraint) in segments.iter().zip(self.constraints.iter()) {
+            let size = segment.size();
+            match constraint {
+                Constraint::Max(n) => {
+                    let limit = f64::from(n) * SCALE;
+                    solver.add_constraint(size.clone() | LE(LIMIT) | limit)?;
+                    solver.add_constraint(size | EQ(PREFERRED_LIMIT) | limit)?;
+                }
+                Constraint::Min(n) => {
+                    solver.add_constraint(
+                        size.clone() | GE(LIMIT) | (f64::from(n as i16) * SCALE),
+                    )?;
+                    if self.flex.is_legacy() {
+                        solver.add_constraint(size | EQ(PREFERRED_LIMIT) | (f64::from(n) * SCALE))?;
+                    } else {
+                        solver.add_constraint(size | EQ(FILL) | area.size())?;
+                        fills.push((segment, 1.0_f64));
+                    }
+                }
+                Constraint::Length(n) => {
+                    solver.add_constraint(size | EQ(LENGTH) | (f64::from(n) * SCALE))?;
+                }
+                Constraint::Percentage(n) => {
+                    let target = area.size() * f64::from(n) / SCALE;
+                    solver.add_constraint(size | EQ(PERCENTAGE) | target)?;
+                }
+                Constraint::Ratio(n, d) => {
+                    let target = area.size() * f64::from(n) / f64::from(d.max(1));
+                    solver.add_constraint(size | EQ(RATIO) | target)?;
+                }
+                Constraint::Fill(weight) => {
+                    solver.add_constraint(size | EQ(FILL) | area.size())?;
+                    fills.push((segment, f64::from(weight).max(1e-6)));
+                }
+            }
+        }
+
+        // Preserve pairwise weights even when some segments hit their limits.
+        for (i, &(left, l)) in fills.iter().enumerate() {
+            for &(right, r) in &fills[i + 1..] {
+                solver.add_constraint((r * left.size()) | EQ(GROW) | (l * right.size()))?;
+            }
+        }
+        if !self.flex.is_legacy() {
+            for pair in segments.windows(2) {
+                solver.add_constraint(pair[0].size() | EQ(EQUALIZE) | pair[1].size())?;
+            }
+        }
+        Ok(())
+    }
+}

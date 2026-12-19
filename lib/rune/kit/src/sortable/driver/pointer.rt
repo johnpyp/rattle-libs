@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+
+use super::{Driver, Gesture, Position, Outcome, SortablePhase, SortableTarget, SortableState};
+use crate::sortable::SortableCancelXPolicy;
+use rune_runtime::{Drag, Phase, Point, Tx};
+use std::rc::Rc;
+use std::collections::HashSet;
+
+fn pressed<S>(driver: &Driver<S>, y: f32, tx: &Tx) -> Option<Position> {
+    if driver.layout.indexed.is_some() {
+        tx.row_at_pointer()
+            .map(|index| Position { group: 0, index })
+    } else {
+        driver.layout.hit(y)
+    }
+}
+
+const SLOP_SQUARED: f32 = 16.;
+
+impl<S: 'static> Driver<S> {
+    pub(super) fn pointer(
+        &self,
+        s: &S,
+        state: &mut SortableState,
+        drag: &mut Drag,
+        tx: &mut Tx,
+    ) -> Outcome<S> {
+        let point = tx.local();
+        let offset = tx.scroll_offset().y;
+        if drag.phase == Phase::Down {
+            state.cancel();
+            let Some(pos) = pressed(self, point.y + offset, tx) else {
+                return Outcome::Ignored
+            };
+            let Some(item) = self.item(s, pos) else {
+                return Outcome::Ignored
+            };
+            self.focus(state, pos, &item);
+            let mut a = self.begin(&item, pos, SortablePhase::Pressed, tx);
+            if item.handle > 0. && point.x >= item.handle {
+                a.draggable = false;
+            }
+            a.target = None;
+            state.active = Some(a);
+            return Outcome::Handled
+        }
+        if drag.cancelled() {
+            state.cancel();
+            return Outcome::Handled
+        }
+        let Some(mut a) = state.active.take() else {
+            return Outcome::Ignored
+        };
+        if a.phase == SortablePhase::KeyboardLifted {
+            state.active = Some(a);
+            return Outcome::Ignored
+        }
+        let mut started = false;
+        if a.phase == SortablePhase::Pressed {
+            let far = drag.dx * drag.dx + drag.dy * drag.dy > SLOP_SQUARED;
+            if !far {
+                if drag.phase != Phase::Up {
+                    state.active = Some(a);
+                    return Outcome::Handled
+                }
+                if point.x >= 0.
+                    && point.x < tx.rect.w
+                    && point.y >= 0.
+                    && point.y < tx.rect.h
+                    && pressed(self, point.y + offset, tx) == Some(a.source.position)
+                    && let Some(item) = self.item(s, a.source.position)
+                    && item.id == a.source.id
+                {
+                    let double = drag.clicks % 2 == 0
+                        && state.last_click.as_deref() == Some(&item.id);
+                    state.last_click = Some(item.id.clone());
+                    return Outcome::Press(item, double)
+                }
+                return Outcome::Handled
+            }
+            state.last_click = None;
+            if !a.draggable || drag.phase == Phase::Up {
+                return Outcome::Handled
+            }
+            if let Some(item) = self.item(s, a.source.position)
+                && item.selected
+            {
+                let selected = self
+                    .layout
+                    .selected(s, &self.options, a.source.position.group);
+                if selected.len() > 1 && selected.iter().any(|(p, _)| *p == a.source.position) {
+                    let mut seen = HashSet::new();
+                    if selected.iter().any(|(_, id)| !seen.insert(id)) {
+                        return Outcome::Handled
+                    }
+                    drop(seen);
+                    let (positions, ids) = selected.into_iter().unzip();
+                    a.ids = Rc::new(ids);
+                    a.positions = Rc::new(positions);
+                }
+            }
+            a.phase = SortablePhase::PointerDragging;
+            started = true;
+        }
+        let stationary = a.pointer == point;
+        a.pointer = point;
+        let mut camera = offset;
+        let outside = outside_x(state.cancel_x, a.start, point, tx.rect.w);
+        if !outside
+            && drag.phase == Phase::Move
+            && (self.options.scrollable || self.layout.indexed.is_some())
+        {
+            let limit = (self.layout.extent() - tx.rect.h).max(0.);
+            let dt = ((tx.time - a.time) as f32).clamp(0., 0.05);
+            if let Some(step) = state
+                .scroll
+                .step_axis(point.y, 0., tx.rect.h, offset, limit, dt)
+            {
+                camera = step.next_offset;
+                tx.scroll_to(&self.options.key, 0., camera);
+            }
+            if state
+                .scroll
+                .velocity(point.y, 0., tx.rect.h, camera, limit)
+                .is_some()
+            {
+                drag.repeat_after(state.scroll.interval);
+            }
+        }
+        a.time = tx.time;
+        let old_onto = a.onto.take();
+        let old_target = a.target.take();
+        if !outside {
+            self.hit_target(s, state, &mut a, point.y + camera);
+        }
+        let changed = old_onto != a.onto || old_target != a.target;
+        if drag.phase == Phase::Up {
+            // A revoked "drop into" must never silently turn into a reorder
+            // (or vice versa) at the same pointer location.
+            if stationary && changed {
+                a.target = None;
+            }
+            return self.commit(s, state, a)
+        }
+        if started || changed {
+            let label = Self::describe(&a);
+            state.announcement = Some(if let Some(id) = &a.onto {
+                format!("Drop {label} into {id}.")
+            } else if let Some(target) = &a.target {
+                let group = self.layout.group_for(target.group.as_deref()).unwrap();
+                let location = self.where_to(
+                    Position {
+                        group,
+                        index: target.index,
+                    },
+                    &a,
+                );
+                format!("Moving {label} to {location}.")
+            } else {
+                format!("Cannot drop {label} here.")
+            });
+        }
+        state.active = Some(a);
+        if started {
+            Outcome::Start
+        } else {
+            Outcome::Handled
+        }
+    }
+
+    fn hit_target(&self, s: &S, state: &SortableState, a: &mut Gesture, y: f32) {
+        let Some(group) = self.layout.group_at(y) else {
+            return
+        };
+        if !self.permits(s, a, group) {
+            return
+        }
+        let g = &self.layout.groups[group];
+        let header = g.collapsed || y < g.content;
+        let gap = if g.collapsed {
+            g.count
+        } else if !g.visible() || header {
+            0
+        } else if y >= g.bottom() {
+            g.count
+        } else {
+            let index = g.position(y);
+            let pos = Position { group, index };
+            let (top, height) = g.rect(index);
+            let fraction = (y - top) / height;
+            let mut after = state
+                .policy
+                .after(fraction, height, pos.cmp(&a.source.position));
+            if self.options.onto.is_some()
+                && let Some(item) = self.item(s, pos)
+                && self.nests(s, a, &item)
+            {
+                if (0.25..0.75).contains(&fraction) {
+                    a.onto = Some(item.id.clone());
+                    a.target = Some(SortableTarget {
+                        group: g.id.clone(),
+                        index,
+                        gap: index,
+                        on_header: false,
+                    });
+                    return
+                }
+                after = fraction >= 0.75;
+            }
+            index + usize::from(after)
+        };
+        if self.can_reorder() && (a.ids.len() == 1 || self.options.multi.is_some()) {
+            let index = gap - a.before(Position { group, index: gap });
+            a.target = Some(SortableTarget {
+                group: g.id.clone(),
+                gap,
+                index,
+                on_header: header,
+            });
+        }
+    }
+}
+
+fn outside_x(policy: Option<SortableCancelXPolicy>, start: Point, p: Point, width: f32) -> bool {
+    match policy {
+        None => false,
+        Some(SortableCancelXPolicy::StartDelta(d)) => d.is_finite()
+            && (p.x - start.x).abs() > d.max(0.),
+        Some(SortableCancelXPolicy::ContainerBounds(m)) => m.is_finite()
+            && (p.x < -m.max(0.) || p.x > width + m.max(0.)),
+    }
+}

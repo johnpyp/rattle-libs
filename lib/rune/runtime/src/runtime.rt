@@ -1,0 +1,623 @@
+#![dialect(Rust)]
+
+//! A state and its retained view. Drawing, input and inspection all consult
+//! the same surface. The host supplies the time step.
+
+mod accessibility;
+mod draw;
+mod events;
+mod focus;
+mod groups;
+mod hover;
+mod gestures;
+mod input;
+mod keyboard;
+mod inspect;
+mod reports;
+mod row_hover;
+mod window_drag;
+
+use gestures::{Capture, Click};
+use crate::bindings::Updates;
+use crate::cx::Status;
+use crate::reveal::Schedule;
+use crate::tree::{Id, Tree};
+use crate::{
+    Cursor, Cx, DisplayList, Effect, El, Env, Handle, Mods, MouseButton, Point, Reads, Rect, Size,
+    tok, tracked_reads,
+};
+use rune_motion::NodeId;
+use rune_state::tracked::current_mutation_epoch;
+use rune_state::Waker;
+use std::mem;
+pub use draw::PaintReuse;
+pub use inspect::{ElementInfo, FrameSnapshot, Geometry};
+pub use accessibility::{
+    Action, Accessible, AccessibilityBridge, AccessibilityRequest, AccessibleLayout, ValueRange,
+};
+
+fn nonempty(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+pub type View<S> = fn(&S, &mut Cx<S>) -> El<S>;
+
+// One state value can drive several independent retained views. Generate
+// the exchange from the field list so a new per-window field can never
+// accidentally travel with application state.
+macro_rules! window_runtime {
+    ($($vis:vis $field:ident: $ty:ty,)*) => {
+        /// The application owns state. Call invalidate after direct
+        /// mutations, or use update to schedule a rebuild.
+        pub struct Runtime<S> {
+            pub state: S,
+            $($vis $field: $ty,)*
+        }
+
+        /// An independent clock, view and input tree without a second S.
+        /// Only the UI thread exchanges these with a running Runtime.
+        pub struct WindowView<S> {
+            $($field: $ty,)*
+        }
+
+        impl<S> Runtime<S> {
+            /// Activate another view of this state. Both views retain their
+            /// own inbox, focus, timers, animations and pending effects.
+            pub fn swap_window(&mut self, other: &mut WindowView<S>) {
+                $(mem::swap(&mut self.$field, &mut other.$field);)*
+            }
+        }
+
+        impl<S> WindowView<S> {
+            /// Start a runtime with its own application state.
+            pub fn attach(self, state: S) -> Runtime<S> {
+                Runtime {state, $($field: self.$field,)*}
+            }
+        }
+    };
+}
+
+window_runtime! {
+    view: Box<dyn Fn(&S, &mut Cx<S>) -> El<S>>,
+    pub(super) tree: Tree<S>,
+    cx: Cx<S>,
+    effects: Vec<Effect>,
+    list: DisplayList,
+    retained_paint: draw::Keep,
+    pointer: Point,
+    inside: bool,
+    mods: Mods,
+    hover: Option<Id>,
+    hover_listeners: hover::Listeners,
+    row_hover: Option<row_hover::Tracked<S>>,
+    capture: Option<Capture>,
+    last_click: Option<Click>,
+    alt_tap: Option<(Id, Option<crate::KeyCode>)>,
+    roving: groups::Roving,
+    ime_keys: input::ImeKeys,
+    focus: Option<Id>,
+    notified_focus: Option<Id>,
+    notifying: bool,
+    focus_history: Vec<(Id, Option<Id>)>,
+    pending_focus: Option<String>,
+    keyboard: bool,
+    active: bool,
+    dirty: bool,
+    painting: bool,
+    animating: bool,
+    paint_due: Option<f64>,
+    reveal: Schedule,
+    reads: Option<Reads>,
+    row_reads: Option<Reads>,
+    pub(crate) remount: bool,
+    observed: (u64, u64),
+    updates: Updates,
+    frames: u64,
+    commits: u64,
+    updates_applied: u64,
+}
+
+impl<S> WindowView<S> {
+    pub fn new(
+        view: impl Fn(&S, &mut Cx<S>) -> El<S> + 'static,
+        viewport: (f32, f32),
+        env: Env,
+    ) -> Self {
+        let size = viewport_size(viewport.0, viewport.1);
+        let env = Env {
+            scale: env.display_scale(),
+            ..env
+        };
+        let cx = Cx::new(size, env);
+        let updates = Updates::new(cx.waker());
+        Self {
+            view: Box::new(view),
+            tree: Tree::default(),
+            cx,
+            effects: Vec::new(),
+            list: DisplayList::new(),
+            retained_paint: draw::Keep::default(),
+            pointer: Point::ZERO,
+            inside: false,
+            mods: Mods::NONE,
+            hover: None,
+            hover_listeners: hover::Listeners::default(),
+            row_hover: None,
+            capture: None,
+            last_click: None,
+            alt_tap: None,
+            roving: groups::Roving::default(),
+            ime_keys: input::ImeKeys::default(),
+            focus: None,
+            notified_focus: None,
+            notifying: false,
+            focus_history: Vec::new(),
+            pending_focus: None,
+            keyboard: false,
+            active: true,
+            dirty: true,
+            painting: true,
+            animating: false,
+            paint_due: None,
+            reveal: Schedule::default(),
+            reads: None,
+            row_reads: None,
+            remount: false,
+            observed: (0, 0),
+            updates,
+            frames: 0,
+            commits: 0,
+            updates_applied: 0,
+        }
+    }
+}
+
+impl<S> Runtime<S> {
+    pub fn new(
+        state: S,
+        view: impl Fn(&S, &mut Cx<S>) -> El<S> + 'static,
+        viewport: (f32, f32),
+        env: Env,
+    ) -> Self {
+        WindowView::new(view, viewport, env).attach(state)
+    }
+
+    /// Install the event-loop notification used by existing and future
+    /// handles, watched values and live paint bindings. Pass None to detach.
+    pub fn set_waker(&mut self, wake: Option<Waker>) {
+        self.cx.set_waker(wake);
+    }
+
+    /// A new count means a view update entered application state. Hosts
+    /// sharing that state should invalidate sibling views. Painting a
+    /// frame by itself does not advance the count.
+    pub fn update_count(&self) -> u64 {
+        self.updates_applied
+    }
+
+    pub fn env(&self) -> Env {
+        self.cx.env
+    }
+
+    pub fn size(&self) -> Size {
+        self.cx.size
+    }
+
+    pub fn time(&self) -> f64 {
+        self.cx.time
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn commit_count(&self) -> u64 {
+        self.commits
+    }
+
+    pub fn layout_count(&self) -> usize {
+        self.tree.measured_nodes()
+    }
+
+    pub fn display_list(&self) -> &DisplayList {
+        &self.list
+    }
+    /// Swap the view on the UI thread. State, keyed geometry and focus
+    /// survive. A half-completed press or timer from an old view must not
+    /// fire on a replacement, even when both use the same key.
+    pub fn replace_view(&mut self, view: impl Fn(&S, &mut Cx<S>) -> El<S> + 'static) {
+        self.capture = None;
+        self.last_click = None;
+        self.cx.clear_timers();
+        self.hover_listeners = hover::Listeners::default();
+        self.tree.scroll_requests.clear();
+        self.pending_focus = None;
+        self.view = Box::new(view);
+        self.invalidate();
+    }
+
+    pub fn handle(&self) -> Handle<S> {
+        self.cx.handle()
+    }
+
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        mem::take(&mut self.effects)
+    }
+
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    fn state_changed(&mut self) {
+        self.updates_applied = self.updates_applied.wrapping_add(1);
+        self.invalidate();
+    }
+
+    /// Apply a conditional change. Return true from the callback to
+    /// refresh this view and any other views of the same state.
+    pub fn update_if(&mut self, change: impl FnOnce(&mut S) -> bool) -> bool {
+        let changed = change(&mut self.state);
+        if changed {
+            self.state_changed();
+        }
+        changed
+    }
+
+    /// Deliver pending handle updates without advancing clocks or building
+    /// the view. A host may use this while a window is hidden.
+    pub fn drain_updates(&mut self) -> bool {
+        if !self.cx.drain_updates(&mut self.state) {
+            return false
+        }
+        self.state_changed();
+        true
+    }
+
+    pub fn update<T>(&mut self, f: impl FnOnce(&mut S) -> T) -> T {
+        self.state_changed();
+        f(&mut self.state)
+    }
+
+    pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
+        let size = viewport_size(width, height);
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            self.cx.env.scale
+        };
+        if size != self.cx.size || scale != self.cx.env.scale {
+            self.cx.size = size;
+            self.cx.env.scale = scale;
+            self.invalidate();
+        }
+    }
+
+    pub fn set_system_dark(&mut self, dark: bool) {
+        if self.cx.env.system_dark != dark {
+            self.cx.env.system_dark = dark;
+            self.invalidate();
+        }
+    }
+    /// Seconds to the next deadline, independent of wall-clock time.
+    pub fn next_wake(&self) -> Option<f64> {
+        if self.dirty
+            || self.remount
+            || self.painting
+            || self.cx.redraw
+            || self.animating
+            || self.updates.next(self.cx.time) == Some(0.0)
+        {
+            Some(0.0)
+        } else {
+            self.next_deadline()
+        }
+    }
+
+    /// Timers still matter when an animation is already requesting frames.
+    pub fn next_deadline(&self) -> Option<f64> {
+        let hold = self
+            .capture
+            .and_then(|c| c.hold)
+            .map(|(_, due)| (due - self.cx.time).max(0.0));
+        let repeat = self
+            .capture
+            .and_then(|c| c.drag)
+            .and_then(|d| d.repeat)
+            .map(|t| (t - self.cx.time).max(0.0));
+        [
+            repeat,
+            hold,
+            self.paint_due.map(|due| (due - self.cx.time).max(0.0)),
+            self.cx.next_timer(),
+            self.hover_listeners.delay(self.cx.time),
+            self.reveal.delay(self.cx.time),
+            self.updates.deadline(self.cx.time),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(f64::total_cmp)
+    }
+
+    pub fn frame(&mut self, dt: f64) -> bool {
+        if dt.is_finite() && dt > 0.0 && (self.cx.time + dt).is_finite() {
+            self.cx.time += dt;
+        }
+        self.painting |= self.reveal.delay(self.cx.time) == Some(0.0);
+        self.painting |= self.paint_due.is_some_and(|due| self.cx.time >= due);
+        if self.cx.poll(&mut self.state) {
+            self.state_changed();
+        }
+        let epoch = current_mutation_epoch();
+        if !self.dirty && epoch != self.observed {
+            self.dirty = self.reads.as_ref().is_some_and(Reads::changed);
+            self.remount |= self.row_reads.as_ref().is_some_and(Reads::changed);
+            self.observed = epoch;
+        }
+        self.dirty |= mem::take(&mut self.cx.redraw);
+        let rebuilding = self.dirty || self.remount;
+        if rebuilding {
+            self.rebuild();
+        } else {
+            let live = self.updates.next(self.cx.time) == Some(0.0);
+            let layout = live && self.updates.prepare(&mut self.tree, self.cx.time);
+            if layout || self.tree.growing {
+                self.remount |= if layout {
+                    self.tree.solve(
+                        self.cx.size,
+                        self.cx.time,
+                        self.cx.reduced_motion,
+                        &mut self.updates,
+                    )
+                } else {
+                    self.tree.advance_rows(self.cx.size, self.cx.time)
+                };
+                self.tree.sync(false, self.capture.map(|c| c.target));
+            }
+            if live {
+                if !layout && !self.tree.growing && self.updates.repaint_only() {
+                    self.painting = true;
+                } else {
+                    self.updates.present(&mut self.tree);
+                    self.animating = true;
+                }
+            }
+        }
+        if !rebuilding && self.animating {
+            self.animating = self.tree.advance(self.cx.time, self.cx.size);
+            self.update_hover();
+            self.painting = true;
+        }
+        let hovered = self.fire_hover();
+        if (self.fire_hold() || self.repeat_drag() || hovered) && (self.dirty || self.remount) {
+            self.updates_applied = self.updates_applied.wrapping_add(1);
+            self.rebuild();
+        }
+        let changed = self.painting;
+        if changed {
+            self.reveal.sample(
+                &mut self.tree,
+                self.cx.time,
+                self.cx.reduced_motion(),
+                self.frames == 0,
+            );
+            self.paint();
+            self.painting = false;
+            self.report_layout();
+        }
+        self.frames += 1;
+        changed || self.cx.redraw || self.animating
+    }
+
+    fn view(&mut self) -> El<S> {
+        self.cx.nodes.clear();
+        for (key, &i) in &self.tree.names {
+            let n = &self.tree.nodes[i];
+            self.cx.nodes.insert(
+                key.clone(),
+                Status {
+                    rect: n.rect,
+                    offset: n.retained.offset,
+                    hovered: self.contains(i, self.hover),
+                    pressed: self.contains(i, self.capture.map(|p| p.target)),
+                    focused: self.active && self.focus == Some(n.id),
+                    focus_within: self.active && self.contains(i, self.focus),
+                },
+            );
+        }
+        self.cx.foreground = None;
+        self.cx.reads_interaction.set(false);
+        self.cx.reads_scroll.set(false);
+        self.cx.begin_view();
+        let (root, reads) = tracked_reads(|| (self.view)(&self.state, &mut self.cx));
+        self.reads = Some(reads);
+        root
+    }
+
+    fn rebuild(&mut self) {
+        let root = if self.dirty {
+            self.view()
+        } else {
+            self.tree.take_view()
+        };
+        self.dirty = false;
+        self.remount = false;
+        let foreground = self
+            .cx
+            .foreground
+            .unwrap_or_else(|| tok::theme(self.cx.env.system_dark).text);
+        let (_, reads) = tracked_reads(|| self
+            .tree
+            .commit(root, foreground, &self.state, self.cx.size));
+        self.row_reads = Some(reads);
+        self.observed = current_mutation_epoch();
+        self.updates
+            .environment(self.cx.scale(), self.cx.reduced_motion);
+        self.updates.attach(&mut self.tree, self.cx.time);
+        self.updates.prepare(&mut self.tree, self.cx.time);
+        self.remount |= self.tree.solve(
+            self.cx.size,
+            self.cx.time,
+            self.cx.reduced_motion,
+            &mut self.updates,
+        );
+        self.tree.scene.set_pixel_scale(self.cx.scale());
+        self.tree
+            .sync(self.commits == 0, self.capture.map(|p| p.target));
+        self.updates.present(&mut self.tree);
+        self.animating = self.tree.advance(self.cx.time, self.cx.size);
+        self.reconcile_input();
+        if let Some(key) = self.pending_focus.take() {
+            self.focus(&key);
+        }
+        self.commits += 1;
+        self.painting = true;
+    }
+
+    /// Cap frame requests caused solely by streamed text. Zero selects
+    /// the display cadence. Other animations still advance at full rate.
+    pub fn set_reveal_fps(&mut self, fps: f32) {
+        self.reveal.set_fps(fps, self.cx.time);
+    }
+
+    pub fn reveal_fps(&self) -> f32 {
+        self.reveal.fps()
+    }
+
+    /// Last started cluster's trailing caret in logical window coordinates.
+    /// A container prefers descendants with streaming reveal enabled.
+    pub fn reveal_caret(&self, key: &str) -> Option<[f32; 4]> {
+        self.tree.reveal_caret(self.tree.named(key)?)
+    }
+
+    pub fn set_reduced_motion(&mut self, yes: bool) {
+        self.cx.reduced_motion = yes;
+        self.tree.scene.set_reduced_motion(yes);
+        self.invalidate();
+    }
+
+    pub fn rect(&self, key: &str) -> Option<Rect> {
+        self.tree.named(key).map(|i| self.tree.nodes[i].bounds())
+    }
+
+    pub fn find(&self, key: &str) -> Option<(f32, f32)> {
+        let i = self.tree.named(key)?;
+        let n = &self.tree.nodes[i];
+        let p = n.bounds().intersection(n.clip)?.center();
+        Some((p.x, p.y))
+    }
+
+    pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> {
+        if let Some(i) = self.tree.named(key) {
+            let n = &self.tree.nodes[i];
+            return Some((n.bounds().into(), n.pose.opacity))
+        }
+        let exit = self.tree.exits.iter().find(|e| e.key == key)?;
+        let p = self.tree.scene.presented(NodeId(exit.id))?;
+        Some(([p.rect.x, p.rect.y, p.rect.w, p.rect.h], p.opacity))
+    }
+
+    pub(crate) fn observe_scroll(&mut self) {
+        self.dirty |= self.cx.reads_scroll.get();
+    }
+
+    pub fn scroll_offset(&self, key: &str) -> Option<Point> {
+        self.tree
+            .named(key)
+            .map(|i| self.tree.nodes[i].retained.offset)
+    }
+
+    pub fn scroll_to(&mut self, key: &str, x: f32, y: f32) -> bool {
+        let Some(i) = self.tree.named(key) else {
+            return false
+        };
+        self.scroll_index(i, x, y)
+    }
+
+    fn scroll_index(&mut self, i: usize, x: f32, y: f32) -> bool {
+        if self.tree.nodes[i].retained.rows.is_some() {
+            let changed = self.tree.nodes[i].scroll_rows(x as f64, y as f64, false);
+            self.remount |= changed;
+            self.dirty |= changed && self.cx.reads_scroll.get();
+            return changed
+        }
+        if self.tree.nodes[i].scroll_to(Point::new(x, y)) {
+            self.tree.place(self.cx.size);
+            self.dirty |= self.cx.reads_scroll.get();
+            self.painting = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Missing, duplicate and cyclic overlay hosts in the most recent view.
+    pub fn portal_warnings(&self) -> &[String] {
+        &self.tree.portal_warnings
+    }
+
+    pub fn focused(&self) -> Option<&str> {
+        let n = &self.tree.nodes[self.tree.index(self.focus?)?];
+        Some(if n.el.id.is_empty() {
+            &n.el.name
+        } else {
+            &n.el.id
+        })
+    }
+
+    fn interaction_changed(&mut self) {
+        self.painting = true;
+        self.dirty |= self.cx.reads_interaction.get();
+    }
+
+    fn capture_changed(&mut self, owner: Id) {
+        self.interaction_changed();
+        if let Some(i) = self.tree.index(owner) {
+            let mut next = Some(i);
+            while let Some(j) = next {
+                let n = &self.tree.nodes[j];
+                if n.el
+                    .motion
+                    .as_ref()
+                    .is_some_and(|m| m.press_scale.is_some())
+                {
+                    self.dirty = true;
+                    break
+                }
+                next = n.parent;
+            }
+        }
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        let mut current = self.hover.and_then(|id| self.tree.index(id));
+        while let Some(i) = current {
+            let n = &self.tree.nodes[i];
+            if n.disabled {
+                return Cursor::NotAllowed
+            }
+            if let Some(c) = n.el.style.cursor {
+                return c
+            }
+            if n.el.handlers.press.is_some() {
+                return Cursor::Pointer
+            }
+            current = n.parent;
+        }
+        Cursor::Default
+    }
+
+    fn contains(&self, i: usize, id: Option<Id>) -> bool {
+        id.and_then(|id| self.tree.index(id))
+            .is_some_and(|j| i <= j && j < self.tree.nodes[i].end)
+    }
+}
+
+fn viewport_size(w: f32, h: f32) -> Size {
+    let axis = |x: f32| if x.is_finite() { x.max(0.0) } else { 0.0 };
+    Size::new(axis(w), axis(h))
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod windows;

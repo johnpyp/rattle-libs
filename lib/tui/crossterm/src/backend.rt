@@ -1,0 +1,253 @@
+#![dialect(Rust)]
+
+// Adapted from Ratatui 0.30.2 (MIT). See LICENSE.
+
+use crate::graphics::{Display, GraphicsProtocol};
+use crate::session::Session;
+use rattle_media_codec::Pixels;
+use rattle_crossterm::cursor::{self, Hide, MoveTo, Show};
+use rattle_crossterm::terminal::{self, Clear, ClearType as CtClear, ScrollDown, ScrollUp};
+use rattle_crossterm::{ExecutableCommand, QueueableCommand};
+use rattle_tui::backend::{Backend, ClearType, WindowSize};
+use rattle_tui::buffer::Cell;
+use rattle_tui::layout::{Position, Rect, Size};
+use rattle_tui::style::Color;
+use std::io::{self, Write};
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash)]
+enum FrameCursor {
+    #[default]
+    Unknown,
+    Hidden,
+    At(Position),
+}
+
+/// Render Ratatui cells to an ANSI writer. Terminal queries always use Crossterm's
+/// terminal, even when rendering into a file or a Vec.
+#[derive(Debug, Default, Clone, Eq, PartialEq, Hash)]
+pub struct CrosstermBackend<W: Write> {
+    writer: W,
+    cursor: FrameCursor,
+    pub(crate) display: Option<Display>,
+    pub(crate) session: Option<Arc<Session>>,
+}
+
+impl<W: Write> CrosstermBackend<W> {
+    /// Wrap a writer without changing any terminal modes.
+    pub const fn new(writer: W) -> Self {
+        Self {
+            writer,
+            cursor: FrameCursor::Unknown,
+            display: None,
+            session: None,
+        }
+    }
+
+    /// Explicitly enable a known protocol for a custom writer. Dimensions are
+    /// pixels per cell. Managed fullscreen sessions detect capabilities instead.
+    pub fn with_graphics(mut self, protocol: GraphicsProtocol, cell: Size) -> Self {
+        self.display = Display::fixed(protocol, cell);
+        self
+    }
+
+    /// The protocol selected for this terminal. The current cell size also
+    /// needs to be known for a pixel-addressed Sixel upload.
+    pub fn graphics_protocol(&self) -> Option<GraphicsProtocol> {
+        self.display.map(|display| display.protocol)
+    }
+
+    pub const fn writer(&self) -> &W {
+        &self.writer
+    }
+
+    /// Direct writes may invalidate the terminal's record of its previous frame.
+    pub const fn writer_mut(&mut self) -> &mut W {
+        self.cursor = FrameCursor::Unknown;
+        &mut self.writer
+    }
+
+    fn flush_output(&mut self) -> io::Result<()> {
+        let result = self.writer.flush();
+        if result.is_err() {
+            self.cursor = FrameCursor::Unknown;
+        }
+        result
+    }
+
+    fn scroll(&mut self, region: Range<u16>, lines: u16, up: bool) -> io::Result<()> {
+        let height = region.end.saturating_sub(region.start);
+        if lines == 0 || height == 0 {
+            return Ok(());
+        }
+        let mut batch = Vec::new();
+        if height == 1 {
+            // Many terminals ignore a one-row DECSTBM. A full scroll and its
+            // inverse save row 0 in scrollback while leaving every other row intact.
+            if up && region.start == 0 {
+                for _ in 0..lines {
+                    batch.queue(ScrollUp(1))?.queue(ScrollDown(1))?;
+                }
+            } else {
+                batch
+                    .queue(MoveTo(0, region.start))?
+                    .queue(Clear(CtClear::CurrentLine))?;
+            }
+        } else {
+            // The exclusive zero-based end is the inclusive one-based bottom.
+            write!(batch, "\x1b[{};{}r", region.start + 1, region.end)?;
+            if up {
+                batch.queue(ScrollUp(lines))?;
+            } else {
+                batch.queue(ScrollDown(lines))?;
+            }
+            batch.extend_from_slice(b"\x1b[r");
+        }
+        self.writer_mut().write_all(&batch)?;
+        self.flush_output()
+    }
+}
+
+impl<W: Write> Write for CrosstermBackend<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writer_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_output()
+    }
+}
+
+impl<W: Write> Backend for CrosstermBackend<W> {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        // Route actual bytes through Write. An empty diff leaves the
+        // cursor intact, even when the frame contains many styled cells.
+        crate::draw::draw(self, content)
+    }
+
+    fn graphics(&self) -> Option<Size> {
+        self.display?.cell()
+    }
+
+    fn draw_image(&mut self, id: u32, area: Rect, pixels: &Pixels, background: Color) -> io::Result<bool> {
+        let Some(display) = self.display else { return Ok(false) };
+        if self.session.as_ref().is_some_and(|session| !session.active()) {
+            return Ok(false)
+        }
+        let shown = display.draw(self.writer_mut(), id, area, pixels, background)?;
+        if shown && display.protocol == GraphicsProtocol::Kitty {
+            if let Some(session) = &self.session {
+                session.track_images(|ids| ids.push(id));
+            }
+        }
+        Ok(shown)
+    }
+
+    fn remove_image(&mut self, id: u32, area: Rect) -> io::Result<()> {
+        let Some(display) = self.display else { return Ok(()) };
+        if self.session.as_ref().is_some_and(|session| !session.active()) {
+            return Ok(())
+        }
+        display.remove(self.writer_mut(), id, area)?;
+        if display.protocol == GraphicsProtocol::Kitty {
+            if let Some(session) = &self.session {
+                session.track_images(|ids| ids.retain(|&old| old != id));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_frame_cursor(&mut self, at: Option<Position>) -> io::Result<()> {
+        let next = at.map_or(FrameCursor::Hidden, FrameCursor::At);
+        if self.cursor == next || self.session.as_ref().is_some_and(|session| !session.active()) {
+            return Ok(());
+        }
+        let writer = self.writer_mut();
+        if let Some(Position { x, y }) = at {
+            writer.queue(Show)?.queue(MoveTo(x, y))?;
+        } else {
+            writer.queue(Hide)?;
+        }
+        self.cursor = next;
+        Ok(())
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.writer_mut().execute(Hide)?;
+        Ok(())
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        // Terminal::drop may run after explicit restore or after a new init.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.active())
+        {
+            return Ok(());
+        }
+        self.writer_mut().execute(Show)?;
+        Ok(())
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.flush_output()?;
+        Ok(cursor::position()?.into())
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        let Position { x, y } = position.into();
+        self.writer_mut().execute(MoveTo(x, y))?;
+        Ok(())
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.clear_region(ClearType::All)
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.writer_mut().execute(Clear(match clear_type {
+            ClearType::All => CtClear::All,
+            ClearType::AfterCursor => CtClear::FromCursorDown,
+            ClearType::BeforeCursor => CtClear::FromCursorUp,
+            ClearType::CurrentLine => CtClear::CurrentLine,
+            ClearType::UntilNewLine => CtClear::UntilNewLine,
+        }))?;
+        Ok(())
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.writer_mut().write_all(&vec![b'\n'; n as usize])?;
+        self.flush_output()
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        Ok(terminal::size()?.into())
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        let window = terminal::window_size()?;
+        Ok(WindowSize {
+            columns_rows: Size::new(window.columns, window.rows),
+            pixels: Size::new(window.width, window.height),
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_output()
+    }
+
+    fn scroll_region_up(&mut self, region: Range<u16>, lines: u16) -> io::Result<()> {
+        self.scroll(region, lines, true)
+    }
+
+    fn scroll_region_down(&mut self, region: Range<u16>, lines: u16) -> io::Result<()> {
+        self.scroll(region, lines, false)
+    }
+}

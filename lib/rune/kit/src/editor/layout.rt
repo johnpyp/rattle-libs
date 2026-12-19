@@ -1,0 +1,470 @@
+#![dialect(Rust)]
+
+//! The coordinate boundary between source, logical lines, wrapped rows and
+//! screen points. A snapshot is immutable. It keeps the source and geometry
+//! alive even if a later edit or a resize publishes a new snapshot.
+
+use super::{FoldMap, FoldByteMap, FoldRange};
+use super::fold::{boundary, line_end, starts};
+use rune_text::{TextStyle, Layout, TextDir, Flow, TextSystem, Options, Wrap, Point, Span};
+use std::{cell::RefCell, rc::Rc, sync::Arc, ops::Range};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceAnchor {
+    pub line: usize,
+    pub col: usize,
+    pub byte: usize,
+    /// Row top minus viewport top in logical points.
+    pub pixel_offset: f32,
+}
+
+impl SourceAnchor {
+    pub const fn new(line: usize, col: usize, byte: usize, pixel_offset: f32) -> Self {
+        Self {
+            line,
+            col,
+            byte,
+            pixel_offset,
+        }
+    }
+
+    pub const fn at_line(line: usize) -> Self {
+        Self::new(line, 0, 0, 0.)
+    }
+
+    pub const fn at_line_col(line: usize, col: usize, pixel_offset: f32) -> Self {
+        Self::new(line, col, 0, pixel_offset)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisualRow {
+    pub visual_row: usize,
+    pub source_line: usize,
+    pub sub_row: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub y: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleLineMetrics {
+    pub source_line: usize,
+    pub line_number: usize,
+    pub first_visual_row: usize,
+    pub visual_row_count: usize,
+    pub byte_start: usize,
+    pub y: f32,
+    pub height: f32,
+    pub fold: Option<FoldRange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CodeLayoutOptions<'a> {
+    pub style: TextStyle,
+    pub first_line: usize,
+    pub pad_y: f32,
+    pub wrap_width: Option<f32>,
+    pub wrap_anywhere: bool,
+    /// Absolute offsets into a larger file also work. The first entry is
+    /// subtracted from every offset to address the supplied source slice.
+    pub line_starts: Option<&'a [usize]>,
+}
+
+impl<'a> CodeLayoutOptions<'a> {
+    pub const fn new(style: TextStyle) -> Self {
+        Self {
+            style,
+            first_line: 1,
+            pad_y: 0.,
+            wrap_width: None,
+            wrap_anywhere: false,
+            line_starts: None,
+        }
+    }
+}
+
+pub(super) fn finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0. }
+}
+
+pub(super) type Glyphs = Rc<RefCell<TextSystem>>;
+
+#[derive(Debug)]
+pub struct CodeLayoutSnapshot {
+    source: Arc<str>,
+    offsets: Vec<usize>,
+    lines: Vec<VisibleLineMetrics>,
+    rows: Vec<VisualRow>,
+    folds: FoldMap,
+    map: FoldByteMap,
+    height: f32,
+    pad: f32,
+    first: usize,
+    style: TextStyle,
+    opts: Options,
+    text: Glyphs,
+}
+
+impl CodeLayoutSnapshot {
+    pub fn build(source: &str, folds: &[FoldRange], opts: CodeLayoutOptions<'_>) -> Self {
+        Self::measure(Arc::from(source), folds, opts, Glyphs::default(), None)
+    }
+
+    pub(super) fn measure(
+        source: Arc<str>,
+        ranges: &[FoldRange],
+        opts: CodeLayoutOptions<'_>,
+        text: Glyphs,
+        previous: Option<&Self>,
+    ) -> Self {
+        let offsets = starts(&source, opts.line_starts);
+        let folds = FoldMap::new(offsets.len(), ranges);
+        let map = folds.byte_index(&source, &offsets);
+        let count = folds.visible_line_count();
+        let mut result = Self {
+            source,
+            offsets,
+            folds,
+            map,
+            lines: Vec::with_capacity(count),
+            rows: Vec::with_capacity(count),
+            height: finite(opts.style.line_px()).clamp(1., 8192.),
+            pad: finite(opts.pad_y).max(0.),
+            first: opts.first_line.max(1),
+            style: opts.style,
+            opts: Options {
+                width: opts.wrap_width.filter(|w| w.is_finite() && *w > 0.),
+                wrap: if opts.wrap_anywhere {
+                    Wrap::Character
+                } else {
+                    Wrap::WordOrCharacter
+                },
+                direction: TextDir::Fixed(Flow::Ltr),
+                ..Options::default()
+            },
+            text,
+        };
+        let prior = previous.filter(|p| p.style == result.style && p.opts == result.opts);
+        for source_line in result.folds.visible_source_lines() {
+            result.add_line(source_line, prior);
+        }
+        result
+    }
+
+    // A splice leaves a prefix and suffix of unchanged lines, with the
+    // suffix displaced by exactly the change in line count. Verify bytes
+    // before borrowing either row layout, including after a fold change.
+    fn reusable_line(
+        &self,
+        old: &Self,
+        line: usize,
+        range: &Range<usize>,
+    ) -> Option<VisibleLineMetrics> {
+        let shifted = line
+            .checked_add(old.line_count())?
+            .checked_sub(self.line_count());
+        for candidate in [Some(line), shifted].into_iter().flatten() {
+            if let Some(metrics) = old.visible_line_for_source(candidate)
+                && metrics.source_line == candidate
+                && old.source[old.line_range(candidate)] == self.source[range.clone()]
+            {
+                return Some(metrics);
+            }
+        }
+        None
+    }
+
+    fn add_line(&mut self, line: usize, prior: Option<&Self>) {
+        let range = self.line_range(line);
+        let first = self.rows.len();
+        if self.opts.width.is_none() || range.is_empty() {
+            // No need to shape offscreen text in the common unwrapped view.
+            self.add_row(line, first, range.clone());
+        } else if let Some(previous) = prior
+            && let Some(old) = self.reusable_line(previous, line, &range)
+        {
+            // Reuse measured breakpoints of unchanged source lines.
+            for row in previous.line_rows(old) {
+                let start = range.start + (row.byte_start - old.byte_start);
+                self.add_row(line, first, start..start + (row.byte_end - row.byte_start));
+            }
+        } else {
+            let layout = self.layout(line, &[]);
+            for row in layout.lines() {
+                self.add_row(
+                    line,
+                    first,
+                    range.start + row.range.start..range.start + row.range.end,
+                );
+            }
+        }
+        self.lines.push(VisibleLineMetrics {
+            source_line: line,
+            line_number: self.first.saturating_add(line),
+            first_visual_row: first,
+            visual_row_count: self.rows.len() - first,
+            byte_start: range.start,
+            y: self.height * first as f32,
+            height: self.height * (self.rows.len() - first) as f32,
+            fold: self.folds.fold_at(line),
+        });
+    }
+
+    fn add_row(&mut self, line: usize, first: usize, range: Range<usize>) {
+        let index = self.rows.len();
+        self.rows.push(VisualRow {
+            visual_row: index,
+            source_line: line,
+            sub_row: index - first,
+            byte_start: range.start,
+            byte_end: range.end,
+            y: self.height * index as f32,
+            height: self.height,
+        });
+    }
+
+    fn line_rows(&self, metrics: VisibleLineMetrics) -> &[VisualRow] {
+        &self.rows[metrics.first_visual_row..metrics.first_visual_row + metrics.visual_row_count]
+    }
+
+    pub(super) fn layout(&self, line: usize, spans: &[Span]) -> Layout {
+        self.text.borrow_mut().rich(
+            &self.source[self.line_range(line)],
+            self.style,
+            spans,
+            self.opts,
+        )
+    }
+
+    pub(super) fn line_range(&self, line: usize) -> Range<usize> {
+        let line = line.min(self.offsets.len() - 1);
+        self.offsets[line]..line_end(&self.source, &self.offsets, line)
+    }
+
+    pub(super) fn full_line(&self, line: usize) -> Range<usize> {
+        let i = line.min(self.offsets.len() - 1);
+        self.offsets[i]..self
+            .offsets
+            .get(i + 1)
+            .copied()
+            .unwrap_or(self.source.len())
+    }
+
+    pub(super) fn viewport(&self, top: f32, bottom: f32) -> &[VisibleLineMetrics] {
+        let first = self
+            .lines
+            .partition_point(|line| line.y + line.height <= top);
+        let end = self.lines.partition_point(|line| line.y < bottom);
+        &self.lines[first..end.max(first)]
+    }
+
+    pub(super) fn accepts(&self, source: &Arc<str>) -> bool {
+        Arc::ptr_eq(&self.source, source) || self.source == *source
+    }
+
+    pub(super) fn shared_source(&self) -> Arc<str> {
+        self.source.clone()
+    }
+
+    pub(super) fn options(&self) -> Options {
+        self.opts
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn source_len(&self) -> usize {
+        self.source.len()
+    }
+
+    pub fn first_line(&self) -> usize {
+        self.first
+    }
+
+    pub fn pad_y(&self) -> f32 {
+        self.pad
+    }
+
+    pub fn line_height(&self) -> f32 {
+        self.height
+    }
+
+    pub fn wrap_width(&self) -> Option<f32> {
+        self.opts.width
+    }
+
+    pub fn wrap_anywhere(&self) -> bool {
+        self.opts.wrap == Wrap::Character
+    }
+
+    pub fn total_height(&self) -> f32 {
+        self.height * self.rows.len() as f32
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.offsets.len()
+    }
+
+    pub fn visible_line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn visual_row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn visible_lines(&self) -> &[VisibleLineMetrics] {
+        &self.lines
+    }
+
+    pub fn visual_rows(&self) -> &[VisualRow] {
+        &self.rows
+    }
+
+    pub fn folds(&self) -> &FoldMap {
+        &self.folds
+    }
+
+    pub fn byte_map(&self) -> &FoldByteMap {
+        &self.map
+    }
+
+    pub fn visible_line(&self, index: usize) -> Option<VisibleLineMetrics> {
+        self.lines.get(index).copied()
+    }
+
+    pub fn visible_line_for_source(&self, line: usize) -> Option<VisibleLineMetrics> {
+        self.visible_line(self.folds.source_to_visible_line(line))
+    }
+
+    pub fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
+        let at = boundary(&self.source, byte);
+        let index = self.offsets.partition_point(|&n| n <= at).saturating_sub(1);
+        (index, at - self.offsets[index])
+    }
+
+    pub fn line_col_to_byte(&self, line: usize, col: usize) -> usize {
+        let range = self.line_range(line);
+        boundary(&self.source, range.start.saturating_add(col).min(range.end))
+    }
+
+    pub fn source_byte_to_display(&self, byte: usize) -> usize {
+        self.map.source_to_display_byte(byte)
+    }
+
+    pub fn display_byte_to_source(&self, byte: usize) -> usize {
+        self.map.display_to_source_byte(byte)
+    }
+
+    pub fn visual_row_at_y(&self, text_y: f32) -> Option<VisualRow> {
+        let next = self.rows.partition_point(|r| r.y <= finite(text_y));
+        self.rows.get(next.saturating_sub(1)).copied()
+    }
+
+    pub fn visual_row_for_byte(&self, byte: usize) -> Option<VisualRow> {
+        let (line, _) = self.byte_to_line_col(byte);
+        let shown = self.visible_line_for_source(line)?;
+        let rows = self.line_rows(shown);
+        if shown.source_line != line {
+            return rows.first().copied();
+        }
+        let next = rows.partition_point(|row| row.byte_start <= byte);
+        rows.get(next.saturating_sub(1)).copied()
+    }
+
+    pub fn visual_row_for_line_col(&self, line: usize, col: usize) -> Option<VisualRow> {
+        self.visual_row_for_byte(self.line_col_to_byte(line, col))
+    }
+
+    pub fn position_for_byte(&self, byte: usize) -> [f32; 2] {
+        let Some(row) = self.visual_row_for_byte(byte) else {
+            return [0., 0.];
+        };
+        if self.byte_to_line_col(byte).0 != row.source_line {
+            return [0., row.y];
+        }
+        let range = self.line_range(row.source_line);
+        let layout = self.layout(row.source_line, &[]);
+        [layout.caret(byte.min(range.end) - range.start).x, row.y]
+    }
+
+    /// Hit testing accepts text-local logical coordinates, before padding or scroll.
+    pub fn byte_at(&self, x: f32, y: f32) -> usize {
+        let Some(row) = self.visual_row_at_y(y) else {
+            return 0;
+        };
+        let range = self.line_range(row.source_line);
+        let layout = self.layout(row.source_line, &[]);
+        let local_y = (row.sub_row as f32 + 0.5) * self.height;
+        range.start + layout.hit_test(Point::new(finite(x), local_y))
+    }
+
+    pub fn position_for_line_col(&self, line: usize, col: usize) -> [f32; 2] {
+        self.position_for_byte(self.line_col_to_byte(line, col))
+    }
+
+    pub fn x_for_byte(&self, byte: usize) -> f32 {
+        self.position_for_byte(byte)[0]
+    }
+
+    pub fn x_for_line_col(&self, line: usize, col: usize) -> f32 {
+        self.position_for_line_col(line, col)[0]
+    }
+
+    pub fn y_for_byte(&self, byte: usize) -> f32 {
+        self.visual_row_for_byte(byte).map_or(0., |r| r.y)
+    }
+
+    pub fn y_for_line_col(&self, line: usize, col: usize) -> f32 {
+        self.y_for_byte(self.line_col_to_byte(line, col))
+    }
+
+    pub fn anchor_for_byte(&self, byte: usize, pixel_offset: f32) -> SourceAnchor {
+        let byte = boundary(&self.source, byte);
+        let (line, col) = self.byte_to_line_col(byte);
+        SourceAnchor::new(line, col, byte, finite(pixel_offset))
+    }
+
+    pub fn anchor_for_line_col(&self, line: usize, col: usize, pixel_offset: f32) -> SourceAnchor {
+        self.anchor_for_byte(self.line_col_to_byte(line, col), pixel_offset)
+    }
+
+    pub fn anchor_at_scroll_y(&self, scroll_y: f32) -> SourceAnchor {
+        let y = finite(scroll_y).max(0.) - self.pad;
+        let Some(row) = self.visual_row_at_y(y) else {
+            return SourceAnchor::new(0, 0, 0, -y);
+        };
+        let offset = (row.y - y).max(-0.999 * row.height);
+        SourceAnchor::new(
+            row.source_line,
+            row.byte_start - self.offsets[row.source_line],
+            row.byte_start,
+            offset,
+        )
+    }
+
+    fn anchor_y(&self, anchor: SourceAnchor, pad: f32) -> f32 {
+        let Some(row) = self.visual_row_for_line_col(anchor.line, anchor.col) else {
+            return 0.;
+        };
+        (pad + row.y - finite(anchor.pixel_offset).max(-0.999 * row.height)).max(0.)
+    }
+
+    pub fn scroll_y_for_anchor(&self, anchor: SourceAnchor) -> f32 {
+        self.anchor_y(anchor, self.pad)
+    }
+
+    pub fn anchor_at_text_y(&self, text_y: f32) -> SourceAnchor {
+        self.anchor_at_scroll_y(finite(text_y).max(0.) + self.pad)
+    }
+
+    pub fn text_y_for_anchor(&self, anchor: SourceAnchor) -> f32 {
+        self.anchor_y(anchor, 0.)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,291 @@
+#![dialect(Rust)]
+
+//! Bottom-up math typesetting. A child never inherits the parent's terminal
+//! width or pixel scale. Those constraints apply once, to the complete plan.
+
+mod context;
+mod decorate;
+mod geometry;
+mod stack;
+mod stretch;
+
+use context::{Context, Measure::*};
+pub use geometry::{Group, Shape};
+use rattle_latex::{Accent, Align, Class, Expr, Formula, Style};
+use crate::Error;
+use crate::font::{Font, Fonts, UNITS};
+
+pub fn typeset(fonts: &Fonts, formula: &Formula) -> Result<Group, Error> {
+    let ctx = Context::new(fonts, formula.display());
+    let mut engine = Engine { budget: 32768 };
+    engine.build(ctx, formula.expression())
+}
+
+struct Engine {
+    budget: usize,
+}
+
+impl Engine {
+    fn spend(&mut self, amount: usize) -> Result<(), Error> {
+        self.budget = self.budget.checked_sub(amount).ok_or(Error::Limit)?;
+        Ok(())
+    }
+
+    fn build(&mut self, mut ctx: Context<'_>, expr: &Expr) -> Result<Group, Error> {
+        if ctx.depth >= 96 {
+            return Err(Error::Limit);
+        }
+        ctx.depth += 1;
+        self.spend(1)?;
+        let group = match expr {
+            Expr::Atom { class, text } => {
+                self.spend(text.chars().count())?;
+                atom(ctx, *class, text)?
+            }
+            Expr::Space(mu) => Group {
+                width: *mu as f32 * ctx.em / 18.,
+                ..Group::default()
+            },
+            Expr::Row(items) => self.row(ctx, items)?,
+            Expr::Styled { style, body } => self.build(ctx.styled(*style), body)?,
+            Expr::Fraction {
+                numerator,
+                denominator,
+                rule,
+            } => {
+                let num = self.build(ctx.fraction(), numerator)?;
+                let den = self.build(ctx.fraction().cramped(), denominator)?;
+                stack::fraction(ctx, num, den, *rule)
+            }
+            Expr::Root { index, body } => {
+                let degree = self.optional(ctx.script().script(), index)?;
+                let content = self.build(ctx.cramped(), body)?;
+                stack::root(ctx, degree, content)?
+            }
+            Expr::Scripts {
+                base,
+                sub,
+                sup,
+                limits,
+            } => {
+                let brace =
+                    matches!(base.as_ref(), Expr::Accent { accent: Accent::Overbrace | Accent::Underbrace, .. });
+                let above = limits.unwrap_or(brace || (ctx.display && base.takes_limits()));
+                let lower = self.optional(ctx.script().cramped(), sub)?;
+                let upper = self.optional(ctx.script(), sup)?;
+                let nucleus = match (above, labelled_arrow(base)) {
+                    (true, Some(ch)) => {
+                        let bottom = lower.as_ref().map(|g| g.width).unwrap_or(0.);
+                        let top = upper.as_ref().map(|g| g.width).unwrap_or(0.);
+                        let width = top.max(bottom) + 0.4 * ctx.em;
+                        let mut arrow = stretch::horizontal(ctx, ch, width)?;
+                        arrow.center_axis(ctx.get(Axis));
+                        arrow
+                    }
+                    _ => self.build(ctx, base)?,
+                };
+                if above {
+                    stack::limits(ctx, nucleus, lower, upper)
+                } else {
+                    stack::scripts(ctx, nucleus, lower, upper)
+                }
+            }
+            Expr::Delimited { left, body, right } => {
+                let content = self.build(ctx, body)?;
+                decorate::delimit(ctx, *left, content, *right)?
+            }
+            Expr::Accent { accent, body } => {
+                let content = self.build(ctx.cramped(), body)?;
+                decorate::accent(ctx, *accent, content)?
+            }
+            Expr::Boxed(body) => decorate::boxed(ctx, self.build(ctx, body)?),
+            Expr::Grid { align, rows } => self.grid(ctx, align, rows)?,
+        };
+        if group.items.len() > 16384 || group.width.abs() > 65536. || group.height() > 65536. {
+            return Err(Error::Limit);
+        }
+        Ok(group)
+    }
+
+    fn optional(
+        &mut self,
+        ctx: Context<'_>,
+        expr: &Option<Box<Expr>>,
+    ) -> Result<Option<Group>, Error> {
+        match expr {
+            Some(node) => Ok(Some(self.build(ctx, node)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn row(&mut self, ctx: Context<'_>, items: &[Expr]) -> Result<Group, Error> {
+        use Class::*;
+        let mut result = Group::default();
+        let mut previous = None;
+        for (i, item) in items.iter().enumerate() {
+            if let Expr::Space(mu) = item {
+                result.width += *mu as f32 * ctx.em / 18.;
+                continue;
+            }
+            let mut class = item.class();
+            if class == Binary {
+                let next = items[i + 1..]
+                    .iter()
+                    .find(|node| !matches!(node, Expr::Space(_)))
+                    .map(|node| node.class());
+                if matches!(previous, None | Some(Open | Relation | Binary | Punctuation | Large | Integral))
+                    || matches!(next, None | Some(Relation | Close | Punctuation))
+                {
+                    class = Ordinary;
+                }
+            }
+            if let Some(prev) = previous {
+                if ctx.level == 0 || matches!(prev, Function | Large | Integral) {
+                    result.width += prev.space(class) as f32 * ctx.em / 18.;
+                }
+            }
+            previous = Some(class);
+            result.push(self.build(ctx, item)?);
+            if result.items.len() > 16384 {
+                return Err(Error::Limit);
+            }
+        }
+        Ok(result)
+    }
+
+    fn grid(
+        &mut self,
+        ctx: Context<'_>,
+        align: &[Align],
+        rows: &[Vec<Expr>],
+    ) -> Result<Group, Error> {
+        let count = align.len();
+        self.spend(count.checked_mul(rows.len()).ok_or(Error::Limit)?)?;
+        let mut widths = vec![0.0f32; count];
+        let mut cells = Vec::new();
+        let mut total = 0;
+        for row in rows {
+            let mut line = Vec::new();
+            if row.len() > count {
+                return Err(Error::Limit);
+            }
+            for (i, expr) in row.iter().enumerate() {
+                let group = self.build(ctx, expr)?;
+                total += group.items.len();
+                if total > 16384 {
+                    return Err(Error::Limit);
+                }
+                widths[i] = widths[i].max(group.width);
+                line.push(group);
+            }
+            cells.push(line);
+        }
+        let mut starts = Vec::new();
+        let mut result = Group::default();
+        for i in 0..count {
+            if i > 0 {
+                // An aligned equation splits just before its relation sign.
+                result.width += if align[i - 1] == Align::Right && align[i] == Align::Left {
+                    0.2 * ctx.em
+                } else {
+                    ctx.em
+                };
+            }
+            starts.push(result.width);
+            result.width += widths[i];
+        }
+        let mut y = 0.;
+        for line in cells {
+            let mut above = 0.76 * ctx.em;
+            let mut below = 0.23 * ctx.em;
+            for child in &line {
+                above = above.max(child.above());
+                below = below.max(child.below());
+            }
+            y += above;
+            for (i, child) in line.into_iter().enumerate() {
+                let free = widths[i] - child.width;
+                let x = starts[i]
+                    + match align[i] {
+                        Align::Left => 0.,
+                        Align::Center => free / 2.,
+                        Align::Right => free,
+                    };
+                result.put(child, x, y);
+            }
+            y += below + 0.31 * ctx.em;
+        }
+        result.center_axis(ctx.get(Axis));
+        Ok(result)
+    }
+}
+
+fn labelled_arrow(base: &Expr) -> Option<char> {
+    let Expr::Atom {
+        class: Class::Relation,
+        text,
+    } = base
+    else {
+        return None
+    };
+    match text.as_str() {
+        "→" | "←" | "↔" | "⇒" | "⇐" | "⇔" => text.chars().next(),
+        _ => None,
+    }
+}
+
+fn atom(ctx: Context<'_>, class: Class, text: &str) -> Result<Group, Error> {
+    let mut chars = text.chars();
+    if let Some(ch) = chars.next() {
+        if chars.next().is_none() {
+            if ctx.display && matches!(class, Class::Large | Class::Integral) {
+                let mut symbol = stretch::vertical(ctx, ch, ctx.get(OperatorHeight))?;
+                symbol.center_axis(ctx.get(Axis));
+                return Ok(symbol);
+            }
+            let italic = class == Class::Variable && !matches!(ch, 'Α'..='Ω');
+            let face = ctx
+                .face
+                .unwrap_or(if italic { Style::Italic } else { Style::Roman });
+            let (font, id) = ctx
+                .fonts
+                .resolve(face.glyph(ch))
+                .or_else(|_| ctx.fonts.resolve(ch))?;
+            return Ok(Group::glyph(font, id, ctx.em));
+        }
+    }
+    let styled: String = text
+        .chars()
+        .map(|c| ctx.face.unwrap_or(Style::Roman).glyph(c))
+        .collect();
+    let mut output = Group::default();
+    let mut start = 0;
+    let mut active = &ctx.fonts.math;
+    for (i, ch) in styled.char_indices() {
+        let (font, _) = ctx.fonts.resolve(ch)?;
+        if font.family != active.family {
+            run(&mut output, active, &styled[start..i], ctx.em)?;
+            active = font;
+            start = i;
+        }
+    }
+    run(&mut output, active, &styled[start..], ctx.em)?;
+    Ok(output)
+}
+
+fn run(output: &mut Group, font: &Font, text: &str, em: f32) -> Result<(), Error> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let unit = em / UNITS;
+    for glyph in font.shape(text)? {
+        let group = Group::glyph(font, glyph.id, em);
+        output.put(
+            group,
+            output.width + glyph.dx as f32 * unit,
+            glyph.dy as f32 * unit,
+        );
+        output.width += glyph.advance as f32 * unit;
+    }
+    Ok(())
+}

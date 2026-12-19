@@ -1,0 +1,160 @@
+#![dialect(Rust)]
+
+//! ICC v2/v4 color conversion for packed image data and planar samples.
+//! Adapted from Anomaly Rune's rune-image at 95bb1eb0 under the MIT license.
+//! Works directly on caller-owned data without looking up installed profiles.
+
+mod math;
+mod parse;
+mod transform;
+#[cfg(test)]
+mod tests;
+
+use std::{fmt, sync::Arc};
+pub use parse::{DataColorSpace as ColorSpace, Intent};
+pub use transform::TargetSpace as Destination;
+use transform::{CompiledTransform, F32Transform};
+
+/// Maximum accepted profile length in bytes.
+pub const MAX_PROFILE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Error {
+    ProfileSize,
+    InvalidProfile,
+    Unsupported,
+    BufferSize,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ProfileSize => "The ICC profile exceeds 16 MiB.",
+            Self::InvalidProfile => "Invalid or unsupported ICC profile.",
+            Self::Unsupported => "Cannot build the requested color transform.",
+            Self::BufferSize => "The buffer shape does not match the color transform.",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Validated profile data independent of the input byte slice.
+pub struct Profile(parse::Profile);
+
+impl Profile {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_PROFILE_BYTES {
+            return Err(Error::ProfileSize)
+        }
+        parse::parse_profile(bytes)
+            .map(Self)
+            .ok_or(Error::InvalidProfile)
+    }
+
+    /// Full-range RGB CICP code points in primaries, transfer, matrix, range order.
+    pub fn from_cicp([primaries, transfer, matrix, range]: [u8; 4]) -> Result<Self> {
+        if range != 1 {
+            return Err(Error::Unsupported)
+        }
+        let tag = parse::CicpTag {
+            primaries,
+            transfer,
+            matrix,
+        };
+        let rgb = parse::cicp_to_rgb_matrix_trc(tag).ok_or(Error::Unsupported)?;
+        Ok(Self(parse::Profile {
+            color_space: ColorSpace::Rgb,
+            pcs: parse::Pcs::Xyz,
+            rgb_matrix: Some(rgb),
+            chad: None,
+            wtpt: None,
+            gray_trc: None,
+            a2b0: None,
+            a2b1: None,
+            a2b2: None,
+            cicp: None,
+        }))
+    }
+
+    pub fn color_space(&self) -> ColorSpace {
+        self.0.color_space
+    }
+
+    /// Compile once for all frames of a still or animated image.
+    pub fn transform(&self, destination: Destination) -> Result<Transform> {
+        let compiled = CompiledTransform::compile(&self.0, destination).ok_or(Error::Unsupported)?;
+        Ok(Transform(Arc::new(compiled)))
+    }
+
+    /// Transform normalized floating-point planes using this profile's
+    /// input curves or LUT and an invertible matrix or gray destination.
+    pub fn convert_to(&self, destination: &Profile, intent: Intent) -> Result<PlanarTransform> {
+        F32Transform::compile(&self.0, &destination.0, intent)
+            .map(PlanarTransform)
+            .ok_or(Error::Unsupported)
+    }
+}
+
+/// A reusable relative-colorimetric transform for straight RGB8 / RGBA8.
+/// Gray profiles read luma from the first channel of each expanded pixel.
+#[derive(Clone)]
+pub struct Transform(Arc<CompiledTransform>);
+
+impl Transform {
+    pub fn to_srgb(icc: &[u8]) -> Result<Self> {
+        Profile::parse(icc)?.transform(Destination::Srgb)
+    }
+
+    pub fn apply_rgba(&self, data: &mut [u8]) -> Result<()> {
+        if data.len() % 4 != 0 {
+            return Err(Error::BufferSize)
+        }
+        self.0.apply_rgba_in_place(data);
+        Ok(())
+    }
+
+    pub fn apply_rgb(&self, data: &mut [u8]) -> Result<()> {
+        if data.len() % 3 != 0 {
+            return Err(Error::BufferSize)
+        }
+        self.0.apply_rgb_in_place(data);
+        Ok(())
+    }
+}
+
+/// In-place conversion of normalized f32 channels. Provide exactly
+/// max(input_channels, output_channels) equally long planes. The first
+/// output_channels planes receive the converted samples.
+pub struct PlanarTransform(F32Transform);
+
+impl PlanarTransform {
+    pub fn input_channels(&self) -> usize {
+        self.0.num_input_channels()
+    }
+
+    pub fn output_channels(&self) -> usize {
+        self.0.num_output_channels()
+    }
+
+    pub fn apply(&self, planes: &mut [&mut [f32]]) -> Result<()> {
+        let need = self.input_channels().max(self.output_channels());
+        if planes.len() != need || planes.iter().any(|plane| plane.len() != planes[0].len()) {
+            return Err(Error::BufferSize)
+        }
+        self.0.transform_planar(planes);
+        Ok(())
+    }
+}
+
+fn encode(value: f32) -> u8 {
+    let v = value.clamp(0.0, 1.0);
+    let encoded = if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round() as u8
+}

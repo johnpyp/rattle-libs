@@ -1,0 +1,328 @@
+#![dialect(Rust)]
+
+//! One streaming parser builds either a complete native CBOR item or Serde's
+//! string-keyed input. A read never consumes a byte from the following item.
+
+mod build;
+mod node;
+
+use crate::{Deserialize, Error, ErrorKind, Limits, Result, Value, float};
+use build::Build;
+use node::Node;
+use std::io::{self, Read};
+
+/// Decode a complete CBOR tree or a selected subtree. In-memory nodes carry
+/// field paths but have no source byte offsets.
+pub fn from_value<T: Deserialize>(value: &Value) -> Result<T> {
+    let node = Node::project(value, 0).map_err(|e| Error::from(e.kind))?;
+    Ok(T::deserialize(&node)?)
+}
+
+pub fn parse(input: &[u8]) -> Result<Value> {
+    Limits::default().parse(input)
+}
+
+/// Accept exactly the byte representation produced by the default encoder.
+pub fn parse_deterministic(input: &[u8]) -> Result<Value> {
+    Limits::default().parse_deterministic(input)
+}
+
+pub fn from_slice<T: Deserialize>(input: &[u8]) -> Result<T> {
+    Limits::default().from_slice(input)
+}
+
+pub fn from_reader<T: Deserialize>(input: impl Read) -> Result<T> {
+    Limits::default().from_reader(input)
+}
+
+impl Limits {
+    pub fn parse(&self, input: &[u8]) -> Result<Value> {
+        Decoder::new(input).with_limits(*self).one()
+    }
+
+    pub fn parse_deterministic(&self, input: &[u8]) -> Result<Value> {
+        let value = self.parse(input)?;
+        // Replacing break markers with a definite head can grow an
+        // otherwise valid item if the array contains many short values.
+        let preferred = Limits {
+            max_bytes: usize::MAX,
+            ..*self
+        }
+        .encode(&value)?;
+        if preferred != input {
+            let offset = input
+                .iter()
+                .zip(&preferred)
+                .take_while(|(a, b)| a == b)
+                .count();
+            return Err(Error::at(ErrorKind::NonDeterministic, offset))
+        }
+        Ok(value)
+    }
+
+    pub fn from_slice<T: Deserialize>(&self, input: &[u8]) -> Result<T> {
+        self.from_reader(input)
+    }
+
+    pub fn from_reader<T: Deserialize>(&self, input: impl Read) -> Result<T> {
+        let tree = Decoder::new(input).with_limits(*self).one::<Node>()?;
+        tree.read()
+    }
+}
+
+/// A CBOR Sequence reader (RFC 8742). A clean EOF returns None. A malformed
+/// item stops the stream because its end is no longer known.
+pub struct Decoder<R> {
+    reader: R,
+    offset: usize,
+    stopped: bool,
+    limits: Limits,
+    remaining: Limits,
+}
+
+impl<R: Read> Decoder<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            offset: 0,
+            stopped: false,
+            limits: Limits::default(),
+            remaining: Limits::default(),
+        }
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    pub fn read<T: Deserialize>(&mut self) -> Result<Option<T>> {
+        let Some(tree) = self.next::<Node>()? else {
+            return Ok(None)
+        };
+        tree.read().map(Some)
+    }
+
+    pub fn read_value(&mut self) -> Result<Option<Value>> {
+        self.next()
+    }
+
+    fn one<N: Build>(&mut self) -> Result<N> {
+        let item = self.next()?.ok_or_else(|| self.error(ErrorKind::Eof))?;
+        if self.read_some(&mut [0])? != 0 {
+            return Err(Error::at(ErrorKind::TrailingData, self.offset - 1))
+        }
+        Ok(item)
+    }
+
+    fn next<N: Build>(&mut self) -> Result<Option<N>> {
+        if self.stopped {
+            return Ok(None)
+        }
+        self.stopped = true;
+        self.remaining = self.limits;
+        let mut start = [0u8];
+        if self.read_some(&mut start)? == 0 {
+            return Ok(None)
+        }
+        if self.remaining.max_bytes == 0 {
+            return Err(Error::at(ErrorKind::ByteLimit, self.offset - 1))
+        }
+        self.remaining.max_bytes -= 1;
+        let item = self.item(start[0], 0)?;
+        self.stopped = false;
+        Ok(Some(item))
+    }
+
+    fn error(&self, kind: ErrorKind) -> Error {
+        Error::at(kind, self.offset)
+    }
+
+    fn read_some(&mut self, target: &mut [u8]) -> Result<usize> {
+        loop {
+            match self.reader.read(target) {
+                Ok(n) => {
+                    self.offset = self.offset.saturating_add(n);
+                    return Ok(n)
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(self.error(ErrorKind::Read(e.kind()))),
+            }
+        }
+    }
+
+    fn exact(&mut self, bytes: &mut [u8]) -> Result<()> {
+        let n = bytes.len();
+        if n > self.remaining.max_bytes {
+            return Err(self.error(ErrorKind::ByteLimit))
+        }
+        let mut read = 0;
+        while read < n {
+            let count = self.read_some(&mut bytes[read..])?;
+            if count == 0 {
+                return Err(self.error(ErrorKind::Eof))
+            }
+            read += count;
+        }
+        self.remaining.max_bytes -= n;
+        Ok(())
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let mut b = [0u8];
+        self.exact(&mut b)?;
+        Ok(b[0])
+    }
+
+    fn argument(&mut self, info: u8) -> Result<u64> {
+        match info {
+            0..=23 => Ok(info as u64),
+            24..=27 => {
+                let mut bytes = [0u8; 8];
+                let len = 1usize << (info - 24);
+                self.exact(&mut bytes[8 - len..])?;
+                Ok(u64::from_be_bytes(bytes))
+            }
+            _ => Err(Error::at(ErrorKind::InvalidHeader, self.offset - 1)),
+        }
+    }
+
+    // Grow in bounded chunks. A truncated length header must never reserve
+    // its claimed size up front.
+    fn chunk(&mut self, text: bool, info: u8, data: &mut Vec<u8>) -> Result<()> {
+        let length = self.argument(info)?;
+        if length > self.remaining.max_bytes as u64 {
+            return Err(self.error(ErrorKind::ByteLimit))
+        }
+        let start = self.offset;
+        let previous = data.len();
+        let mut left = length as usize;
+        while left > 0 {
+            let n = left.min(8192);
+            let before = data.len();
+            data.resize(before + n, 0);
+            self.exact(&mut data[before..])?;
+            left -= n;
+        }
+        if text
+            && let Err(e) = std::str::from_utf8(&data[previous..])
+        {
+            return Err(Error::at(
+                ErrorKind::InvalidUtf8,
+                start.saturating_add(e.valid_up_to()),
+            ))
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, major: u8, info: u8, depth: usize) -> Result<Value> {
+        let mut bytes = Vec::new();
+        if info == 31 {
+            loop {
+                let head = self.byte()?;
+                if head == 0xff {
+                    break
+                }
+                if head >> 5 != major || head & 31 == 31 {
+                    return Err(Error::at(ErrorKind::InvalidChunk, self.offset - 1))
+                }
+                self.remaining
+                    .visit(depth + 1, false)
+                    .map_err(|kind| Error::at(kind, self.offset - 1))?;
+                self.chunk(major == 3, head & 31, &mut bytes)?;
+            }
+        } else {
+            self.chunk(major == 3, info, &mut bytes)?;
+        }
+        if major == 2 {
+            Ok(Value::Bytes(bytes))
+        } else {
+            let text = String::from_utf8(bytes).map_err(|_| self.error(ErrorKind::InvalidUtf8))?;
+            Ok(Value::Text(text))
+        }
+    }
+
+    fn member(&mut self, remaining: &mut Option<u64>) -> Result<Option<u8>> {
+        match remaining {
+            Some(0) => Ok(None),
+            Some(n) => {
+                *n -= 1;
+                Ok(Some(self.byte()?))
+            }
+            None => {
+                let head = self.byte()?;
+                Ok((head != 0xff).then_some(head))
+            }
+        }
+    }
+
+    fn item<N: Build>(&mut self, head: u8, depth: usize) -> Result<N> {
+        let start = self.offset - 1;
+        let major = head >> 5;
+        let info = head & 31;
+        if head == 0xff {
+            return Err(Error::at(ErrorKind::UnexpectedBreak, start))
+        }
+        let container = matches!(major, 4..=6) || info == 31;
+        self.remaining
+            .visit(depth, container)
+            .map_err(|kind| Error::at(kind, start))?;
+        match major {
+            0 => N::atom(Value::Integer(self.argument(info)? as i128), start),
+            1 => N::atom(Value::Integer(!(self.argument(info)? as i128)), start),
+            2 | 3 => N::atom(self.string(major, info, depth)?, start),
+            4 | 5 => {
+                let mut count = if info == 31 {
+                    None
+                } else {
+                    Some(self.argument(info)?)
+                };
+                if major == 4 {
+                    let mut items = Vec::new();
+                    while let Some(child) = self.member(&mut count)? {
+                        items.push(self.item(child, depth + 1)?);
+                    }
+                    Ok(N::array(items, start))
+                } else {
+                    let mut map = N::Map::default();
+                    while let Some(child) = self.member(&mut count)? {
+                        let at = self.offset - 1;
+                        let key = self.item(child, depth + 1)?;
+                        let child = self.byte()?;
+                        let value = self.item(child, depth + 1)?;
+                        N::entry(&mut map, key, value, at)?;
+                    }
+                    Ok(N::map(map, start))
+                }
+            }
+            6 => {
+                let tag = self.argument(info)?;
+                let child = self.byte()?;
+                N::tag(tag, self.item(child, depth + 1)?, start)
+            }
+            _ => {
+                let payload = self.argument(info)?;
+                let value = match info {
+                    20 => Value::Bool(false),
+                    21 => Value::Bool(true),
+                    22 => Value::Null,
+                    23 => Value::Undefined,
+                    24 if payload < 32 => return Err(Error::at(ErrorKind::InvalidSimple, start)),
+                    25 => Value::Float(float::widen(payload as u16)),
+                    26 => Value::Float(float::single(payload as u32)),
+                    27 => Value::Float(f64::from_bits(payload)),
+                    _ => Value::Simple(payload as u8),
+                };
+                N::atom(value, start)
+            }
+        }
+    }
+}

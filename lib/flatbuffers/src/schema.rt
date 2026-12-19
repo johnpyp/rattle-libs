@@ -1,0 +1,634 @@
+#![dialect(Rust)]
+
+//! Compile lazy Serde descriptors once, resolving recursion by reference.
+//! The same plans drive validation, typed encoding, decoding and IDL export.
+
+use crate::{Error, ErrorKind, Result, MAX_FIELDS};
+use rattle_serde::{Child, Describe, Field, Type, Variant};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Schema, message)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Bool,
+    Signed(usize),
+    Unsigned(usize),
+    Float(usize),
+    Enum(usize, usize),
+    String,
+    Bytes,
+    Table(usize),
+    Struct(usize),
+    Union(usize),
+}
+
+impl Kind {
+    pub fn scalar(self) -> bool {
+        matches!(
+            self,
+            Self::Bool | Self::Signed(_) | Self::Unsigned(_) | Self::Float(_) | Self::Enum(_, _)
+        )
+    }
+
+    pub fn reference(self) -> bool {
+        !self.scalar() && !matches!(self, Self::Struct(_))
+    }
+
+    pub fn layout(self, schema: &Schema) -> (usize, usize) {
+        let width = match self {
+            Self::Bool => 1,
+            Self::Signed(n) | Self::Unsigned(n) | Self::Float(n) | Self::Enum(_, n) => n,
+            Self::Struct(i) => return schema.records[i].layout,
+            _ => 4,
+        };
+        (width, width)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Single,
+    Vector(Option<usize>),
+    Array(usize),
+    Map,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Plan {
+    pub name: &'static str,
+    pub slot: usize,
+    pub kind: Kind,
+    pub mode: Mode,
+    pub optional: bool,
+    /// Implicit or explicit scalar default, in little-endian bit order.
+    pub default: Option<u64>,
+    /// Byte displacement inside a struct, unused by tables.
+    pub offset: usize,
+}
+
+impl Plan {
+    pub fn single(kind: Kind) -> Self {
+        Self {
+            name: "",
+            slot: 0,
+            kind,
+            mode: Mode::Single,
+            optional: false,
+            default: None,
+            offset: 0,
+        }
+    }
+
+    pub fn layout(self, schema: &Schema) -> (usize, usize) {
+        match self.mode {
+            Mode::Single => self.kind.layout(schema),
+            Mode::Vector(_) | Mode::Map => (4, 4),
+            Mode::Array(n) => {
+                let (width, align) = self.kind.layout(schema);
+                (width * n, align)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Record {
+    pub name: String,
+    pub strict: bool,
+    pub inline: bool,
+    pub entry: bool,
+    pub fields: Vec<Plan>,
+    pub slots: BTreeSet<usize>,
+    pub layout: (usize, usize),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Enumeration {
+    pub name: &'static str,
+    pub width: usize,
+    pub names: BTreeMap<u32, &'static str>,
+    pub unknown: Option<&'static str>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Union {
+    pub name: &'static str,
+    /// Maps a wire discriminant to its Serde name and payload table.
+    pub tags: BTreeMap<u8, (&'static str, usize)>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Schema {
+    pub records: Vec<Record>,
+    pub enums: Vec<Enumeration>,
+    pub unions: Vec<Union>,
+}
+
+#[derive(Default)]
+struct Hints {
+    inline: bool,
+    number: Option<Kind>,
+    default: Option<&'static str>,
+}
+
+impl Hints {
+    fn parse(hints: &'static [&'static str]) -> Result<Self> {
+        let mut out = Self::default();
+        for &hint in hints {
+            let Some(key) = hint.strip_prefix("flatbuffers:") else {
+                continue;
+            };
+            let duplicate = match key {
+                "struct" => std::mem::replace(&mut out.inline, true),
+                _ if key.starts_with("default=") => out.default.replace(&key[8..]).is_some(),
+                _ => out
+                    .number
+                    .replace(match key {
+                        "byte" => Kind::Signed(1),
+                        "short" => Kind::Signed(2),
+                        "int" => Kind::Signed(4),
+                        "long" => Kind::Signed(8),
+                        "ubyte" => Kind::Unsigned(1),
+                        "ushort" => Kind::Unsigned(2),
+                        "uint" => Kind::Unsigned(4),
+                        "ulong" => Kind::Unsigned(8),
+                        _ => return Err(invalid(format!("Unknown FlatBuffers hint {hint:?}."))),
+                    })
+                    .is_some(),
+            };
+            if duplicate {
+                return Err(invalid("Duplicate or conflicting FlatBuffers hints."));
+            }
+        }
+        Ok(out)
+    }
+}
+
+// Function pointers identify lazy child descriptors only within this compilation.
+// Include the field signatures so generic specializations can have separate plans.
+type Signature = (
+    &'static str,
+    bool,
+    bool,
+    Vec<(&'static str, Option<u32>, Child, &'static [&'static str])>,
+);
+
+#[derive(Default)]
+struct Compiler {
+    schema: Schema,
+    seen: BTreeMap<Signature, usize>,
+}
+
+impl Schema {
+    pub fn compile<T: Describe>() -> Result<Self> {
+        let Type::Record {
+            name,
+            fields,
+            additional,
+            deny_unknown_fields,
+        } = T::describe()
+        else {
+            return Err(invalid("A FlatBuffer root must be a record."));
+        };
+        let mut compiler = Compiler::default();
+        compiler.record(name, fields, additional, deny_unknown_fields, false, 0)?;
+        Ok(compiler.schema)
+    }
+}
+
+fn slot(id: Option<u32>) -> Result<usize> {
+    let id = id.ok_or_else(|| invalid("Give each field an explicit #[serde(id = ...)] number."))?
+        as usize;
+    if id == 0 || id > MAX_FIELDS {
+        return Err(invalid(format!(
+            "FlatBuffers field IDs must be in 1..={MAX_FIELDS}."
+        )));
+    }
+    Ok(id - 1)
+}
+
+fn align_to(size: usize, align: usize) -> usize {
+    (size + align - 1) & !(align - 1)
+}
+
+impl Compiler {
+    fn record(
+        &mut self,
+        name: &'static str,
+        fields: Vec<Field>,
+        additional: Option<Child>,
+        strict: bool,
+        inline: bool,
+        depth: usize,
+    ) -> Result<usize> {
+        if additional.is_some() {
+            return Err(invalid(
+                "FlatBuffers fields need explicit IDs. Use a named map instead of #[serde(flatten)].",
+            ));
+        }
+        let key = (
+            name,
+            strict,
+            inline,
+            fields
+                .iter()
+                .map(|f| (f.name, f.id, f.ty, f.hints))
+                .collect(),
+        );
+        if let Some(&i) = self.seen.get(&key) {
+            if inline && self.schema.records[i].layout.0 == 0 {
+                return Err(invalid("An inline FlatBuffers struct cannot be recursive."));
+            }
+            return Ok(i);
+        }
+        if depth > 128 || self.schema.records.len() >= 4096 || fields.len() > MAX_FIELDS {
+            return Err(invalid(
+                "Schema exceeds the record, field or nesting limit.",
+            ));
+        }
+        let index = self.schema.records.len();
+        self.seen.insert(key, index);
+        self.schema.records.push(Record::default());
+        let mut record = Record {
+            name: name.to_owned(),
+            inline,
+            strict,
+            ..Record::default()
+        };
+        let mut names = BTreeSet::new();
+        for field in fields {
+            let plan = self
+                .plan(name, &field, inline, depth)
+                .map_err(|e| e.field(field.name))?;
+            if !names.insert(plan.name) {
+                return Err(invalid("Duplicate field name.").field(plan.name));
+            }
+            if !record.slots.insert(plan.slot)
+                || (matches!(plan.kind, Kind::Union(_))
+                    && (plan.slot == 0 || !record.slots.insert(plan.slot - 1)))
+            {
+                return Err(
+                    invalid("Duplicate slot or no space for the preceding union tag.")
+                        .field(plan.name),
+                );
+            }
+            record.fields.push(plan);
+        }
+        record.fields.sort_by_key(|f| f.slot);
+        if inline {
+            if record.fields.is_empty() {
+                return Err(invalid("An inline struct needs at least one field."));
+            }
+            let mut end = 0;
+            let mut alignment = 1;
+            for (index, field) in record.fields.iter_mut().enumerate() {
+                if field.slot != index {
+                    return Err(
+                        invalid("Inline struct IDs must be contiguous from 1.").field(field.name)
+                    );
+                }
+                let (width, align) = field.layout(&self.schema);
+                alignment = alignment.max(align);
+                field.offset = align_to(end, align);
+                end = field.offset + width;
+                if end > u16::MAX as usize {
+                    return Err(invalid("Inline struct exceeds 65535 bytes."));
+                }
+            }
+            let size = align_to(end, alignment);
+            if size > u16::MAX as usize {
+                return Err(invalid("Padded struct exceeds 65535 bytes."));
+            }
+            record.layout = (size, alignment);
+        }
+        self.schema.records[index] = record;
+        Ok(index)
+    }
+
+    fn plan(&mut self, owner: &str, field: &Field, inline: bool, depth: usize) -> Result<Plan> {
+        let hints = Hints::parse(field.hints)?;
+        let slot = slot(field.id)?;
+        let (ty, optional) = match (field.ty)() {
+            Type::Optional(child) | Type::Presence(child) => (child(), true),
+            other => (other, false),
+        };
+        if let Type::Map { value } = ty {
+            if inline {
+                return Err(invalid("Maps must be fields of tables."));
+            }
+            let mut name = owner.to_owned();
+            for part in field.name.split(['_', '-']) {
+                let mut chars = part.chars();
+                if let Some(first) = chars.next() {
+                    name.push(first.to_ascii_uppercase());
+                    name.push_str(chars.as_str());
+                }
+            }
+            name.push_str("Entry");
+            let entry = self.map_entry(name, value, field.hints, depth + 1)?;
+            return Ok(Plan {
+                name: field.name,
+                slot,
+                kind: Kind::Table(entry),
+                mode: Mode::Map,
+                optional,
+                default: None,
+                offset: 0,
+            });
+        }
+        let (ty, mode) = match ty {
+            Type::Sequence { element, len } => {
+                let mode = if inline {
+                    let Some(n) = len else {
+                        return Err(invalid("Use fixed arrays in inline structs."));
+                    };
+                    if n == 0 || n > u16::MAX as usize {
+                        return Err(invalid("Invalid inline array length."));
+                    }
+                    Mode::Array(n)
+                } else {
+                    Mode::Vector(len)
+                };
+                (element(), mode)
+            }
+            ty => (ty, Mode::Single),
+        };
+        if hints.inline && !matches!(ty, Type::Record { .. }) {
+            return Err(invalid(
+                "The struct hint requires a record or a vector of records.",
+            ));
+        }
+        let kind = self.kind(ty, &hints, inline, depth)?;
+        if inline && (optional || kind.reference() || hints.default.is_some()) {
+            return Err(invalid(
+                "Inline structs contain only mandatory scalars, structs and fixed arrays.",
+            ));
+        }
+        if !matches!(mode, Mode::Single) && matches!(kind, Kind::Bytes | Kind::Union(_)) {
+            return Err(invalid("Wrap nested vectors and unions in a table."));
+        }
+        let default = if kind.scalar() && !inline && !optional && mode == Mode::Single {
+            Some(self.default_bits(kind, hints.default)?)
+        } else {
+            if hints.default.is_some() {
+                return Err(invalid("Only non-optional table scalars accept a default."));
+            }
+            None
+        };
+        Ok(Plan {
+            name: field.name,
+            slot,
+            kind,
+            mode,
+            optional,
+            default,
+            offset: 0,
+        })
+    }
+
+    // FlatBuffers dictionaries use vectors of tables sorted by a key field.
+    // Treat each entry as an ordinary table so its values share all the
+    // existing range checks, union rules, required fields and nesting limits.
+    fn map_entry(
+        &mut self,
+        name: String,
+        ty: Child,
+        hints: &'static [&'static str],
+        depth: usize,
+    ) -> Result<usize> {
+        if depth > 128 || self.schema.records.len() >= 4096 {
+            return Err(invalid("Map schema exceeds the record or nesting limit."));
+        }
+        let index = self.schema.records.len();
+        self.schema.records.push(Record::default());
+        let key = Plan {
+            name: "key",
+            ..Plan::single(Kind::String)
+        };
+        let field = Field {
+            name: "value",
+            id: Some(2),
+            aliases: Vec::new(),
+            ty,
+            hints,
+        };
+        let mut value = self.plan(&name, &field, false, depth)?;
+        if value.optional {
+            return Err(invalid("Wrap optional map values in a record."));
+        }
+        if matches!(value.kind, Kind::Union(_)) {
+            value.slot = 2
+        }
+        self.schema.records[index] = Record {
+            name,
+            entry: true,
+            slots: (0..=value.slot).collect(),
+            fields: vec![key, value],
+            ..Record::default()
+        };
+        Ok(index)
+    }
+
+    fn kind(&mut self, ty: Type, hints: &Hints, inline: bool, depth: usize) -> Result<Kind> {
+        let kind = match ty {
+            Type::Bool => Kind::Bool,
+            Type::Signed(n @ (8 | 16 | 32 | 64)) => Kind::Signed(n as usize / 8),
+            Type::Unsigned(n @ (8 | 16 | 32 | 64)) => Kind::Unsigned(n as usize / 8),
+            Type::Float(n @ (32 | 64)) => Kind::Float(n as usize / 8),
+            Type::String => Kind::String,
+            Type::Bytes => Kind::Bytes,
+            Type::Record {
+                name,
+                fields,
+                additional,
+                deny_unknown_fields,
+            } => {
+                let embed = hints.inline || inline;
+                let i = self.record(name, fields, additional, deny_unknown_fields, embed, depth + 1)?;
+                if embed {
+                    Kind::Struct(i)
+                } else {
+                    Kind::Table(i)
+                }
+            }
+            Type::Enum { name, variants } => {
+                if variants.is_empty() {
+                    return Err(invalid("Empty enum."));
+                }
+                let union = variants
+                    .iter()
+                    .all(|v| v.payload.is_some() && !v.hints.contains(&"flatbuffers:unknown"));
+                if union {
+                    if inline {
+                        return Err(invalid("Unions are only allowed in tables."));
+                    }
+                    self.union(name, variants, depth)?
+                } else {
+                    return self.enumeration(name, variants, hints.number);
+                }
+            }
+            Type::Sequence { .. } | Type::Optional(_) | Type::Presence(_) => {
+                return Err(invalid(
+                    "Wrap nested vectors and optional elements in a record.",
+                ))
+            }
+            _ => return Err(invalid(
+                "Expected a FlatBuffers scalar, UTF-8 string, byte string, record, enum or vector.",
+            )),
+        };
+        match (kind, hints.number) {
+            (_, None) => Ok(kind),
+            (Kind::Signed(_), Some(n @ Kind::Signed(_)))
+            | (Kind::Unsigned(_), Some(n @ Kind::Unsigned(_))) => Ok(n),
+            _ => Err(invalid("Incompatible FlatBuffers integer type hint.")),
+        }
+    }
+
+    fn enumeration(
+        &mut self,
+        name: &'static str,
+        variants: Vec<Variant>,
+        number: Option<Kind>,
+    ) -> Result<Kind> {
+        let width = match number {
+            None => 1,
+            Some(Kind::Unsigned(n @ (1 | 2 | 4))) => n,
+            _ => return Err(invalid("Enum storage must be ubyte, ushort or uint.")),
+        };
+        let mut item = Enumeration {
+            name,
+            width,
+            ..Enumeration::default()
+        };
+        let mut names = BTreeSet::new();
+        for variant in variants {
+            if !names.insert(variant.name) {
+                return Err(invalid("Duplicate enum name.").field(variant.name));
+            }
+            let mut ours = variant
+                .hints
+                .iter()
+                .filter(|h| h.starts_with("flatbuffers:"));
+            if let Some(hint) = ours.next() {
+                if *hint != "flatbuffers:unknown"
+                    || ours.next().is_some()
+                    || variant.id.is_some()
+                    || !matches!(variant.payload.map(|v| v()), Some(Type::Unsigned(32)))
+                    || item.unknown.replace(variant.name).is_some()
+                {
+                    return Err(invalid("Use a single unnumbered #[serde(hint = \"flatbuffers:unknown\")] variant with a u32 payload.").field(variant.name));
+                }
+                continue;
+            }
+            let Some(id) = variant.id else {
+                return Err(invalid("Enum variants need IDs.").field(variant.name));
+            };
+            if variant.payload.is_some()
+                || !fits_unsigned(id as u128, width)
+                || item.names.insert(id, variant.name).is_some()
+            {
+                return Err(invalid(
+                    "Expected a unique unit variant ID within the enum storage width.",
+                )
+                .field(variant.name));
+            }
+        }
+        if item.names.is_empty() {
+            return Err(invalid("An enum needs at least one known variant."));
+        }
+        let index = self.schema.enums.len();
+        self.schema.enums.push(item);
+        Ok(Kind::Enum(index, width))
+    }
+
+    fn union(&mut self, name: &'static str, variants: Vec<Variant>, depth: usize) -> Result<Kind> {
+        let mut item = Union {
+            name,
+            ..Union::default()
+        };
+        let mut names = BTreeSet::new();
+        for variant in variants {
+            if variant.name == "NONE"
+                || !names.insert(variant.name)
+                || variant.hints.iter().any(|h| h.starts_with("flatbuffers:"))
+            {
+                return Err(invalid("Expected a unique union alternative without FlatBuffers hints. NONE is reserved.").field(variant.name));
+            }
+            let Some(tag @ 1..=255) = variant.id else {
+                return Err(invalid("Union alternatives need IDs in 1..=255.").field(variant.name));
+            };
+            let Some(Type::Record {
+                name,
+                fields,
+                additional,
+                deny_unknown_fields,
+            }) = variant.payload.map(|v| v())
+            else {
+                return Err(invalid("Union alternatives must carry tables.").field(variant.name));
+            };
+            let index = self.record(name, fields, additional, deny_unknown_fields, false, depth + 1)?;
+            if item.tags.insert(tag as u8, (variant.name, index)).is_some() {
+                return Err(invalid("Duplicate union ID.").field(variant.name));
+            }
+        }
+        let index = self.schema.unions.len();
+        self.schema.unions.push(item);
+        Ok(Kind::Union(index))
+    }
+
+    fn default_bits(&self, kind: Kind, text: Option<&str>) -> Result<u64> {
+        if let Kind::Enum(index, _) = kind {
+            let variants = &self.schema.enums[index].names;
+            let id = match text {
+                Some(tag) => variants
+                    .iter()
+                    .find(|(_, name)| **name == tag)
+                    .map(|(&id, _)| id),
+                None => variants.get(&0).map(|_| 0),
+            };
+            return id
+                .map(u64::from)
+                .ok_or_else(|| invalid("Declare an enum variant with ID 0 or a named default."));
+        }
+        let Some(s) = text else { return Ok(0) };
+        let bits = match kind {
+            Kind::Bool => s.parse::<bool>().ok().map(|b| b as u64),
+            Kind::Signed(n) => s.parse::<i128>().ok().and_then(|v| signed_bits(v, n)),
+            Kind::Unsigned(n) => s
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| fits_unsigned(v as u128, n)),
+            Kind::Float(4) => s
+                .parse::<f32>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(|n| n.to_bits() as u64),
+            Kind::Float(8) => s
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(f64::to_bits),
+            _ => None,
+        };
+        bits.ok_or_else(|| invalid("Invalid or out-of-range FlatBuffers scalar default."))
+    }
+}
+
+pub(crate) fn fits_unsigned(n: u128, width: usize) -> bool {
+    n < (1u128 << (8 * width))
+}
+
+pub(crate) fn signed_bits(n: i128, width: usize) -> Option<u64> {
+    let bound = 1i128 << (8 * width - 1);
+    (-bound..bound)
+        .contains(&n)
+        .then(|| (n as u64) & (u64::MAX >> (64 - width * 8)))
+}
+
+pub(crate) fn signed_value(bits: u64, width: usize) -> i64 {
+    let shift = 64 - width * 8;
+    ((bits << shift) as i64) >> shift
+}

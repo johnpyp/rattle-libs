@@ -1,0 +1,459 @@
+#![dialect(Rust)]
+
+//! State owned by the application, independent of a particular window.
+//! Text, selection and history use committed UTF-8 byte positions. Rendering
+//! and hit testing use the separate display positions in display.rt.
+
+mod amend;
+mod budget;
+mod carets;
+mod commands;
+mod display;
+mod document;
+mod drag;
+mod history;
+mod html;
+mod input;
+mod motion;
+mod patches;
+mod secret;
+mod snapshot;
+mod substitutions;
+
+pub use budget::{BudgetScope, InputBudget, LengthUnit};
+pub use carets::{Caret, CaretStamp, SavedCaret};
+pub use commands::{EditCmd, KeyCommands};
+pub use display::{
+    AccessibleText, Clause, CodeBlockLayout, CodeBlockStyle, DisplayMap, DisplaySpan, Ime, ImeText,
+    RichSnapshot, RichStyle, IME_WINDOW_BYTES, MULTILINE_SECURE_MASK,
+};
+pub use document::{Block, Mark, MarkRange, ParagraphInfo, MAX_HEADING_LEVEL, MAX_LIST_LEVEL};
+pub use drag::DraggedSlice;
+pub use history::MAX_HISTORY_STEPS;
+pub use html::{
+    HtmlImage, HtmlOptions, HtmlPill, NoHtmlExportImage, NoHtmlImportImage, IMAGE_FALLBACK_LABEL,
+};
+pub use input::EditResult;
+pub use motion::{
+    Arrow, Landing, collapse_edge, next_char, next_word_in, next_word_in_on, prev_backspace,
+    prev_char, prev_word_in, space_ahead, visual_in,
+};
+pub use motion::keys::{
+    CaretMove, DirChord, KeyPlatform, classify_caret_key, classify_caret_key_on, home_end_is_doc,
+    step_dir_chord,
+};
+pub use rune_core::{Event, KeyEvent, Mods};
+pub use secret::{Masking, SecretInput, SecretString, SecretVisibility};
+pub use snapshot::{LastEdit, Model, PreeditDisplay};
+pub use substitutions::{QuoteStyle, TextReplacement, TextSubstitutions};
+use amend::Anchor;
+use display::{Preedit, Transforms};
+use document::{Allowed, Styles};
+use history::{Change, Edit, History, State};
+use rune_text::Flow;
+use snapshot::Cache;
+use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
+use substitutions::Prose;
+
+/// A text field or rich document. Use `display_text` for layout and `text` for the
+/// committed value. Both are indexed by UTF-8 bytes, which can differ while
+/// an input method is composing or a password is masked.
+#[derive(Clone, Default)]
+pub struct TextEdit {
+    text: String,
+    state: State,
+    model: Arc<Model>,
+    cache: Cache,
+    drag: Option<Box<Anchor>>,
+    prose: Prose,
+    transforms: Transforms,
+    byte_order: bool,
+    line_home_end: bool,
+    direction: Option<Flow>,
+    rich: bool,
+    allowed: Allowed,
+    typing: Option<Vec<Mark>>,
+    composition: Option<Preedit>,
+    history: History,
+    budget: Option<InputBudget>,
+    column: Option<f32>,
+    multiline: bool,
+    return_newline: bool,
+    password: bool,
+    revealed: bool,
+    read_only: bool,
+    edited: bool,
+    revision: u64,
+}
+
+impl fmt::Debug for TextEdit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut field = f.debug_struct("TextEdit");
+        if self.password {
+            field.field("password", &true);
+        } else {
+            field
+                .field("text", &self.text)
+                .field("selection", &self.state.primary);
+        }
+        field
+            .field("multiline", &self.multiline)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
+}
+
+impl From<&str> for TextEdit {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
+impl From<String> for TextEdit {
+    fn from(text: String) -> Self {
+        let mut edit = Self::new();
+        edit.multiline = text.contains(line_break);
+        edit.state.primary = Caret::caret(text.len());
+        edit.text = text;
+        edit.init_paragraphs();
+        edit
+    }
+}
+
+impl TextEdit {
+    /// An empty single-line field.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The committed value, including the actual content of a password.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Replace the complete document, clear undo and move to the end.
+    /// Length budgets constrain incremental edits, never a model reset.
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        let mut text = text.into();
+        if !self.multiline {
+            text.retain(|ch| !line_break(ch));
+        }
+        let changed = text != self.text;
+        if self.password {
+            erase(&mut self.text);
+        }
+        self.text = text;
+        self.cache = Cache::default();
+        self.clear_drag_anchor();
+        self.transforms = Transforms::default();
+        self.state = State::at(self.text.len());
+        self.init_paragraphs();
+        self.typing = None;
+        self.history.clear();
+        self.composition = None;
+        self.column = None;
+        self.edited = false;
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.set_text(String::new());
+    }
+
+    pub fn multiline(mut self, enabled: bool) -> Self {
+        self.set_multiline(enabled);
+        self
+    }
+
+    pub fn set_multiline(&mut self, enabled: bool) {
+        if self.multiline == enabled {
+            return;
+        }
+        self.multiline = enabled;
+        self.cancel_composition();
+        self.history.clear();
+        self.column = None;
+        if !enabled && self.text.contains(line_break) {
+            let text = normalize(&self.text, false, self.password).into_owned();
+            self.set_text(text);
+        }
+    }
+
+    pub fn is_multiline(&self) -> bool {
+        self.multiline
+    }
+
+    /// By default a multiline composer submits on Enter and inserts a
+    /// newline on Shift+Enter. A document editor can reverse that default,
+    /// reserving primary+Enter for submission.
+    pub fn with_return_inserts_newline(mut self, enabled: bool) -> Self {
+        self.set_return_inserts_newline(enabled);
+        self
+    }
+
+    pub fn set_return_inserts_newline(&mut self, enabled: bool) {
+        self.return_newline = enabled;
+    }
+
+    pub fn return_inserts_newline(&self) -> bool {
+        self.return_newline
+    }
+
+    pub fn read_only(mut self, enabled: bool) -> Self {
+        self.set_read_only(enabled);
+        self
+    }
+
+    pub fn set_read_only(&mut self, enabled: bool) {
+        self.read_only = enabled;
+        self.history.close();
+        if enabled {
+            self.cancel_composition();
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn mark_edited(&mut self) {
+        self.edited = true;
+    }
+
+    pub fn is_pristine(&self) -> bool {
+        !self.edited
+    }
+
+    pub fn content_revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn anchor(&self) -> usize {
+        self.state.primary.anchor
+    }
+
+    pub fn caret(&self) -> usize {
+        self.state.primary.focus
+    }
+
+    pub fn selection(&self) -> Range<usize> {
+        self.state.primary.ordered()
+    }
+
+    pub fn selected(&self) -> &str {
+        &self.text[self.selection()]
+    }
+
+    pub fn set_caret(&mut self, byte: usize) {
+        self.set_selection(byte, byte);
+    }
+
+    /// Set a directed selection in the model. Stale positions are clamped
+    /// to the closest character boundary at or before the supplied byte.
+    pub fn set_selection(&mut self, anchor: usize, focus: usize) {
+        self.cancel_composition();
+        self.column = None;
+        self.typing = None;
+        self.state.secondary.clear();
+        self.state.primary = self.snap(Caret::selection(anchor, focus));
+    }
+
+    pub fn select_all(&mut self) {
+        self.set_selection(0, self.text.len());
+    }
+
+    pub fn line_of_byte(&self, byte: usize) -> usize {
+        self.text.as_bytes()[..byte.min(self.text.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+    }
+
+    pub fn line_range(&self, line: usize) -> Range<usize> {
+        let mut start = 0;
+        for (i, text) in self.text.split('\n').enumerate() {
+            let end = start + text.len();
+            if i == line {
+                return start..end;
+            }
+            start = end + 1;
+        }
+        self.text.len()..self.text.len()
+    }
+
+    /// Replace the selection as one programmatic edit.
+    pub fn insert(&mut self, text: &str) {
+        self.replace(self.selection(), text, Edit::Other, false);
+    }
+
+    pub fn insert_user(&mut self, text: &str) {
+        if !self.read_only {
+            self.replace(self.user_selection(), text, Edit::Other, true);
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if !self.read_only {
+            self.replace(self.user_selection(), text, Edit::Other, true);
+        }
+    }
+
+    fn replace(&mut self, range: Range<usize>, input: &str, kind: Edit, user: bool) {
+        self.cancel_composition();
+        let mut clean = normalize(input, self.multiline, self.password);
+        if self.has_extra_carets() {
+            if input.is_empty() || !clean.is_empty() {
+                self.replace_many(self.carets(), &clean, kind, user);
+            }
+            return;
+        }
+        let mut accepted = clean.as_ref();
+        if let Some(budget) = self
+            .budget
+            .filter(|b| user || b.scope() == BudgetScope::AllEdits)
+        {
+            accepted = budget.fit(&self.text, range.clone(), accepted);
+        }
+        // Rejecting the incoming cluster leaves the selection intact.
+        if input.is_empty() || !accepted.is_empty() {
+            self.splice(range, accepted, kind);
+        }
+        if self.password
+            && let Cow::Owned(text) = &mut clean
+        {
+            erase(text);
+        }
+    }
+
+    fn splice(&mut self, range: Range<usize>, inserted: &str, kind: Edit) {
+        let after = Caret::caret(range.start + inserted.len());
+        self.column = None;
+        if self.text[range.clone()] == *inserted {
+            let changes_marks = !self.password
+                && !range.is_empty()
+                && (self.typing.is_some()
+                    || self
+                        .pills()
+                        .any(|(r, _)| r.start < range.end && range.start < r.end));
+            if changes_marks {
+                let pending = self.typing.take();
+                self.format(|e| {
+                    e.typing = pending;
+                    e.rebase_styles(range, inserted, kind);
+                    e.typing = None;
+                    e.state.primary = after;
+                });
+            } else {
+                self.state.primary = after;
+            }
+            return;
+        }
+        let revision = self.revision;
+        let hash = self.track_single();
+        let old = range.clone();
+        if self.password {
+            // Clear spare capacity as well as the visible bytes. Secret
+            // edits never allocate a history entry, even momentarily.
+            let mut next = String::with_capacity(self.text.len() - range.len() + inserted.len());
+            next.push_str(&self.text[..range.start]);
+            next.push_str(inserted);
+            next.push_str(&self.text[range.end..]);
+            erase(&mut self.text);
+            self.text = next;
+            self.state.primary = after;
+        } else {
+            let before = self.state.clone();
+            let first = kind == Edit::Text && self.rich && self.text.is_empty();
+            let change = self.apply(range, inserted, kind);
+            self.state.primary = after;
+            if kind == Edit::SoftBreak {
+                self.soft_break(self.line_of_byte(after.focus));
+            }
+            self.history.record(kind, before, &self.state, [change]);
+            if first {
+                self.history.close();
+            }
+        }
+        self.changed();
+        if let Some(hash) = hash {
+            self.record_single(revision, hash, old, inserted.len());
+        }
+    }
+
+    fn apply(&mut self, range: Range<usize>, inserted: &str, kind: Edit) -> Change {
+        let change = Change::new(range.start, &self.text[range.clone()], inserted);
+        self.cache.touch(self.text.len(), range.clone());
+        self.transforms.shift(range.clone(), inserted.len());
+        self.rebase_styles(range.clone(), inserted, kind);
+        let paragraph_change = self.text[range.clone()].contains('\n') || inserted.contains('\n');
+        self.text.replace_range(range, inserted);
+        if paragraph_change {
+            self.reconcile_paragraphs();
+        }
+        change
+    }
+
+    fn changed(&mut self) {
+        self.edited = true;
+        self.cache.invalidate();
+        self.revision = self.revision.wrapping_add(1);
+        self.column = None;
+        self.typing = None;
+    }
+}
+
+impl Drop for TextEdit {
+    fn drop(&mut self) {
+        if self.password {
+            erase(&mut self.text);
+        }
+    }
+}
+
+fn clear_bytes(text: &mut String) -> Vec<u8> {
+    let mut bytes = std::mem::take(text).into_bytes();
+    bytes.resize(bytes.capacity(), 0);
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    bytes
+}
+
+fn erase(text: &mut String) {
+    drop(clear_bytes(text));
+}
+
+fn floor(text: &str, byte: usize) -> usize {
+    text.floor_char_boundary(byte.min(text.len()))
+}
+
+fn line_break(ch: char) -> bool {
+    matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}')
+}
+
+fn normalize(input: &str, multiline: bool, password: bool) -> Cow<'_, str> {
+    if !multiline && input.contains(line_break) {
+        let mut text = String::with_capacity(input.len());
+        text.extend(input.chars().filter(|&ch| !line_break(ch)));
+        return Cow::Owned(text);
+    }
+    if multiline && input.contains('\r') {
+        let mut text = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\r' if password => text.push('\n'),
+                _ => text.push(ch),
+            }
+        }
+        return Cow::Owned(text);
+    }
+    Cow::Borrowed(input)
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod parity;

@@ -1,0 +1,327 @@
+#![dialect(Rust)]
+
+//! Compact row addresses, with no copy of either side's code. The UI uses
+//! one-based file line numbers so that cursor, marks and comments also work
+//! on context revealed from outside the supplied hunks.
+
+use std::ops::Range;
+use std::sync::Arc;
+use super::{DiffMode, DiffRowKind, DiffRowMeta, FileDiff, Line, LineRef, Side, SplitRow};
+use super::gaps::{AttachedText, Gap, GapEvent, GapFold, gaps_with_len};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Source {
+    Header,
+    Note,
+    Fold(usize),
+    Context,
+    Hunk { hunk: usize, first: usize, second: Option<usize> },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Row {
+    pub file: usize,
+    pub source: Source,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+}
+
+impl Row {
+    pub fn meta(self, index: usize) -> DiffRowMeta {
+        let kind = match self.source {
+            Source::Header => DiffRowKind::FileHeader,
+            Source::Note => DiffRowKind::FileNote,
+            Source::Fold(i) => DiffRowKind::Gap(i),
+            _ => DiffRowKind::Line,
+        };
+        DiffRowMeta {
+            index,
+            file: self.file,
+            kind,
+            old_line: self.old,
+            new_line: self.new,
+        }
+    }
+
+    pub fn key(self) -> String {
+        let file = self.file;
+        match self.source {
+            Source::Header => format!("f{file}"),
+            Source::Note => format!("f{file}-note"),
+            Source::Fold(i) => format!("f{file}-gap{i}"),
+            Source::Context => format!("f{file}-ctx{}", self.new.unwrap()),
+            Source::Hunk { hunk, first, .. } => format!("f{file}-h{hunk}-l{first}"),
+        }
+    }
+
+    pub fn number(self, side: Side) -> Option<u32> {
+        match side {
+            Side::Old => self.old,
+            Side::New => self.new
+        }
+    }
+
+    pub fn at(self, side: Side) -> Option<LineRef> {
+        self.number(side).map(|n| LineRef::new(side, n))
+    }
+
+    pub fn address(self, prefer: Side) -> Option<LineRef> {
+        self.at(prefer)
+            .or_else(|| self.at(Side::New))
+            .or_else(|| self.at(Side::Old))
+    }
+
+    pub fn hunk_line(self, file: &FileDiff, side: Side) -> Option<&Line> {
+        let Source::Hunk {
+            hunk,
+            first,
+            second,
+        } = self.source
+        else {
+            return None
+        };
+        let index = if side == Side::New {
+            second.unwrap_or(first)
+        } else {
+            first
+        };
+        file.hunks[hunk].lines.get(index)
+    }
+
+    pub fn text<'a>(self, file: &'a FileDiff, ui: &'a FileUi, side: Side) -> Option<&'a str> {
+        let number = self.number(side)?;
+        file.side_text_line(side, number)
+            .or_else(|| self.hunk_line(file, side).map(|line| line.text.as_str()))
+            .or_else(|| ui.attached.as_ref()?.line(self.new?))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct FileUi {
+    pub collapsed: bool,
+    pub edit_lines: Option<u32>,
+    pub folds: Vec<GapFold>,
+    pub gaps: Vec<Gap>,
+    pub attached: Option<AttachedText>,
+    pub added: usize,
+    pub removed: usize,
+    pub sole: Option<Side>,
+    pub digits: usize,
+    pub monotonic: bool,
+}
+
+impl FileUi {
+    pub fn new(file: &FileDiff) -> Self {
+        let mut last = [0, 0];
+        let mut monotonic = true;
+        for line in file.hunks.iter().flat_map(|h| h.lines.iter()) {
+            for side in [Side::Old, Side::New] {
+                if let Some(n) = line.number(side) {
+                    let prior = &mut last[side as usize];
+                    monotonic &= *prior < n;
+                    *prior = n;
+                }
+            }
+        }
+        let gaps = gaps_with_len(file, None);
+        Self {
+            collapsed: false,
+            edit_lines: None,
+            folds: vec![GapFold::Folded { top:0, bottom:0 }; gaps.len()],
+            gaps,
+            attached: None,
+            added: file.additions(),
+            removed: file.deletions(),
+            sole: file.sole_side(),
+            digits: file.last_line().to_string().len().max(2),
+            monotonic,
+        }
+    }
+
+    pub fn attach(&mut self, file: &FileDiff, source: Arc<str>) {
+        let text = AttachedText::new(source);
+        let lines = text.1.len().min(u32::MAX as usize) as u32;
+        self.digits = file.last_line().max(lines).to_string().len().max(2);
+        self.gaps = gaps_with_len(file, Some(lines));
+        // Never trust a patch's line numbers as an allocation size. Reveal
+        // only text actually present in the caller's matching new-side file.
+        if !file.expandable() {
+            for gap in &mut self.gaps {
+                let available = lines.saturating_sub(gap.new.saturating_sub(1));
+                gap.len = gap.len.map(|n| n.min(available));
+            }
+        }
+        self.attached = Some(text);
+        self.step_all(GapEvent::TextArrived, true);
+    }
+
+    pub fn step_all(&mut self, event: GapEvent, available: bool) {
+        for i in 0..self.folds.len() {
+            self.step(i, event, available);
+        }
+    }
+
+    pub fn step(&mut self, index: usize, event: GapEvent, available: bool) -> bool {
+        let last = index + 1 == self.folds.len();
+        let Some(fold) = self.folds.get_mut(index) else {
+            return false
+        };
+        let (next, fetch) = fold.step(event, self.gaps[index].len, available, index == 0, last);
+        *fold = next;
+        fetch
+    }
+}
+
+/// Ordered line numbers are normally monotone, making construction linear.
+/// Non-monotone patch fragments get a sorted secondary index.
+#[derive(Default)]
+pub(super) struct Layout {
+    pub rows: Vec<Row>,
+    pub code: Vec<usize>,
+    pub hunks: Vec<usize>,
+    pub files: Vec<Range<usize>>,
+    positions: Vec<[Vec<(u32, usize)>; 2]>,
+}
+
+impl Layout {
+    pub fn new(files: &[FileDiff], ui: &[FileUi], mode: DiffMode, only: Option<usize>) -> Self {
+        let mut layout = Self::default();
+        for (index, file) in files.iter().enumerate() {
+            let start = layout.rows.len();
+            layout.positions.push([Vec::new(), Vec::new()]);
+            if only.is_none_or(|which| which == index) {
+                layout.file(index, file, &ui[index], mode);
+                for side in &mut layout.positions[index] {
+                    if !side.is_sorted() {
+                        side.sort_unstable();
+                    }
+                }
+            }
+            layout.files.push(start..layout.rows.len());
+        }
+        layout
+    }
+
+    pub fn locate(&self, file: usize, side: Side, n: u32) -> Option<usize> {
+        let index = &self.positions.get(file)?[side as usize];
+        let at = index.partition_point(|(line, _)| *line < n);
+        let &(number, row) = index.get(at)?;
+        (number == n).then_some(row)
+    }
+
+    fn push(&mut self, row: Row) {
+        let index = self.rows.len();
+        if row.new.is_some() || row.old.is_some() {
+            self.code.push(index);
+            for side in [Side::Old, Side::New] {
+                if let Some(n) = row.number(side) {
+                    self.positions[row.file][side as usize].push((n, index));
+                }
+            }
+        }
+        self.rows.push(row);
+    }
+
+    fn file(&mut self, file: usize, diff: &FileDiff, ui: &FileUi, mode: DiffMode) {
+        let banner = Row {
+            file,
+            source: Source::Header,
+            old: None,
+            new: None,
+        };
+        self.push(banner);
+        if ui.collapsed {
+            return;
+        }
+        if diff.hunks.is_empty() {
+            if let Some(total) = ui.edit_lines {
+                for n in 1..=total {
+                    self.push(Row {
+                        file,
+                        source: Source::Context,
+                        old: Some(n),
+                        new: Some(n),
+                    });
+                }
+            } else {
+                self.push(Row {
+                    source: Source::Note,
+                    ..banner
+                });
+            }
+            return;
+        }
+        for (hunk, gap) in ui.gaps.iter().enumerate() {
+            let len = gap.len.unwrap_or(0);
+            let (top, bottom) = ui.folds[hunk].shown(gap.len);
+            let a = top.min(len);
+            let b = len.saturating_sub(bottom).max(a);
+            self.context(file, *gap, 0..a);
+            if b > a {
+                self.push(Row {
+                    source: Source::Fold(hunk),
+                    ..banner
+                });
+            }
+            self.context(file, *gap, b..len);
+            let Some(h) = diff.hunks.get(hunk) else {
+                continue
+            };
+            if !h.lines.is_empty() {
+                self.hunks.push(self.rows.len());
+            }
+            let mut emit = |first: usize, second: Option<usize>| {
+                let Some(left) = h.lines.get(first) else {
+                    return
+                };
+                let right = second.and_then(|j| h.lines.get(j)).unwrap_or(left);
+                self.push(Row {
+                    file,
+                    source: Source::Hunk {
+                        hunk,
+                        first,
+                        second,
+                    },
+                    old: left.old,
+                    new: right.new,
+                });
+            };
+            if mode == DiffMode::Unified || ui.sole.is_some() {
+                for index in 0..h.lines.len() {
+                    emit(index, None);
+                }
+            } else {
+                for row in h.split_rows() {
+                    match row {
+                        SplitRow::Line(i) => emit(i, None),
+                        SplitRow::Pair { del, add } => emit(del, Some(add)),
+                    }
+                }
+            }
+        }
+        if let Some(total) = ui.edit_lines {
+            let last = self.positions[file][Side::New as usize]
+                .last()
+                .map_or(0, |(n, _)| *n);
+            for n in last.saturating_add(1)..=total {
+                self.push(Row {
+                    file,
+                    source: Source::Context,
+                    old: None,
+                    new: Some(n),
+                });
+            }
+        }
+    }
+
+    fn context(&mut self, file: usize, gap: Gap, range: Range<u32>) {
+        for i in range {
+            self.push(Row {
+                file,
+                source: Source::Context,
+                old: Some(gap.old.saturating_add(i)),
+                new: Some(gap.new.saturating_add(i)),
+            });
+        }
+    }
+}

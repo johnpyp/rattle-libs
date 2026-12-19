@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+
+//! Parsed or streaming Markdown as ordinary Rune elements. No HTML evaluation,
+//! URL handlers, file lookups or image requests are installed by the renderer.
+
+mod blocks;
+mod diagram;
+mod equation;
+mod figure;
+mod inline;
+
+pub(crate) use inline::safe;
+
+mod table;
+#[cfg(test)]
+mod tests;
+
+pub use diagram::{DiagramCache, DiagramScene};
+pub use figure::{Equation, Mermaid};
+use crate::Kit;
+use crate::code::highlight::Highlighter;
+use rattle_markdown::{Document, Stream, parse};
+use rune_runtime::{Cx, El, Image, Tx, col};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+type Link<S> = Rc<dyn Fn(&mut S, &mut Tx, &str)>;
+type Task<S> = Rc<dyn Fn(&mut S, &mut Tx, MarkdownTask)>;
+type Read<S> = Rc<dyn Fn(&S) -> &Document>;
+type Lookup = Rc<dyn Fn(&str) -> Option<Image>>;
+
+/// An edit request. Both indices start at zero and refer to this document.
+/// The application owns the source and chooses whether to accept the edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkdownTask {
+    pub block: usize,
+    /// Task marker within this top-level block, counting nested items in order.
+    pub marker: usize,
+    /// Requested state after activation.
+    pub checked: bool,
+}
+
+/// Share between views of one document. Clones refer to the same bounded cache.
+/// Models and pixels can be reused, while handlers always come from this frame.
+#[derive(Clone, Default)]
+pub struct MarkdownCache {
+    diagrams: Rc<RefCell<diagram::Cache>>,
+    equations: Rc<RefCell<equation::Cache>>,
+    syntax: Highlighter,
+    finished: Highlighter,
+}
+
+enum Source<'a> {
+    Parsed(Document),
+    Borrowed(&'a Document),
+}
+
+impl Source<'_> {
+    fn document(&self) -> &Document {
+        match self {
+            Self::Parsed(doc) => doc,
+            Self::Borrowed(doc) => doc,
+        }
+    }
+}
+
+/// Build a view from a borrowed parse, a short string, a live stream or a
+/// state-owned window into a long document. Widths are logical points.
+pub struct Markdown<'a, S> {
+    source: Source<'a>,
+    window: Option<Read<S>>,
+    key: String,
+    view: View<S>,
+}
+
+struct View<S> {
+    link: Option<Link<S>>,
+    task: Option<Task<S>>,
+    images: Option<Lookup>,
+    cache: MarkdownCache,
+    width: f32,
+    scale: f32,
+    graphics: bool,
+    wrap_code: bool,
+    live: bool,
+    structured: bool,
+    find: String,
+}
+
+impl<S> Default for View<S> {
+    fn default() -> Self {
+        Self {
+            link: None,
+            task: None,
+            images: None,
+            cache: MarkdownCache::default(),
+            width: 640.0,
+            scale: 1.0,
+            graphics: true,
+            wrap_code: true,
+            live: false,
+            structured: false,
+            find: String::new(),
+        }
+    }
+}
+
+impl<'a, S: 'static> Markdown<'a, S> {
+    pub fn new(document: &'a Document) -> Self {
+        Self {
+            source: Source::Borrowed(document),
+            window: None,
+            key: String::new(),
+            view: View::default(),
+        }
+    }
+
+    /// Parse a short source now. Prefer [Self::new] for repeated builds.
+    pub fn from_source(source: &str) -> Self {
+        Self {
+            source: Source::Parsed(parse(source)),
+            window: None,
+            key: String::new(),
+            view: View::default(),
+        }
+    }
+
+    /// The parser keeps the stable prefix, late reference definitions and
+    /// any pending partial UTF-8. Only the open tail may display a preview.
+    pub fn stream(stream: &'a Stream) -> Self {
+        Self::new(stream.document()).streaming(stream.stable() < stream.document().blocks().len())
+    }
+
+    /// Mount only the visible band of top-level blocks. Provide a height or
+    /// let this element fill the viewport. The reader borrows the latest state.
+    pub fn windowed(state: &'a S, read: impl Fn(&S) -> &Document + 'static) -> Self {
+        let mut md = Self::new(read(state));
+        md.window = Some(Rc::new(read));
+        md
+    }
+
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = key.into();
+        self
+    }
+
+    pub fn cache(mut self, cache: &MarkdownCache) -> Self {
+        self.view.cache = cache.clone();
+        self
+    }
+
+    /// Use the window's scale and initial width. Override with [Self::width]
+    /// for an inset column or a pane in a split view.
+    pub fn at(self, cx: &Cx<S>) -> Self {
+        self.width(cx.size.w).scale(cx.scale())
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.view.width = width.max(1.0).min(32768.0);
+        self
+    }
+
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.view.scale = scale.max(1.0).min(4.0);
+        self
+    }
+
+    pub fn streaming(mut self, live: bool) -> Self {
+        self.view.live = live;
+        self
+    }
+
+    /// Set false for styled Unicode diagrams and equations without graphics.
+    pub fn graphics(mut self, enabled: bool) -> Self {
+        self.view.graphics = enabled;
+        self
+    }
+
+    pub fn wrap_code(mut self, enabled: bool) -> Self {
+        self.view.wrap_code = enabled;
+        self
+    }
+
+    /// Mark exact, non-overlapping matches in visible prose and table cells.
+    pub fn find(mut self, query: impl Into<String>) -> Self {
+        self.view.find = query.into();
+        self
+    }
+
+    /// Validate the untrusted destination before passing it to another app.
+    pub fn on_link(mut self, f: impl Fn(&mut S, &mut Tx, &str) + 'static) -> Self {
+        self.view.link = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_task(mut self, f: impl Fn(&mut S, &mut Tx, MarkdownTask) + 'static) -> Self {
+        self.view.task = Some(Rc::new(f));
+        self
+    }
+
+    /// Resolve standalone images from an application-owned, trusted collection.
+    /// Missing entries keep the alt text. The input is an untrusted identifier.
+    pub fn images(mut self, lookup: impl Fn(&str) -> Option<Image> + 'static) -> Self {
+        self.view.images = Some(Rc::new(lookup));
+        self
+    }
+
+    pub(crate) fn build_note(mut self, kit: &Kit, gap: f32) -> El<S> {
+        if self.key.is_empty() {
+            self.key = "note".into();
+        }
+        self.view.structured = true;
+        self.build(kit).w_full().gap(gap)
+    }
+
+    pub fn build(self, kit: &Kit) -> El<S> {
+        let k = *kit;
+        let doc = self.source.document();
+        let view = self.view;
+        let key = self.key;
+        let body = col()
+            .key(&key)
+            .role("document")
+            .gap(9.0)
+            .min_w(0.0)
+            .color(k.c.text_base)
+            .font(k.ty.body);
+        let count = doc.blocks().len();
+        let structured = view.structured;
+        let block_key = move |index: usize| if structured {
+            format!("{key}/p{index}")
+        } else {
+            format!("block-{index}")
+        };
+        if let Some(read) = self.window {
+            return body.virtual_rows(
+                count,
+                k.ty.body.line_height * 2.0,
+                move |_, index| block_key(index),
+                move |state, index| view.block(&k, read(state), index),
+            )
+        }
+        body.children((0..count).map(|index| { view.block(&k, doc, index).key(block_key(index)) }))
+    }
+}
+
+impl<S: 'static> View<S> {
+    fn block(&self, k: &Kit, doc: &Document, index: usize) -> El<S> {
+        let Some(block) = doc.blocks().get(index) else {
+            return col()
+        };
+        blocks::render(
+            self,
+            k,
+            index,
+            &block.events,
+            self.live && index + 1 == doc.blocks().len(),
+        )
+    }
+}

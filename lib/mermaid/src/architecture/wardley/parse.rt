@@ -1,0 +1,349 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn decimal(s: &mut Cursor<'_>) -> Result<f64, Error> {
+    let token = s.until(|c| !c.is_ascii_digit() && c != '.');
+    if token.starts_with('.') || token.ends_with('.') {
+        return Err(s.error("expected a decimal coordinate"));
+    }
+    token
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| s.error("expected a decimal coordinate"))
+}
+
+fn fraction(s: &mut Cursor<'_>) -> Result<f64, Error> {
+    let value = decimal(s)?;
+    if value > 100.0 {
+        return Err(s.error("coordinate exceeds 100 percent"));
+    }
+    Ok(if value > 1.0 { value / 100.0 } else { value })
+}
+
+fn position(s: &mut Cursor<'_>, checked: bool) -> Result<Position, Error> {
+    s.need("[")?;
+    let visibility = if checked { fraction(s)? } else { decimal(s)? };
+    s.need(",")?;
+    let evolution = if checked { fraction(s)? } else { decimal(s)? };
+    s.need("]")?;
+    Ok(Position {
+        visibility,
+        evolution,
+    })
+}
+
+fn offset(s: &mut Cursor<'_>) -> Result<i32, Error> {
+    let sign = if s.take("-") { -1 } else { 1 };
+    let value = s.integer()?.min(1_000_000) as i32;
+    Ok(sign * value)
+}
+
+fn name(s: &mut Cursor<'_>, delimiters: &str) -> Result<String, Error> {
+    if s.rest.starts_with(['"', '\'']) {
+        return s.quoted();
+    }
+    let mut n = 0;
+    for (i, c) in s.rest.char_indices() {
+        if delimiters.contains(c)
+            || (c == '-'
+                && (s.rest[i..].starts_with("->")
+                    || s.rest[i..].starts_with("-->")
+                    || s.rest[i..].starts_with("-.-")))
+        {
+            break;
+        }
+        if !c.is_alphanumeric() && !c.is_whitespace() && !"_()&-".contains(c) {
+            return Err(s.error("quote names containing punctuation"));
+        }
+        n = i + c.len_utf8();
+    }
+    let text = s.prefix(n).trim();
+    if text.is_empty() {
+        return Err(s.error("expected a name"));
+    }
+    Ok(text.to_string())
+}
+
+fn stages(s: &mut Cursor<'_>) -> Result<Vec<Stage>, Error> {
+    let mut result = Vec::new();
+    loop {
+        let mut text = name(s, "@/")?;
+        let end = if s.take("@") {
+            decimal(s)?.clamp(0.0, 1.0)
+        } else {
+            -1.0
+        };
+        if s.take("/") {
+            text.push('\n');
+            text.push_str(&name(s, "")?);
+        }
+        result.push(Stage { text, end });
+        limits::check(s.line, "evolution stages", 256, result.len())?;
+        if !s.take("->") {
+            break;
+        }
+    }
+    let n = result.len();
+    if n < 2 {
+        return Err(s.error("expected at least two evolution stages"));
+    }
+    for (i, stage) in result.iter_mut().enumerate() {
+        if stage.end < 0.0 {
+            stage.end = (i + 1) as f64 / n as f64;
+        }
+    }
+    Ok(result)
+}
+
+fn point(s: &mut Cursor<'_>, map: &Map, kind: Kind, parent: Option<usize>) -> Result<Point, Error> {
+    let name = if kind == Kind::Note {
+        s.quoted()?
+    } else {
+        name(s, "[")?
+    };
+    let at = if let Some(p) = parent {
+        s.need("[")?;
+        let evolution = fraction(s)?;
+        s.need("]")?;
+        Position {
+            evolution,
+            visibility: map.points[p].at.visibility,
+        }
+    } else {
+        position(s, true)?
+    };
+    let mut item = Point::new(name, at, kind);
+    item.parent = parent;
+    if matches!(kind, Kind::Component | Kind::Pipeline) && s.take("label") {
+        s.need("[")?;
+        let x = offset(s)?;
+        s.need(",")?;
+        let y = offset(s)?;
+        s.need("]")?;
+        item.offset = (x, y);
+    }
+    if kind == Kind::Component {
+        if s.take("(") {
+            let value = s.until(|c| c == ')').trim();
+            match value {
+                "build" | "buy" | "market" | "outsource" => item.strategy = value.to_string(),
+                "inertia" => item.inertia = true,
+                _ => return Err(s.error("unknown sourcing strategy")),
+            }
+            s.need(")")?;
+        }
+        if s.take("inertia") || s.take("(inertia)") {
+            item.inertia = true;
+        }
+    }
+    Ok(item)
+}
+
+fn flow(s: &mut Cursor<'_>, link: &mut Link) -> Result<bool, Error> {
+    if !s.take("+") {
+        return Ok(false);
+    }
+    if s.rest.starts_with('\'') {
+        link.label = s.quoted()?;
+    }
+    let left = s.take("<");
+    let right = s.take(">");
+    if !left && !right {
+        return Err(s.error("expected +>, +< or +<>"));
+    }
+    link.left |= left;
+    link.right |= right;
+    Ok(true)
+}
+
+fn connection(s: &mut Cursor<'_>, map: &mut Map) -> Result<(), Error> {
+    let from = name(s, "+>;\"'")?;
+    if s.rest.starts_with("-.-") && !s.rest.starts_with("-.->") {
+        // Unlike ordinary coordinates, a trend is written (x, y).
+        s.need("-.-")?;
+        s.need("(")?;
+        let evolution = fraction(s)?;
+        s.need(",")?;
+        let visibility = fraction(s)?;
+        s.need(")")?;
+        let Some(i) = map.resolve(&from) else {
+            return Err(s.error("unknown trend source"));
+        };
+        map.points[i].target = Some(Position {
+            visibility,
+            evolution,
+        });
+        return Ok(());
+    }
+    let mut link = Link {
+        from,
+        to: String::new(),
+        label: String::new(),
+        left: false,
+        right: false,
+        dotted: false,
+    };
+    let has_flow = flow(s, &mut link)?;
+    let dotted = s.take("-.->");
+    let arrow = dotted || s.take("-->") || s.take("->") || s.take(">");
+    link.dotted = dotted;
+    if !arrow && !has_flow && !s.rest.starts_with(['"', '\'']) {
+        return Err(s.error("expected a dependency or flow arrow"));
+    }
+    link.to = name(s, "+>;")?;
+    flow(s, &mut link)?;
+    if !link.left && !link.right {
+        link.right = true;
+    }
+    if s.take(";") {
+        if !link.label.is_empty() {
+            link.label.push_str(" · ");
+        }
+        link.label.push_str(&label(s.rest));
+        s.rest = "";
+    }
+    map.links.push(link);
+    Ok(())
+}
+
+impl Map {
+    fn add(&mut self, point: Point) {
+        if matches!(point.kind, Kind::Component | Kind::Pipeline | Kind::Anchor) {
+            self.index.insert(point.name.clone(), self.points.len());
+        }
+        self.points.push(point);
+    }
+}
+
+pub(in crate::architecture) fn read(doc: &Source, options: &Options) -> Result<Map, Error> {
+    let limits = options.limits.effective();
+    let mut map = Map {
+        title: String::new(),
+        size: (1100, 800),
+        index: BTreeMap::new(),
+        points: Vec::new(),
+        links: Vec::new(),
+        stages: ["Genesis", "Custom", "Product", "Commodity"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| Stage {
+                text: n.to_string(),
+                end: (i + 1) as f64 / 4.0,
+            })
+            .collect(),
+        annotations: None,
+        unresolved: Vec::new(),
+    };
+    let mut movements = Vec::new();
+    let mut pipeline = None;
+    for line in lines(doc)? {
+        let mut s = Cursor::new(&line);
+        if let Some((parent, start, initial)) = pipeline {
+            if s.take("}") {
+                if map.points.len() == initial {
+                    return Err(Error::new(start, "empty Wardley pipeline"));
+                }
+                pipeline = None;
+            } else if s.take("component") {
+                map.add(point(&mut s, &map, Kind::Pipeline, Some(parent))?);
+            } else {
+                return Err(s.error("expected pipeline component or '}'"));
+            }
+        } else if s.keyword("title") {
+            map.title = label(s.rest);
+            continue;
+        } else if s.keyword("accTitle") {
+            continue;
+        } else if s.take("size") {
+            s.need("[")?;
+            let w = s.integer()?;
+            s.need(",")?;
+            let h = s.integer()?;
+            s.need("]")?;
+            map.size = (w.max(1), h.max(1));
+        } else if s.take("evolution") {
+            map.stages = stages(&mut s)?;
+        } else if s.take("pipeline") {
+            let id = name(&mut s, "{")?;
+            s.need("{")?;
+            let Some(parent) = map.resolve(&id) else {
+                return Err(s.error(format!("unknown pipeline parent '{id}'")));
+            };
+            pipeline = Some((parent, line.number, map.points.len()));
+        } else if s.take("evolve") {
+            let Some((id, target)) = s.rest.rsplit_once(char::is_whitespace) else {
+                return Err(s.error("expected a component and its target evolution"));
+            };
+            let id = label(id);
+            movements.push((id, target.to_string(), line.number));
+            s.rest = "";
+        } else if s.take("annotations") {
+            // The first position wins. Later positions are parsed for
+            // syntax only, as they do not participate in the layout.
+            let pos = position(&mut s, map.annotations.is_none())?;
+            if map.annotations.is_none() {
+                map.annotations = Some(pos);
+            }
+        } else if s.take("annotation") {
+            let number = s.integer()?;
+            s.need(",")?;
+            let at = position(&mut s, true)?;
+            let mut p = Point::new(s.quoted()?, at, Kind::Annotation);
+            p.number = number;
+            map.add(p);
+        } else if s.take("component") {
+            map.add(point(&mut s, &map, Kind::Component, None)?);
+        } else if s.take("anchor") {
+            map.add(point(&mut s, &map, Kind::Anchor, None)?);
+        } else if s.take("accelerator") {
+            map.add(point(&mut s, &map, Kind::Accelerator, None)?);
+        } else if s.take("deaccelerator") {
+            map.add(point(&mut s, &map, Kind::Deaccelerator, None)?);
+        } else if s.take("note") {
+            map.add(point(&mut s, &map, Kind::Note, None)?);
+        } else {
+            connection(&mut s, &mut map)?;
+        }
+        s.finish()?;
+        limits::check(
+            line.number,
+            "Wardley points",
+            limits.max_nodes,
+            map.points.len(),
+        )?;
+        limits::check(
+            line.number,
+            "Wardley links",
+            limits.max_edges,
+            map.links.len(),
+        )?;
+    }
+    if let Some((_, line, _)) = pipeline {
+        return Err(Error::new(line, "unclosed Wardley pipeline"));
+    }
+    for (name, value, line) in movements {
+        let mut s = Cursor { rest: &value, line };
+        if let Some(i) = map.resolve(&name) {
+            let evolution = fraction(&mut s)?;
+            map.points[i].target = Some(Position {
+                visibility: map.points[i].at.visibility,
+                evolution,
+            });
+        } else {
+            decimal(&mut s)?;
+            map.unresolved.push(name);
+        }
+        s.finish()?;
+    }
+    let bytes = map.points.iter().map(|p| p.name.len()).sum::<usize>()
+        + map.links.iter().map(|link| link.label.len()).sum::<usize>();
+    limits::check(
+        doc.line,
+        "Wardley label bytes",
+        limits.max_label_bytes,
+        bytes,
+    )?;
+    Ok(map)
+}

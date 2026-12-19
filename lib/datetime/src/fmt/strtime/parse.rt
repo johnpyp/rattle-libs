@@ -1,0 +1,426 @@
+#![dialect(Rust)]
+
+//! Parse directly from the input bytes. Multi-field directives recurse
+//! only into fixed patterns, so nesting is bounded independently of input.
+
+use super::{
+    Byte,
+    BrokenDownTime,
+    Error,
+    Extension,
+    Meridiem,
+    Offset,
+    Timestamp,
+    Weekday,
+    directive::{decode, MONTHS, WEEKDAYS},
+};
+use crate::fmt::input::Input;
+
+pub(super) fn parse(pattern: &[u8], bytes: &[u8]) -> Result<(BrokenDownTime, usize), Error> {
+    let mut tm = BrokenDownTime::default();
+    let mut input = Input { rest: bytes };
+    fields(&mut tm, &mut input, pattern)?;
+    Ok((tm, bytes.len() - input.rest.len()))
+}
+
+fn fields(tm: &mut BrokenDownTime, input: &mut Input<'_>, mut pattern: &[u8]) -> Result<(), Error> {
+    while let Some((&byte, tail)) = pattern.split_first() {
+        pattern = tail;
+        if byte.is_ascii_whitespace() {
+            skip_space(input);
+        } else if byte != b'%' {
+            literal(input, byte)?;
+        } else {
+            if let Some(&first) = pattern.first() {
+                if input.rest.is_empty() && first != b'.' {
+                    return Err(Error::new(format!(
+                        "expected non-empty input for directive `%{}`, but found end of input",
+                        Byte(first)
+                    )));
+                }
+            }
+            let (ext, key, consumed) = decode(pattern)?;
+            field(tm, input, key, &ext).map_err(|e| field_error(&ext, key, e))?;
+            pattern = &pattern[consumed..];
+        }
+    }
+    Ok(())
+}
+
+fn field(
+    tm: &mut BrokenDownTime,
+    input: &mut Input<'_>,
+    key: u8,
+    ext: &Extension,
+) -> Result<(), Error> {
+    match key {
+        b'%' => literal(input, b'%')?,
+        b'n' | b't' => skip_space(input),
+        b'D' => fields(tm, input, b"%m/%d/%y")?,
+        b'F' => fields(tm, input, b"%Y-%m-%d")?,
+        b'R' => fields(tm, input, b"%H:%M")?,
+        b'T' => fields(tm, input, b"%H:%M:%S")?,
+        b'A' | b'a' => {
+            let n = english(input, &WEEKDAYS, key, key == b'a')?;
+            tm.set_weekday(Some(Weekday::from_sunday_zero_offset(n)?));
+        }
+        b'B' | b'b' | b'h' => {
+            let n = english(input, &MONTHS, key, key != b'B')?;
+            tm.set_month(Some(n + 1))?;
+        }
+        b'P' | b'p' => {
+            let n = english(input, &["AM", "PM"], key, false)?;
+            tm.set_meridiem(Some(if n == 0 { Meridiem::AM } else { Meridiem::PM }));
+        }
+        b'C' => {
+            let sign = sign(input);
+            let n = digits(input, ext.max_digits(2, false))?;
+            if n > 99 {
+                return Err(Error::bounds("century", 0, 99));
+            }
+            tm.set_year(Some((n * sign * 100) as i16))?;
+        }
+        b'G' | b'Y' => {
+            let sign = sign(input);
+            let year = digits(input, ext.max_digits(4, true))? * sign;
+            let year = i16::try_from(year).unwrap_or(i16::MAX);
+            if key == b'G' {
+                tm.set_iso_week_year(Some(year))?;
+            } else {
+                tm.set_year(Some(year))?;
+            }
+        }
+        b'g' | b'y' => {
+            let n = digits(input, ext.max_digits(2, true))?;
+            if n > 99 {
+                return Err(Error::bounds("year (2 digits)", 0, 99));
+            }
+            let year = n as i16 + if n <= 68 { 2000 } else { 1900 };
+            if key == b'g' {
+                tm.set_iso_week_year(Some(year))?;
+            } else {
+                tm.set_year(Some(year))?;
+            }
+        }
+        b'j' => {
+            let n = digits(input, ext.max_digits(3, true))?;
+            tm.set_day_of_year(Some(i16::try_from(n).unwrap_or(i16::MAX)))?;
+        }
+        b'u' | b'w' => {
+            let n = digits(input, ext.max_digits(1, false)).map_err(|e| e.context(
+                "failed to parse weekday number",
+            ))?;
+            let n = i8::try_from(n).map_err(|_| Error::new("failed to parse weekday number"))?;
+            let weekday = if key == b'u' {
+                Weekday::from_monday_one_offset(n)
+            } else {
+                Weekday::from_sunday_zero_offset(n)
+            }
+            .map_err(|e| e.context("failed to parse weekday number"))?;
+            tm.set_weekday(Some(weekday));
+        }
+        b'd' | b'e' | b'm' | b'H' | b'k' | b'I' | b'l' | b'M' | b'S' | b'U' | b'V' | b'W' => {
+            let n = digits(input, ext.max_digits(2, true))?;
+            // No valid field reaches the primitive maximum. Saturating an
+            // oversized input there lets the field's own validator report
+            // its bounds, without a narrowing cast wrapping to a valid value.
+            let n = i8::try_from(n).unwrap_or(i8::MAX);
+            match key {
+                b'd' | b'e' => tm.set_day(Some(n))?,
+                b'm' => tm.set_month(Some(n))?,
+                b'H' | b'k' => tm.set_hour(Some(n))?,
+                b'I' | b'l' => {
+                    if n < 1 || n > 12 {
+                        return Err(Error::bounds("hour (12 hour clock)", 1, 12));
+                    }
+                    tm.set_hour(Some(n))?;
+                }
+                b'M' => tm.set_minute(Some(n))?,
+                // Leap seconds are represented by the preceding second.
+                b'S' => tm.set_second(Some(if n == 60 { 59 } else { n }))?,
+                b'U' => tm.set_sunday_based_week(Some(n))?,
+                b'V' => tm.set_iso_week(Some(n))?,
+                b'W' => tm.set_monday_based_week(Some(n))?,
+                _ => unreachable!(),
+            }
+        }
+        b'f' | b'N' => {
+            if !ext.dot || input.take(b'.') {
+                tm.set_subsec_nanosecond(Some(fraction(input)?))?;
+            }
+        }
+        b's' => {
+            let sign = sign(input);
+            let n = digits(input, ext.max_digits(19, false))?;
+            tm.set_timestamp(Some(Timestamp::from_second(n * sign)?));
+        }
+        b'Q' if !matches!(input.first(), Some(b'+') | Some(b'-')) => {
+            tm.set_iana_time_zone(Some(iana(input)?));
+        }
+        b'z' | b'Q' => tm.set_offset(Some(offset(input, ext.colons)?)),
+        b'c' => return Err(Error::new("parsing locale date and time is not allowed")),
+        b'r' => return Err(Error::new("parsing locale 12-hour clock time is not allowed")),
+        b'x' => return Err(Error::new("parsing locale date is not allowed")),
+        b'X' => return Err(Error::new("parsing locale clock time is not allowed")),
+        b'Z' => return Err(Error::new("parsing time zone abbreviation is not allowed")),
+        _ => return Err(Error::new(format!(
+            "found unrecognized specifier directive `{}`", Byte(key)
+        ))),
+    }
+    Ok(())
+}
+
+// Keep failure context off the successful numeric path.
+fn field_error(ext: &Extension, key: u8, cause: Error) -> Error {
+    let label = match key {
+        b'C' => "year number for century",
+        b'd' | b'e' => "day number",
+        b'j' => "day of year number",
+        b'H' | b'I' | b'k' | b'l' => "hour number",
+        b'M' => "minute number",
+        b'm' => "month number",
+        b'S' => "second number",
+        b's' => "Unix timestamp (in seconds)",
+        b'u' | b'w' => return ext.failure(key, cause),
+        b'U' => "Sunday-based week number",
+        b'V' => "ISO 8601 week number",
+        b'W' => "Monday-based week number",
+        b'G' => "ISO 8601 week year",
+        b'g' => "2-digit ISO 8601 week year",
+        b'Y' => "year",
+        b'y' => "2-digit year",
+        b'%'
+        | b'A'
+        | b'a'
+        | b'B'
+        | b'b'
+        | b'h'
+        | b'D'
+        | b'F'
+        | b'f'
+        | b'N'
+        | b'P'
+        | b'p'
+        | b'Q'
+        | b'R'
+        | b'T'
+        | b'z' => return ext.failure(key, cause),
+        _ => return cause,
+    };
+    ext.failure(key, cause.context(format!("failed to parse {}", label)))
+}
+
+fn skip_space(input: &mut Input<'_>) {
+    while input.first().is_some_and(|ch| ch.is_ascii_whitespace()) {
+        input.rest = &input.rest[1..];
+    }
+}
+
+fn literal(input: &mut Input<'_>, byte: u8) -> Result<(), Error> {
+    if input.take(byte) {
+        return Ok(());
+    }
+    let got = match input.first() {
+        None => "end of input".to_string(),
+        Some(got) => format!("byte `{}` in input", Byte(got)),
+    };
+    Err(Error::new(format!(
+        "expected to match literal byte `{}` from format string, but found {}",
+        Byte(byte), got
+    )))
+}
+
+fn sign(input: &mut Input<'_>) -> i64 {
+    if input.sign() == Some(true) { -1 } else { 1 }
+}
+
+fn digits(input: &mut Input<'_>, limit: usize) -> Result<i64, Error> {
+    skip_space(input);
+    let mut count = 0;
+    let mut n = 0i64;
+    while count < limit && count < input.rest.len() {
+        let byte = input.rest[count];
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        n = n
+            .checked_mul(10)
+            .and_then(|p| p.checked_add(i64::from(byte - b'0')))
+            .ok_or_else(|| Error::new("number too big to parse into 64-bit integer"))?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(Error::new("invalid number, no digits found"));
+    }
+    input.rest = &input.rest[count..];
+    Ok(n)
+}
+
+// Width on %f or %N controls output precision only. Consume at most nine
+// digits here so a prefix parse can leave the remainder to its caller.
+fn fraction(input: &mut Input<'_>) -> Result<i32, Error> {
+    let mut scale = 100_000_000;
+    let mut nanos = 0;
+    while scale > 0 {
+        let Some(byte @ b'0'..=b'9') = input.first() else {
+            break
+        };
+        nanos += i32::from(byte - b'0') * scale;
+        scale /= 10;
+        input.rest = &input.rest[1..];
+    }
+    if scale == 100_000_000 {
+        return Err(Error::new(
+            "expected at least one fractional decimal digit, but did not find any",
+        ));
+    }
+    Ok(nanos)
+}
+
+fn english(
+    input: &mut Input<'_>,
+    choices: &[&str],
+    key: u8,
+    abbreviated: bool,
+) -> Result<i8, Error> {
+    choice(input, choices, abbreviated).map_err(|_| {
+        if key == b'A' || key == b'B' {
+            let what = if key == b'A' {
+                "unrecognized weekday abbreviation"
+            } else {
+                "unrecognized month name"
+            };
+            return Error::new(format!(
+                "failed to find expected value, available choices are: {}", choices.join(", ")
+            ))
+            .context(what);
+        }
+        let (what, width) = match key {
+            b'a' => ("weekday abbreviation", 3),
+            b'b' | b'h' => ("month name abbreviation", 3),
+            _ => ("`AM` or `PM`", 2),
+        };
+        let why = if input.rest.len() < width {
+            ", but the remaining input is too short to contain one"
+        } else {
+            ""
+        };
+        Error::new(format!("expected to find {}{}", what, why))
+    })
+}
+
+pub(crate) fn choice(
+    input: &mut Input<'_>,
+    choices: &[&str],
+    abbreviated: bool,
+) -> Result<i8, Error> {
+    for (i, name) in choices.iter().enumerate() {
+        let len = if abbreviated { 3 } else { name.len() };
+        if let Some(bytes) = input.rest.get(..len) {
+            if bytes.eq_ignore_ascii_case(&name.as_bytes()[..len]) {
+                input.rest = &input.rest[len..];
+                return Ok(i as i8);
+            }
+        }
+    }
+    Err(Error::new("expected a matching name"))
+}
+
+fn iana(input: &mut Input<'_>) -> Result<String, Error> {
+    let start = input.rest;
+    loop {
+        let Some(byte) = input.first() else {
+            return Err(Error::new(
+                "expected to find the start of an IANA time zone identifier name or component, but found end of input instead",
+            ));
+        };
+        if !byte.is_ascii_alphabetic() && !matches!(byte, b'_' | b'.') {
+            return Err(Error::new(
+                "expected to find the start of an IANA time zone identifier name or component",
+            ));
+        }
+        while let Some(ch) = input.first() {
+            if !ch.is_ascii_alphanumeric() && !matches!(ch, b'_' | b'.' | b'-' | b'+') {
+                break;
+            }
+            input.rest = &input.rest[1..];
+        }
+        if !input.take(b'/') {
+            break;
+        }
+    }
+    let bytes = &start[..start.len() - input.rest.len()];
+    Ok(std::str::from_utf8(bytes).expect("ASCII").to_string())
+}
+
+fn offset(input: &mut Input<'_>, colons: u8) -> Result<Offset, Error> {
+    if let Some(b @ (b'Z' | b'z')) = input.first() {
+        return Err(Error::new(format!(
+            "found `{}` where a numeric UTC offset was expected (this context does not permit the Zulu offset)",
+            b as char
+        )));
+    }
+    let negative = input.sign().ok_or_else(|| {
+        Error::new("expected `+` or `-` sign at start of UTC numeric offset").context(
+            "failed to parse sign in UTC numeric offset",
+        )
+    })?;
+    let mut total = offset_part(input, "hour", "sign", 25)? * 3600;
+    let extended = colons != 0;
+    if !input.rest.is_empty() && extended != (input.first() == Some(b':')) {
+        return Err(Error::new(if extended {
+            "parsed hour component of time zone offset, but could not find required colon separator"
+        } else {
+            "parsed hour component of time zone offset, but found colon after hours which is not allowed"
+        }));
+    }
+    if input.more(extended) {
+        total += offset_part(input, "minute", "hours", 59)? * 60;
+        if input.more(extended) {
+            total += offset_part(input, "second", "minutes", 59)?;
+            if matches!(input.first(), Some(b'.') | Some(b',')) {
+                return Err(Error::new(
+                    "subsecond precision for UTC numeric offset is not enabled in this context (must provide only integral minutes or seconds)",
+                ));
+            }
+        } else if colons == 2 {
+            return Err(Error::new(
+                "parsed hour and minute components of time zone offset, but could not find required second component",
+            ));
+        }
+    } else if colons != 3 {
+        return Err(Error::new(
+            "parsed hour component of time zone offset, but could not find required minute component",
+        ));
+    }
+    Offset::from_seconds(if negative { -total } else { total })
+}
+
+fn offset_part(input: &mut Input<'_>, name: &str, previous: &str, max: i32) -> Result<i32, Error> {
+    input.number(2, max, name).map_err(|e| {
+        let cause = if input.rest.len() < 2 {
+            Error::new(
+                format!("expected two digit {} after {}, but found end of input", name, previous),
+            )
+        } else {
+            let label = format!("failed to parse {}s (requires a two digit integer)", name);
+            if e.is_range() {
+                Error::bounds(&format!("time zone offset {}s", name), -max, max).context(label)
+            } else {
+                invalid_digit(&input.rest[..2]).context(label)
+            }
+        };
+        cause.context(format!("failed to parse {}s in UTC numeric offset", name))
+    })
+}
+
+pub(crate) fn invalid_digit(bytes: &[u8]) -> Error {
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return Error::new(format!(
+                "invalid digit, expected 0-9 but got {}", Byte(byte)
+            ));
+        }
+    }
+    Error::new("invalid number, no digits found")
+}

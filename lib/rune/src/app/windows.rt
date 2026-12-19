@@ -1,0 +1,263 @@
+#![dialect(Rust)]
+
+//! One host event loop. Every slot controls its own surface. Only the
+//! first event collection can block, and no view borrows state during it.
+
+mod driver;
+mod handle;
+mod spec;
+
+pub use handle::WindowHandle;
+pub use spec::{AnyWindowSpec, SharedWindowSpec, WindowSpec};
+use crate::{Surface, Window, WindowOptions};
+use crate::tooling::Options;
+use driver::{Drive, Outcome};
+use handle::Endpoint;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::{Rc, Weak};
+use std::time::Instant;
+
+type Pending = RefCell<Vec<AnyWindowSpec>>;
+type Open = Box<dyn FnMut(WindowOptions) -> Result<Box<dyn Surface>, String>>;
+
+std::thread_local! {
+    static ACTIVE:RefCell<Option<Weak<Pending>>> = RefCell::new(None);
+}
+
+struct Turn;
+
+impl Turn {
+    fn begin(queue: &Rc<Pending>) -> Result<Self, String> {
+        ACTIVE.with(|slot| {
+            if slot.borrow().is_some() {
+                return Err("a Rune event loop is already active here".into())
+            }
+            *slot.borrow_mut() = Some(Rc::downgrade(queue));
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        ACTIVE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Queue a new independent window from a UI callback. Native creation
+/// runs at the boundary between turns, after all current borrows end.
+pub fn open_window(spec: impl Into<AnyWindowSpec>) -> Result<WindowHandle, String> {
+    let queue = ACTIVE
+        .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
+        .ok_or_else(|| "open_window requires an active window callback".to_string())?;
+    let spec = spec.into();
+    let handle = spec.handle();
+    let mut pending = queue.borrow_mut();
+    if pending.len() >= 256 {
+        return Err("too many pending window requests".into())
+    }
+    pending.push(spec);
+    Ok(handle)
+}
+
+struct Slot {
+    endpoint: Endpoint,
+    parent: Option<WindowHandle>,
+    created: Option<Box<dyn FnOnce(WindowHandle)>>,
+    driver: Box<dyn Drive>,
+    surface: Box<dyn Surface>,
+}
+
+impl Slot {
+    fn wait_ms(&self) -> u32 {
+        if self.created.is_some() || self.endpoint.pending() || self.surface.has_pending_input() {
+            0
+        } else {
+            self.driver.wait_ms(self.endpoint.handle.is_visible())
+        }
+    }
+}
+
+/// A group of native or embedded surfaces on a single UI thread. Use
+/// run for the built-in event loop, or step from another scheduler.
+pub struct Windows {
+    make: Open,
+    pending: Rc<Pending>,
+    slots: Vec<Slot>,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Windows {
+    pub fn new() -> Self {
+        Self::with_factory(Window::open)
+    }
+
+    pub fn with_factory<T: Surface + 'static>(
+        mut factory: impl FnMut(WindowOptions) -> Result<T, String> + 'static,
+    ) -> Self {
+        Self {
+            make: Box::new(move |options| Ok(Box::new(factory(options)?) as Box<dyn Surface>)),
+            slots: Vec::new(),
+            pending: Rc::default(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn handle(&self, key: &str) -> Option<WindowHandle> {
+        self.slots
+            .iter()
+            .find(|s| s.endpoint.handle.key() == key)
+            .map(|s| s.endpoint.handle.clone())
+    }
+
+    pub fn open(&mut self, spec: impl Into<AnyWindowSpec>) -> Result<WindowHandle, String> {
+        let spec = spec.into();
+        let handle = spec.handle();
+        self.install(vec![spec], None)?;
+        Ok(handle)
+    }
+
+    pub(crate) fn validate(&self, specs: &[AnyWindowSpec]) -> Result<(), String> {
+        let mut names: HashSet<&str> = self.slots.iter().map(|s| s.endpoint.handle.key()).collect();
+        for spec in specs {
+            for key in spec.keys() {
+                if key.trim().is_empty() {
+                    return Err("window key must not be blank".into())
+                }
+                if !names.insert(key) {
+                    return Err(format!("duplicate window {key:?}"))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install(
+        &mut self,
+        specs: Vec<AnyWindowSpec>,
+        options: Option<&Options>,
+    ) -> Result<(), String> {
+        self.validate(&specs)?;
+        let previous = self.slots.len();
+        for spec in specs {
+            if let Err(error) = spec.launch(self, None, options) {
+                self.slots.truncate(previous);
+                return Err(error)
+            }
+        }
+        Ok(())
+    }
+
+    fn create(&mut self, key: &str, options: &WindowOptions) -> Result<Box<dyn Surface>, String> {
+        (self.make)(options.clone()).map_err(|e| format!("open window {key:?}: {e}"))
+    }
+
+    fn mount(
+        &mut self,
+        surface: Box<dyn Surface>,
+        endpoint: Endpoint,
+        created: Option<Box<dyn FnOnce(WindowHandle)>>,
+        visible: bool,
+        parent: Option<WindowHandle>,
+        driver: impl Drive + 'static,
+    ) {
+        endpoint.attach(visible, surface.waker());
+        self.slots.push(Slot {
+            surface,
+            endpoint,
+            created,
+            parent,
+            driver: Box::new(driver),
+        });
+    }
+
+    /// Maximum host wait in milliseconds, shared across all live windows.
+    pub fn wait_ms(&self) -> Option<u32> {
+        self.slots.iter().map(Slot::wait_ms).min()
+    }
+
+    /// Pump nonblocking input and advance every visible surface by the
+    /// supplied interval. Returns false once the last primary retires.
+    pub fn step(&mut self, seconds: f64) -> Result<bool, String> {
+        if !seconds.is_finite() || seconds < 0. {
+            return Err("invalid window time step".into())
+        }
+        self.turn(0, || seconds)
+    }
+
+    pub fn run(&mut self) -> Result<(), String> {
+        let mut clock = Instant::now();
+        while let Some(delay) = self.wait_ms() {
+            let elapsed = clock.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            if !self.turn(delay.saturating_sub(elapsed), || {
+                let now = Instant::now();
+                let dt = now.duration_since(clock).as_secs_f64();
+                clock = now;
+                dt
+            })? {
+                break
+            }
+        }
+        Ok(())
+    }
+
+    fn turn(&mut self, wait: u32, seconds: impl FnOnce() -> f64) -> Result<bool, String> {
+        let _turn = Turn::begin(&self.pending)?;
+        let mut batches = Vec::with_capacity(self.slots.len());
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            let events = if i == 0 {
+                slot.surface.events(wait)
+            } else {
+                slot.surface.take_events()
+            };
+            batches.push(events.map_err(
+                |e| format!("input for {:?}: {e}",slot.endpoint.handle.key()),
+            )?);
+        }
+        let dt = seconds();
+        for (slot, events) in self.slots.iter_mut().zip(batches) {
+            if slot.parent.as_ref().is_some_and(WindowHandle::is_closed) {
+                slot.endpoint.retire();
+                continue
+            }
+            if let Some(created) = slot.created.take() {
+                created(slot.endpoint.handle.clone());
+            }
+            let outcome = slot
+                .driver
+                .advance(slot.surface.as_mut(), &slot.endpoint, events, dt)
+                .map_err(|e| format!("window {:?}: {e}",slot.endpoint.handle.key()))?;
+            match outcome {
+                Outcome::Continue => {}
+                Outcome::Retire => slot.endpoint.retire(),
+                Outcome::Quit => {
+                    self.slots.clear();
+                    self.pending.borrow_mut().clear();
+                    return Ok(false)
+                }
+            }
+        }
+        self.slots.retain(|s| !s.endpoint.handle.is_closed());
+        let requested = std::mem::take(&mut *self.pending.borrow_mut());
+        if !requested.is_empty() {
+            self.install(requested, None)?;
+        }
+        Ok(!self.slots.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests;

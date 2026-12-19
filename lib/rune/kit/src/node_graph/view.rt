@@ -1,0 +1,394 @@
+#![dialect(Rust)]
+
+//! Nodes and ports stay ordinary Rune elements. Paths and the background
+//! grid are painted behind them, and the marquee and draft wire above.
+
+mod input;
+mod paint;
+mod edges;
+mod ports;
+mod cards;
+
+use super::{
+    ArrowKeys,
+    ConnectionRequest,
+    ConnectionError,
+    GraphNode,
+    GraphNodeId,
+    GraphPortId,
+    GraphEdgeId,
+    GridStyle,
+    NodeGraphChange,
+    NodeGraphState,
+    NodeRenderCtx,
+    NodeGraphLook,
+    PortShape,
+    PortSpec,
+    PortStyle,
+    PortRenderCtx,
+    PortEndpoint,
+    PortTone,
+    DEFAULT_NUDGE_STEP,
+    rects_intersect,
+    geometry::{port_local_anchor_for_size, point_in_rect},
+};
+use crate::{Access, Kit};
+use rune_layout::prelude::{LengthPercentageAuto as Inset, Rect};
+use rune_runtime::{Color, El, Event, Tx, canvas_with};
+use std::rc::Rc;
+
+pub fn node_el_key(key: &str, id: &GraphNodeId) -> String {
+    format!("{key}:node:{id}")
+}
+
+pub fn edge_el_key(key: &str, id: &GraphEdgeId) -> String {
+    format!("{key}:edge:{id}")
+}
+
+pub fn port_el_key(key: &str, id: &GraphNodeId, port: &GraphPortId) -> String {
+    // Node and port IDs are user data and may contain the separator.
+    let escape = |s: &str| s.replace('%', "%25").replace(':', "%3A");
+    format!("{key}:port:{}:{}",escape(id.as_str()),escape(port.as_str()))
+}
+
+fn tone(k: &Kit, t: PortTone) -> Color {
+    match t {
+        PortTone::Neutral => k.c.text_muted,
+        PortTone::Accent => k.c.bg_accent,
+        PortTone::Success => k.c.success.fg,
+        PortTone::Warning => k.c.warning.fg,
+        PortTone::Danger => k.c.danger.fg,
+        PortTone::Info => k.c.info.fg,
+    }
+}
+
+/// The camera is centered. Attach elements to the actual layout center so
+/// the very first frame and a resize do not need a second measurement pass.
+fn at<S>(el: El<S>, state: &NodeGraphState, world: [f32; 2], dx: f32, dy: f32) -> El<S> {
+    let [x, y] = state.world_to_screen(world);
+    let [w, h] = state.camera.geom().viewport;
+    el.layout(|style| style.set_absolute_inset(Rect {
+        left: Inset::percent(0.5),
+        top: Inset::percent(0.5),
+        right: Inset::AUTO,
+        bottom: Inset::AUTO,
+    }))
+    .margin_x(x - 0.5 * w + dx)
+    .margin_y(y - 0.5 * h + dy)
+}
+
+struct Handlers<S> {
+    key: String,
+    access: Access<S, NodeGraphState>,
+    read_only: bool,
+    arrows: ArrowKeys,
+    nudge: f32,
+    validate: Box<dyn Fn(&ConnectionRequest) -> bool>,
+    reparent: Box<dyn Fn(&GraphNodeId, Option<&GraphNodeId>) -> bool>,
+    changed: Box<dyn Fn(&mut S, &mut Tx, NodeGraphChange)>,
+    activated: Box<dyn Fn(&mut S, &mut Tx, &GraphNodeId)>,
+    rejected: Box<dyn Fn(&mut S, &mut Tx, ConnectionError)>,
+}
+
+type Render<'a, S> = Box<dyn Fn(&GraphNode, NodeRenderCtx) -> El<S> + 'a>;
+
+pub struct NodeGraph<'a, S> {
+    state: &'a NodeGraphState,
+    h: Handlers<S>,
+    grid: GridStyle,
+    label: String,
+    card: Option<Render<'a, S>>,
+    ports: ports::Ports,
+    port: Option<Box<dyn Fn(&PortSpec, PortRenderCtx) -> El<S> + 'a>>,
+    style: Vec<Box<dyn FnOnce(&mut NodeGraphLook) + 'a>>,
+    viewport: Option<[f32; 2]>,
+    overscan: f32,
+}
+
+impl<'a, S: 'static> NodeGraph<'a, S> {
+    pub fn new(
+        key: impl Into<String>,
+        state: &'a NodeGraphState,
+        access: impl Fn(&mut S) -> &mut NodeGraphState + 'static,
+    ) -> Self {
+        Self {
+            state,
+            grid: GridStyle::default(),
+            label: "Node graph".into(),
+            card: None,
+            port: None,
+            ports: ports::Ports::default(),
+            style: Vec::new(),
+            viewport: None,
+            overscan: 96.0,
+            h: Handlers {
+                key: key.into(),
+                access: Rc::new(access),
+                read_only: false,
+                arrows: ArrowKeys::Nudge,
+                nudge: DEFAULT_NUDGE_STEP,
+                validate: Box::new(|_| true),
+                reparent: Box::new(|_, _| true),
+                changed: Box::new(|_, _, _| {}),
+                activated: Box::new(|_, _, _| {}),
+                rejected: Box::new(|_, _, _| {}),
+            },
+        }
+    }
+
+    pub fn label(mut self, value: impl Into<String>) -> Self {
+        self.label = value.into();
+        self
+    }
+
+    pub fn grid(mut self, value: GridStyle) -> Self {
+        self.grid = value;
+        self
+    }
+
+    /// Edit a copy of this view's Kit-derived graph palette.
+    pub fn with_look(mut self, apply: impl FnOnce(&mut NodeGraphLook) + 'a) -> Self {
+        self.style.push(Box::new(apply));
+        self
+    }
+
+    pub fn edge_width(self, width: f32) -> Self {
+        self.with_look(move |look| look.edge_width = width)
+    }
+
+    pub fn port_radius(self, radius: f32) -> Self {
+        self.with_look(move |look| look.port_radius = radius)
+    }
+
+    pub fn port_hit_size(self, size: f32) -> Self {
+        self.with_look(move |look| look.port_hit_size = size)
+    }
+
+    pub fn port_shape(mut self, shape: PortShape) -> Self {
+        self.ports.shape = shape;
+        self
+    }
+    /// Resolve visual defaults from the current typed port. State overrides
+    /// take precedence field by field. This function must be deterministic.
+    pub fn port_style_for(
+        mut self,
+        f: impl Fn(&GraphNode, &PortSpec) -> PortStyle + 'static,
+    ) -> Self {
+        self.ports.resolve = Some(Rc::new(f));
+        self
+    }
+    /// Override only the decorative child. The graph retains focus, capture,
+    /// keyboard activation and the port's accessible label.
+    pub fn port_view(mut self, render: impl Fn(&PortSpec, PortRenderCtx) -> El<S> + 'a) -> Self {
+        self.port = Some(Box::new(render));
+        self
+    }
+
+    pub fn read_only(mut self, yes: bool) -> Self {
+        self.h.read_only = yes;
+        self
+    }
+
+    pub fn arrow_keys(mut self, policy: ArrowKeys) -> Self {
+        self.h.arrows = policy;
+        self
+    }
+
+    pub fn nudge_step(mut self, step: f32) -> Self {
+        if step.is_finite() && step > 0.0 {
+            self.h.nudge = step;
+        }
+        self
+    }
+    /// Supply known bounds for large canvases to mount only visible cards.
+    pub fn viewport(mut self, bounds: [f32; 2]) -> Self {
+        if bounds.iter().all(|n| n.is_finite() && *n > 0.0) {
+            self.viewport = Some(bounds);
+        }
+        self
+    }
+
+    pub fn overscan(mut self, points: f32) -> Self {
+        self.overscan = points.max(0.0);
+        self
+    }
+
+    pub fn node_view(mut self, f: impl Fn(&GraphNode, NodeRenderCtx) -> El<S> + 'a) -> Self {
+        self.card = Some(Box::new(f));
+        self
+    }
+
+    pub fn validate(mut self, f: impl Fn(&ConnectionRequest) -> bool + 'static) -> Self {
+        self.h.validate = Box::new(f);
+        self
+    }
+
+    pub fn can_reparent(
+        mut self,
+        f: impl Fn(&GraphNodeId, Option<&GraphNodeId>) -> bool + 'static,
+    ) -> Self {
+        self.h.reparent = Box::new(f);
+        self
+    }
+
+    pub fn on_change(mut self, f: impl Fn(&mut S, &mut Tx, NodeGraphChange) + 'static) -> Self {
+        self.h.changed = Box::new(f);
+        self
+    }
+
+    pub fn on_activate(mut self, f: impl Fn(&mut S, &mut Tx, &GraphNodeId) + 'static) -> Self {
+        self.h.activated = Box::new(f);
+        self
+    }
+
+    pub fn on_reject(mut self, f: impl Fn(&mut S, &mut Tx, ConnectionError) + 'static) -> Self {
+        self.h.rejected = Box::new(f);
+        self
+    }
+
+    pub fn build(self, k: &Kit) -> El<S> {
+        let Self {
+            state,
+            h,
+            grid,
+            label,
+            card,
+            port,
+            ports,
+            style,
+            viewport,
+            overscan,
+        } = self;
+        let k = *k;
+        let mut look = NodeGraphLook::from_kit(&k);
+        for apply in style {
+            apply(&mut look);
+        }
+        let look = look.sanitized();
+        let wire_ports = ports.clone();
+        let h = Rc::new(h);
+        let canvas = h.access.clone();
+        let overlay = h.access.clone();
+        let drag = h.clone();
+        let input = h.clone();
+        let observe = h.clone();
+        let area = viewport.map(|bounds| {
+            state.measure(bounds);
+            state.visible_world_rect(bounds, overscan + 12.0 / state.scale())
+        });
+        let mut root = canvas_with(move |s, list, r| paint::background(
+            list,
+            r,
+            canvas(s),
+            &k,
+            grid,
+            look,
+            &wire_ports,
+        )).key(h.key.clone())
+            .role("group")
+            .label(label)
+            .description(
+                "Drag to pan or move, Shift and drag to select. Brackets cycle nodes. Enter on two ports connects them. Zero fits the graph.",
+            )
+            .value(
+                format!("{} nodes, {} edges, {}% zoom",state.nodes.len(),state.edges.len(),(100.0*state.scale()).round()),
+            )
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .clip(true)
+            .radius(k.radius.md)
+            .focusable(true)
+            .focus_ring(look.focus_ring_width, look.focus_ring)
+            .on_preview(move |s, tx, event| {
+                if matches!(event,Event::PointerDown{..}|Event::PointerMove{..}|Event::PointerUp{..}|Event::Scroll{..})
+                {
+                    let g = (observe.access)(s);
+                    g.measure([tx.rect.w, tx.rect.h]);
+                    g.pointer = [tx.local().x, tx.local().y];
+                }
+                false
+            })
+            .on_drag(move |s, d, tx| drag.drag(s, d, tx, input::Target::Background))
+            .on_event(move |s, tx, event| input.root(s, tx, event));
+        let rects = state.compute_effective_rects();
+        for groups in [true, false] {
+            for (node, &bounds) in state.nodes.iter().zip(&rects) {
+                if !bounds.iter().all(|v| v.is_finite()) || state.is_group(&node.id) != groups {
+                    continue
+                }
+                if let Some(visible) = area
+                    && !rects_intersect(bounds, visible)
+                    && !state.is_node_actively_dragged(&node.id)
+                    && !state
+                        .phase
+                        .connecting_from()
+                        .is_some_and(|p| p.node == node.id)
+                {
+                    continue
+                }
+                let [x, y, w, height] = bounds;
+                root = root.child(cards::node(
+                    &h,
+                    state,
+                    node,
+                    bounds,
+                    &k,
+                    card.as_deref(),
+                    groups,
+                ));
+                for spec in &node.ports {
+                    if let Some([u, v]) = port_local_anchor_for_size(node, [w, height], &spec.id) {
+                        let endpoint = PortEndpoint {
+                            node: node.id.clone(),
+                            port: spec.id.clone(),
+                        };
+                        root = root.child(cards::port(
+                            &h,
+                            state,
+                            node,
+                            spec,
+                            endpoint,
+                            [x + u, y + v],
+                            look,
+                            &ports,
+                            port.as_deref(),
+                        ));
+                    }
+                }
+            }
+        }
+        let index = state.node_index_map();
+        for edge in &state.edges {
+            let Some(at_world) = state.resolve_edge_midpoint_with_rects(&index, &rects, edge) else {
+                continue
+            };
+            if let Some(visible) = area
+                && !point_in_rect(at_world, visible)
+            {
+                continue
+            }
+            root = root.child(cards::edge(&h, state, edge, at_world, &k));
+        }
+        root.child(
+            canvas_with(move |s, list, r| paint::overlay(list, r, overlay(s), &k, look))
+                .inset(0.0)
+                .pointer_passthrough(true)
+                .aria_hidden(true)
+                .z_index(10),
+        )
+    }
+}
+
+impl NodeGraphState {
+    fn measure(&self, dimensions: [f32; 2]) {
+        let geom = self.camera.geom();
+        self.measure_viewport(
+            dimensions,
+            geom.padding.max(22.0),
+            geom.min_scale,
+            geom.max_scale,
+        );
+    }
+}

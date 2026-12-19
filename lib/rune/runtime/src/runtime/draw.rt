@@ -1,0 +1,349 @@
+#![dialect(Rust)]
+
+mod keep;
+
+pub(super) use keep::Keep;
+pub use keep::PaintReuse;
+
+#[cfg(test)]
+mod tests;
+
+use super::Runtime;
+use crate::tree::{Node, Tree};
+use rune_motion::NodeId;
+use rune_paint::Transform;
+use crate::{Point, ScrollInteraction, BlendMode, Color, DisplayList, Gradient, Layer, tok};
+
+#[derive(Default)]
+struct Interaction {
+    hover: Option<usize>,
+    press: Option<usize>,
+    focused: Option<usize>,
+    ring: Option<Color>,
+    pointer: Point,
+    reveal: Vec<usize>,
+    scroll: ScrollInteraction,
+    next: Option<f64>,
+}
+
+impl Interaction {
+    fn overlay<S>(&self, node: &Node<S>, index: usize) -> Option<Color> {
+        let within = |j| index <= j && j < node.end;
+        if node.disabled || !self.hover.is_some_and(within) {
+            return None;
+        }
+        let style = &node.el.style;
+        if self.press.is_some_and(within) {
+            style.pressed.or(style.hover)
+        } else {
+            style.hover
+        }
+    }
+}
+
+impl<S> Runtime<S> {
+    /// Command reuse during the last paint, before rasterization.
+    pub fn paint_reuse(&self) -> PaintReuse {
+        self.retained_paint.stats()
+    }
+
+    /// Disable retained painting for a fresh reference recording, or enable
+    /// it again. The next frame always rebuilds after the mode changes.
+    pub fn set_retained_paint(&mut self, enabled: bool) {
+        if self.retained_paint.set_enabled(enabled) {
+            self.painting = true;
+        }
+    }
+
+    pub(super) fn paint(&mut self) {
+        let mut reveal = Vec::new();
+        let mut ancestor = self.hover.and_then(|id| self.tree.index(id));
+        while let Some(i) = ancestor {
+            let node = &self.tree.nodes[i];
+            if let Some(key) = &node.el.reveal_chrome {
+                if let Some(target) = self.tree.named(key) {
+                    reveal.push(target);
+                }
+            }
+            ancestor = node.parent;
+        }
+        let mut input = Interaction {
+            pointer: self.pointer,
+            reveal,
+            scroll: ScrollInteraction {
+                time: self.cx.time,
+                reduced_motion: self.cx.reduced_motion(),
+                drag: self.capture.filter(|c| c.chrome).and_then(|c| c.drag),
+                ..ScrollInteraction::default()
+            },
+            next: None,
+            hover: self.hover.and_then(|id| self.tree.index(id)),
+            press: self.capture.and_then(|c| self.tree.index(c.target)),
+            focused: self
+                .focus
+                .filter(|_| self.active)
+                .and_then(|id| self.tree.index(id)),
+            ring: self
+                .keyboard
+                .then(|| tok::accent(0, self.cx.env.system_dark)),
+        };
+        for &index in &self.tree.timed_canvases {
+            let node = &self.tree.nodes[index];
+            if let Some(sample) = node
+                .el
+                .canvas
+                .as_ref()
+                .and_then(|canvas| canvas.sample.as_ref())
+            {
+                let visible = node.pose.opacity > 0.0
+                    && node.bounds().intersection(node.clip).is_some();
+                if let Some(due) = sample(self.cx.time, self.cx.reduced_motion(), visible) {
+                    if visible && due.is_finite() {
+                        input.next = Some(input.next.map_or(due, |old| old.min(due)));
+                    }
+                }
+            }
+        }
+        self.retained_paint.prepare(
+            &self.tree.nodes,
+            &self.tree.paint_order,
+            &input,
+            self.tree.paint_revision,
+        );
+        self.list.clear();
+        paint_nodes(
+            &self.tree.nodes,
+            &self.tree.paint_order,
+            &mut self.list,
+            Some(&mut self.state),
+            &mut input,
+            &mut self.retained_paint,
+        );
+        self.paint_due = input.next;
+        for exit in &self.tree.exits {
+            let Some(p) = self.tree.scene.presented(NodeId(exit.id)) else {
+                continue
+            };
+            let [a, b, c, d, tx, ty] = p.affine();
+            let transform = Transform::translation(
+                p.rect.x - exit.origin.x,
+                p.rect.y - exit.origin.y,
+            ).then(Transform::new(a, b, c, d, tx, ty))
+                .then(Transform::translation(-exit.scroll.x, -exit.scroll.y))
+                .then(exit.parent);
+            let opacity = p.opacity * exit.parent_opacity;
+            if opacity <= 0.0 || transform.inverse().is_none() {
+                continue
+            }
+            self.list.push_clip(exit.clip, 0.0);
+            self.list.push_layer(Layer {
+                opacity,
+                blur: p.blur,
+                ..exit.layer
+            });
+            self.list.push_transform(transform);
+            self.list
+                .commands
+                .extend(exit.list.commands.iter().cloned());
+            self.list.pop_transform();
+            self.list.pop_layer();
+            self.list.pop_clip();
+        }
+    }
+}
+
+impl<S> Tree<S> {
+    pub(crate) fn snapshot_branch(nodes: &[Node<S>], order: &[usize]) -> DisplayList {
+        let mut list = DisplayList::new();
+        paint_nodes(
+            nodes,
+            order,
+            &mut list,
+            None,
+            &mut Interaction::default(),
+            &mut Keep::default(),
+        );
+        list
+    }
+}
+
+/// A detached subtree retains only its display commands. Its root transform
+/// and opacity stay with the scene so they can keep changing without applying
+/// their starting values a second time.
+fn paint_nodes<S>(
+    nodes: &[Node<S>],
+    order: &[usize],
+    list: &mut DisplayList,
+    mut state: Option<&mut S>,
+    input: &mut Interaction,
+    keep: &mut Keep,
+) {
+    let detached = state.is_none().then(|| order[0]);
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut position = 0;
+    while position < order.len() {
+        let i = order[position];
+        while let Some(&(j, at)) = stack.last() {
+            if nodes[i].visual_parent() == Some(j) {
+                break
+            }
+            nodes[j].end_paint(list, detached != Some(j), j, input);
+            keep.finish(at, list);
+            stack.pop();
+        }
+        let n = &nodes[i];
+        if n.pose.opacity <= 0.0
+            || (n.pose.world != Transform::IDENTITY && n.pose.world.inverse().is_none())
+            || keep.replay(position, list)
+        {
+            position += n.paint_span;
+            continue
+        }
+        let focused = input.focused == Some(i);
+        n.begin_paint(
+            list,
+            state.as_deref_mut(),
+            detached != Some(i),
+            input.overlay(n, i),
+            focused,
+        );
+        stack.push((i, position));
+        position += 1;
+    }
+    for &(i, position) in stack.iter().rev() {
+        nodes[i].end_paint(list, detached != Some(i), i, input);
+        keep.finish(position, list);
+    }
+}
+
+impl<S> Node<S> {
+    fn begin_paint(
+        &self,
+        list: &mut DisplayList,
+        state: Option<&mut S>,
+        local: bool,
+        overlay: Option<Color>,
+        focused: bool,
+    ) {
+        let style = &self.el.style;
+        if let Some(clip) = self.section_clip() {
+            list.push_clip(clip, 0.0);
+        }
+        if local && self.pose.transform != Transform::IDENTITY {
+            list.push_transform(self.pose.transform);
+        }
+        if local && self.pose.layer != Layer::default() {
+            list.push_layer(self.pose.layer);
+        }
+        if self.feather() > 0.0 {
+            list.push_layer(Layer::default());
+        }
+        let r = self.rect;
+        let visible = self.bounds().intersection(self.clip).is_some();
+        if visible {
+            if style.backdrop_blur > 0.0 {
+                list.backdrop_blur(r, self.pose.radius, style.backdrop_blur);
+            }
+            if let Some(s) = &style.shadow {
+                list.shadow(r, self.pose.radius, s.dx, s.dy, s.blur, s.spread, s.color);
+            }
+            self.draw_stuck_shadows(list);
+            if let Some(c) = self.pose.fill {
+                list.rect(r, self.pose.radius, c);
+            }
+            if let Some(gradient) = &style.gradient {
+                list.gradient(r, self.pose.radius, gradient.clone());
+            }
+            if let Some((image, options)) = &self.el.image {
+                list.image_with(r, self.pose.radius, image.clone(), *options);
+            }
+            if let Some(c) = overlay {
+                list.rect(r, self.pose.radius, c);
+            }
+            if let Some((w, c)) = style.border {
+                list.border(r, self.pose.radius, w, c);
+            }
+        }
+        if self.clips() {
+            list.push_clip(r, self.pose.radius);
+        }
+        if !visible {
+            return
+        }
+        if let Some(layout) = self.display_text() {
+            self.draw_text(list, layout, focused);
+        }
+        if let Some(canvas) = &self.el.canvas {
+            if let Some(state) = state {
+                let start = list.len();
+                (canvas.draw)(state, list, self.inner());
+                if self.can_exit {
+                    let mut snapshot = canvas.snapshot.borrow_mut();
+                    snapshot.clear();
+                    snapshot.extend_from_slice(&list.commands[start..]);
+                }
+            } else {
+                list.commands.extend_from_slice(&canvas.snapshot.borrow());
+            }
+        }
+    }
+
+    fn end_paint(
+        &self,
+        list: &mut DisplayList,
+        local: bool,
+        index: usize,
+        input: &mut Interaction,
+    ) {
+        let focus = input.ring.filter(|_| input.focused == Some(index));
+        if let Some(chrome) = &self.el.chrome {
+            let hovered = input.hover.is_some_and(|j| j >= index && j < self.end);
+            let mut interaction = input.scroll;
+            if input.press != Some(index) {
+                interaction.drag = None;
+            }
+            interaction.targeted = input.reveal.contains(&index);
+            if hovered && !self.disabled {
+                interaction.pointer = self.chrome_point(input.pointer);
+            }
+            if let Some(delay) = chrome.draw(list, self.scroll_area(), interaction) {
+                let due = interaction.time + delay.as_secs_f64();
+                input.next = Some(input.next.map_or(due, |other| other.min(due)));
+            }
+        }
+        if self.clips() {
+            list.pop_clip();
+        }
+        let depth = self.feather();
+        if depth > 0.0 {
+            // Erase only the isolated row, never content behind it.
+            let mut strip = self.rect;
+            strip.y = strip.bottom() - depth;
+            strip.h = depth;
+            list.push_layer(Layer {
+                blend: BlendMode::DstOut,
+                ..Layer::default()
+            });
+            list.gradient(
+                strip,
+                0.0,
+                Gradient::vertical(Color::TRANSPARENT, Color::BLACK),
+            );
+            list.pop_layer();
+            list.pop_layer();
+        }
+        if let Some(accent) = focus {
+            let (w, c) = self.el.style.focus_ring.unwrap_or((2.0, accent));
+            list.border(self.rect, self.pose.radius, w, c);
+        }
+        if local && self.pose.layer != Layer::default() {
+            list.pop_layer();
+        }
+        if local && self.pose.transform != Transform::IDENTITY {
+            list.pop_transform();
+        }
+        if self.section_clip().is_some() {
+            list.pop_clip();
+        }
+    }
+}

@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! A stack of directory tasks and a count of active visits. The queue is
+//! complete exactly when neither a queued nor an active task can add work.
+//! Filesystem operations and user callbacks run outside the scheduler lock.
+
+use super::{DirEntry, Error, Filters, engine::{Task, roots}};
+use std::path::PathBuf;
+use std::sync::{Condvar, Mutex};
+use std::thread;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkState {
+    Continue,
+    Skip,
+    Quit,
+}
+
+pub trait ParallelVisitor: Send {
+    fn visit(&mut self, entry: Result<DirEntry, Error>) -> WalkState;
+}
+
+pub trait ParallelVisitorBuilder<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's>;
+}
+
+impl<'s, P: ParallelVisitorBuilder<'s>> ParallelVisitorBuilder<'s> for &mut P {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        (**self).build()
+    }
+}
+
+struct Callback<F>(F);
+
+impl<F: FnMut(Result<DirEntry, Error>) -> WalkState + Send> ParallelVisitor for Callback<F> {
+    fn visit(&mut self, entry: Result<DirEntry, Error>) -> WalkState {
+        (self.0)(entry)
+    }
+}
+
+struct Pending {
+    tasks: Vec<Task>,
+    running: usize,
+    done: bool,
+}
+
+struct Queue {
+    inner: Mutex<Pending>,
+    ready: Condvar,
+}
+
+impl Queue {
+    fn new(tasks: Vec<Task>) -> Self {
+        Self {
+            inner: Mutex::new(Pending {
+                tasks,
+                running: 0,
+                done: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn take(&self) -> Option<Task> {
+        let mut state = self.inner.lock().unwrap();
+        loop {
+            if state.done {
+                return None;
+            }
+            if let Some(task) = state.tasks.pop() {
+                state.running += 1;
+                return Some(task);
+            }
+            if state.running == 0 {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+
+    fn complete(&self, action: WalkState, children: Vec<Task>) {
+        let mut state = self.inner.lock().unwrap();
+        state.running -= 1;
+        if state.done {
+            return;
+        }
+        let scheduled = match action {
+            WalkState::Quit => {
+                state.done = true;
+                0
+            }
+            WalkState::Skip => 0,
+            WalkState::Continue => {
+                let count = children.len();
+                state.tasks.extend(children);
+                count
+            }
+        };
+        let finished = state.done || (state.running == 0 && state.tasks.is_empty());
+        drop(state);
+        // Leaf visits create no work for idle peers. Avoid waking the
+        // entire pool on every file of a large, flat directory.
+        if finished || scheduled > 1 {
+            self.ready.notify_all();
+        } else if scheduled == 1 {
+            self.ready.notify_one();
+        }
+    }
+
+    fn work(&self, filters: &Filters, mut visitor: Box<dyn ParallelVisitor + '_>) {
+        while let Some(task) = self.take() {
+            let step = filters.visit(task);
+            let action = step
+                .entry
+                .map_or(WalkState::Continue, |entry| visitor.visit(entry));
+            self.complete(action, step.children);
+        }
+    }
+}
+
+pub struct WalkParallel {
+    filters: Filters,
+    paths: Vec<PathBuf>,
+    threads: usize,
+}
+
+impl WalkParallel {
+    pub(super) fn new(filters: Filters, paths: Vec<PathBuf>) -> Self {
+        let threads = filters.settings.threads;
+        Self {
+            filters,
+            paths,
+            threads,
+        }
+    }
+
+    /// A fresh callback is created for each worker. It may borrow data
+    /// from the caller and maintain mutable state local to that worker.
+    pub fn run<'s>(
+        &'s self,
+        mut make: impl FnMut() -> Box<dyn FnMut(Result<DirEntry, Error>) -> WalkState + Send + 's>,
+    ) {
+        self.workers(self.threads, true, || Box::new(Callback(make())))
+    }
+
+    pub fn visit<'s>(&'s self, builder: &mut dyn ParallelVisitorBuilder<'s>) {
+        self.workers(self.threads, true, || builder.build())
+    }
+
+    pub(super) fn run_files<'s, F>(&'s self, threads: usize, mut make: impl FnMut() -> F)
+    where
+        F: FnMut(Result<DirEntry, Error>) -> WalkState + Send + 's,
+    {
+        self.workers(threads, false, || Box::new(Callback(make())))
+    }
+
+    fn workers<'s>(
+        &'s self,
+        threads: usize,
+        prepare: bool,
+        mut make: impl FnMut() -> Box<dyn ParallelVisitor + 's>,
+    ) {
+        let tasks = if prepare {
+            // The visitor API creates a setup visitor before constructing
+            // worker state. It can stop a failed root before threads start.
+            let mut setup = make();
+            let mut ready = Vec::new();
+            for path in &self.paths {
+                match self.filters.prepare(path.clone()) {
+                    Ok(task) => ready.push(task),
+                    Err(e) => {
+                        if setup.visit(Err(e)) == WalkState::Quit {
+                            return;
+                        }
+                    }
+                }
+            }
+            ready.reverse();
+            ready
+        } else {
+            roots(&self.paths)
+        };
+        if tasks.is_empty() {
+            return;
+        }
+        let count = if threads == 0 {
+            thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(12)
+        } else {
+            threads
+        };
+        let queue = Queue::new(tasks);
+        let filters = &self.filters;
+        thread::scope(|scope| {
+            let worker = make();
+            for _ in 1..count {
+                let visitor = make();
+                let queue = &queue;
+                if thread::Builder::new()
+                    .spawn_scoped(scope, move || queue.work(filters, visitor))
+                    .is_err()
+                {
+                    // Already started workers and the calling thread can drain
+                    // the queue if another OS thread cannot be created.
+                    break;
+                }
+            }
+            queue.work(filters, worker);
+        });
+    }
+}

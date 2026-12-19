@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+
+//! One Tab stop per composite control. Remember a retained identity rather
+//! than an index, so reordering keyed children cannot move the Tab stop.
+
+mod stepping;
+mod virtualized;
+
+use super::{Id, Runtime};
+use crate::{FocusGroupMove, MouseButton, Tx};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct Roving {
+    memory: HashMap<Id, Id>,
+    pending: Option<virtualized::Pending>,
+    prefix: String,
+    typing: Option<(Id, f64)>,
+}
+
+impl Roving {
+    fn reset(&mut self) {
+        self.prefix.clear();
+        self.typing = None;
+    }
+
+    fn typed(&mut self, group: Id, text: &str, now: f64) -> bool {
+        if !self
+            .typing
+            .is_some_and(|(id, t)| id == group && now - t < 1.0)
+            || self.prefix.len() >= 256
+        {
+            self.prefix.clear();
+        }
+        self.typing = Some((group, now));
+        self.prefix.push_str(text);
+        let first = self.prefix.chars().next().unwrap();
+        let cycle = self.prefix.chars().all(|ch| ch == first);
+        if cycle {
+            self.prefix.truncate(first.len_utf8());
+        }
+        cycle
+    }
+}
+
+fn starts_with(label: &str, prefix: &str) -> bool {
+    let mut chars = label.chars().flat_map(char::to_lowercase);
+    prefix
+        .chars()
+        .flat_map(char::to_lowercase)
+        .all(|c| chars.next() == Some(c))
+}
+
+impl<S> Runtime<S> {
+    pub(super) fn reconcile_groups(&mut self) {
+        let tree = &self.tree;
+        self.roving.memory.retain(|group, item| tree.index(*group).is_some_and(|i| {
+            tree.nodes[i]
+                .el
+                .navigation
+                .as_ref()
+                .is_some_and(|n| n.group && n.memory)
+        }) && tree.index(*item).is_some());
+    }
+
+    fn is_group(&self, i: usize) -> bool {
+        self.tree.nodes[i]
+            .el
+            .navigation
+            .as_ref()
+            .is_some_and(|n| n.group)
+    }
+
+    /// A control inside a focusable item (for example its close button)
+    /// is independent. A modal is also a hard boundary for group discovery.
+    fn group(&self, i: usize) -> Option<usize> {
+        let n = &self.tree.nodes[i];
+        if n.el.trap || n.el.navigation.as_ref().is_some_and(|nav| !nav.member) {
+            return None
+        }
+        let mut parent = n.parent;
+        while let Some(j) = parent {
+            let p = &self.tree.nodes[j];
+            if self.is_group(j) {
+                return Some(j)
+            }
+            if p.el.semantics.focusable || p.el.trap {
+                break
+            }
+            parent = p.parent;
+        }
+        None
+    }
+
+    pub(super) fn remember_group(&mut self, index: Option<usize>) {
+        let group = index.and_then(|i| self.group(i));
+        if self.roving.typing.is_some_and(|(id, _)| group.is_none_or(|g| self.tree.nodes[g].id
+            != id))
+        {
+            self.roving.reset();
+        }
+        if let (Some(g), Some(i)) = (group, index) {
+            let owner = &self.tree.nodes[g];
+            if owner.el.navigation.as_ref().unwrap().memory {
+                self.roving.memory.insert(owner.id, self.tree.nodes[i].id);
+            }
+        }
+    }
+
+    fn members(&self, group: usize) -> impl Iterator<Item = usize> + '_ {
+        (group + 1..self.tree.nodes[group].end).filter(move |&i| {
+            let n = &self.tree.nodes[i];
+            n.accepts_focus() && !n.hidden && self.group(i) == Some(group)
+        })
+    }
+
+    fn selected(&self, i: usize) -> bool {
+        let el = &self.tree.nodes[i].el;
+        let sem = &el.semantics;
+        el.navigation
+            .as_ref()
+            .and_then(|n| n.selected)
+            .unwrap_or(sem.selected == Some(true) || sem.checked == Some(true))
+    }
+
+    /// Within an opt-in group, follow an external selection change
+    /// without invoking the action that may have caused the change.
+    pub(super) fn sync_group_selection(&mut self) {
+        let Some(i) = self.focus.and_then(|id| self.tree.index(id)) else {
+            return
+        };
+        let Some(group) = self.group(i) else { return };
+        let nav = self.tree.nodes[group].el.navigation.as_ref().unwrap();
+        if nav.follows != Some(true)
+            || self.tree.nodes[i].el.field.is_some()
+            || self.selected(i)
+            || !self.follows(group, i)
+        {
+            return
+        }
+        let selected = self
+            .members(group)
+            .find(|&j| self.selected(j) && self.follows(group, j));
+        if let Some(target) = selected {
+            self.set_focus(Some(target), self.keyboard);
+        }
+    }
+
+    fn entry(&self, group: usize, reverse: bool) -> Option<usize> {
+        let owner = &self.tree.nodes[group];
+        let nav = owner.el.navigation.as_ref().unwrap();
+        let memory = self.roving.memory.get(&owner.id);
+        let winner = self.members(group).min_by_key(|&i| {
+            let n = &self.tree.nodes[i];
+            if !nav.active.is_empty() && n.el.name == nav.active {
+                0
+            } else if nav.memory && memory == Some(&n.id) {
+                1
+            } else if self.selected(i) {
+                2
+            } else {
+                3
+            }
+        })?;
+        // A scrolled list can mount rows outside its visible band. Enter
+        // where the reader is instead of revealing an overscan neighbor.
+        let visible = |i: usize| {
+            let n = &self.tree.nodes[i];
+            n.bounds().intersection(n.clip).is_some()
+        };
+        if visible(winner) {
+            return Some(winner)
+        }
+        let mut shown = self.members(group).filter(|&i| visible(i));
+        let in_view = if reverse { shown.last() } else { shown.next() };
+        in_view.or(Some(winner))
+    }
+
+    /// Count each group's entry once, even if the selected member is near
+    /// the end. The current item stays its group's stop until focus leaves.
+    pub(super) fn next_tab(&self, reverse: bool) -> Option<usize> {
+        let root = self.trap().unwrap_or(0);
+        let end = self.tree.nodes.get(root)?.end;
+        let len = end - root;
+        let current = self
+            .focus
+            .and_then(|id| self.tree.index(id))
+            .filter(|&i| root <= i && i < end);
+        let anchor = current.map_or(if reverse { 0 } else { len - 1 }, |i| i - root);
+        let mut entries = HashMap::new();
+        if let Some(group) = current.and_then(|i| self.group(i)) {
+            entries.insert(group, current);
+        }
+        for step in 1..=len {
+            let pos = if reverse {
+                anchor + len - step
+            } else {
+                anchor + step
+            };
+            let i = root + pos % len;
+            let n = &self.tree.nodes[i];
+            if n.hidden || !n.accepts_focus() {
+                continue
+            }
+            if let Some(g) = self.group(i) {
+                let stop = entries.entry(g).or_insert_with(|| self.entry(g, reverse));
+                if *stop != Some(i) {
+                    continue
+                }
+            }
+            return Some(i)
+        }
+        None
+    }
+
+    fn follows(&self, group: usize, i: usize) -> bool {
+        let item = &self.tree.nodes[i].el;
+        item.navigation
+            .as_ref()
+            .and_then(|n| n.follows)
+            .or_else(|| self.tree.nodes[group]
+                .el
+                .navigation
+                .as_ref()
+                .unwrap()
+                .follows)
+            .unwrap_or(matches!(item.semantics.role.as_str(), "radio" | "tab"))
+    }
+
+    pub(super) fn item_takes_return(&self, i: usize) -> bool {
+        let item = &self.tree.nodes[i].el;
+        if let Some(explicit) = item.navigation.as_ref().and_then(|nav| nav.on_return) {
+            return explicit
+        }
+        item.semantics.role == "link"
+            || self.group(i).is_some_and(|group| {
+                matches!(self.tree.nodes[group].el.semantics.role.as_str(),
+                "menu" | "listbox" | "list" | "tree" | "grid")
+                    || (item.semantics.role == "tab" && !self.follows(group, i))
+            })
+    }
+
+    fn move_item(&mut self, group: usize, target: usize, index: usize) {
+        let item = &self.tree.nodes[target];
+        let changed = self.focus != Some(item.id);
+        self.set_focus(Some(target), true);
+        if !changed {
+            return
+        }
+        if self.follows(group, target) {
+            self.press(target, MouseButton::Left);
+        }
+        let owner = &self.tree.nodes[group];
+        if let Some(move_to) = &owner.el.navigation.as_ref().unwrap().on_move {
+            let name = &self.tree.nodes[target].el.name;
+            let key = (!name.is_empty()).then(|| name.clone());
+            let mut tx = Tx::new(owner, self.pointer, self.mods, self.cx.time);
+            move_to(&mut self.state, FocusGroupMove { index, key }, &mut tx);
+            self.apply_tx(tx);
+        }
+    }
+}

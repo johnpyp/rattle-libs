@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+//! Agent Transcript Readable Format. One deterministic Markdown view of
+//! an ATIF document. No file, media, network or provider lookups.
+
+mod catalog;
+mod guide;
+mod native;
+mod prose;
+
+use catalog::Catalog;
+use native::{Call, Fields, Guide, Original, Part, attributes, parts};
+use rattle_atif::{ObservationResult, Source, Step, ToolCall, Trajectory};
+use rattle_json::{Json, OrderedJson as Value};
+use std::collections::BTreeMap;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    /// Recorded exclusive cutoff or the last agent step.
+    #[default]
+    Input,
+    /// Stop before a named agent step, without its observations.
+    Before(usize),
+    Complete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Responses,
+    Messages,
+    Codex,
+    Gemini,
+}
+
+pub fn markdown(trajectory: &Trajectory) -> Result<String> {
+    View::Input.render(trajectory)
+}
+
+impl View {
+    pub fn render(self, trajectory: &Trajectory) -> Result<String> {
+        self.draw(trajectory, Original(None))
+    }
+
+    /// Retain source member order in native declarations and JSON examples.
+    pub fn render_json(self, text: &str) -> Result<String> {
+        let raw = text.parse::<Value>().map_err(|e| e.to_string())?;
+        let data = raw
+            .clone()
+            .into_json()
+            .map_err(|_| "Expected distinct JSON object names.")?;
+        let run: Trajectory = rattle_json::from_value(&data).map_err(|e| e.to_string())?;
+        drop(data);
+        self.draw(&run, Original(Some(&raw)))
+    }
+
+    fn draw(self, run: &Trajectory, raw: Original<'_>) -> Result<String> {
+        run.validate().map_err(|e| e.to_string())?;
+        let guide: Guide = attributes(&run.extra)?;
+        let stop = guide.cutoff(run, self)?;
+        let mut page = Page {
+            dialect: guide.dialect(&run.agent.name)?,
+            matched_ticks: run.agent.name != "Antigravity CLI",
+            catalog: Catalog::new(&run.agent, raw.field("agent"))?,
+            blocks: Vec::new(),
+        };
+        page.guide(&run.agent.name, &guide, run, stop)?;
+        let rows: Vec<Fields> = run
+            .steps
+            .iter()
+            .map(|step| attributes(&step.extra))
+            .collect::<Result<_>>()?;
+        if !rows.iter().any(|entry| entry.declarations.is_some()) {
+            for tool in run.agent.tool_definitions.as_deref().unwrap_or(&[]) {
+                page.declare(&Value::String(tool.function.name.clone()), "", "", false)?;
+            }
+        }
+        let mut pending: BTreeMap<usize, Vec<Pending<'_>>> = BTreeMap::new();
+        let source = raw.field("steps");
+        for (i, (step, meta)) in run.steps.iter().zip(&rows).enumerate() {
+            if stop == Some(step.step_id) {
+                break;
+            }
+            let original = source.index(i);
+            let role = meta.role.as_deref().unwrap_or(match step.source {
+                Source::User => "user",
+                Source::System => "system",
+                Source::Agent => "assistant",
+            });
+            page.message(step, meta, original, role)?;
+            let mut names = BTreeMap::new();
+            for (j, call) in step.tool_calls.as_deref().unwrap_or(&[]).iter().enumerate() {
+                names.insert(call.tool_call_id.as_str(), call.function_name.as_str());
+                page.call(call, original.field("tool_calls").index(j), role)?;
+            }
+            if let Some(observation) = &step.observation {
+                for (j, result) in observation.results.iter().enumerate() {
+                    let meta: Fields = attributes(&result.extra)?;
+                    let after = meta.after_step_id.unwrap_or(step.step_id);
+                    if after < step.step_id || after > run.steps.len() {
+                        return Err("Observation placement is outside the valid history.".into());
+                    }
+                    let name = result
+                        .source_call_id
+                        .as_deref()
+                        .and_then(|id| names.get(id).copied());
+                    pending.entry(after).or_default().push(Pending {
+                        result,
+                        name,
+                        meta,
+                        raw: original.field("observation").field("results").index(j),
+                    });
+                }
+            }
+            if let Some(mut ready) = pending.remove(&step.step_id) {
+                ready.sort_by_key(|entry| entry.meta.position.unwrap_or(0));
+                for entry in ready {
+                    page.result(entry)?;
+                }
+            }
+        }
+        Ok(page.blocks.join("\n\n") + "\n")
+    }
+}
+
+struct Pending<'a> {
+    result: &'a ObservationResult,
+    name: Option<&'a str>,
+    raw: Original<'a>,
+    meta: Fields,
+}
+
+struct Page<'a> {
+    dialect: Dialect,
+    matched_ticks: bool,
+    catalog: Catalog<'a>,
+    blocks: Vec<String>,
+}
+
+impl Page<'_> {
+    fn text(&mut self, text: &str) {
+        self.blocks.push(prose::render(text, self.matched_ticks));
+    }
+
+    fn data(&mut self, item: &Value) {
+        self.blocks.push(format!("```json\n{}\n```",item.pretty()));
+    }
+
+    fn message(&mut self, step: &Step, meta: &Fields, raw: Original<'_>, role: &str) -> Result<()> {
+        if let Some(entries) = &meta.declarations {
+            if !matches!(&step.message, rattle_atif::Content::Text(s) if s.is_empty()) {
+                return Err("Tool declarations require an empty message.".into());
+            }
+            for name in meta.removed.as_deref().unwrap_or(&[]) {
+                self.frame(&["tool removed", name])?;
+            }
+            let tools = raw.meta().field("declarations");
+            for (i, item) in entries.iter().enumerate() {
+                self.declare(
+                    &tools.index(i).value(item),
+                    meta.role.as_deref().unwrap_or(""),
+                    "",
+                    false,
+                )?;
+            }
+            return Ok(());
+        }
+        if let Some(value) = &meta.structured_input {
+            if self.dialect == Dialect::Codex {
+                let kind = value
+                    .field("type")
+                    .and_then(Json::as_str)
+                    .ok_or("Expected a structured input type.")?;
+                self.frame(&["structured input", kind])?;
+            } else {
+                self.frame(&[role, "structured input"])?;
+            }
+            self.data(&raw.meta().field("structured_input").value(value));
+            return Ok(());
+        }
+        if step.message.is_empty()
+            && step
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+        {
+            return Ok(());
+        }
+        let values = parts(Some(&step.message), raw, "message", meta)?;
+        if let Some(kinds) = &meta.kinds {
+            if kinds.len() != values.len() {
+                return Err("Expected one label per message part.".into());
+            }
+        } else {
+            let kind = meta.kind.as_deref().unwrap_or("");
+            if kind == "systemInstruction" {
+                self.frame(&["system", kind])?;
+            } else if !kind.is_empty()
+                && matches!(self.dialect, Dialect::Codex | Dialect::Responses)
+            {
+                self.frame(&[kind])?;
+            } else {
+                self.frame(&[role, kind])?;
+            }
+        }
+        for (i, part) in values.into_iter().enumerate() {
+            if let Some(kinds) = &meta.kinds {
+                self.frame(&[role, &kinds[i]])?;
+            }
+            match part {
+                Part::Text(text) => self.text(text),
+                Part::Data(value) => self.data(&value),
+            }
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, call: &ToolCall, raw: Original<'_>, role: &str) -> Result<()> {
+        self.frame(&[role, "tool call", &call.function_name])?;
+        let fields: Call = attributes(&call.extra)?;
+        if fields.kind.as_deref() == Some("custom_tool_call") {
+            let text = call
+                .arguments
+                .get("input")
+                .and_then(Json::as_str)
+                .ok_or("Expected string input for a custom call.")?;
+            self.text(text);
+        } else if let Some(text) = fields.raw_arguments {
+            let parsed = text.parse::<Json>().map_err(|e| e.to_string())?;
+            if parsed.as_object() != Some(&call.arguments) {
+                return Err("Serialized and structured tool arguments differ.".into());
+            }
+            self.text(&text);
+        } else {
+            self.data(
+                &raw.field("arguments")
+                    .value(&Json::Object(call.arguments.clone())),
+            );
+        }
+        Ok(())
+    }
+
+    fn result(&mut self, entry: Pending<'_>) -> Result<()> {
+        let Pending {
+            result,
+            name,
+            raw,
+            meta,
+        } = entry;
+        let kind = if name.is_none() {
+            "observation"
+        } else if meta.is_error {
+            "tool error"
+        } else {
+            "tool result"
+        };
+        let title = [meta.role.as_deref().unwrap_or(""), kind, name.unwrap_or("")];
+        self.frame(&title)?;
+        let mut reference = false;
+        for part in parts(result.content.as_ref(), raw, "content", &meta)? {
+            if let Part::Data(value) = &part
+                && value.field("reference").is_some()
+                && let Some(tool) = value.field("definition")
+            {
+                self.declare(tool, "", "", true)?;
+                reference = true;
+                continue;
+            }
+            if reference {
+                self.frame(&title)?;
+                reference = false;
+            }
+            match part {
+                Part::Text(text) => self.text(text),
+                Part::Data(value) => {
+                    let block = if self.dialect == Dialect::Messages {
+                        value.field("value").unwrap_or(&value)
+                    } else {
+                        &value
+                    };
+                    if let Some(text) = block.as_str() {
+                        self.text(text);
+                    } else {
+                        self.data(block);
+                    }
+                }
+            }
+        }
+        for (i, link) in result
+            .subagent_trajectory_ref
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            self.frame(&["subagent trajectory"])?;
+            let data = rattle_json::to_value(link).map_err(|e| e.to_string())?;
+            self.data(&raw.field("subagent_trajectory_ref").index(i).value(&data));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,323 @@
+#![dialect(Rust)]
+
+use super::Runtime;
+use crate::tree::Id;
+use crate::transfer::DRAG_THRESHOLD;
+use crate::{Effect, Drag, MouseButton, Phase, Point, PointerEvent, Tx};
+
+const SLOP_SQ: f32 = 16.0;
+
+#[derive(Clone, Copy)]
+pub(super) struct Click {
+    target: Id,
+    at: Point,
+    time: f64,
+    count: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Capture {
+    pub target: Id,
+    pub chrome: bool,
+    pub button: MouseButton,
+    pub origin: Point,
+    pub dragged: bool,
+    pub declined: bool,
+    pub click_slop_sq: f32,
+    pub clicks: u32,
+    pub hold: Option<(Id, f64)>,
+    pub drag: Option<Drag>,
+    start: f64,
+}
+
+impl<S> Runtime<S> {
+    pub(super) fn capture_pointer(&mut self, path: &[usize], button: MouseButton) -> bool {
+        self.cancel_capture(false);
+        let active = path
+            .iter()
+            .copied()
+            .find(|&j| {
+                let n = &self.tree.nodes[j];
+                let h = &n.el.handlers;
+                n.el.field.is_some()
+                    || h.event.is_some()
+                    || h.press.is_some()
+                    || h.secondary.is_some()
+                    || h.gestures.is_some()
+            })
+            .unwrap_or(path[0]);
+        let target = self.tree.nodes[active].id;
+        let chrome = button == MouseButton::Left
+            && self.tree.nodes[active].chrome_hit(self.pointer);
+        let gestures = self.tree.nodes[active].el.handlers.gestures.as_ref();
+        let click_slop_sq = if chrome {
+            SLOP_SQ
+        } else if button == MouseButton::Left && gestures.is_some_and(|g| g.export.is_some()) {
+            gestures
+                .and_then(|g| g.threshold_sq)
+                .unwrap_or(DRAG_THRESHOLD * DRAG_THRESHOLD)
+        } else {
+            gestures.and_then(|g| g.click_slop_sq).unwrap_or(SLOP_SQ)
+        };
+        let mut clicks = 1;
+        let mut hold = None;
+        if button == MouseButton::Left && !chrome {
+            if let Some(last) = self.last_click.take() {
+                let dx = self.pointer.x - last.at.x;
+                let dy = self.pointer.y - last.at.y;
+                if last.target == target
+                    && dx * dx + dy * dy <= SLOP_SQ
+                    && self.cx.time - last.time <= 0.5
+                {
+                    clicks = last.count.saturating_add(1);
+                }
+            }
+            hold = path.iter().find_map(|&i| {
+                let n = &self.tree.nodes[i];
+                let g = n.el.handlers.gestures.as_ref()?;
+                g.long.as_ref().map(|_| (n.id, self.cx.time + g.delay))
+            });
+        }
+        let capture = Capture {
+            target,
+            chrome,
+            button,
+            origin: self.pointer,
+            dragged: false,
+            declined: false,
+            click_slop_sq,
+            clicks,
+            hold,
+            drag: None,
+            start: self.cx.time,
+        };
+        self.capture = Some(capture);
+        self.capture_changed(target);
+        button == MouseButton::Left && self.drag_event(capture, Phase::Down, false, false)
+    }
+
+    pub(super) fn release_pointer(&mut self, capture: Capture) {
+        self.capture = None;
+        self.capture_changed(capture.target);
+        if !capture.chrome
+            && capture.button == MouseButton::Left
+            && !capture.dragged
+            && self
+                .tree
+                .index(capture.target)
+                .is_some_and(|i| self.contains(i, self.hover))
+        {
+            self.last_click = Some(Click {
+                target: capture.target,
+                at: capture.origin,
+                time: capture.start,
+                count: capture.clicks,
+            });
+        }
+    }
+
+    pub(super) fn cancel_capture(&mut self, escaped: bool) -> bool {
+        let Some(capture) = self.capture.take() else {
+            return false
+        };
+        self.capture_changed(capture.target);
+        self.last_click = None;
+        capture.drag.is_some() && self.drag_event(capture, Phase::Up, true, escaped)
+    }
+
+    pub(super) fn drag_event(
+        &mut self,
+        capture: Capture,
+        phase: Phase,
+        cancelled: bool,
+        escaped: bool,
+    ) -> bool {
+        let Some(i) = self.tree.index(capture.target) else {
+            return false
+        };
+        let n = &self.tree.nodes[i];
+        if !capture.chrome
+            && capture.button == MouseButton::Left
+            && let Some(offer) = n
+                .el
+                .handlers
+                .gestures
+                .as_ref()
+                .and_then(|g| g.export.as_ref())
+        {
+            if phase == Phase::Move && capture.dragged && !capture.declined {
+                if let Some(item) = offer(&self.state).filter(|item| !item.is_empty()) {
+                    self.release_pointer(capture);
+                    self.effects.push(Effect::DragOut(item));
+                } else if let Some(c) = &mut self.capture {
+                    c.declined = true;
+                    c.dragged = false;
+                }
+            }
+            return true
+        }
+        let handler = n
+            .el
+            .handlers
+            .gestures
+            .as_ref()
+            .and_then(|g| g.drag.as_ref());
+        let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+        tx.drag = Some(capture.button);
+        let Point { x, y } = tx.local();
+        let mut drag = match capture.drag {
+            Some(mut prev) => {
+                let dt = (self.cx.time - prev.time) as f32;
+                if dt > 0.0 {
+                    prev.velocity = [
+                        (self.pointer.x - prev.window.x) / dt,
+                        (self.pointer.y - prev.window.y) / dt,
+                    ];
+                }
+                prev
+            }
+            None if phase == Phase::Down => Drag {
+                phase,
+                x,
+                y,
+                start_x: x,
+                start_y: y,
+                w: n.rect.w,
+                h: n.rect.h,
+                dx: 0.0,
+                dy: 0.0,
+                clicks: capture.clicks,
+                data: 0.0,
+                data_xy: [0.0; 2],
+                data_rect: [0.0; 4],
+                window: self.pointer,
+                mods: self.mods,
+                cancelled,
+                escaped,
+                velocity: [0.0; 2],
+                time: self.cx.time,
+                frame: self.frames,
+                repeat: None,
+            },
+            None => return false,
+        };
+        drag.repeat = None;
+        drag.phase = phase;
+        drag.x = x;
+        drag.y = y;
+        drag.w = n.rect.w;
+        drag.h = n.rect.h;
+        drag.dx = self.pointer.x - capture.origin.x;
+        drag.dy = self.pointer.y - capture.origin.y;
+        drag.window = self.pointer;
+        drag.cancelled = cancelled;
+        drag.escaped = escaped;
+        drag.time = self.cx.time;
+        drag.frame = self.frames;
+        if capture.chrome {
+            let Some(chrome) = &n.el.chrome else {
+                return false
+            };
+            if let Some(offset) = chrome.drag(n.scroll_area(), &mut drag) {
+                self.scroll_index(i, offset.x, offset.y);
+            }
+            tx.repaint();
+        } else if let Some(f) = handler {
+            f(&mut self.state, &mut drag, &mut tx);
+        } else {
+            return false
+        }
+        if let Some(c) = &mut self.capture {
+            c.drag = Some(drag);
+        }
+        self.apply_tx(tx);
+        true
+    }
+
+    pub(super) fn repeat_drag(&mut self) -> bool {
+        let Some(c) = self.capture else { return false };
+        if !c
+            .drag
+            .and_then(|d| d.repeat)
+            .is_some_and(|due| self.cx.time >= due)
+        {
+            return false
+        }
+        if let Some(d) = self.capture.as_mut().and_then(|c| c.drag.as_mut()) {
+            d.repeat = None;
+        }
+        self.drag_event(c, Phase::Move, false, false)
+    }
+
+    pub(super) fn fire_hold(&mut self) -> bool {
+        let Some(capture) = self.capture else {
+            return false
+        };
+        let Some((id, due)) = capture.hold else {
+            return false
+        };
+        if self.cx.time < due {
+            return false
+        }
+        if let Some(c) = &mut self.capture {
+            c.hold = None;
+        }
+        let Some(i) = self.tree.index(id) else {
+            return false
+        };
+        if self.tree.nodes[i].disabled || !self.contains(i, self.hover) {
+            return false
+        }
+        if !self.tree.nodes[i]
+            .el
+            .handlers
+            .gestures
+            .as_ref()
+            .is_some_and(|g| g.long.is_some())
+        {
+            return false
+        }
+        self.cancel_capture(false);
+        let n = &self.tree.nodes[i];
+        let Some(handler) = n
+            .el
+            .handlers
+            .gestures
+            .as_ref()
+            .and_then(|g| g.long.as_ref())
+        else {
+            return false
+        };
+        let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+        let Point { x, y } = tx.local();
+        let event = PointerEvent {
+            x,
+            y,
+            w: n.rect.w,
+            h: n.rect.h,
+            mods: self.mods,
+            clicks: capture.clicks,
+            window: self.pointer,
+        };
+        handler(&mut self.state, event, &mut tx);
+        self.apply_tx(tx);
+        true
+    }
+
+    pub(super) fn double_press(&mut self, index: usize) -> bool {
+        let n = &self.tree.nodes[index];
+        let Some(f) = n
+            .el
+            .handlers
+            .gestures
+            .as_ref()
+            .and_then(|g| g.double.as_ref())
+        else {
+            return false
+        };
+        let mut tx = Tx::new(n, self.pointer, self.mods, self.cx.time);
+        f(&mut self.state, &mut tx);
+        self.apply_tx(tx);
+        true
+    }
+}

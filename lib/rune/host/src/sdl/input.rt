@@ -1,0 +1,218 @@
+#![dialect(Rust)]
+
+//! Decode an SDL event before queuing it. No C pointer survives this step,
+//! even for events whose original window has already gone away.
+
+mod files;
+
+pub(super) use files::Files;
+use files::FileEvent;
+use std::ffi::{CStr, c_char};
+use rune_core::{Event, MouseButton, Mods};
+use super::{abi, keys, x11};
+
+pub(super) enum Pending {
+    Input(Event),
+    Client(x11::Client),
+    Files(FileEvent),
+    Resize,
+    Enter,
+    Reset,
+}
+
+pub(super) enum Target {
+    One(u32, Pending),
+    Client(x11::Client),
+    All(fn() -> Pending),
+}
+
+fn current() -> Mods {
+    keys::modifiers(unsafe { abi::SDL_GetModState() } as u16)
+}
+
+pub(super) unsafe fn take_string(ptr: *mut c_char) -> String {
+    if ptr.is_null() {
+        return String::new()
+    }
+    let value = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { abi::SDL_free(ptr.cast()) };
+    value
+}
+
+fn fixed(bytes: &[u8]) -> String {
+    let n = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..n]).into_owned()
+}
+
+fn composing(text: String, start: i32, length: i32) -> Event {
+    let cursor = if start < 0 {
+        None
+    } else {
+        let a = start as usize;
+        let b = a.saturating_add(length.max(0) as usize);
+        let boundary = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+        Some((boundary(a), boundary(b)))
+    };
+    Event::Preedit { text, cursor }
+}
+
+fn button(n: u8) -> Option<MouseButton> {
+    Some(match n {
+        1 => MouseButton::Left,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Right,
+        4 => MouseButton::Back,
+        5 => MouseButton::Forward,
+        _ => return None,
+    })
+}
+
+fn wheel(input: &abi::Wheel, mods: Mods) -> Event {
+    // SDL reports positive vertical ticks towards the beginning of the
+    // document. Retain fractional touchpad ticks in both axes.
+    let direction = if input.direction == 1 { -1.0 } else { 1.0 };
+    let distance = |exact: f32, ticks: i32| {
+        let steps = if exact == 0.0 || !exact.is_finite() {
+            ticks as f32
+        } else {
+            exact
+        };
+        steps * 40.0 * direction
+    };
+    Event::Scroll {
+        x: input.mouse_x as f32,
+        y: input.mouse_y as f32,
+        dx: distance(input.precise_x, input.x),
+        dy: -distance(input.precise_y, input.y),
+        mods,
+    }
+}
+
+/// The caller supplies a fresh event returned by SDL and transfers ownership
+/// of any text or filename. The version check when opening video establishes
+/// the layout of the wheel record, which grew in SDL 2.26.
+pub(super) unsafe fn decode(raw: &abi::Raw) -> Option<Target> {
+    use Pending::Input;
+    use Target::{All, One};
+    let ptr = raw as *const abi::Raw;
+    // Each repr(C) view is a prefix of a union member identified by its tag.
+    Some(unsafe {
+        match raw.tag {
+            0x100 => All(|| Input(Event::Close)),
+            0x150 => All(|| Pending::Resize),
+            0x200 => {
+                let e = &*ptr.cast::<abi::WindowEvent>();
+                let event = match e.event {
+                    1 | 3 | 5 | 6 | 8 | 9 | 17 | 18 => Pending::Resize,
+                    10 => Pending::Enter,
+                    11 => Input(Event::PointerLeave),
+                    12 => Input(Event::Focus(true)),
+                    13 => Input(Event::Focus(false)),
+                    14 => Input(Event::Close),
+                    _ => return None,
+                };
+                One(e.header.id, event)
+            }
+            x11::SYSWM => Target::Client(x11::client(raw)?),
+            0x300 | 0x301 => {
+                let e = &*ptr.cast::<abi::Keyboard>();
+                let key = keys::key(e);
+                One(
+                    e.header.id,
+                    Input(if raw.tag == 0x300 {
+                        Event::KeyDown(key)
+                    } else {
+                        Event::KeyUp(key)
+                    }),
+                )
+            }
+            0x302 => {
+                let e = &*ptr.cast::<abi::Editing>();
+                One(
+                    e.input.header.id,
+                    Input(composing(fixed(&e.input.text), e.start, e.length)),
+                )
+            }
+            0x303 => {
+                let e = &*ptr.cast::<abi::Text>();
+                One(e.header.id, Input(Event::Text(fixed(&e.text))))
+            }
+            0x305 => {
+                let e = &*ptr.cast::<abi::Extended>();
+                One(
+                    e.header.id,
+                    Input(composing(take_string(e.text), e.start, e.length)),
+                )
+            }
+            0x400 => {
+                let e = &*ptr.cast::<abi::Motion>();
+                One(
+                    e.header.id,
+                    Input(Event::PointerMove {
+                        x: e.x as f32,
+                        y: e.y as f32,
+                        mods: current(),
+                    }),
+                )
+            }
+            0x401 | 0x402 => {
+                let e = &*ptr.cast::<abi::Button>();
+                let (x, y, button, mods) = (e.x as f32, e.y as f32, button(e.button)?, current());
+                let value = if raw.tag == 0x401 {
+                    Event::PointerDown { x, y, button, mods }
+                } else {
+                    Event::PointerUp { x, y, button, mods }
+                };
+                One(e.header.id, Input(value))
+            }
+            0x403 => {
+                let e = &*ptr.cast::<abi::Wheel>();
+                One(e.header.id, Input(wheel(e, current())))
+            }
+            0x1000 | 0x1001 => {
+                let e = &*ptr.cast::<abi::DropEvent>();
+                let value = if e.file.is_null() {
+                    None
+                } else {
+                    let text = CStr::from_ptr(e.file).to_str().ok().map(str::to_owned);
+                    abi::SDL_free(e.file.cast());
+                    text
+                };
+                let (mut x, mut y) = (0, 0);
+                abi::SDL_GetMouseState(&mut x, &mut y);
+                let (x, y) = (x as f32, y as f32);
+                let event = if raw.tag == 0x1000 {
+                    Pending::Files(FileEvent::Path { x, y, value })
+                } else {
+                    Input(Event::DropText { x, y, text: value? })
+                };
+                One(e.id, event)
+            }
+            0x1002 | 0x1003 => {
+                let e = &*ptr.cast::<abi::DropEvent>();
+                let event = if raw.tag == 0x1002 { FileEvent::Begin } else { FileEvent::Complete };
+                One(e.id, Pending::Files(event))
+            }
+            0x2000 | 0x2001 => All(|| Pending::Reset),
+            _ => return None,
+        }
+    })
+}
+
+pub(super) fn enqueue(queue: &mut Vec<Pending>, item: Pending) {
+    // Never coalesce across discrete input. A resize or motion storm can
+    // otherwise delay button releases by many frames.
+    if matches!(
+        (queue.last(), &item),
+        (Some(Pending::Resize), Pending::Resize)
+            | (Some(Pending::Input(Event::PointerMove { .. })), Pending::Input(Event::PointerMove { .. }))
+    ) {
+        queue.pop();
+    }
+    queue.push(item);
+}
+
+#[cfg(test)]
+mod tests;
