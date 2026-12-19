@@ -252,7 +252,15 @@ def check_checkout(bazel, tmp, template):
     example = tmp / "checkout/example"
     shutil.copytree(template, example, symlinks=True)
     (example.parent / "rattle_libs").symlink_to(ROOT, target_is_directory=True)
-    check_program(bazel, example)
+    test_runner(example)
+    add_test(example, "consumer_test", [":app"])
+    # The checkout also exposes the two CLIs. Run their existing black-box
+    # tests from this workspace so private or missing labels fail here.
+    for package, target in (("ripgrep", "rg"), ("tokei", "tokei")):
+        script = f"{package}.py"
+        shutil.copyfile(ROOT / "tools" / package / "tests/commands.py", example / script)
+        add_test(example, f"{package}_test", [script, f"@rattle_libs//tools/{package}:{target}"])
+    bazel(example, "test", "//:all")
 
 
 def check_text(bazel, tmp):

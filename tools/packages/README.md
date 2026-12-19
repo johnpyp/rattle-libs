@@ -69,6 +69,11 @@ generated example if you need those declarations. See the [repository
 module](../../MODULE.bazel) for the pinned versions. Only the archive
 snippet pins the selected source bytes.
 
+The full checkout also exposes `@rattle_libs//tools/ripgrep:rg` and
+`@rattle_libs//tools/tokei:tokei` as executables. A Bazel test can list
+either in `data` and pass its `$(rootpath …)` as an argument. The source
+archives contain the requested libraries and their build tools only.
+
 ## Select libraries
 
 - `python3 tools/packages/pack.py --list` prints the public labels.
@@ -142,7 +147,8 @@ the checkout and once against the exported sources. It shapes Unicode
 text and renders a formula to an in-memory PNG. A separate [headless Rune
 consumer](rune.rt) checks that bundled fonts, the generated syntax engine,
 SVG decoding, source editing and PNG rendering work without a window host
-or GPU package.
+or GPU package. The checkout test also runs the original ripgrep and
+Tokei command suites from the downstream workspace.
 
 The checker compiles a representative example for each public library,
 private package and supplementary guide with Rattle code, plus the remaining
