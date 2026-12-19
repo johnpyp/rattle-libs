@@ -1,8 +1,8 @@
 # Rattle libraries
 
-Browse the [catalog](#libraries) of reusable [Rattle](https://github.com/anthropics/rattle)
-packages, [run the examples](#run-the-examples) or [export a selection](tools/packages/README.md)
-for another Bazel project.
+Explore the [examples](#examples) and [library catalog](#libraries) for
+[Rattle](https://github.com/anthropics/rattle), or
+[export a selection](tools/packages/README.md) for another Bazel project.
 
 ## Build
 
@@ -52,6 +52,16 @@ The [package guide](tools/packages/README.md) shows how to bind a JSON
 field to a SQLite parameter, use a pinned archive and verify individual
 consumers. This selection needs thread-safe SQLite 3.37+ development
 files. Every archive lists its own native requirements.
+
+## Examples
+
+We ported ripgrep and Tokei to exercise these libraries in real
+command-line applications. [Run the examples](#run-the-examples).
+
+- [ripgrep](examples/ripgrep/README.md) — Search files and streams with regular expressions.
+- [Tokei](examples/tokei/README.md) — Count production and test lines by language.
+- [Formats](examples/formats/README.md) — Read TOML and write YAML, JSON, Protobuf and FlatBuffers.
+- [Rune switch](lib/rune/examples/hello.rt) — Toggle a switch in a window or save it as a PNG.
 
 ## Libraries
 
@@ -152,12 +162,9 @@ The [native linking guide](lib/native/README.md) lists system dependencies.
 
 ## Run the examples
 
-The [ripgrep](examples/ripgrep/README.md) and [Tokei](examples/tokei/README.md)
-ports exercise these libraries in real command-line applications.
-The ripgrep port combines [file selection](lib/ignore/README.md),
-[pattern matching](lib/regex/README.md) and [search](lib/search/README.md).
-Tokei uses the [line counter](lib/tokei/README.md) to distinguish production
-and test code in Rattle, AnTT and other languages.
+Run the [formats example](examples/formats/README.md) with
+`bazelisk run //examples/formats`. Then use both ports on its source
+files to find the record declaration and count the Rattle code.
 
 ```sh
 bazelisk build --config=release //examples/ripgrep:rg //examples/tokei:tokei
@@ -165,8 +172,8 @@ bazel-bin/examples/ripgrep/rg --no-config 'struct Project' examples/formats/src
 bazel-bin/examples/tokei/tokei --types Rattle examples/formats/src
 ```
 
-Run `bazelisk test //examples/...` to check all examples. For [lookaround and
-backreferences](examples/ripgrep/README.md#choose-a-matcher), pass `-P` or
+Run `bazelisk test //examples/...` to check both ports and the formats example.
+For [lookaround and backreferences](examples/ripgrep/README.md#choose-a-matcher), pass `-P` or
 `--bounded` to ripgrep. Both regex engines run in Rattle.
 
 For a graphical example, [render a Rune switch](lib/rune/README.md)
