@@ -3,9 +3,9 @@
 From the repository root, try the same file with ordered context settings, then inspect the help and completion output.
 
 ```sh
-bazelisk build //tools/ripgrep:rg
-binary=./bazel-bin/tools/ripgrep/rg
-"$binary" --no-config -A1 -C3 'struct Flag' tools/ripgrep/src/flags.rt
+bazelisk build //examples/ripgrep:rg
+binary=./bazel-bin/examples/ripgrep/rg
+"$binary" --no-config -A1 -C3 'struct Flag' examples/ripgrep/src/flags.rt
 "$binary" -h
 "$binary" --help
 "$binary" --generate complete-fish | fish -n
@@ -22,8 +22,8 @@ The 107 flags in [definitions.rt](definitions.rt) include 42 short names, 41 neg
 [refresh.py](refresh.py) imports metadata and templates from the [ripgrep 16.0.0 source tree](https://github.com/BurntSushi/ripgrep/tree/669cb4c755db20b26c3af3d923c042ae224c7496/crates/core/flags) under its [MIT license](../../LICENSE-MIT). It runs only when checking or regenerating these files. It replaces the upstream engine options, help and Zsh entries with the native bounded matcher and its per-search work limit.
 
 ```sh
-python3 tools/ripgrep/src/flags/refresh.py --check /path/to/ripgrep
-bazelisk test //lib/cli:rattle_cli_test //tools/ripgrep:rg_test
+python3 examples/ripgrep/src/flags/refresh.py --check /path/to/ripgrep
+bazelisk test //lib/cli:rattle_cli_test //examples/ripgrep:rg_test
 ```
 
 Omit `--check` to regenerate. When updating the upstream pin, review both the [ordered transitions](apply.rt) and [test cases](tests.rt). New enum variants require an explicit decision in the parser.

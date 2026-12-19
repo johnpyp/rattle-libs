@@ -69,8 +69,8 @@ generated example if you need those declarations. See the [repository
 module](../../MODULE.bazel) for the pinned versions. Only the archive
 snippet pins the selected source bytes.
 
-The full checkout also exposes `@rattle_libs//tools/ripgrep:rg` and
-`@rattle_libs//tools/tokei:tokei` as executables. A Bazel test can list
+The full checkout also exposes `@rattle_libs//examples/ripgrep:rg` and
+`@rattle_libs//examples/tokei:tokei` as executables. A Bazel test can list
 either in `data` and pass its `$(rootpath …)` as an argument. The source
 archives contain the requested libraries and their build tools only.
 

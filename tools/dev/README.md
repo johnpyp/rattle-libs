@@ -3,24 +3,24 @@
 From the repository root, start a compiler session and leave it running.
 
 ```sh
-bazelisk run //tools/tokei:dev
+bazelisk run //examples/tokei:dev
 ```
 
 After `ok`, run `./.local/tokei --help` in another terminal. Save
-[options.rt](../tokei/src/options.rt) and rerun the executable to see your
+[options.rt](../../examples/tokei/src/options.rt) and rerun the executable to see your
 edit. Press Ctrl-C to stop watching. The first run builds the driver and
 its compiler tables from the [pinned sources](../bootstrap.sh).
 
 | Target | Output | Driver |
 | --- | --- | --- |
-| `//tools/tokei:dev` | `.local/tokei` | Hosted |
-| `//tools/ripgrep:dev` | `.local/rg` | Hosted |
+| `//examples/tokei:dev` | `.local/tokei` | Hosted |
+| `//examples/ripgrep:dev` | `.local/rg` | Hosted |
 | `//lib/json/examples:dev` | `.local/queue` | Standalone |
 | `//lib/http1/examples:dev` | `.local/roundtrip` | Standalone |
 | `//lib/websocket/examples:dev` | `.local/roundtrip` | Hosted |
 | `//lib/otel/examples:dev` | `.local/otel_demo` | Hosted |
 
-To build once, run `bazelisk run //tools/tokei:dev -- --once`.
+To build once, run `bazelisk run //examples/tokei:dev -- --once`.
 Use `--incremental` in place of `--once` to rebuild on each line of
 stdin until EOF. Every round writes `ok` or `failed` to stdout and
 diagnostics to stderr. A failed round removes the executable, so a

@@ -7,10 +7,10 @@ Search source trees, streams and compressed files. The executable implements the
 Use the [repository toolchain](../../README.md#build) on x86-64 Linux. Run from the repository root.
 
 ```sh
-bazelisk build //tools/ripgrep:rg
-search=./bazel-bin/tools/ripgrep/rg
-"$search" --no-config --files -g '*.rt' --sort path tools/ripgrep
-"$search" --no-config -n -C1 'struct Plan' tools/ripgrep/src/plan.rt
+bazelisk build //examples/ripgrep:rg
+search=./bazel-bin/examples/ripgrep/rg
+"$search" --no-config --files -g '*.rt' --sort path examples/ripgrep
+"$search" --no-config -n -C1 'struct Plan' examples/ripgrep/src/plan.rt
 printf 'Paris:21\nOslo:16\n' |
   "$search" --no-config -r '$city is $temp' '^(?P<city>\w+):(?P<temp>\d+)$'
 ```
@@ -20,7 +20,7 @@ Paris is 21
 Oslo is 16
 ```
 
-The binary stays in `bazel-bin`. `bazelisk run //tools/ripgrep:dev -- --once` compiles a development copy in `.local/rg`. Omit `--once` to watch for changes. The ordinary Bazel target uses O3. Both binaries use the hosted toolchain without proofs.
+The binary stays in `bazel-bin`. `bazelisk run //examples/ripgrep:dev -- --once` compiles a development copy in `.local/rg`. Omit `--once` to watch for changes. The ordinary Bazel target uses O3. Both binaries use the hosted toolchain without proofs.
 
 ## Choose a matcher
 
@@ -75,12 +75,12 @@ The [flag guide](src/flags/README.md) covers configuration, short and long help,
 ## Verify compatibility
 
 ```sh
-bazelisk test //tools/ripgrep/...
-python3 tools/ripgrep/tests/upstream.py "$search"
-python3 tools/ripgrep/tests/compare.py "$search" /usr/bin/rg --seed 17
-python3 tools/ripgrep/tests/compare.py "$search" /usr/bin/rg --bounded --strict
-python3 tools/ripgrep/tests/printing.py "$search" /usr/bin/rg
-python3 tools/ripgrep/tests/benchmark.py "$search" /usr/bin/rg lib --threads 4
+bazelisk test //examples/ripgrep/...
+python3 examples/ripgrep/tests/upstream.py "$search"
+python3 examples/ripgrep/tests/compare.py "$search" /usr/bin/rg --seed 17
+python3 examples/ripgrep/tests/compare.py "$search" /usr/bin/rg --bounded --strict
+python3 examples/ripgrep/tests/printing.py "$search" /usr/bin/rg
+python3 examples/ripgrep/tests/benchmark.py "$search" /usr/bin/rg lib --threads 4
 ```
 
 The [Bazel command tests](tests/commands.py) use temporary directories, real pipes, a pseudo-terminal, redirected files and controlled environments. They exercise the Rattle executable directly. The [upstream runner](tests/upstream.py) fetches [commit 669cb4c7](https://github.com/BurntSushi/ripgrep/tree/669cb4c755db20b26c3af3d923c042ae224c7496) and uses Cargo to build its original integration harness. Set `--source /path/to/ripgrep` for an existing clean checkout. The harness sets `CARGO_BIN_EXE_rg` to the Rattle binary. The [compatibility notes](../../lib/search/verification.md) describe an intentional difference for malformed expressions. Some upstream cases require installed utilities or filesystem features.

@@ -1,6 +1,6 @@
 # Search compatibility checks
 
-Run `bazelisk test //lib/search/... //tools/ripgrep:all` for the core, I/O,
+Run `bazelisk test //lib/search/... //examples/ripgrep:all` for the core, I/O,
 linear and bounded matchers, CLI and generated command reference. Coverage
 includes short and interrupted reads, binary conversion, context windows,
 cross-line replacements, empty matches, syntax validation and budget errors.
@@ -9,16 +9,16 @@ against direct window membership.
 
 ## Check a command against a reference
 
-Use a separate ripgrep 16.0.0 reference. The [command harness](../../tools/ripgrep/README.md)
+Use a separate ripgrep 16.0.0 reference. The [command harness](../../examples/ripgrep/README.md)
 exercises traversal, output and command options beyond this library.
 
 ```sh
-bazelisk build //tools/ripgrep:rg
-search=bazel-bin/tools/ripgrep/rg
-python3 tools/ripgrep/tests/upstream.py "$search"
-python3 tools/ripgrep/tests/compare.py "$search" /usr/bin/rg --bounded --strict
-python3 tools/ripgrep/tests/compare.py "$search" /usr/bin/rg --seed 17 --cases 2500 --verbose
-python3 tools/ripgrep/tests/printing.py "$search" /usr/bin/rg
+bazelisk build //examples/ripgrep:rg
+search=bazel-bin/examples/ripgrep/rg
+python3 examples/ripgrep/tests/upstream.py "$search"
+python3 examples/ripgrep/tests/compare.py "$search" /usr/bin/rg --bounded --strict
+python3 examples/ripgrep/tests/compare.py "$search" /usr/bin/rg --seed 17 --cases 2500 --verbose
+python3 examples/ripgrep/tests/printing.py "$search" /usr/bin/rg
 ```
 
 The upstream runner uses the pinned integration harness without optional
@@ -53,7 +53,7 @@ selects [bounded native regex](regex/README.md#match-repeated-text-and-lookaroun
 Expect differences in accepted syntax, smart case, malformed UTF-8, empty
 matches and trailing line anchors. Check changes to a specific behavior
 with [matcher cases](regex/src/bounded/tests.rt) and
-[command cases](../../tools/ripgrep/tests/commands.py).
+[command cases](../../examples/ripgrep/tests/commands.py).
 
 These checks sample behavior. They do not establish equivalence or formal
 correctness.

@@ -12,9 +12,9 @@ import tempfile
 def exercise(driver, program, work):
     # Only these runfiles belong to editable crates. Generated inputs and
     # compiler binaries stay in their original places under runfiles.
-    for root in ("lib", "tools/tokei"):
+    for root in ("lib", "examples/tokei"):
         shutil.copytree(root, work / root, copy_function=shutil.copyfile)
-    options = work / "tools/tokei/src/options.rt"
+    options = work / "examples/tokei/src/options.rt"
     initial = options.read_text()
     output = work / ".local/tokei"
     env = {"PATH": os.defpath, "HOME": str(work), "BUILD_WORKSPACE_DIRECTORY": str(work)}
@@ -52,7 +52,7 @@ def exercise(driver, program, work):
 
         # The link step also has to reject an import absent from the
         # native image. A stale executable must never survive that failure.
-        main = work / "tools/tokei/src/main.rt"
+        main = work / "examples/tokei/src/main.rt"
         command = main.read_text()
         main.write_text(command.replace(
             "fn main() -> u8 {",

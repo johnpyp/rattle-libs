@@ -3,10 +3,10 @@
 Count production code, tests, comments and blank lines with the [Rattle Tokei library](../../lib/tokei/README.md). From the repository root, use the [repository toolchain](../../README.md#build) to build the native executable.
 
 ```sh
-bazelisk build //tools/tokei:tokei
-tokei=./bazel-bin/tools/tokei/tokei
+bazelisk build //examples/tokei:tokei
+tokei=./bazel-bin/examples/tokei/tokei
 "$tokei"
-"$tokei" --files --sort tests --types Rattle tools/tokei
+"$tokei" --files --sort tests --types Rattle examples/tokei
 "$tokei" --classic --output json examples
 "$tokei" -t Rattle,AnTT --num-format commas lib
 "$tokei" --streaming json examples
@@ -36,10 +36,10 @@ Earlier reports import with zero recorded test lines.
 Combine disjoint scans by passing an earlier report to `--input`. Using the same file in both scans counts it twice.
 
 ```sh
-"$tokei" -o json lib | "$tokei" -i stdin tools
+"$tokei" -o json lib | "$tokei" -i stdin examples
 report=$(mktemp)
-"$tokei" -o yaml examples > "$report"
-"$tokei" --input "$report" tools
+"$tokei" -o yaml examples/ripgrep > "$report"
+"$tokei" --input "$report" examples/tokei
 rm "$report"
 ```
 
@@ -65,10 +65,10 @@ The [flag declaration](src/options.rt) supplies help, Bash, Fish and Zsh complet
 "$tokei" --help
 "$tokei" --completions bash
 "$tokei" --man | man -l -
-bazelisk test //tools/tokei:all
+bazelisk test //examples/tokei:all
 ```
 
-The [command tests](tests/commands.py) use temporary trees, private settings, pipes and a pseudo-terminal. To compare against a separate Tokei 15.0.0 with all formats enabled, run `python3 tools/tokei/tests/compare.py "$tokei" /usr/bin/tokei`. The [comparison](tests/compare.py) runs `--classic` and checks table and stream text, registry entries, report encodings and cross-format imports.
+The [command tests](tests/commands.py) use temporary trees, private settings, pipes and a pseudo-terminal. To compare against a separate Tokei 15.0.0 with all formats enabled, run `python3 examples/tokei/tests/compare.py "$tokei" /usr/bin/tokei`. The [comparison](tests/compare.py) runs `--classic` and checks table and stream text, registry entries, report encodings and cross-format imports.
 
 ## Caveats / Unsupported
 

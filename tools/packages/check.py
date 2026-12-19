@@ -76,7 +76,8 @@ def check_selection(tmp):
         "//lib/uuid/codec:rattle_uuid_codec",
         "//lib/grpc/services:rattle_grpc_standard",
         "//lib/protobuf/codegen/examples:weather_pb",
-        "//tools/tokei:tokei",
+        "//examples/ripgrep:rg",
+        "//examples/tokei:tokei",
     ]
     error = io.StringIO()
     with redirect_stderr(error):
@@ -255,8 +256,8 @@ def check_checkout(bazel, tmp, template):
     # tests from this workspace so private or missing labels fail here.
     for package, target in (("ripgrep", "rg"), ("tokei", "tokei")):
         script = f"{package}.py"
-        shutil.copyfile(ROOT / "tools" / package / "tests/commands.py", example / script)
-        add_test(example, f"{package}_test", [script, f"@rattle_libs//tools/{package}:{target}"])
+        shutil.copyfile(ROOT / "examples" / package / "tests/commands.py", example / script)
+        add_test(example, f"{package}_test", [script, f"@rattle_libs//examples/{package}:{target}"])
     bazel(example, "test", "//:all")
 
 

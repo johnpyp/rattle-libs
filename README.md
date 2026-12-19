@@ -1,8 +1,8 @@
 # Rattle libraries
 
-Reusable [Rattle](https://github.com/anthropics/rattle) packages, native
-command-line tools and examples. Browse the [library catalog](#libraries) or
-[export a selection](tools/packages/README.md) for a separate Bazel project.
+Browse the [catalog](#libraries) of reusable [Rattle](https://github.com/anthropics/rattle)
+packages, [run the examples](#run-the-examples) or [export a selection](tools/packages/README.md)
+for another Bazel project.
 
 ## Build
 
@@ -150,20 +150,27 @@ The [native linking guide](lib/native/README.md) lists system dependencies.
 - [ATIF](lib/atif/README.md) — Read and write agent trajectories with tool calls and metrics.
 - [ATRF](lib/atrf/README.md) — Render an ATIF trajectory as a readable Markdown transcript.
 
-## Run the tools
+## Run the examples
+
+The [ripgrep](examples/ripgrep/README.md) and [Tokei](examples/tokei/README.md)
+ports exercise these libraries in real command-line applications.
+The ripgrep port combines [file selection](lib/ignore/README.md),
+[pattern matching](lib/regex/README.md) and [search](lib/search/README.md).
+Tokei uses the [line counter](lib/tokei/README.md) to distinguish production
+and test code in Rattle, AnTT and other languages.
 
 ```sh
-bazelisk build --config=release //tools/ripgrep:rg //tools/tokei:tokei
-bazel-bin/tools/ripgrep/rg --no-config -n 'struct Project' examples/formats
-bazel-bin/tools/tokei/tokei --files --sort tests --types Rattle examples/formats
+bazelisk build --config=release //examples/ripgrep:rg //examples/tokei:tokei
+bazel-bin/examples/ripgrep/rg --no-config -n 'struct Project' examples/formats
+bazel-bin/examples/tokei/tokei --files --sort tests --types Rattle examples/formats
 ```
 
-[ripgrep](tools/ripgrep/README.md) searches files and streams.
-Use `-P` or `--bounded` for [lookaround and backreferences](tools/ripgrep/README.md#choose-a-matcher).
-Both engines run in Rattle.
-[Tokei](tools/tokei/README.md) separates production and test code and
-recognizes Rattle and AnTT. For a graphical example, [render a Rune
-switch](lib/rune/README.md) without a display.
+Run `bazelisk test //examples/...` to check all examples. For [lookaround and
+backreferences](examples/ripgrep/README.md#choose-a-matcher), pass `-P` or
+`--bounded` to ripgrep. Both regex engines run in Rattle.
+
+For a graphical example, [render a Rune switch](lib/rune/README.md)
+without a display.
 
 ```sh
 bazelisk build //lib/rune/examples:hello
@@ -214,5 +221,6 @@ those functions in an unproved build.
 
 Imported code and data keep their licenses, notices and source references
 with the relevant packages. See, for example, [Rune](lib/rune/LICENSE),
-[Tokei](tools/tokei/LICENSE-MIT) and the [assembly manifests](lib/cryptography/vendor/README.md).
+[ripgrep](examples/ripgrep/LICENSE-MIT), [Tokei](examples/tokei/LICENSE-MIT) and
+the [assembly manifests](lib/cryptography/vendor/README.md).
 Review the terms for your selection before redistributing it.

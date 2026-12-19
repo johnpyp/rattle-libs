@@ -1,6 +1,6 @@
 """Check byte-for-byte output against ripgrep 16 using isolated files and pipes.
 
-Run python3 tools/ripgrep/tests/printing.py bazel-bin/tools/ripgrep/rg /usr/bin/rg
+Run python3 examples/ripgrep/tests/printing.py bazel-bin/examples/ripgrep/rg /usr/bin/rg
 to check 608 fixed cases and 5,000 seeded combinations. Use --cases 0 for only
 the fixed set. The only variable fields are elapsed times. JSON whitespace,
 field order, statistics, ANSI, OSC 8 links, stderr and exit status all count.
