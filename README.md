@@ -228,7 +228,11 @@ coverage is per target. For example, the [calendar](lib/datetime/calendar/README
 checks day conversion contracts, while the larger datetime library uses
 those functions in an unproved build.
 
-## Provenance
+## License
+
+Original work in this repository is available under your choice of the
+[MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE)
+(`MIT OR Apache-2.0`).
 
 Imported code and data keep their licenses, notices and source references
 with the relevant packages. See, for example, [Rune](lib/rune/LICENSE),
